@@ -468,6 +468,14 @@ fn adjoint_sensitivities_match_resolving() {
     let fd_m = (tip_of(&solve(p0, m0 + step).1) - tip_of(&solve(p0, m0 - step).1)) / (2.0 * step);
     assert!((ds[0].item() - fd_p).abs() < 1e-7, "{} vs {fd_p}", ds[0].item());
     assert!((ds[1].item() - fd_m).abs() < 1e-7, "{} vs {fd_m}", ds[1].item());
+    // The plain graphs (E457's baseline) give the same bits.
+    let plain = Minimizer::plain(&g, e, "phi", &shapes).unwrap();
+    let po = Options { fused: false, ..opt.clone() };
+    let (px, _) = plain.minimize(&env, Tensor::zeros(&[n]), &po).unwrap();
+    assert!(px.bits_eq(&x));
+    let (pv, pds) = plain.sensitivity(&shapes, &env, &x, (&obj, tip), &["load", "moment"], &po).unwrap();
+    assert_eq!(pv.to_bits(), value.to_bits());
+    assert!(pds.iter().zip(&ds).all(|(a, b)| a.bits_eq(b)));
 }
 
 #[test]

@@ -3,7 +3,10 @@
 //! incremental plans give the outputs a full evaluation gives over a
 //! sequence of input changes, running fewer nodes; Newton-CG solves with
 //! each option take the same steps to the same bits, interpreted and
-//! planned, including warm-started ticks with a load that changes.
+//! planned, including warm-started ticks with a load that changes. The
+//! plain side of each comparison is set explicitly (`Minimizer::plain`,
+//! `Options { fused: false, .. }`, `PlanMode::Full`,
+//! `Continuation::plain`), since optimized and fused is the default.
 
 use std::collections::BTreeMap;
 
@@ -326,8 +329,13 @@ fn many_inputs_share_the_last_bit_and_stay_right() {
     }
 }
 
+/// Options that evaluate every graph whole (before E457).
+fn plain_options() -> Options {
+    Options { fused: false, ..Options::default() }
+}
+
 fn solve_variants() -> Vec<(&'static str, Options, bool)> {
-    let o = Options::default();
+    let o = plain_options();
     vec![
         ("incremental", Options { incremental: true, ..o.clone() }, false),
         ("fused", Options { fused: true, ..o.clone() }, false),
@@ -343,10 +351,10 @@ fn solves_with_each_option_take_the_same_steps_to_the_same_bits() {
     for (n, m, p) in [(40usize, theta * 2.0, 0.0), (60, 0.0, 1.0), (30, 1.0, 2.5)] {
         let (g, e) = elastica(n, 1.0, 2.0, m, p);
         let shapes = BTreeMap::from([("phi".into(), vec![n])]);
-        let solver = Minimizer::new(&g, e, "phi", &shapes).unwrap();
+        let solver = Minimizer::plain(&g, e, "phi", &shapes).unwrap();
         let (opt_solver, stats) = solver.optimized().unwrap();
         assert!(stats.iter().all(|s| s.after <= s.before));
-        let base = Options::default();
+        let base = plain_options();
         let (want, wr) = solver.minimize(&Env::new(), Tensor::zeros(&[n]), &base).unwrap();
         for (name, opt, optimized) in solve_variants() {
             let s = if optimized { &opt_solver } else { &solver };
@@ -374,9 +382,9 @@ fn solves_with_each_option_take_the_same_steps_to_the_same_bits() {
 fn planned_modes_take_the_same_steps_on_warm_started_ticks() {
     let n = 32;
     let (g, e, shapes) = loaded_rod(n);
-    let solver = Minimizer::new(&g, e, "phi", &shapes).unwrap();
+    let solver = Minimizer::plain(&g, e, "phi", &shapes).unwrap();
     let (opt_solver, _) = solver.optimized().unwrap();
-    let mut full = solver.plan(&shapes).unwrap();
+    let mut full = solver.plan_with(&shapes, PlanMode::Full).unwrap();
     let mut modes = [
         ("staged", solver.plan_with(&shapes, PlanMode::Staged).unwrap()),
         ("fused", solver.plan_with(&shapes, PlanMode::Fused).unwrap()),
@@ -406,7 +414,7 @@ fn planned_modes_take_the_same_steps_on_warm_started_ticks() {
         let mut x = vec![0.0; n];
         for p in [0.5, 1.0, 2.0] {
             let env = Env::from([("load".into(), Tensor::scalar(p))]);
-            let (want, wr) = solver.minimize(&env, Tensor::vector(x.clone()), &Options::default()).unwrap();
+            let (want, wr) = solver.minimize(&env, Tensor::vector(x.clone()), &plain_options()).unwrap();
             m.set("load", &[p]).unwrap();
             let r = m.minimize(&mut x, &Options::default()).unwrap();
             assert_eq!((r.iterations, r.cg_steps), (wr.iterations, wr.cg_steps), "{name} load {p}");
@@ -457,19 +465,20 @@ fn continuation_with_each_option_follows_the_same_path() {
     use ikam_compute::path::{Continuation, PathOptions};
     let n = 8;
     let (g, e, shapes) = soft_rod(n, 0.05);
-    let base = Continuation::new(&g, e, "phi", "load", &shapes).unwrap();
+    let base = Continuation::plain(&g, e, "phi", "load", &shapes).unwrap();
     let opt = PathOptions { ds: 0.1, ds_max: 2.0, ..PathOptions::default() };
     let h = 1.0 / n as f64;
     let kap = |p: &[f64]| p[n - 1] / (1.0 - h / 2.0);
     let want = base.follow(&Env::new(), &Tensor::zeros(&[n]), 0.0, &opt, |p| kap(&p.x) >= 10.0).unwrap();
     assert!(want.len() > 5);
     let variants = [
-        ("incremental", Continuation::new(&g, e, "phi", "load", &shapes).unwrap().incremental()),
+        ("incremental", Continuation::plain(&g, e, "phi", "load", &shapes).unwrap().incremental()),
         ("optimized", base.optimized().unwrap()),
         (
             "optimized incremental",
-            Continuation::new(&g, e, "phi", "load", &shapes).unwrap().incremental().optimized().unwrap(),
+            Continuation::plain(&g, e, "phi", "load", &shapes).unwrap().incremental().optimized().unwrap(),
         ),
+        ("default", Continuation::new(&g, e, "phi", "load", &shapes).unwrap()),
     ];
     for (name, c) in variants {
         let got = c.follow(&Env::new(), &Tensor::zeros(&[n]), 0.0, &opt, |p| kap(&p.x) >= 10.0).unwrap();
@@ -508,4 +517,49 @@ fn inputs_no_output_reads_are_kept() {
             [0]
         .to_bits()
     );
+}
+
+#[test]
+fn the_default_solver_is_optimized_and_fused_with_the_plain_bits() {
+    // The owner's choice after E457: `Minimizer::new` optimizes, and the
+    // default options and plan mode are fused. The plain path stays the
+    // baseline, with the same steps and bits.
+    assert!(Options::default().fused);
+    assert_eq!(PlanMode::default(), PlanMode::Fused);
+    let n = 32;
+    let (g, e, shapes) = loaded_rod(n);
+    let plain = Minimizer::plain(&g, e, "phi", &shapes).unwrap();
+    let solver = Minimizer::new(&g, e, "phi", &shapes).unwrap();
+    let (opt, _) = plain.optimized().unwrap();
+    for (a, b, p) in [
+        (&solver.energy, &opt.energy, &plain.energy),
+        (&solver.gradient, &opt.gradient, &plain.gradient),
+        (&solver.hessian_vec, &opt.hessian_vec, &plain.hessian_vec),
+        (&solver.fused, &opt.fused, &plain.fused),
+    ] {
+        assert_eq!(a.nodes.len(), b.nodes.len());
+        assert!(a.nodes.len() <= p.nodes.len());
+    }
+    assert!(solver.hessian_vec.nodes.len() < plain.hessian_vec.nodes.len());
+    let mut planned = solver.plan(&shapes).unwrap();
+    let mut x = vec![0.0; n];
+    for p in [0.5, 1.0, 2.0] {
+        let env = Env::from([("load".into(), Tensor::scalar(p))]);
+        let x0 = Tensor::vector(x.clone());
+        let (want, wr) = plain.minimize(&env, x0.clone(), &plain_options()).unwrap();
+        let (got, r) = solver.minimize(&env, x0, &Options::default()).unwrap();
+        assert!(got.bits_eq(&want), "load {p}");
+        assert_eq!(
+            (r.iterations, r.cg_steps, r.evals, r.energy.to_bits()),
+            (wr.iterations, wr.cg_steps, wr.evals, wr.energy.to_bits()),
+            "load {p}"
+        );
+        assert_eq!(wr.nodes.ran, 0);
+        assert!(r.nodes.ran > 0 && r.nodes.kept > 0, "load {p}: {:?}", r.nodes);
+        planned.set("load", &[p]).unwrap();
+        let rp = planned.minimize(&mut x, &Options::default()).unwrap();
+        assert_eq!((rp.iterations, rp.cg_steps, rp.evals), (wr.iterations, wr.cg_steps, wr.evals), "load {p}");
+        assert!(Tensor::vector(x.clone()).bits_eq(&want), "planned load {p}");
+    }
+    assert!(planned.nodes_run() > 0);
 }

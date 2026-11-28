@@ -271,7 +271,9 @@ fn newton() {
     {
         let (g, e) = elastica(n, len, ei, p);
         let shapes = BTreeMap::from([("phi".into(), vec![n]), ("m".into(), vec![])]);
-        let solver = Minimizer::new(&g, e, "phi", &shapes).unwrap();
+        // The plain graphs: `Minimizer::new` folds constants with the
+        // pinned kernels, which host arithmetic would then not compute.
+        let solver = Minimizer::plain(&g, e, "phi", &shapes).unwrap();
         let env = Env::from([("m".into(), Tensor::scalar(m))]);
         let mut sols = Vec::new();
         for arith in [Arith::Pinned, Arith::Host] {
@@ -511,7 +513,7 @@ fn loops() {
     let ticks = 2000;
     let (g, e) = elastica(n, 1.0, 2.0, 2.0);
     let shapes = BTreeMap::from([("phi".into(), vec![n]), ("m".into(), vec![])]);
-    let solver = Minimizer::new(&g, e, "phi", &shapes).unwrap();
+    let solver = Minimizer::plain(&g, e, "phi", &shapes).unwrap();
     let opt = Options { max_iter: 2, budget: true, ..Options::default() };
     let full = Options::default();
     let (mut xp, mut xh) = (Tensor::zeros(&[n]), Tensor::zeros(&[n]));

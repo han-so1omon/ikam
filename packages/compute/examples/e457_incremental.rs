@@ -4,8 +4,15 @@
 //! (warm-started, two Newton steps a tick, the load set by a PI
 //! controller), and single-graph evaluation. Every variant is checked for
 //! the same bits and the same steps as the baseline before it is timed.
+//! The baseline is set explicitly (`Minimizer::plain`,
+//! `Options { fused: false, .. }`, `PlanMode::Full`, `Continuation::plain`),
+//! since optimized and fused became the default; the "default" columns
+//! time `Minimizer::new` with `Options::default()` and `plan`, and
+//! `Continuation::new`.
 //!
-//! `cargo run --release --example e457_incremental -- [reps]`
+//! `cargo run --release --example e457_incremental -- [reps] [sections]`,
+//! sections a comma list of sizes, interpreted, planned, ticks,
+//! continuation and single (all when left out).
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -149,10 +156,10 @@ fn sizes() {
     for n in [24usize, 100, 400] {
         let (g, e) = elastica(n, 1.0, 2.0, 1.0, 1.0);
         let shapes = BTreeMap::from([("phi".into(), vec![n])]);
-        rows.push((format!("elastica n={n}"), Minimizer::new(&g, e, "phi", &shapes).unwrap()));
+        rows.push((format!("elastica n={n}"), Minimizer::plain(&g, e, "phi", &shapes).unwrap()));
     }
     let (g, f, shapes, _) = mixed();
-    rows.push(("mixed (w)".into(), Minimizer::new(&g, f, "w", &shapes).unwrap()));
+    rows.push(("mixed (w)".into(), Minimizer::plain(&g, f, "w", &shapes).unwrap()));
     for (name, m) in rows {
         let mut cells = Vec::new();
         for gr in [&m.energy, &m.gradient, &m.hessian_vec, &m.fused] {
@@ -184,9 +191,9 @@ fn interpreted(reps: usize) {
         "\n## interpreted Newton-CG (Minimizer::minimize), ms, median of {reps} (variants interleaved); speedup against baseline"
     );
     println!(
-        "| case | Newton / CG / evals | baseline | incremental | fused | optimized | optimized + incremental | optimized + fused | nodes run, baseline / optimized + fused |"
+        "| case | Newton / CG / evals | baseline | incremental | fused | optimized | optimized + incremental | optimized + fused | default | nodes run, baseline / optimized + fused |"
     );
-    println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     let theta = 2.0 * std::f64::consts::PI / 3.0;
     let cases: Vec<(String, usize, f64, f64)> = vec![
         ("end moment 120 deg, n=100".into(), 100, theta * 2.0, 0.0),
@@ -198,13 +205,22 @@ fn interpreted(reps: usize) {
         let ei = if p > 0.0 { 1.0 } else { 2.0 };
         let (g, e) = elastica(n, 1.0, ei, m, p);
         let shapes = BTreeMap::from([("phi".into(), vec![n])]);
-        let solver = Minimizer::new(&g, e, "phi", &shapes).unwrap();
+        let solver = Minimizer::plain(&g, e, "phi", &shapes).unwrap();
         let (os, _) = solver.optimized().unwrap();
-        let base = Options::default();
+        let dflt = Minimizer::new(&g, e, "phi", &shapes).unwrap();
+        let base = Options { fused: false, ..Options::default() };
         let inc = Options { incremental: true, ..base.clone() };
         let fus = Options { fused: true, ..base.clone() };
-        let variants: Vec<(&Minimizer, &Options)> =
-            vec![(&solver, &base), (&solver, &inc), (&solver, &fus), (&os, &base), (&os, &inc), (&os, &fus)];
+        let dopt = Options::default();
+        let variants: Vec<(&Minimizer, &Options)> = vec![
+            (&solver, &base),
+            (&solver, &inc),
+            (&solver, &fus),
+            (&os, &base),
+            (&os, &inc),
+            (&os, &fus),
+            (&dflt, &dopt),
+        ];
         let (want, wr) = solver.minimize(&Env::new(), Tensor::zeros(&[n]), &base).unwrap();
         // Variants interleaved within each repetition, so load on a shared
         // machine falls on all of them alike.
@@ -216,7 +232,9 @@ fn interpreted(reps: usize) {
                 let (x, r) = s.minimize(&Env::new(), Tensor::zeros(&[n]), o).unwrap();
                 t[k].push(t0.elapsed().as_secs_f64() * 1e3);
                 assert!(x.bits_eq(&want) && same_steps(&r, &wr), "{name}: a variant moved");
-                last = r;
+                if k == 5 {
+                    last = r;
+                }
             }
         }
         let ms: Vec<f64> = t.into_iter().map(median).collect();
@@ -226,7 +244,7 @@ fn interpreted(reps: usize) {
             + (wr.evals - wr.iterations - 1 - wr.cg_steps) * solver.energy.nodes.len();
         let cell = |i: usize| format!("{:.2} ({:.2}x)", ms[i], ms[0] / ms[i]);
         println!(
-            "| {name} | {} / {} / {} | {:.2} | {} | {} | {} | {} | {} | {base_nodes} / {} |",
+            "| {name} | {} / {} / {} | {:.2} | {} | {} | {} | {} | {} | {} | {base_nodes} / {} |",
             wr.iterations,
             wr.cg_steps,
             wr.evals,
@@ -236,6 +254,7 @@ fn interpreted(reps: usize) {
             cell(3),
             cell(4),
             cell(5),
+            cell(6),
             last.nodes.ran
         );
     }
@@ -245,15 +264,17 @@ fn planned(reps: usize) {
     println!(
         "\n## planned Newton-CG (PlannedMinimizer::minimize), a solve from zero at load 1.0, us, median of {reps} (each the mean of 20 solves; variants interleaved)"
     );
-    println!("| n | Newton / CG | Full | Staged | Fused | optimized Full | optimized Staged | optimized Fused |");
-    println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    println!(
+        "| n | Newton / CG | Full | Staged | Fused | optimized Full | optimized Staged | optimized Fused | default |"
+    );
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     for n in [24usize, 64, 200] {
         let (g, e, shapes) = loaded_rod(n);
-        let solver = Minimizer::new(&g, e, "phi", &shapes).unwrap();
+        let solver = Minimizer::plain(&g, e, "phi", &shapes).unwrap();
         let (os, _) = solver.optimized().unwrap();
         let opt = Options::default();
         let mut want = vec![0.0; n];
-        let mut p0 = solver.plan(&shapes).unwrap();
+        let mut p0 = solver.plan_with(&shapes, PlanMode::Full).unwrap();
         p0.set("load", &[1.0]).unwrap();
         let wr = p0.minimize(&mut want, &opt).unwrap();
         let mut pms: Vec<_> = [
@@ -265,8 +286,9 @@ fn planned(reps: usize) {
             (&os, PlanMode::Fused),
         ]
         .into_iter()
-        .map(|(s, mode)| {
-            let mut pm = s.plan_with(&shapes, mode).unwrap();
+        .map(|(s, mode)| s.plan_with(&shapes, mode).unwrap())
+        .chain(std::iter::once(Minimizer::new(&g, e, "phi", &shapes).unwrap().plan(&shapes).unwrap()))
+        .map(|mut pm| {
             pm.set("load", &[1.0]).unwrap();
             pm
         })
@@ -286,7 +308,7 @@ fn planned(reps: usize) {
         let us: Vec<f64> = t.into_iter().map(median).collect();
         let cell = |i: usize| format!("{:.0} ({:.2}x)", us[i], us[0] / us[i]);
         println!(
-            "| {n} | {} / {} | {:.0} | {} | {} | {} | {} | {} |",
+            "| {n} | {} / {} | {:.0} | {} | {} | {} | {} | {} | {} |",
             wr.iterations,
             wr.cg_steps,
             us[0],
@@ -294,7 +316,8 @@ fn planned(reps: usize) {
             cell(2),
             cell(3),
             cell(4),
-            cell(5)
+            cell(5),
+            cell(6)
         );
     }
 }
@@ -311,8 +334,9 @@ fn ticks(reps: usize) {
     println!("| mode | p50 | p99 | max | ticks over 200 us | speedup at p50 |");
     println!("| --- | --- | --- | --- | --- | --- |");
     let (g, e, shapes) = loaded_rod(n);
-    let solver = Minimizer::new(&g, e, "phi", &shapes).unwrap();
+    let solver = Minimizer::plain(&g, e, "phi", &shapes).unwrap();
     let (os, _) = solver.optimized().unwrap();
+    let dflt = Minimizer::new(&g, e, "phi", &shapes).unwrap();
     let tick = Options { max_iter: 2, budget: true, ..Options::default() };
     let h = 1.0 / n as f64;
     let mut base_p50 = 0.0;
@@ -323,6 +347,7 @@ fn ticks(reps: usize) {
         ("Fused", &solver, PlanMode::Fused),
         ("optimized Full", &os, PlanMode::Full),
         ("optimized Fused", &os, PlanMode::Fused),
+        ("default (new, plan)", &dflt, PlanMode::default()),
     ] {
         let mut runs = Vec::new();
         for _ in 0..reps {
@@ -495,19 +520,20 @@ fn continuation(reps: usize) {
     println!(
         "\n## arc-length continuation (E439's softening rod, hard 0.05, from rest to tip curvature 20), ms, median of {reps}"
     );
-    println!("| n | points / evals | baseline | incremental | optimized | optimized + incremental |");
-    println!("| --- | --- | --- | --- | --- | --- |");
+    println!("| n | points / evals | baseline | incremental | optimized | optimized + incremental | default |");
+    println!("| --- | --- | --- | --- | --- | --- | --- |");
     for n in [16usize, 40] {
         let (g, e, shapes) = soft_rod(n, 0.05);
         let opt = PathOptions { ds: 0.1, ds_max: 4.0, ..PathOptions::default() };
         let h = 1.0 / n as f64;
         let stop = |p: &ikam_compute::path::PathPoint| p.x[n - 1] / (1.0 - h / 2.0) >= 20.0;
-        let base = Continuation::new(&g, e, "phi", "load", &shapes).unwrap();
+        let base = Continuation::plain(&g, e, "phi", "load", &shapes).unwrap();
         let variants = [
-            Continuation::new(&g, e, "phi", "load", &shapes).unwrap(),
-            Continuation::new(&g, e, "phi", "load", &shapes).unwrap().incremental(),
+            Continuation::plain(&g, e, "phi", "load", &shapes).unwrap(),
+            Continuation::plain(&g, e, "phi", "load", &shapes).unwrap().incremental(),
             base.optimized().unwrap(),
-            Continuation::new(&g, e, "phi", "load", &shapes).unwrap().incremental().optimized().unwrap(),
+            Continuation::plain(&g, e, "phi", "load", &shapes).unwrap().incremental().optimized().unwrap(),
+            Continuation::new(&g, e, "phi", "load", &shapes).unwrap(),
         ];
         let want = base.follow(&Env::new(), &Tensor::zeros(&[n]), 0.0, &opt, stop).unwrap();
         let evals: usize = want.iter().map(|p| p.evals).sum();
@@ -527,16 +553,38 @@ fn continuation(reps: usize) {
             ms.push(median(t));
         }
         let cell = |i: usize| format!("{:.2} ({:.2}x)", ms[i], ms[0] / ms[i]);
-        println!("| {n} | {} / {evals} | {:.1} | {} | {} | {} |", want.len(), ms[0], cell(1), cell(2), cell(3));
+        println!(
+            "| {n} | {} / {evals} | {:.1} | {} | {} | {} | {} |",
+            want.len(),
+            ms[0],
+            cell(1),
+            cell(2),
+            cell(3),
+            cell(4)
+        );
     }
 }
 
 fn main() {
     let reps: usize = std::env::args().nth(1).map(|s| s.parse().unwrap()).unwrap_or(3);
-    sizes();
-    interpreted(reps);
-    planned(reps);
-    ticks(reps);
-    continuation(reps);
-    single(reps);
+    let only = std::env::args().nth(2);
+    let run = |name: &str| only.as_deref().is_none_or(|o| o.split(',').any(|s| s == name));
+    if run("sizes") {
+        sizes();
+    }
+    if run("interpreted") {
+        interpreted(reps);
+    }
+    if run("planned") {
+        planned(reps);
+    }
+    if run("ticks") {
+        ticks(reps);
+    }
+    if run("continuation") {
+        continuation(reps);
+    }
+    if run("single") {
+        single(reps);
+    }
 }

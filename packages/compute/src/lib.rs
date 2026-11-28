@@ -21,10 +21,15 @@
 //!   ([`eval::Arith`]); `memo::check_bounded` reports each bound as same,
 //!   within or outside, and [`bounds::predict`] predicts the bound from
 //!   rounding. A graph without them is checked exactly, as before.
-//! - [`incr`] (E457, opt-in): graph passes that keep every output's bits
-//!   (dead nodes, common subexpressions, constant folding) and incremental
+//! - [`incr`] (E457): graph passes that keep every output's bits (dead
+//!   nodes, common subexpressions, constant folding) and incremental
 //!   evaluation that re-runs only what a changed input reaches and an
 //!   asked-for output needs, for the interpreter, plans and the solvers.
+//!   Newton-CG and continuation use both by default (optimized graphs,
+//!   fused incremental evaluation); `Minimizer::plain`,
+//!   `Options { fused: false, .. }`, `PlanMode::Full` and
+//!   `Continuation::plain` keep the plain path as the baseline. `eval` and
+//!   `Plan::run` are unchanged.
 //! - [`trace`] (E458, opt-in): stored evaluation with one trace per run;
 //!   a rerun after an input change reuses the latest trace's values for
 //!   the nodes that input does not reach, and `Keep::Cut` stores only the
