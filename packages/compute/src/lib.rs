@@ -25,6 +25,10 @@
 //!   (dead nodes, common subexpressions, constant folding) and incremental
 //!   evaluation that re-runs only what a changed input reaches and an
 //!   asked-for output needs, for the interpreter, plans and the solvers.
+//! - [`trace`] (E458, opt-in): stored evaluation with one trace per run;
+//!   a rerun after an input change reuses the latest trace's values for
+//!   the nodes that input does not reach, and `Keep::Cut` stores only the
+//!   outputs and the values a later run may have to read.
 //!
 //! See docs/plans/2026-11-26-math-engine.md.
 
@@ -40,6 +44,7 @@ pub mod pinned;
 pub mod plan;
 pub mod run;
 pub mod solve;
+pub mod trace;
 mod tensor;
 
 pub use tensor::Tensor;
