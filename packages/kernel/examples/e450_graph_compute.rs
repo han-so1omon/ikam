@@ -659,6 +659,10 @@ fn new_repo(heavy: bool, fast: bool) -> Repo<MemStore> {
             parent: (16384, 131072),
         };
         repo.short_chunk_records = true;
+        // E456: chunks under their own id, with short references.
+        if std::env::var("E450_E456").is_ok_and(|v| v == "1") {
+            repo.direct_chunks = ikam_kernel::DirectChunks::ALL;
+        }
     }
     repo
 }
@@ -974,6 +978,11 @@ fn main() {
              graph_chunks leaf 4096:32768 parent 16384:131072, short_chunk_records, \
              payloads up to {INLINE_MAX} B inline"
         );
+        if std::env::var("E450_E456").is_ok_and(|v| v == "1") {
+            println!(
+                "E456 (E450_E456=1): direct_chunks all (no pointer, short base, short children)"
+            );
+        }
     }
     for name in which {
         let at = Instant::now();

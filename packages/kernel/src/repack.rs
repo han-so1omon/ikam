@@ -513,9 +513,14 @@ impl<S: Store + Sync> Repo<S> {
     /// content are not among them: the re-plan covers that content.
     fn lasting_objects(&self) -> Result<Vec<(Id, Vec<u8>)>, Error> {
         let mut out = Vec::new();
+        // E456: chunks stored as frames, and their bases, stay as they are.
+        let pinned = self.direct_pinned()?;
         for id in self.store.ids()? {
             let encoded = self.store.read(&id)?;
-            if object_tag(&encoded).is_none() || tree_content(&encoded).is_some() {
+            if object_tag(&encoded).is_none()
+                || tree_content(&encoded).is_some()
+                || pinned.contains(&id)
+            {
                 continue;
             }
             let canonical = self.read_object(&id)?;
@@ -564,6 +569,8 @@ impl<S: Store + Sync> Repo<S> {
         }
         ids.retain(|id| !keep.contains(id));
         let mut cheapest = self.cheapest_encodings(&ids, dict, &model)?;
+        // E456: chunks stored as frames, and their bases, stay as they are.
+        let pinned = self.direct_pinned()?;
         let (mut used, mut related) = (HashSet::new(), HashSet::new());
         for id in ids {
             let stored = self.store.read(&id)?;
@@ -658,7 +665,11 @@ impl<S: Store + Sync> Repo<S> {
                     }
                     continue;
                 }
-                Some(_) if object_tag(&stored).is_some() && tree_content(&stored).is_none() => {
+                Some(_)
+                    if object_tag(&stored).is_some()
+                        && tree_content(&stored).is_none()
+                        && !pinned.contains(&id) =>
+                {
                     self.encode_object(&self.read_object(&id)?)
                 }
                 _ => continue,

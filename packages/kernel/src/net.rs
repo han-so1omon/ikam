@@ -1549,6 +1549,14 @@ pub(crate) fn test_options<S: Store>(mut r: Repo<S>) -> Repo<S> {
             Some(("threads", n)) => r.read_threads = num(n),
             _ if o == "fast" => r.net_fast_read = true,
             _ if o == "delta" => r.net_delta_write = true,
+            // E448's frames alone (a control for `direct`).
+            _ if o == "frames" => r.object_contexts = true,
+            // E456: chunks under their own id (with E448's frames, which
+            // the form needs).
+            _ if o == "direct" => {
+                r.object_contexts = true;
+                r.direct_chunks = crate::DirectChunks::ALL;
+            }
             _ => {}
         }
     }

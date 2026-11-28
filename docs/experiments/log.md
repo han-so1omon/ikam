@@ -7301,3 +7301,271 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   - FsStore.
 
 - Run: `cargo run --release --example e451_net_combined -- nets 1000,10000 5` (3 runs, median), `-- breakdown 1000,10000`, `-- fire 300`, `-- graphs 1.0`, `-- par 1000,10000 5`, `E451_FORMS="L16K,text,P16K + E449 + short_chunk" ... -- nets 1000,10000 5`; `E450_E451=1 cargo run --release --example e450_graph_compute -- link,net10k,prop,net1k 3 fast` and the same without `E450_E451` (`link,net10k 1 fast`); both again with the default store options (`net10k,prop,net1k 1`); `IKAM_NET_OPTIONS=fast,delta,cache=4096,threads=2,inline cargo test --release --features embed,test-net-options --tests --no-fail-fast` (and without `inline`).
+
+### E456 chunk-refs (a chunk stored under its own id, without a pointer object, and parent chunks with short child ids)
+
+- Branch / parent: exp/456-chunk-refs / 36bc995 (E451).
+- Question: E451 left about 160 B of a version's 1,053 to 1,127 B (10,000 transitions, inline + frames P16K + E449 + SCR) in `g 2` chunk pointers, and a parent chunk's frame paying 32 bytes for every child id that changed. Can a chunk be stored with less per-chunk overhead: (1) no separate pointer object, (2) shorter child references in parent chunks, unique on write and checked on read, ids still verifiable, (3) anything else per chunk that can go? Every chunk reader (gc, repack, ingest, history and diff, fsck and fsck_deep, the graph cache and fast read, graph edits and E451's delta writes) must read the new form when it is on, and old stores and the default form must read exactly as before. Lines: at the default weight, a version with inline nodes and frames adds no more than the text (782 B at 1,000 transitions, 849 B at 10,000); reads and writes no worse than E451; every E451 test passing with the option off, and no new failures with it on beyond E451's three layout-pinned tests. The owner's widened ask: E450's computations with the option, to see whether the update's time against the in-memory computation improves.
+- Change (an option, off by default; default reads, writes and stored bytes unchanged, the fixed bench equal):
+  - `Repo::direct_chunks: DirectChunks { on, short_base, short_children }` (`src/chunk_refs.rs`), taking effect only with E448's `object_contexts`. With `on`, a tree or graph chunk version is stored as one object under the chunk's own id, not as a `g 2 content[32]` pointer plus a content: either whole (the object form any object may have: canonical, `g 0 zstd`, `g 1 dict zstd` or `g 3 raw`, chosen by size) or as a frame, `lower(tag) mode base frame`, where `mode & 0x3f` is 4 and the frame is zstd's with the base chunk's canonical encoding as its context. A base is a chunk stored whole and not abbreviated, so a read decodes one frame and one base, never a chain.
+  - `short_base`: the frame names its base by an 8-byte id prefix (mode flag 0x40), written only when the prefix is unique in the store at that time.
+  - `short_children` (parent graph chunks only, mode flag 0x80): the frame holds the chunk with every child id cut to 8 bytes (`object::short_children`), against the base in the same form, so an unchanged child costs nothing and a changed one 8 bytes. Written only when every prefix is unique.
+  - Reading (`read_direct_frame`, reached from `decode_object`, so every reader that decodes objects reads both forms): strict. The mode, tag and reference length must be the ones written, the frame must decode against the base with no trailing byte (`unzstd_frame_exact`), the decoded chunk must have the stored tag, and its short-children form must parse and print back to the same bytes (`parse_short_children`). When a short prefix names more than one stored id (a later collision), every candidate base and child combination is tried (at most 4,096) and only the one that hashes to the chunk's id is kept; with one candidate each, the result is checked against the id as every object is.
+  - A tree chunk long enough to be framed against (256 B or more) is stored whole without E006's abbreviated ids (ids cut to prefixes that resolve against stored objects): an abbreviated tree decodes only while the objects its prefixes name are stored, so it could not serve as a base once gc had dropped them. Shorter trees keep the abbreviated form. Found by the integration run (below): before the fix, file trees were stored whole abbreviated and never framed, and a near-identical 200-entry tree wrote 2,064 B (now 61 B; E448's frames 118 B; the default 241 B).
+  - The planner: a chunk whose content is already stored keeps the pointer form (34 B). Otherwise a frame against the best of 3 related chunks stored whole (from a separate index of whole chunks, `chunk_index`) competes with the whole form on the planner's score (bytes plus `read_weight` times decode work), as E448's frames do. Slices and templates are not planned in this form.
+  - gc keeps a frame's base (`needs` names its prefix, so `closure`, `is_needed` and gc's live set follow it). Repack leaves frames and their bases as they are (`direct_pinned`). History and diff walk chunks through `get`. Ingest's content seed index skips chunks stored so (they are not contents), and the kernel has no push or pull. With the option off none of these paths change: `needs` and `decode_object` only take the new arm for a stored `t` or `g` with mode 4.
+  - Test-only switch: `IKAM_NET_OPTIONS` takes `direct` (turns on `object_contexts` and `DirectChunks::ALL` in every `Repo::new`, feature `test-net-options` only).
+  - `examples/e456_chunk_refs.rs` (a copy of E451's harness with E456 rows, a `long` mode over 100 versions, and a `repack` mode); `examples/e450_graph_compute.rs` takes `E450_E456=1` beside `E450_E451=1`.
+- Method: E451's method and machine (Linux cloud, 4 CPUs shared with other experiments' builds and runs; load 9 to 14, so timings are noisier than E451's, and each row is to be compared with the text and E451 rows of the same run). Everything was measured twice: in a first session, and again in a second after the tree fix below (the machine restarted between them). Every byte column was identical in the two sessions; the tables give the second session's times unless they say otherwise. MemStore. Nets: E446's synthetic nets, 1,000 and 10,000 transitions, 25 versions of E446's mixed edits, default (0.001) and heavy (48.8) read weights, median of 3 runs each the median of 5. Bytes are the store's growth (commit left out). General graphs: E449's link and property graphs, 25 versions (one run, median of 5). Firings: E422's night net edited 9 times (median of 3). E450's computations: `E450_E451=1` against `E450_E451=1 E450_E456=1`, link and net10k with E450's fast store options, 3 runs each, alternating; and both once with the default store options over net10k, prop and net1k.
+  - Rows: "E451 best" is inline + frames P16K + E449 + SCR (E451's best row). "direct" is `DirectChunks { on }` over it, "+ short base" adds `short_base`, "all" is `DirectChunks::ALL`.
+- Results, nets, 1,000 transitions, default weight (median of 3):
+
+  | form | bytes v1 (x text) | a version adds (x text) | reused | write µs | read v25 cold µs | after v24 µs | delta µs | fsck |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | text (E422) | 8,405 (1.00x) | 782 (1.00x) | 0.0% | 2,784 | 1,003 | – | 625 | 0 |
+  | E451 best | 13,483 (1.60x) | 897 (1.15x) | 60.8% | 4,782 | 1,350 | 479 | 746 | 0 |
+  | E456 direct | 13,015 (1.55x) | 657 (0.84x) | 60.8% | 2,249 | 1,064 | 526 | 739 | 0 |
+  | E456 direct + short base | 13,015 (1.55x) | 574 (0.73x) | 60.8% | 2,980 | 1,109 | 488 | 685 | 0 |
+  | E456 direct all | 13,015 (1.55x) | 526 (0.67x) | 60.8% | 2,301 | 1,024 | 499 | 593 | 0 |
+  | E451 inline-flat + frames + E449 + SCR | 9,925 (1.18x) | 640 (0.82x) | 0.0% | 6,072 | 1,770 | 1,651 | 1,512 | 0 |
+  | E456 inline-flat, direct all | 9,775 (1.16x) | 652 (0.83x) | 0.0% | 2,743 | 1,179 | 1,073 | 1,240 | 0 |
+  | E448 tree + frames P16K + E449 + SCR | 118,782 (14.13x) | 1,554 (1.99x) | 99.2% | 4,172 | 1,721 | 486 | 503 | 0 |
+  | E456 tree, direct all | 118,066 (14.05x) | 1,744 (2.23x) | 99.2% | 2,440 | 1,702 | 461 | 455 | 0 |
+
+- Results, nets, 10,000 transitions, default weight (median of 3):
+
+  | form | bytes v1 (x text) | a version adds (x text) | reused | write µs | read v25 cold µs | after v24 µs | delta µs | fsck |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | text (E422) | 84,647 (1.00x) | 849 (1.00x) | 0.0% | 21,703 | 12,681 | – | 6,585 | 0 |
+  | E451 best | 124,676 (1.47x) | 1,053 (1.24x) | 95.2% | 11,187 | 11,956 | 5,132 | 808 | 0 |
+  | E456 direct | 121,129 (1.43x) | 1,454 (1.71x) | 95.2% | 6,817 | 11,618 | 5,022 | 762 | 0 |
+  | E456 direct + short base | 121,129 (1.43x) | 1,341 (1.58x) | 95.2% | 7,699 | 13,104 | 5,049 | 718 | 0 |
+  | E456 direct all | 121,129 (1.43x) | 558 (0.66x) | 95.2% | 7,178 | 11,728 | 4,745 | 815 | 0 |
+  | E451 inline-flat + frames + E449 + SCR | 86,245 (1.02x) | 611 (0.72x) | 0.0% | 36,469 | 17,058 | 16,822 | 25,349 | 0 |
+  | E456 inline-flat, direct all | 86,105 (1.02x) | 963 (1.13x) | 0.0% | 22,578 | 27,277 | 18,839 | 21,727 | 0 |
+  | E448 tree + frames P16K + E449 + SCR | 1,231,908 (14.55x) | 1,638 (1.93x) | 99.9% | 7,492 | 20,063 | 5,120 | 632 | 0 |
+  | E456 tree, direct all | 1,225,742 (14.48x) | 1,171 (1.38x) | 99.9% | 8,324 | 24,789 | 5,607 | 765 | 0 |
+
+  The times in these tables are from the second session (after the tree fix below; the bytes of every row are identical to the first session's). In the first session, under heavier load, the cold reads moved by up to 2.8x (E451 best 39.9 ms and E456 direct all 26.2 ms at 10,000 transitions, the text 22.4 ms), so the interleaved read table below is the better comparison of reads.
+
+- Results, nets, heavy weight (48.8), a version adds and the times (median of 3):
+
+  | form | 1k: adds (x text) | 1k: write µs | 1k: cold read µs | 10k: adds (x text) | 10k: write µs | 10k: cold read µs |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | text (E422) | 8,441 (1.00x) | 1,270 | 1,019 | 85,295 (1.00x) | 10,117 | 10,625 |
+  | E451 best | 4,352 (0.52x) | 1,555 | 989 | 7,858 (0.09x) | 5,184 | 14,816 |
+  | E456 direct | 4,101 (0.49x) | 1,889 | 1,016 | 7,580 (0.09x) | 6,069 | 18,497 |
+  | E456 direct + short base | 4,101 (0.49x) | 1,783 | 1,013 | 7,580 (0.09x) | 7,301 | 12,180 |
+  | E456 direct all | 4,101 (0.49x) | 1,721 | 1,047 | 7,580 (0.09x) | 10,797 | 22,078 |
+  | E451 inline-flat + frames + E449 + SCR | 10,050 (1.19x) | 2,229 | 1,191 | 86,638 (1.02x) | 16,500 | 16,350 |
+  | E456 inline-flat, direct all | 9,900 (1.17x) | 1,547 | 1,068 | 86,496 (1.01x) | 18,808 | 15,716 |
+  | E448 tree + frames P16K + E449 + SCR | 14,110 (1.67x) | 1,213 | 1,880 | 23,199 (0.27x) | 8,889 | 22,079 |
+  | E456 tree, direct all | 13,848 (1.64x) | 1,038 | 1,469 | 22,919 (0.27x) | 7,481 | 24,203 |
+
+  At the heavy weight no frame is tried (the planner's read-weight test rules a frame out before any base is searched), so chunks are stored whole and the option saves 251 B (1,000) and 278 B (10,000) a version, the pointers; short base and short children change nothing there. The three direct rows therefore do the same work, and their spread at 10,000 transitions (writes 6.1 to 10.8 ms, cold reads 12.2 to 22.1 ms; in the first session 13.7 to 16.3 and 26.3 to 33.2 ms) is this machine's noise: E451's 5.2 ms and 14.8 ms (first session 15.3 and 23.2 ms) are not clearly better or worse.
+
+- Results, cold read of version 25 by threads (µs; each form's rows interleaved with the text over 21 rounds, median; the text column is the text read in the same rounds):
+
+  | transitions | form | text µs | 1 thread | 2 threads | 3 threads |
+  | --- | --- | --- | --- | --- | --- |
+  | 1,000 (first) | E451 best | 1,194 | 1,088 | 5,093 | 4,254 |
+  | 1,000 (first) | E456 direct all | 1,193 | 1,072 | 4,506 | 4,122 |
+  | 10,000 (first) | E451 best | 22,706 | 19,378 | 24,174 | 17,380 |
+  | 10,000 (first) | E456 direct all | 19,258 | 16,233 | 20,207 | 18,430 |
+  | 1,000 (second) | E451 best | 1,163 | 1,236 | 4,674 | 4,206 |
+  | 1,000 (second) | E456 direct all | 1,154 | 1,016 | 8,749 | 3,813 |
+  | 10,000 (second) | E451 best | 17,445 | 15,895 | 33,263 | 23,255 |
+  | 10,000 (second) | E456 direct all | 21,501 | 19,680 | 29,162 | 19,975 |
+
+  With one thread, against the text read in the same rounds (first and second session): 1,000 transitions 0.91x and 1.06x (E451) against 0.90x and 0.88x (E456); 10,000 transitions 0.85x and 0.91x (E451) against 0.84x and 0.92x (E456). The two forms read alike, at or under the text. Threads cost more than they save on this shared machine, as in E451.
+
+- Results, what a version adds, by entry (default weight, mean of versions 2 to 25, bytes; counted as in E451, the commit included):
+
+  | transitions | form | adds | chunk pointers | derivation records | contents | chunks as frames (count) | chunks whole (count) | trees, commits, other | of all: headers and ids |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 1,000 | E451 best | 971 | 133 | 4 | 692 | – | – | 142 | 318 |
+  | 1,000 | E456 direct | 731 | 0 | 0 | 0 | 451 (3.5) | 156 (0.5) | 123 | 118 |
+  | 1,000 | E456 direct + short base | 648 | 0 | 0 | 0 | 368 (3.5) | 156 (0.5) | 123 | 36 |
+  | 1,000 | E456 direct all | 600 | 0 | 0 | 0 | 321 (3.5) | 156 (0.5) | 123 | 36 |
+  | 10,000 | E451 best | 1,127 | 160 | 114 | 711 | – | – | 142 | 357 |
+  | 10,000 | E456 direct | 1,528 | 0 | 0 | 0 | 1,405 (4.7) | 0 | 123 | 160 |
+  | 10,000 | E456 direct + short base | 1,415 | 0 | 0 | 0 | 1,292 (4.7) | 0 | 123 | 47 |
+  | 10,000 | E456 direct all | 632 | 0 | 0 | 0 | 509 (4.7) | 0 | 123 | 47 |
+
+  "Headers and ids" counts tags, modes, pointer and base ids, and record ids. "Trees, commits, other" drops from 142 to 123 B because the file tree's own chunk is stored whole under its id too.
+
+- Results, a parent chunk's frame by version (10,000 transitions, default weight, bytes written for the parent chunk in versions 2 to 25):
+
+  | form | v2 | v5 | v10 | v15 | v20 | v25 |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | E456 direct | 188 | 642 | 953 | 1,243 | 1,545 | 1,716 |
+  | E456 direct + short base | 164 | 618 | 929 | 1,219 | 1,521 | 1,692 |
+  | E456 direct all | 65 | 200 | 290 | 360 | 442 | 490 |
+
+  A frame is against a chunk stored whole, and a parent is stored whole only in version 1, so its frame holds every child id changed since then: it grows with the versions since the base. With full ids that is 32 B a changed child, and the direct form without short children loses to E451 at 10,000 transitions (1,454 B against 1,053). Short children cut it to 8 B a changed child.
+
+- Results, a version adds over 100 versions (default weight, mean of each window, B; one run, bytes only; the nets grow with E446's edits, so the text's own version grows too):
+
+  | transitions | form | v2-25 | v26-50 | v51-75 | v76-100 | store after v100 |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 1,000 | text (E422) | 782 | 1,548 | 1,658 | 1,274 | 146,557 |
+  | 1,000 | E451 best | 897 | 1,355 | 1,331 | 1,387 | 144,191 |
+  | 1,000 | E456 direct all | 526 | 1,353 | 1,272 | 1,421 | 134,160 |
+  | 1,000 | E451 inline-flat + frames + E449 + SCR | 640 | 953 | 1,079 | 1,034 | 109,314 |
+  | 1,000 | E456 inline-flat, direct all | 652 | 1,472 | 2,197 | 2,803 | 194,590 |
+  | 1,000 | E456 tree, direct all | 1,744 | 3,165 | 4,296 | 4,623 | 469,392 |
+  | 10,000 | text (E422) | 849 | 1,475 | 2,213 | 2,943 | 278,188 |
+  | 10,000 | E451 best | 1,053 | 1,637 | 1,664 | 1,531 | 278,135 |
+  | 10,000 | E456 direct all | 558 | 1,094 | 921 | 1,048 | 218,476 |
+  | 10,000 | E451 inline-flat + frames + E449 + SCR | 611 | 927 | 1,156 | 1,242 | 191,413 |
+  | 10,000 | E456 inline-flat, direct all | 963 | 2,248 | 3,527 | 4,797 | 380,886 |
+  | 10,000 | E456 tree, direct all | 1,171 | 1,944 | 2,244 | 2,811 | 1,436,192 |
+
+- Results, repack of the 25-version store (default weight; bytes of the whole store, commits included; one run):
+
+  | transitions | form | before | after | repack ms | read back | fsck |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 1,000 | text (E422) | 29,002 | 16,337 | 1,868 | all 25 | 0 |
+  | 1,000 | E451 best | 36,826 | 33,801 | 1,924 | all 25 | 0 |
+  | 1,000 | E456 direct all | 27,457 | 27,457 (not applied) | 43 | all 25 | 0 |
+  | 1,000 | E451 inline-flat + frames + E449 + SCR | 27,102 | 20,732 | 1,439 | all 25 | 0 |
+  | 1,000 | E456 inline-flat, direct all | 27,238 | 27,238 (not applied) | 79 | all 25 | 0 |
+  | 1,000 | E448 tree + frames P16K + E449 + SCR | 157,887 | 152,432 | 26,343 | all 25 | 0 |
+  | 1,000 | E456 tree, direct all | 161,742 | 144,630 | 9,753 | all 25 | 0 |
+  | 10,000 | text (E422) | 106,850 | 71,531 | 9,162 | all 25 | 0 |
+  | 10,000 | E451 best | 151,759 | 116,957 | 4,779 | all 25 | 0 |
+  | 10,000 | E456 direct all | 136,348 | 136,348 (not applied) | 174 | all 25 | 0 |
+  | 10,000 | E451 inline-flat + frames + E449 + SCR | 102,725 | 85,226 | 6,012 | all 25 | 0 |
+  | 10,000 | E456 inline-flat, direct all | 111,034 | 111,034 (not applied) | 634 | all 25 | 0 |
+  | 10,000 | E448 tree + frames P16K + E449 + SCR | 1,273,033 | 1,069,593 | 265,862 | all 25 | 0 |
+  | 10,000 | E456 tree, direct all | 1,255,663 | 1,079,364 | 120,863 | all 25 | 0 |
+
+  Repack leaves chunks stored as frames, and their bases, as they are. With the inline layouts that is nearly every chunk, so the re-plan finds nothing to gain and is not applied. E451's store gives back 3 to 35 KB here (version 1's chunk contents and E448's frames re-planned with a dictionary), and after a repack E451's 10,000-transition store is the smaller one (116,957 B against 136,348).
+
+- Results, general graphs (`put_graph`, 25 versions, one run, median of 5; µs; second session, bytes identical to the first):
+
+  | graph | form | bytes v1 | a version adds | heavy: adds | write µs | read v25 cold µs | after v24 µs | delta µs | fsck |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | link | payloads as contents + frames P16K + cache | 20,738,660 | 6,381 | 188,467 | 31,105 | 368,569 | 5,211 | 336,881 | 0 |
+  | link | the same, E456 direct all | 20,641,428 | 4,250 | 187,547 | 20,931 | 239,537 | 4,796 | 274,609 | 0 |
+  | link | E451: inline up to 256 B + frames P16K + cache + SCR | 14,920,206 | 5,220 | 172,814 | 33,575 | 183,198 | 5,218 | 332,311 | 0 |
+  | link | E456: the same + direct | 14,818,221 | 7,706 | 171,760 | 12,435 | 209,911 | 3,337 | 279,040 | 0 |
+  | link | E456: the same + direct all | 14,818,221 | 3,056 | 171,760 | 12,738 | 165,255 | 4,785 | 310,841 | 0 |
+  | property | payloads as contents + frames P16K + cache | 8,683,972 | 5,653 | 80,953 | 11,415 | 100,466 | 8,427 | 14,046 | 0 |
+  | property | the same, E456 direct all | 8,678,973 | 6,734 | 80,414 | 5,100 | 83,501 | 9,289 | 12,262 | 0 |
+  | property | E451: inline up to 2048 B + frames P16K + cache + SCR | 8,198,088 | 5,582 | 76,509 | 16,550 | 112,178 | 3,671 | 45,243 | 0 |
+  | property | E456: the same + direct | 8,210,323 | 9,311 | 75,880 | 8,052 | 130,170 | 3,861 | 33,821 | 0 |
+  | property | E456: the same + direct all | 8,209,603 | 4,974 | 75,880 | 10,607 | 78,442 | 3,100 | 31,099 | 0 |
+
+- Results, firings (µs a firing; replay of the whole run; median of 3):
+
+  | tracked by | night alone: fire µs | replay µs | inside 10,000 transitions: fire µs (x text) | replay µs | marking |
+  | --- | --- | --- | --- | --- | --- |
+  | text (E422) | 3,641 | 52,918 | 13,311 (1.00x) | 508,034 | equal |
+  | E451 inline + E449 options | 6,067 | 118,649 | 9,643 (0.72x) | 258,510 | equal |
+  | E451 best | 7,409 | 78,215 | 12,597 (0.95x) | 291,980 | equal |
+  | E451 best, net_fire_at by key | 8,660 | 67,905 | 12,390 (0.93x) | 315,648 | equal |
+  | E456 direct all | 2,370 | 54,894 | 7,348 (0.55x) | 327,153 | equal |
+  | E456 direct all, net_fire_at by key | 2,772 | 84,643 | 5,478 (0.41x) | 227,439 | equal |
+
+  Second session; final markings are equal across all rows. In both sessions E456's firing column is the fastest (first session: 3,342 against E451 best's 11,869 µs alone, 6,638 against 14,591 µs inside 10,000 transitions), but the replay column, which replays every firing, does not show the same gap (227 to 327 ms against 292 to 316 ms inside 10,000 transitions), so the per-firing gain is not established.
+
+- Results, E450's computations with the option (`E450_E451=1` against `E450_E451=1 E450_E456=1`, median of 3, alternating; "update" is the incremental update alone, "with delta + index" adds the graph delta and the index update, "vs full" is the full recompute over fragments over that, and "vs in-memory full" is the in-memory full recompute's time over the update with delta and index in the same run, above 1x the stored update is faster):
+
+  With E450's fast store options (plain hot writes, read cache and memo), link graph and 10,000-transition net:
+
+  | workload | computation | E451: update µs | E456: update µs | E451: with delta + index µs (vs full) | E456: with delta + index µs (vs full) | E451: vs in-memory full | E456: vs in-memory full | result adds a version, E451 / E456 (B) | incr. = full |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | link | index | 10,986 | 9,293 | 14,190 (63.1x) | 12,019 (70.0x) | 14.40x | 14.92x | 318,619 / 317,227 | 24/24 |
+  | link | degree | 8,869 | 8,227 | 12,073 (41.7x) | 10,952 (44.6x) | 1.80x | 1.76x | 97,421 / 96,029 | 24/24 |
+  | link | k-hop | 1,098 | 1,078 | 15,288 (24.9x) | 13,096 (28.4x) | 0.03x | 0.04x | 1,041 / 1,008 | 24/24 |
+  | link | reach | 27,952 | 24,520 | 42,142 (17.2x) | 36,538 (18.1x) | 5.37x | 5.88x | 119,970 / 117,922 | 24/24 |
+  | link | components | 8,129 | 7,779 | 22,319 (25.5x) | 19,797 (27.2x) | 4.80x | 5.22x | 41,748 / 41,421 | 24/24 |
+  | link | pagerank | 634,450 | 595,483 | 634,450 (1.0x) | 595,483 (1.0x) | 0.22x | 0.22x | 1,302,363 / 1,278,124 | 24/24 |
+  | net10k | index | 1,349 | 1,363 | 1,911 (29.7x) | 1,938 (31.8x) | 5.52x | 5.73x | 28,200 / 27,931 | 24/24 |
+  | net10k | degree | 618 | 907 | 1,176 (25.3x) | 1,488 (23.6x) | 1.74x | 1.59x | 6,989 / 6,884 | 24/24 |
+  | net10k | k-hop | 497 | 657 | 2,407 (8.3x) | 2,568 (9.0x) | 0.58x | 0.76x | 1,530 / 1,497 | 24/24 |
+  | net10k | reach | 875 | 953 | 2,787 (11.4x) | 2,891 (12.2x) | 2.53x | 2.35x | 5,676 / 5,594 | 24/24 |
+  | net10k | components | 1,065 | 1,157 | 2,962 (10.5x) | 3,095 (10.3x) | 1.33x | 1.33x | 5,216 / 5,153 | 24/24 |
+  | net10k | pagerank | 37,277 | 41,167 | 37,277 (0.9x) | 41,167 (0.9x) | 0.15x | 0.14x | 81,607 / 79,978 | 24/24 |
+
+  With the default store options (net10k, prop, net1k):
+
+  | workload | computation | E451: update µs | E456: update µs | E451: with delta + index µs (vs full) | E456: with delta + index µs (vs full) | E451: vs in-memory full | E456: vs in-memory full | result adds a version, E451 / E456 (B) | incr. = full |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | net10k | index | 4,900 | 2,319 | 5,594 (10.3x) | 3,022 (16.3x) | 1.65x | 2.87x | 1,199 / 839 | 24/24 |
+  | net10k | degree | 1,915 | 1,036 | 2,609 (11.3x) | 1,740 (14.4x) | 0.94x | 1.27x | 465 / 278 | 24/24 |
+  | net10k | k-hop | 902 | 694 | 6,496 (3.0x) | 3,717 (4.3x) | 0.25x | 0.39x | 154 / 62 | 24/24 |
+  | net10k | reach | 2,360 | 1,313 | 7,955 (4.1x) | 4,335 (6.8x) | 0.90x | 1.42x | 335 / 705 | 24/24 |
+  | net10k | components | 1,984 | 1,298 | 7,578 (4.1x) | 4,321 (5.8x) | 0.51x | 0.81x | 352 / 167 | 24/24 |
+  | net10k | pagerank | 51,987 | 37,758 | 51,987 (0.9x) | 37,758 (0.9x) | 0.12x | 0.14x | 44,954 / 44,510 | 24/24 |
+  | prop | index | 17,475 | 8,413 | 18,974 (3.7x) | 9,909 (6.4x) | 0.50x | 1.19x | 3,622 / 7,640 | 24/24 |
+  | prop | degree | 13,605 | 6,603 | 15,104 (2.4x) | 8,099 (3.7x) | 0.12x | 0.24x | 3,533 / 4,129 | 24/24 |
+  | prop | k-hop | 618 | 661 | 19,592 (0.8x) | 10,570 (1.6x) | 0.00x | 0.01x | 31 / 18 | 24/24 |
+  | prop | reach | 10,411 | 5,814 | 29,385 (1.2x) | 15,723 (2.1x) | 0.21x | 0.46x | 1,890 / 2,778 | 24/24 |
+  | prop | components | 6,460 | 4,296 | 25,434 (1.2x) | 14,205 (2.2x) | 0.12x | 0.25x | 690 / 1,358 | 24/24 |
+  | prop | pagerank | 49,226 | 47,051 | 49,226 (0.8x) | 47,051 (0.9x) | 0.11x | 0.14x | 116,795 / 116,228 | 24/24 |
+  | net1k | index | 2,767 | 1,232 | 3,334 (1.5x) | 1,766 (2.0x) | 0.14x | 0.25x | 1,017 / 824 | 24/24 |
+  | net1k | degree | 1,296 | 619 | 1,863 (1.5x) | 1,153 (1.9x) | 0.10x | 0.17x | 489 / 302 | 24/24 |
+  | net1k | k-hop | 466 | 322 | 3,800 (0.4x) | 2,088 (0.5x) | 0.04x | 0.06x | 139 / 96 | 24/24 |
+  | net1k | reach | 1,088 | 581 | 4,422 (0.6x) | 2,347 (0.9x) | 0.10x | 0.18x | 293 / 831 | 24/24 |
+  | net1k | components | 798 | 474 | 4,133 (0.6x) | 2,240 (0.9x) | 0.06x | 0.10x | 261 / 148 | 24/24 |
+  | net1k | pagerank | 2,943 | 2,483 | 2,943 (0.9x) | 2,483 (0.9x) | 0.13x | 0.14x | 8,846 / 8,694 | 24/24 |
+
+  Every update equals the full recompute and the in-memory result in all 24 versions of every workload, in both arms. Store growth from an update (the index and every result) with the default store options: net10k 47,978 to 46,562 B, prop 130,777 to 131,237 B, net1k 11,239 to 10,895 B; with the fast options: link 1,873,021 to 1,843,750 B, net10k 129,218 to 127,038 B.
+
+- Integration (`IKAM_NET_OPTIONS=fast,delta,cache=4096,threads=2,inline,direct` with `--features embed,test-net-options`: every `Repo::new` with E449's options, the inline layouts, E448's `object_contexts` and `DirectChunks::ALL`; and a control with `frames` in place of `direct`, E448's frames alone):
+
+  - First run: 435 pass, 17 fail, 5 ignored. Among the failures, `laws::trees_share_listings_across_snapshots` and `scope::a_scoped_tree_lets_its_next_version_repeat_it` were a real gap, fixed: a near-identical 200-entry file tree was stored whole (2,064 B) because its whole form was E006's abbreviated tree, which may not serve as a base. Whole trees of 256 B or more are now stored unabbreviated (the nets' bytes are unchanged: their file trees are smaller) and the tree is framed (61 B). Covered by `a_near_identical_tree_is_framed_against_one_that_decodes_alone`.
+  - After the fix: 438 pass, 15 fail, 5 ignored. The control (frames alone): 445 pass, 8 fail, 5 ignored.
+  - E451's three layout-pinned failures, as in E451: `net_fragments::versions_chain_through_commits_and_reuse_fragments`, `net_fragments::a_root_that_is_not_the_nets_own_nodes_is_refused`, `net_read_path::the_fast_read_refuses_what_the_full_read_refuses`.
+  - Failing with E448's frames alone too, so not from this option: `dbserve::tests::shared_store_servers_see_each_others_writes` (it asserts that a server without `shared_store` fails to read another's writes; with frames on, it does not fail), `chunk_deltas::frames_store_versions_in_fewer_bytes_and_read_back`, `chunk_refs::off_by_default_and_the_default_form_is_unchanged` (both compare against a store built without the switch), `object_templates::without_object_templates_edits_only_add`.
+  - From this option, pinning the default or E448's stored form (not bugs): `chunk_deltas::gc_keeps_a_frames_base_when_only_the_frame_is_live` and `chunk_deltas::firings_tracked_by_framed_fragments_replay_to_the_same_marking` count E448's "Q" frames, which chunks stored directly do not use; `temperature::aged_contents_shrink_and_hot_ones_stay` counts each commit's tree content among the hot contents (33 and 99; direct trees are not contents, 30 and 90); `memo::the_memo_stores_the_same_bytes_with_fewer_reads` and `hints::hints_let_a_narrow_scope_store_what_the_whole_store_does` measure the content memo and content seed hints on tree contents, which direct chunks bypass (the same reads and bytes with and without; the stores and trees are equal).
+  - From this option, and real costs: `graphs::graph_versions_share_storage` (after a repack 20 graph versions take 220,435 B against a limit of 184,712; repack does not re-plan direct chunks, finding 6); `graphs::in_place_edit_reads_only_its_path` (an edit reads 5 of 11 upper chunks against a limit of 4, likely because the planner reads up to 3 candidate bases for each chunk it writes; not confirmed); `hints::a_bounded_index_stays_bounded_and_writes_the_same_view` (E383's bound on the seed index does not cover the separate index of whole chunks, which is unbounded).
+  - Every other test passes with the option on, including the net, graph, firing, gc, repack, history and fsck tests.
+  - Found by the control, not from this option: with E448's `object_contexts` alone (also with `IKAM_NET_OPTIONS=frames` and nothing else), `repack_crash::a_full_repack_with_deferred_deletes_stopped_after_any_write_reads_the_same` fails deterministically: 15 of 48 stopping points leave an unclean store, the first after 200 writes. It passes with the defaults and with `direct` (whose repack leaves frames and bases in place). E448's frames have not been crash-tested under repack with deferred deletes; not investigated here.
+
+- Findings:
+
+  1. The line is met in E451's main form. With inline nodes, frames, P16K, E449's options, SCR and `DirectChunks::ALL`, a version adds 526 B at 1,000 transitions and 558 B at 10,000 (0.67x and 0.66x the text's 782 and 849 B), against E451's 897 and 1,053 B (1.15x and 1.24x). By entry (the commit counted): 971 to 600 B and 1,127 to 632 B. The 133 to 160 B of chunk pointers and the 4 to 114 B of derivation records are gone (a chunk stored under its own id has no content plan to record), the tree and commit entries drop from 142 to 123 B, and tags, modes, ids and references fall from 318 to 36 B (1,000) and 357 to 47 B (10,000).
+  2. Each part pays at 1,000 transitions (direct 657 B, + short base 574 B, + short children 526 B), but at 10,000 the direct form alone is worse than E451 (1,454 B against 1,053): a parent chunk is framed against the version stored whole, version 1, so its frame carries a 32-byte id for every child changed since then, 188 B in version 2 and 1,716 B in version 25. The 8-byte base reference saves 83 B (1,000) and 113 B (10,000) a version. Short children are what make 10,000 transitions work: the parent's frame is 65 to 490 B, and a version 558 B.
+  3. Reads and writes are no worse than E451. A version's write is faster in the same runs (2.3 against 4.8 ms at 1,000; 7.2 against 11.2 ms at 10,000; first session 2.1 against 4.9 and 12.8 against 16.2 ms), likely because a chunk is one object and no slice or template plan is searched. Delta writes are within noise (593 against 746 µs; 815 against 808 µs). Cold reads of version 25 are alike in the interleaved runs (0.88x to 0.92x the text's read in the same rounds, against E451's 0.85x to 1.06x) and in the three-run medians (1,024 against 1,350 µs; 11.7 against 12.0 ms). The read after v24 is 499 against 479 µs and 4.7 against 5.1 ms. v1 is 3 to 4% smaller (13,015 and 121,129 B, 1.55x and 1.43x the text): the line of 1.5x is still missed at 1,000 transitions.
+  4. At the heavy weight a version saves 251 B (1,000) and 278 B (10,000), the pointers; frames lose to whole chunks there, so the short parts do nothing.
+  5. Frames drift with the versions since their base, and that limits the option to the inline layout. Over 100 versions the inline form with every part stays under E451 and the text at 10,000 transitions (921 to 1,094 B a version in each window after v25, against E451's 1,531 to 1,664 B; 218 KB stored after v100 against 278 KB for both E451 and the text), and is level with E451 at 1,000 (1,272 to 1,421 B against 1,331 to 1,387 B; 134 KB against 144 KB). InlineFlat (one chunk) and E446's tree layout drift: InlineFlat with direct chunks reaches 2,803 B a version in v76 to v100 at 1,000 transitions and 4,797 B at 10,000, against E451's 1,034 and 1,242 B, and is worse than E451 at 10,000 already in the first 25 versions (963 against 611 B). E448's form does not drift because a chunk's content may be planned as slices of the version just before; the direct form has only frames against chunks stored whole, and a new base is stored only when the whole form scores better than the frame.
+  6. Repack recovers nothing in the direct form (frames and bases are left as they are, and the re-plan is not applied), where it recovers 3 KB (1,000) and 35 KB (10,000) of E451's store. After a repack, E451's 10,000-transition store is 15% smaller than E456's (116,957 against 136,348 B).
+  7. General graphs: on the link graph (inline payloads up to 256 B, frames, cache, SCR) a version adds 3,056 B against 5,220 B, and is written in 12.7 against 33.6 ms; payloads as contents: 4,250 against 6,381 B. Without short children the link graph is worse (7,706 B): its parents have many children. On the property graph (1 to 4 KB payloads) inline with every part adds 4,974 B against 5,582 B, but with payloads as contents it adds 6,734 B against E448's 5,653 B (whole chunks of large payloads chosen where E448's slices paid). Writes are 1.5 to 2.6x faster on both graphs, and cold reads and deltas no slower (one run in each session).
+  8. Firings replay to the same markings with the option on, whole and by key. The firing column is faster in both sessions (7.3 against 12.6 ms a firing inside 10,000 transitions; 2.4 against 7.4 ms alone), but the replay totals do not show the same gap, so a faster firing is not established.
+  9. E450's computations: with the default store options the option nearly halves the update's time, in both sessions. With the delta and index update counted, net10k's index takes 3.0 against 5.6 ms (first session 4.6 against 9.3), reach 4.3 against 8.0 ms (6.6 against 12.8) and components 4.3 against 7.6 ms (6.8 against 12.7); prop's index 9.9 against 19.0 ms (12.7 against 28.1). Against the in-memory full recompute the stored update moves from 1.65x to 2.87x faster for net10k's index (first session 1.79x to 3.49x), from 0.90x to 1.42x for reach (0.91x to 1.62x), from 0.51x to 0.81x for components (0.54x to 0.99x), and from 0.50x to 1.19x for prop's index (0.53x to 1.32x). The likely cause is the write side: each result version is written as frames and whole chunks with no slice or template search. With E450's fast store options (plain hot writes, so no frames are written) the option saves the pointers only: the link graph's updates are 6 to 15% faster with the delta and index (in-memory ratios 14.4x to 14.9x for the index, 4.8x to 5.2x for components), and net10k's are within noise (1.9 against 1.9 ms for the index; 2.9 against 2.8 ms for reach). The bytes of the small results move both ways (net10k index 1,199 to 839 B a version, reach 335 to 705 B; prop index 3,622 to 7,640 B), and the totals within 3%. PageRank is recomputed in full in both arms.
+  10. Exactness and strictness: every read path gives the nets, deltas and graphs of the default form; a fresh handle without the option reads a store written with it; an old store reads as before and takes direct chunks on its next write. Truncated frames (every length), flipped mode bits, another mode, an upper-case tag, a changed base reference or last byte, trailing bytes, a frame against another whole chunk and a `t` frame for a `g` chunk are all refused by `get` and reported by fsck. A short base or child prefix that later collides with another stored id still reads exactly (the decoys are the only fsck errors).
+
+- Verdict: **kept** (an option, off by default). With inline nodes and E451's other options, `DirectChunks::ALL` meets the line at both sizes: a version adds 526 B at 1,000 transitions and 558 B at 10,000 (0.67x and 0.66x the text; E451 897 and 1,053 B), with writes faster than E451's, cold reads alike (both at or under the text in interleaved runs), and every read path, delta and firing exact. It also cuts general graphs' versions (link 5,220 to 3,056 B) and roughly halves E450's update time with the default store options. Its limits: frames drift in InlineFlat and the tree layout (worse than E451 there over longer histories), repack recovers nothing from direct chunks (after a repack, E451's 10,000-transition store is 15% smaller), whole chunks lose to E448's slices on the property graph's payload contents, an edit reads more chunks than its path (likely the candidate bases), and the index of whole chunks is not bounded as the seed index is. The default form, old stores and the fixed bench are unchanged.
+- Owner choices:
+
+  - Whether `DirectChunks::ALL` should become the chunk form for inline nets when `object_contexts` is on: it meets the bytes line at both sizes with reads equal and writes faster. It should not be used with InlineFlat or the tree layout until frames can follow the previous version (finding 5).
+  - Whether 8-byte id prefixes are acceptable in stored parent chunks and frame bases: ids stay verifiable (every read is checked against the chunk's id, and a collision costs retries, at most 4,096 combinations, never a wrong read), but a store with many colliding prefixes would read slower, and a chunk whose prefixes collide on more than 4,096 combinations would be unreadable (refused, not misread). With 64-bit prefixes that needs adversarial ids.
+  - Whether repack should re-plan direct chunks (re-encode bases with the new dictionary and choose new bases), which would recover E451's repack gains (finding 6).
+  - E448's frames fail the crash test of a repack with deferred deletes stopped part-way (integration). E451's best form, which this experiment compares against, has `object_contexts` on, so that form is not crash-safe under that repack today; the direct form passes it.
+
+- Checks:
+
+  - `tests/chunk_refs.rs`, 13 tests: off by default and the default form unchanged (frames on, option off: no chunk under its own id); with every part, the same roots in fewer bytes in the Inline, tree and InlineFlat layouts, read back by a shared store's handle without the option, with equal deltas, graph diffs, log and fsck; each part alone reads back; a frame's base is stored whole and never a frame; gc keeps a frame's base when only the frame is live; repack keeps frames and bases and reads back; an applied repack (a dictionary trained on 600 notes) leaves frames as frames; a near-identical file tree is framed against one stored whole and unabbreviated, and reads back after gc drops what only that base named (fails before the tree fix); a fresh handle frames against what the store holds; an old store reads as before and takes direct chunks; graphs and file trees take the form (and gc keeps them); forged or truncated frames are refused (every truncation, 10 forgeries of each of a parent and a leaf frame); short references survive a shared prefix (decoy base and child). A unit test in `object.rs`: `parse_short_children` refuses what `encode_short_children` does not print.
+  - Mutation checks (outputs `mutation1.txt` to `mutation4b.txt` in the run directory):
+    - `needs` no longer names a frame's base: `gc_keeps_a_frames_base_when_only_the_frame_is_live` and `graphs_and_trees_take_the_form` fail.
+    - The frame decoder takes trailing bytes (`unzstd_frame_exact` not exact): `forged_or_truncated_frames_are_refused` fails.
+    - The decoded chunk's tag is not checked against the stored tag: the same test fails (a `t` frame of a `g` chunk is read).
+    - Repack's re-plan no longer leaves frames alone: first not caught (the repack test's re-plan was not applied), then caught by the added `an_applied_repack_leaves_frames_as_frames`.
+  - `cargo test --release --features embed --no-fail-fast`: 453 pass, 0 fail, 5 ignored (E451: 439; 14 new). clippy `-D warnings` clean, with and without `test-net-options`. Fixed bench: north 0.3060, sharing 0.9496, as before. Privacy scan clean.
+  - Old stores: E451's tests pass with the option off, and `an_old_store_reads_as_before_and_takes_direct_chunks` writes a store without the option, reads it with it, and writes on.
+
+- Not done / Next:
+
+  - Frames against the version before (a bounded chain, or a rebase when the frame exceeds a share of the whole chunk), so that InlineFlat, the tree layout and longer histories stop drifting (finding 5).
+  - Repack over direct chunks (finding 6).
+  - Whole chunks of large payloads on the property graph (payloads as contents, finding 7): let slices of the base compete as E448's do.
+  - A rerun on an idle machine: cold reads and firings moved by more than the differences measured.
+  - A bound on the index of whole chunks (as E383's `seed_index_max`), and choosing a base without reading candidates (the replaced chunk is the natural base), so that an edit reads only its path (integration).
+  - FsStore; the CLI paths that write graphs were not run with the option.
+  - The mutation checks were run before the tree fix (the mutated code is unchanged by it).
+  - E448's repack with deferred deletes stopped part-way (integration, control): a separate fix in E448's code.
+
+- Run: `cargo run --release --example e456_chunk_refs -- nets 1000,10000 5` (3 runs, median), `-- breakdown 1000,10000`, `-- drift 10000`, `-- long 1000,10000 100`, `-- par 1000,10000 21`, `-- repack 1000,10000`, `-- fire 300`, `-- graphs 1.0`; `E450_E451=1 cargo run --release --example e450_graph_compute -- link,net10k 1 fast` and the same with `E450_E456=1` (3 runs each, alternating), both again with the default store options (`net10k,prop,net1k 1`); `IKAM_NET_OPTIONS=fast,delta,cache=4096,threads=2,inline,direct cargo test --release --features embed,test-net-options --tests --no-fail-fast`.
