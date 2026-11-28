@@ -5,6 +5,8 @@ history, and whether every version reads back byte for byte.
 
     python3 -I agent_workload.py IKAM_BIN WORK [SESSIONS] [SEED]
 
+IKAM_MCP_FLAGS adds flags to `ikam mcp` (E461: "--write-frames").
+
 Builds a seeded project (Markdown notes, Python and Rust sources, CSV
 tables, Word documents and a tar of logs; the office and tar files are
 ingested first, since MCP tools carry text only), then runs SESSIONS agent
@@ -23,6 +25,7 @@ import io
 import json
 import os
 import random
+import resource
 import shutil
 import statistics
 import subprocess
@@ -33,6 +36,9 @@ import zipfile
 
 from mcp import StdioServerParameters
 from mcp.client.client import Client
+
+# E461: extra `ikam mcp` flags, space-separated (e.g. "--write-frames").
+MCP_FLAGS = os.environ.get("IKAM_MCP_FLAGS", "").split()
 
 WORDS = (
     "store version commit draft table column index query merge branch file "
@@ -125,6 +131,7 @@ class Timer:
                 "n": len(v),
                 "p50": round(statistics.median(v), 2),
                 "p99": round(v[min(len(v) - 1, int(len(v) * 0.99))], 2),
+                "max": round(v[-1], 2),
             }
         return out
 
@@ -141,7 +148,7 @@ async def sessions(ikam, store, n, r, files, binary):
     head_files = None
     timer = Timer()
     read_checks = {"at_commit": 0, "equal": 0, "errors": 0}
-    p = StdioServerParameters(command=ikam, args=["--store", store, "mcp"])
+    p = StdioServerParameters(command=ikam, args=["--store", store, "mcp", *MCP_FLAGS])
     async with Client(p, mode="legacy") as c:
         hist, _ = await timer.call(c, "history", {"limit": 1})
         first = hist.split()[0]
@@ -288,8 +295,11 @@ def main():
     subprocess.run([ikam, "--store", store, "ingest", src, "-m", "the project"], check=True, capture_output=True)
     after_ingest = du(store)
     t = time.perf_counter()
+    cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
     commits, head, calls, reads = asyncio.run(sessions(ikam, store, n, r, files, binary))
     wall = time.perf_counter() - t
+    cpu2 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    server_cpu = (cpu2.ru_utime + cpu2.ru_stime) - (cpu.ru_utime + cpu.ru_stime)
     after_sessions = du(store)
     subprocess.run([ikam, "--store", store, "repack"], check=True, capture_output=True)
     subprocess.run([ikam, "--store", store, "gc"], check=True, capture_output=True)
@@ -306,7 +316,9 @@ def main():
         "seed": seed,
         "commits": len({c for c, _ in commits}),
         "calls": sum(v["n"] for v in calls.values()),
+        "mcp_flags": MCP_FLAGS,
         "wall_s": round(wall, 1),
+        "server_cpu_s": round(server_cpu, 2),
         "per_tool_ms": calls,
         "reads_at_commit": reads,
         "bytes": {

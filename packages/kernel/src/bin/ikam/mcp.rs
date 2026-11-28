@@ -81,18 +81,46 @@ impl RankFlags {
     }
 }
 
+/// E461 (`--write-frames[=seeds]`, off): each file an agent writes may be
+/// stored as a zstd frame against a related stored file when that scores
+/// best (E460's `Repo::content_contexts`, at `frame_level` 9), with bases
+/// found by the sketch index (`sketch_bases`), or by the seed index with
+/// `=seeds`. `None` when the flag is absent; `Some(true)` for the sketch.
+pub fn take_write_frames(args: &mut Vec<String>) -> Result<Option<bool>, String> {
+    let Some(i) = args.iter().position(|a| a.starts_with("--write-frames")) else {
+        return Ok(None);
+    };
+    let sketch = match args.remove(i).as_str() {
+        "--write-frames" | "--write-frames=sketch" => true,
+        "--write-frames=seeds" => false,
+        a => return Err(format!("{a}: expected --write-frames[=sketch|seeds]")),
+    };
+    Ok(Some(sketch))
+}
+
+/// Turn on E460's write-time frames for `live`'s repo (`take_write_frames`).
+pub fn write_frames(live: &mut Live, sketch: bool) {
+    let repo = &mut live.repo;
+    (repo.content_contexts, repo.sketch_bases, repo.frame_level) = (true, sketch, 9);
+}
+
 /// Serve one client on `input`/`output` until `input` closes.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     store_dir: &str,
     refname: &str,
     passage_index: bool,
     rank: &RankFlags,
     skills: Option<Option<String>>,
+    frames: Option<bool>,
     input: impl BufRead,
     mut output: impl Write,
 ) -> Result<(), String> {
     let mut s = Session::open(store_dir, refname)?;
     s.skills = skills;
+    if let Some(sketch) = frames {
+        write_frames(&mut s.live, sketch);
+    }
     if passage_index {
         s.live.index_passages();
     }
@@ -1633,6 +1661,65 @@ mod tests {
 
     fn call(s: &mut Session, name: &str, args: &str) -> Result<String, String> {
         s.call(name, &json::parse(args).unwrap())
+    }
+
+    /// Plain stored bytes and "Q" frames in the store under `dir`.
+    fn stored(dir: &std::path::Path) -> (u64, usize) {
+        let store = ikam_kernel::FsStore::open(dir).unwrap();
+        let (mut bytes, mut frames) = (0, 0);
+        for id in ikam_kernel::Store::ids(&store).unwrap() {
+            let e = ikam_kernel::Store::read(&store, &id).unwrap();
+            bytes += e.len() as u64;
+            frames += usize::from(e[0] == b'Q');
+        }
+        (bytes, frames)
+    }
+
+    #[test]
+    fn write_frames_store_an_edited_file_as_a_frame_and_read_it_back() {
+        let mut args: Vec<String> = ["--write-frames=seeds", "x"].map(String::from).into();
+        assert_eq!(take_write_frames(&mut args), Ok(Some(false)));
+        assert_eq!(args, ["x"]);
+        assert_eq!(take_write_frames(&mut args), Ok(None));
+        assert!(take_write_frames(&mut vec!["--write-frames=x".into()]).is_err());
+        // A table rewritten whole with one cell changed in every row (20
+        // bytes): no repeat of 32 bytes for a slice, nearly all of it for a
+        // frame.
+        let table = |v: u64| {
+            (0..400u64)
+                .map(|i| {
+                    let h = (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    format!("{:016x},{:02}\n", h ^ (h >> 29), (i + v * 7) % 100)
+                })
+                .collect::<String>()
+        };
+        let mut sizes = Vec::new();
+        for frames in [None, Some(true), Some(false)] {
+            let (dir, mut s) = session(&format!("frames-{frames:?}"));
+            if let Some(sketch) = frames {
+                write_frames(&mut s.live, sketch);
+            }
+            for v in 0..6 {
+                let content = json::Json::Str(table(v)).encode();
+                call(
+                    &mut s,
+                    "write",
+                    &format!(r#"{{"path":"t.csv","content":{content}}}"#),
+                )
+                .unwrap();
+                call(&mut s, "commit", &format!(r#"{{"message":"v{v}"}}"#)).unwrap();
+                let back = call(&mut s, "read", r#"{"path":"t.csv"}"#).unwrap();
+                assert!(back.ends_with(&table(v)), "v{v}");
+            }
+            drop(s);
+            let (bytes, n) = stored(&dir);
+            // The seed index finds no base, since no 32 bytes repeat; the
+            // sketch's 16-byte windows do.
+            assert_eq!(n > 0, frames == Some(true), "{frames:?}: {n} frames");
+            sizes.push(bytes);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        assert!(sizes[1] * 2 < sizes[0] && sizes[2] == sizes[0], "{sizes:?}");
     }
 
     #[test]
