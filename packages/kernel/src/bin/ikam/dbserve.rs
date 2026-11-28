@@ -29,7 +29,9 @@
 //!   fusion: ranked and vector search (E358, `dbsearch.rs`).
 //!
 //! `GET /db/` lists the databases. Add `format=json` to a scan or a get for
-//! `[["key","value"],...]` (values must be UTF-8).
+//! `[["key","value"],...]` (values must be UTF-8: another value is refused
+//! with 415, unless `binary=base64` (E434, off by default) answers it as
+//! `["key",{"base64":"..."}]`).
 //!
 //! Frames (`application/x-ikam-kv`): for each pair, key length (u32, big
 //! endian), key, value length, value. Events (`application/x-ikam-events`):
@@ -89,6 +91,12 @@ pub struct Server<S: Store> {
     /// E376: per database, the keys written since its kv view's position,
     /// known while this process made every append since (see `Touched`).
     touched: Mutex<HashMap<String, Touched>>,
+    /// E413: fold a database's deferred appends once no append has come
+    /// for this long (None: only on a read or once `defer_kv` events wait).
+    fold_idle: Option<std::time::Duration>,
+    /// E413: when each database last took an append whose fold is still
+    /// owed, for `fold_idle`.
+    last_append: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 /// E376: what a database's deferred appends wrote after its kv view's
@@ -168,7 +176,50 @@ impl<S: Store> Server<S> {
             shared: false,
             skip_unchanged: false,
             touched: Mutex::new(HashMap::new()),
+            fold_idle: None,
+            last_append: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// E413 (off by default): fold a database's deferred appends (E368)
+    /// once it has taken no append for `idle`, in the background, so the
+    /// next read finds its view caught up instead of folding first. Fits a
+    /// database written in bursts with quiet between, such as a collector
+    /// whose jobs run every few minutes: the fold that `--defer-kv` saves
+    /// from each append is paid between bursts, not by the first reader.
+    /// An append that arrives during a fold waits for it, as it would
+    /// for a read's.
+    pub fn fold_idle(mut self, idle: Option<std::time::Duration>) -> Server<S> {
+        self.fold_idle = idle;
+        self
+    }
+
+    /// E413: fold every database whose last append is older than
+    /// `fold_idle` and whose view still lags. Returns how many it folded.
+    pub fn fold_idle_pass(&self) -> usize {
+        let Some(idle) = self.fold_idle else {
+            return 0;
+        };
+        let due: Vec<String> = {
+            let mut last = self.last_append.lock().unwrap();
+            let due: Vec<String> = last
+                .iter()
+                .filter(|(_, t)| t.elapsed() >= idle)
+                .map(|(n, _)| n.clone())
+                .collect();
+            for n in &due {
+                last.remove(n);
+            }
+            due
+        };
+        let mut folded = 0;
+        for name in due {
+            match self.settle(&name) {
+                Ok(()) => folded += 1,
+                Err(e) => say!("{} fold of {name} when idle: {e}", crate::live::stamp()),
+            }
+        }
+        folded
     }
 
     /// E376 (off by default): an upsert whose key holds those very bytes
@@ -478,12 +529,15 @@ fn frames(pairs: &[(String, Vec<u8>)]) -> Vec<u8> {
 
 fn pairs_response(req: &Request, pairs: Vec<(String, Vec<u8>)>) -> Response {
     if req.param("format").as_deref() == Some("json") {
+        let base64 = req.param("binary").as_deref() == Some("base64");
         let mut items = Vec::with_capacity(pairs.len());
         for (k, v) in pairs {
-            let Ok(v) = String::from_utf8(v) else {
-                return Response::text(415, format!("value of {k:?} is not UTF-8"));
+            let v = match String::from_utf8(v) {
+                Ok(v) => quote(&v),
+                Err(e) if base64 => crate::json::value(e.as_bytes()).encode(),
+                Err(_) => return Response::text(415, format!("value of {k:?} is not UTF-8")),
             };
-            items.push(format!("[{},{}]", quote(&k), quote(&v)));
+            items.push(format!("[{},{}]", quote(&k), v));
         }
         Response::new(200).body("application/json", format!("[{}]", items.join(",")))
     } else {
@@ -852,6 +906,14 @@ fn append_once<S: Store>(
         .lock()
         .unwrap()
         .insert(name.to_string(), (Some(c), new));
+    if srv.fold_idle.is_some() {
+        let mut last = srv.last_append.lock().unwrap();
+        if new.kv_at < new.ids_at {
+            last.insert(name.to_string(), std::time::Instant::now());
+        } else {
+            last.remove(name);
+        }
+    }
     Ok(Response::new(200).body("application/json", head_json(Some(c), new.ids_at)))
 }
 
@@ -860,7 +922,7 @@ fn append_once<S: Store>(
 pub fn serve<S: Store + Send + 'static>(
     repo: Repo<S>,
     readers: Option<ReaderFactory<S>>,
-    (keep_counts, defer_kv, skip_unchanged): (u32, u64, bool),
+    (keep_counts, defer_kv, skip_unchanged, fold_idle): (u32, u64, bool, u64),
     (search, views): (crate::dbsearch::SearchOpts, Option<crate::dbviews::Served>),
     port: u16,
     allowed: Vec<String>,
@@ -882,12 +944,23 @@ pub fn serve<S: Store + Send + 'static>(
             .keep_counts(keep_counts)
             .defer_kv(defer_kv)
             .skip_unchanged(skip_unchanged)
+            .fold_idle((fold_idle > 0).then(|| std::time::Duration::from_millis(fold_idle)))
             .vector_index(search.index)
             .vector_threads(search.threads)
             .keep_search(search.keep)
             .views(views)
             .shared_store(shared),
     );
+    if fold_idle > 0 {
+        // E413: look a few times per idle period, at most every 250 ms.
+        let (st, every) = (state.clone(), fold_idle.clamp(10, 1000) / 4);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(every.max(5)));
+                st.fold_idle_pass();
+            }
+        });
+    }
     let hosts = Hosts::new(port, allowed);
     let password = auth.is_some();
     let handler = Arc::new(move |req: Request| {
@@ -924,7 +997,7 @@ pub fn serve<S: Store + Send + 'static>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ikam_kernel::MemStore;
 
@@ -956,6 +1029,106 @@ mod tests {
             out.push((k, v));
         }
         out
+    }
+
+    /// Values that are not UTF-8, and UTF-8 ones that look like markers.
+    pub(crate) fn binary_values() -> Vec<(String, Vec<u8>)> {
+        let mut s = 0x2545f4914f6cdd1du64;
+        let random: Vec<u8> = (0..4096)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s as u8
+            })
+            .collect();
+        let floats: Vec<u8> = (0..256)
+            .flat_map(|i| (i as f32 * 0.37 - 20.0).sin().to_le_bytes())
+            .collect();
+        vec![
+            ("b/floats".into(), floats),
+            (
+                "b/invalid".into(),
+                b"ok \xff\xfe then \xc0\xaf and \xed\xa0\x80".to_vec(),
+            ),
+            ("b/lone".into(), vec![0x80]),
+            ("b/random".into(), random),
+            ("b/truncated".into(), "caf\u{e9}".as_bytes()[..4].to_vec()),
+            ("u/empty".into(), Vec::new()),
+            ("u/marker".into(), br#"{"base64":"AAEC"}"#.to_vec()),
+            (
+                "u/text".into(),
+                "plain \u{e9}t\u{e9} \u{1f600} \"q\"\n".as_bytes().to_vec(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn json_answers_binary_values_as_base64_when_asked() {
+        let st = Server::new(Repo::new(MemStore::default()), None);
+        let rows = binary_values();
+        let events: Vec<Event> = rows.iter().map(|(k, v)| Event::upsert(k, v, k)).collect();
+        let ct = [("content-type", EVENTS)];
+        let a = handle(
+            &st,
+            &req("POST", "/db/m/append", &encode_events(&events), &ct),
+        );
+        assert_eq!(a.status, 200);
+        let h = |q: &str| handle(&st, &req("GET", q, b"", &[]));
+        // Frames are exact already.
+        let frames = h("/db/m/scan?prefix=").body;
+        assert_eq!(frames, super::frames(&rows));
+        // Default JSON: UTF-8 values answer as before, others are refused.
+        assert_eq!(h("/db/m/scan?prefix=b/&format=json").status, 415);
+        let utf8 = h("/db/m/scan?prefix=u/&format=json");
+        assert_eq!(
+            String::from_utf8(utf8.body.clone()).unwrap(),
+            r#"[["u/empty",""],["u/marker","{\"base64\":\"AAEC\"}"],["u/text","plain été 😀 \"q\"\n"]]"#
+        );
+        // With binary=base64 the UTF-8 answer is the same bytes and every
+        // value reads back exact, on scan, get and POST get.
+        assert_eq!(
+            h("/db/m/scan?prefix=u/&format=json&binary=base64").body,
+            utf8.body
+        );
+        let back = |r: Response| -> Vec<(String, Vec<u8>)> {
+            assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+            let j = crate::json::parse(std::str::from_utf8(&r.body).unwrap()).unwrap();
+            j.as_arr()
+                .iter()
+                .map(|p| {
+                    let p = p.as_arr();
+                    (
+                        p[0].as_str().unwrap().to_string(),
+                        crate::json::value_bytes(&p[1]).unwrap(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            back(h("/db/m/scan?prefix=&format=json&binary=base64")),
+            rows
+        );
+        for (k, v) in &rows {
+            let one = back(h(&format!("/db/m/get?key={k}&format=json&binary=base64")));
+            assert_eq!(one, vec![(k.clone(), v.clone())]);
+            assert_eq!(h(&format!("/db/m/get?key={k}")).body, *v);
+        }
+        let keys: String = rows.iter().map(|(k, _)| format!("{k}\n")).collect();
+        let post = handle(
+            &st,
+            &req(
+                "POST",
+                "/db/m/get?format=json&binary=base64",
+                keys.as_bytes(),
+                &[],
+            ),
+        );
+        assert_eq!(back(post), rows);
+        // A marker is an object, a UTF-8 value a string: never confused.
+        let raw =
+            String::from_utf8(h("/db/m/get?key=b/lone&format=json&binary=base64").body).unwrap();
+        assert_eq!(raw, r#"[["b/lone",{"base64":"gA=="}]]"#);
     }
 
     #[test]
@@ -1003,19 +1176,24 @@ mod tests {
         for shared in [false, true] {
             // E381: plain view writes change how chunks are stored, not
             // the views' rows.
-            for plain in [false, true] {
-                viewed(shared, plain);
+            for (plain, chunk) in [
+                (false, None),
+                (true, None),
+                (false, Some(1024)),
+                (true, Some(2048)),
+            ] {
+                viewed(shared, plain, chunk);
             }
         }
     }
 
-    fn viewed(shared: bool, plain: bool) {
+    fn viewed(shared: bool, plain: bool, chunk: Option<usize>) {
         let spec = "by_status group t/o/ by=field:status sum=field:amount\n\
                     by_cust index t/o/ by=field:customer\n\
                     per_day group t/e/ by=seg:0\n";
         let served = || {
             let v = crate::dbviews::Served::new(crate::dbviews::parse(spec).unwrap()).unwrap();
-            Some(v.plain_writes(plain))
+            Some(v.plain_writes(plain).chunk(chunk))
         };
         let store = ikam_kernel::SharedStore::new(MemStore::default());
         let make = || -> Option<ReaderFactory<_>> {
@@ -1879,5 +2057,57 @@ mod tests {
             &[("content-type", "text/plain")],
         ));
         assert_eq!(r.status, 415);
+    }
+
+    /// E413: with `fold_idle`, deferred appends fold once a database has
+    /// been quiet that long, and not before; reads see the same rows.
+    #[test]
+    fn idle_databases_fold_their_deferred_appends() {
+        let st = Server::new(Repo::new(MemStore::default()), None)
+            .defer_kv(1000)
+            .fold_idle(Some(std::time::Duration::from_millis(40)));
+        let ct = [("content-type", EVENTS)];
+        let lag = |st: &Server<MemStore>, name: &str| {
+            let (_, db) = st.heads.lock().unwrap()[name];
+            db.ids_at - db.kv_at
+        };
+        for (name, n) in [("a", 3), ("b", 2)] {
+            let ev: Vec<Event> = (0..n)
+                .map(|i| Event::upsert(&format!("t/{i}"), name.as_bytes(), &format!("{name}{i}")))
+                .collect();
+            let r = handle(
+                &st,
+                &req(
+                    "POST",
+                    &format!("/db/{name}/append"),
+                    &encode_events(&ev),
+                    &ct,
+                ),
+            );
+            assert_eq!(r.status, 200);
+        }
+        assert_eq!((lag(&st, "a"), lag(&st, "b")), (3, 2));
+        // Not quiet long enough yet.
+        assert_eq!(st.fold_idle_pass(), 0);
+        assert_eq!(lag(&st, "a"), 3);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(st.fold_idle_pass(), 2);
+        assert_eq!((lag(&st, "a"), lag(&st, "b")), (0, 0));
+        // Nothing owed: a second pass does nothing.
+        assert_eq!(st.fold_idle_pass(), 0);
+        let r = handle(&st, &req("GET", "/db/a/get?key=t/2", b"", &[]));
+        assert_eq!(r.body, b"a");
+        // An append that folds by itself leaves nothing owed.
+        let off = Server::new(Repo::new(MemStore::default()), None)
+            .defer_kv(1)
+            .fold_idle(Some(std::time::Duration::from_millis(1)));
+        let ev = encode_events(&[Event::upsert("t/x", b"1", "x1")]);
+        assert_eq!(
+            handle(&off, &req("POST", "/db/c/append", &ev, &ct)).status,
+            200
+        );
+        assert_eq!(lag(&off, "c"), 0);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(off.fold_idle_pass(), 0);
     }
 }

@@ -2,8 +2,11 @@
 //! projects (E313, E314). Each project is its own store, opened as `ikam
 //! live` opens one, with its own users, limits and share key; nothing is
 //! shared between stores. A project is chosen by the request's Host name
-//! (the names in the config, and `NAME.localhost`), never by path, because
-//! the pages and WebDAV answers of `ikam live` use absolute links.
+//! (the names in the config, and `NAME.localhost`). On a host name given
+//! with `explorer HOSTNAME` (E440, `explorer.rs`), `/` lists the projects
+//! the caller opens with their links, and `/p/NAME/...` serves project NAME
+//! as its own host name would; its pages resolve their links from there
+//! (WebDAV mounts still take the project's own host name).
 //!
 //! A request names one project and is checked against that project's users
 //! only, so a password for one project opens no other. Unknown host names
@@ -15,17 +18,32 @@
 //!
 //! - `POST /shares/issue?name=&to=&scope=&right=&expires=` (source owner):
 //!   pin the current commit; `scope` is `path:PREFIX`, `section:PATH@A-B,..`,
-//!   `fragments:ID,..`, `records:START..END` (END may be empty) or
+//!   `fragments:ID,..`, `records:START..END` (END may be empty),
+//!   `records-content:START..END` (E437: records, and the content each of
+//!   them names, which a merge copies as `content/<id>`) or
 //!   `graph:PATH:PREFIX`; `right` is `read`, `propose` or `merge`; `expires`
 //!   is seconds from now.
 //! - `GET /shares`, `POST /shares/revoke?name=`, `POST /shares/accept?name=`
 //!   (source owner; accept merges a proposal branch into the project).
 //! - `/from/SOURCE/SHARE/ACTION` on the receiving project: `files`,
-//!   `read?path=[&range=A-B]`, `search?q=`, `records?start=&end=`,
-//!   `fragment?id=`, `nodes?prefix=` (read role), `propose?path=` with the
+//!   `read?path=[&range=A-B]`, `search?q=`, `records?start=&end=` (pairs
+//!   `[key, value]`; a value that is not UTF-8 is `{"base64":"..."}`, E434),
+//!   `fragment?id=`, `content?id=` (a records-content share), `nodes?prefix=`
+//!   (read role), `propose?path=` with the
 //!   new bytes as body (write role, propose right), and `merge[?into=REF]`
 //!   (receiver owner, merge right). Every refusal of a share answers 404,
 //!   as if the share did not exist.
+//! - E416 (off): `share-rank NAME` lets NAME's folder (`path:`) shares
+//!   answer `GET /from/NAME/SHARE/rank?q=[&k=][&vector=X,Y,..][&fuse=rrf|
+//!   convex][&alpha=]`: the scope's files ranked as `ikam mcp`'s `rank`
+//!   tool ranks a tree (E388), with BM25 statistics from the scope's files
+//!   alone, so the answer is the one a store holding only the scope would
+//!   give and nothing outside the scope moves a score. `file-vectors NAME
+//!   PREFIX` loads vectors for NAME's files (`--file-vectors`), which the
+//!   ranking fuses when the query gives a vector.
+//! - E417 (off): `lines=1` on `merge` or `/shares/accept` merges a file
+//!   both sides changed line by line (`MergeOptions::lines`): edits to
+//!   different lines are both kept, edits to the same lines answer 409.
 //!
 //! A panic while serving one project is caught and answered 500; the other
 //! projects keep serving. `--public` is refused: every request needs a user
@@ -41,6 +59,23 @@
 //! the others wait their turn in order, for up to `heavy-wait SECS` (60 by
 //! default), then get 503 with `Retry-After`. Without the line, as before,
 //! every owner's job runs at once.
+//!
+//! Busy projects' commits (E418): one thread makes every project's timed
+//! commit, in turn, and waits for each project's lock, so while one
+//! project's repack holds its lock, no other project's edits are committed.
+//! `skip-busy-commits` (off) passes over a project whose lock is held and
+//! comes back to it on the next round (a quarter second later); when the
+//! host stops, it still waits for every project.
+//!
+//! Memory (E418): each project caches every tree version it reads, so a
+//! host's memory grows with the number of edits, not with the files kept.
+//! `tree-cache ENTRIES` (off) empties a project's tree cache when it would
+//! hold more than ENTRIES entries.
+//!
+//! `heavy-nice N` (E418, off, Linux): a maintenance job runs on a thread of
+//! its own at nice N (1 to 19), and the threads a repack starts inherit it,
+//! so the scheduler serves other projects' reads first while it runs. The
+//! job takes longer when the machine has other work.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -48,21 +83,32 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
-use ikam_kernel::share::{Refused, Right, SHARES_REF, Scope, Share, import_share};
-use ikam_kernel::{Id, Kind, merge::Merged};
+use ikam_kernel::bm25::Bm25Mem;
+use ikam_kernel::merge::{MergeOptions, Merged};
+use ikam_kernel::share::{Refused, Right, SHARES_REF, Scope, Share, import_share_with};
+use ikam_kernel::{Id, Kind};
 
 use crate::auth::{self, Auth};
 use crate::http::{self, Request, Response};
 use crate::json::Json;
 use crate::live::{self, Live};
 use crate::tokens::{Bucket, Rate, Token};
-use crate::{dav, ui};
+use crate::{dav, explorer, ui};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     Read,
     Write,
     Owner,
+}
+
+/// E440: a link on a project's explorer page, in a group such as
+/// `project` or `demo` (any word; groups show in the order they first come).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub group: String,
+    pub url: String,
+    pub label: String,
 }
 
 /// One project as the config file declares it.
@@ -78,6 +124,14 @@ pub struct ProjectConfig {
     pub tokens: Vec<(Role, String, Vec<String>)>,
     /// E363: a rate for all the project's callers together.
     pub rate: Option<Rate>,
+    /// E440: what the explorer shows for the project.
+    pub title: Option<String>,
+    pub about: Option<String>,
+    pub links: Vec<Link>,
+    /// E416: the project's folder shares answer ranked and vector search.
+    pub share_rank: bool,
+    /// E416: vectors for the project's files (`--file-vectors PREFIX`).
+    pub file_vectors: Option<String>,
 }
 
 pub struct Config {
@@ -85,6 +139,14 @@ pub struct Config {
     pub projects: Vec<ProjectConfig>,
     /// E362: heavy jobs at once across the host, and how long one waits.
     pub heavy: Option<(usize, Duration)>,
+    /// E440: host names that answer with the explorer.
+    pub explorers: Vec<String>,
+    /// E418: the commit round passes over a project whose lock is held.
+    pub skip_busy_commits: bool,
+    /// E418: tree entries each project may cache.
+    pub tree_cache: Option<usize>,
+    /// E418: the nice value maintenance jobs run at.
+    pub heavy_nice: Option<i32>,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -98,11 +160,17 @@ impl Config {
     /// Lines: `port N`, `project NAME STORE_DIR [REF]`, `host NAME HOSTNAME`,
     /// `user NAME ROLE USER:SALT:HASH` (from `ikam passwd`), `max-store NAME
     /// BYTES`, `max-body NAME BYTES`, `token NAME ROLE ID:HASH [rate=N/s]
-    /// [expires=SECS]` and `rate NAME N/s` (E363); `#` starts a comment.
+    /// [expires=SECS]` and `rate NAME N/s` (E363); `explorer HOSTNAME`,
+    /// `title NAME TEXT`, `about NAME TEXT` and `link NAME GROUP URL LABEL`
+    /// (E440); `#` starts a comment.
     pub fn parse(text: &str) -> Result<Config, String> {
         let mut port = 8750;
         let mut projects: Vec<ProjectConfig> = Vec::new();
+        let mut explorers: Vec<String> = Vec::new();
         let (mut heavy_jobs, mut heavy_wait) = (None, Duration::from_secs(60));
+        let mut skip_busy_commits = false;
+        let mut tree_cache = None;
+        let mut heavy_nice = None;
         for (n, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -119,6 +187,17 @@ impl Config {
                 ["heavy-jobs", n] => match n.parse() {
                     Ok(n) if n > 0 => heavy_jobs = Some(n),
                     _ => return Err(bad("heavy-jobs N, at least 1")),
+                },
+                ["skip-busy-commits"] => skip_busy_commits = true,
+                ["heavy-nice", n] => match n.parse() {
+                    Ok(n) if (1..=19).contains(&n) && cfg!(target_os = "linux") => {
+                        heavy_nice = Some(n)
+                    }
+                    _ => return Err(bad("heavy-nice N, 1 to 19 (Linux only)")),
+                },
+                ["tree-cache", n] => match n.parse() {
+                    Ok(n) if n > 0 => tree_cache = Some(n),
+                    _ => return Err(bad("tree-cache ENTRIES, at least 1")),
                 },
                 ["heavy-wait", secs] => match secs.parse() {
                     Ok(s) => heavy_wait = Duration::from_secs(s),
@@ -147,15 +226,48 @@ impl Config {
                         max_body: None,
                         tokens: Vec::new(),
                         rate: None,
+                        title: None,
+                        about: None,
+                        links: Vec::new(),
+                        share_rank: false,
+                        file_vectors: None,
                     });
                 }
                 ["host", name, host] => {
                     let i = project(&mut projects, name)?;
-                    let host = host.to_ascii_lowercase();
-                    if host.is_empty() || host.contains(['/', ':', '@']) {
-                        return Err(bad("host NAME HOSTNAME, a name without a port"));
+                    projects[i].hosts.push(
+                        host_name(host)
+                            .ok_or_else(|| bad("host NAME HOSTNAME, a name without a port"))?,
+                    );
+                }
+                ["explorer", host] => explorers.push(
+                    host_name(host)
+                        .ok_or_else(|| bad("explorer HOSTNAME, a name without a port"))?,
+                ),
+                ["title" | "about", name, text @ ..] if !text.is_empty() => {
+                    let i = project(&mut projects, name)?;
+                    let text = Some(text.join(" "));
+                    if words[0] == "title" {
+                        projects[i].title = text;
+                    } else {
+                        projects[i].about = text;
                     }
-                    projects[i].hosts.push(host);
+                }
+                ["link", name, group, url, label @ ..] if !label.is_empty() => {
+                    let i = project(&mut projects, name)?;
+                    if !valid_name(group) {
+                        return Err(bad("a link group is a-z, 0-9 and -"));
+                    }
+                    if !link_url(url) {
+                        return Err(bad(
+                            "a link is an http(s) URL, a /path, or a path inside the project",
+                        ));
+                    }
+                    projects[i].links.push(Link {
+                        group: group.to_string(),
+                        url: url.to_string(),
+                        label: label.join(" "),
+                    });
                 }
                 ["user", name, role, line] => {
                     let i = project(&mut projects, name)?;
@@ -179,6 +291,14 @@ impl Config {
                     }
                     let rest = rest.iter().map(|w| w.to_string()).collect();
                     projects[i].tokens.push((role, line.to_string(), rest));
+                }
+                ["share-rank", name] => {
+                    let i = project(&mut projects, name)?;
+                    projects[i].share_rank = true;
+                }
+                ["file-vectors", name, prefix] => {
+                    let i = project(&mut projects, name)?;
+                    projects[i].file_vectors = Some(prefix.to_string());
                 }
                 ["rate", name, rate] => {
                     let i = project(&mut projects, name)?;
@@ -214,12 +334,37 @@ impl Config {
                 }
             }
         }
+        if let Some(h) = explorers.iter().find(|h| seen.contains_key(*h)) {
+            return Err(format!("host {h} is named by {} and an explorer", seen[h]));
+        }
         Ok(Config {
             port,
             projects,
             heavy: heavy_jobs.map(|n| (n, heavy_wait)),
+            explorers,
+            skip_busy_commits,
+            tree_cache,
+            heavy_nice,
         })
     }
+}
+
+/// A host name as the config gives it, lower case, without a port.
+fn host_name(s: &str) -> Option<String> {
+    let h = s.to_ascii_lowercase();
+    (!h.is_empty() && !h.contains(['/', ':', '@'])).then_some(h)
+}
+
+/// E440: an explorer link: `http://` or `https://`, a path on this host
+/// (`/...`, not `//`), or a path inside the project (`file?path=a.md`). Any
+/// other scheme (`javascript:`) is refused.
+fn link_url(u: &str) -> bool {
+    let lower = u.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return u.len() > lower.find("//").unwrap() + 2;
+    }
+    let head = u.split(['/', '?', '#']).next().unwrap_or("");
+    !u.is_empty() && !u.starts_with("//") && !head.contains(':') && !u.contains('\\')
 }
 
 fn parse_role(s: &str) -> Option<Role> {
@@ -247,12 +392,28 @@ pub struct Project {
     key: [u8; 32],
     tokens: Vec<Token>,
     bucket: Option<Mutex<Bucket>>,
+    pub title: Option<String>,
+    pub about: Option<String>,
+    pub links: Vec<Link>,
+    /// E416 (`share-rank`): the BM25 index of each recently ranked share's
+    /// scope, by the share's encoding (which names its commit and scope),
+    /// newest last. `None`: shares do not rank.
+    ranked: Option<Ranked>,
 }
+
+/// E416: scope indexes by share encoding, newest last.
+type Ranked = Mutex<VecDeque<(Vec<u8>, Arc<Bm25Mem>)>>;
+
+/// E416: scope indexes a project keeps for ranking through its shares.
+const RANKED_SCOPES: usize = 8;
 
 pub struct Host {
     pub projects: BTreeMap<String, Project>,
     port: u16,
     heavy: Option<Heavy>,
+    explorers: Vec<String>,
+    skip_busy_commits: bool,
+    heavy_nice: Option<i32>,
 }
 
 /// E362: at most `max` heavy jobs at once across the host's projects; the
@@ -323,6 +484,20 @@ impl Heavy {
     }
 }
 
+/// Set the calling thread's nice value (Linux: nice is per thread, and new
+/// threads inherit it). Best effort: a failure leaves the thread as it was.
+#[cfg(target_os = "linux")]
+fn set_nice(n: i32) {
+    // SAFETY: plain system calls on the calling thread's own id.
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS, tid, n);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_nice(_: i32) {}
+
 /// The project's share key, kept in `STORE/share.key`, made on first use.
 fn share_key(store: &std::path::Path) -> Result<[u8; 32], String> {
     let path = store.join("share.key");
@@ -352,6 +527,73 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// A host name without its port, lower case.
+fn bare_host(host: &str) -> String {
+    let host = host.to_ascii_lowercase();
+    match host.rsplit_once(':') {
+        Some((n, p)) if p.bytes().all(|b| b.is_ascii_digit()) => n.to_string(),
+        _ => host,
+    }
+}
+
+/// The caller's role in a project, from a token or the best user whose
+/// password matches, and the token if one let them in.
+fn role<'a>(p: &'a Project, req: &Request) -> (Option<Role>, Option<&'a Token>) {
+    let token = crate::tokens::bearer(&p.tokens, req.header("authorization"), now());
+    let role = match token {
+        Some(t) => Some(t.role),
+        None => p
+            .users
+            .iter()
+            .filter(|(_, a)| a.check(req).is_none())
+            .map(|(r, _)| *r)
+            .max(),
+    };
+    (role, token)
+}
+
+fn password_required() -> Response {
+    Response::text(401, "password required").with(
+        "WWW-Authenticate",
+        "Basic realm=\"ikam\", charset=\"UTF-8\"",
+    )
+}
+
+/// E440: a MOVE or COPY Destination under the explorer (`/p/NAME/dav/..`,
+/// or a URL with that path) as the project sees it (`/dav/..`). One outside
+/// the project is left as it is, and WebDAV refuses it.
+fn local_destination(d: &str, base: &str) -> String {
+    let path = match d.find("://") {
+        Some(i) => {
+            let after = &d[i + 3..];
+            &after[after.find('/').unwrap_or(after.len())..]
+        }
+        None => d,
+    };
+    match path.strip_prefix(base) {
+        Some(rest) if rest.starts_with('/') => rest.to_string(),
+        _ => d.to_string(),
+    }
+}
+
+/// E440: a page of the project served under the explorer resolves its
+/// links from the project's path, not from `/`.
+fn set_base(r: &mut Response, base: &str) {
+    const ROOT: &[u8] = b"<base href=\"/\">";
+    let html = r
+        .headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.starts_with("text/html"));
+    let head = &r.body[..r.body.len().min(256)];
+    if let Some(i) = html
+        .then(|| head.windows(ROOT.len()).position(|w| w == ROOT))
+        .flatten()
+    {
+        let tag = format!("<base href=\"{}\">", http::esc(base));
+        r.body.splice(i..i + ROOT.len(), tag.into_bytes());
+    }
+}
+
 fn ok_json(j: Json) -> Response {
     Response::new(200).body("application/json", j.encode())
 }
@@ -375,7 +617,11 @@ impl Host {
                 ));
             }
             l.max_store = p.max_store;
+            l.tree_cache_max = config.tree_cache;
             l.index_all(false)?;
+            if let Some(prefix) = &p.file_vectors {
+                l.load_file_vectors(prefix)?;
+            }
             let key = share_key(&p.store)?;
             let users = p
                 .users
@@ -404,6 +650,10 @@ impl Host {
                     key,
                     tokens,
                     bucket: p.rate.map(|r| Mutex::new(Bucket::new(r, start))),
+                    title: p.title,
+                    about: p.about,
+                    links: p.links,
+                    ranked: p.share_rank.then(|| Mutex::new(VecDeque::new())),
                 },
             );
         }
@@ -411,41 +661,136 @@ impl Host {
             projects,
             port: config.port,
             heavy: config.heavy.map(|(n, wait)| Heavy::new(n, wait)),
+            explorers: config.explorers,
+            skip_busy_commits: config.skip_busy_commits,
+            heavy_nice: config.heavy_nice,
         })
+    }
+
+    /// One round of timed commits over every project (`now` when stopping:
+    /// commit whatever is pending). True if a commit failed. With
+    /// `skip-busy-commits` (E418), a project whose lock is held is passed
+    /// over unless `now`; the next round tries it again.
+    pub fn commit_round(&self, now: bool) -> bool {
+        let mut failed = false;
+        for p in self.projects.values() {
+            let l = if self.skip_busy_commits && !now {
+                match p.live.try_lock() {
+                    Ok(l) => Ok(l),
+                    Err(std::sync::TryLockError::WouldBlock) => continue,
+                    Err(std::sync::TryLockError::Poisoned(e)) => Err(e),
+                }
+            } else {
+                p.live.lock()
+            };
+            let Ok(mut l) = l else { continue };
+            if let Err(e) = l.flush(now) {
+                say!("{} {}: commit failed: {e}", live::stamp(), p.name);
+                failed = true;
+            }
+        }
+        failed
     }
 
     /// The project a Host header names.
     fn project(&self, host: Option<&str>) -> Option<&Project> {
-        let host = host?.to_ascii_lowercase();
-        let name = match host.rsplit_once(':') {
-            Some((n, p)) if p.bytes().all(|b| b.is_ascii_digit()) => n.to_string(),
-            _ => host,
-        };
+        let name = bare_host(host?);
         self.projects.values().find(|p| p.hosts.contains(&name))
     }
 
+    /// E440: the project an explorer path (`/p/NAME/...`) names, with the
+    /// rest of the path.
+    fn explorer_project<'a>(&self, host: &str, path: &'a str) -> Option<(&Project, &'a str)> {
+        if !self.explorers.contains(&bare_host(host)) {
+            return None;
+        }
+        let rest = path.strip_prefix("/p/")?;
+        let (name, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        Some((self.projects.get(name)?, tail))
+    }
+
+    /// The body limit for a request: its project's, by host name or by
+    /// explorer path; none at all for a host that names no project.
+    fn body_limit(&self, host: &str, path: &str) -> Option<usize> {
+        match self.explorer_project(host, path) {
+            Some((p, _)) => p.max_body,
+            None => self.project(Some(host)).map_or(Some(0), |p| p.max_body),
+        }
+    }
+
     pub fn handle(&self, req: Request) -> Response {
+        if self
+            .explorers
+            .contains(&bare_host(req.header("host").unwrap_or("")))
+        {
+            return self.explore(req);
+        }
         let Some(p) = self.project(req.header("host")) else {
             return Response::text(404, "no such project");
         };
+        self.serve(p, req)
+    }
+
+    /// E440: the explorer: `/` lists the projects the caller's user or token
+    /// opens, `/projects/NAME` is one project's page with its links, and
+    /// `/p/NAME/...` is the project itself, as its own host name serves it.
+    /// A project the caller cannot open, or that does not exist, asks for a
+    /// password, as a wrong password does.
+    fn explore(&self, mut req: Request) -> Response {
         if req.path == "/robots.txt" {
             return Response::text(200, "User-agent: *\nDisallow: /\n");
         }
-        let token = crate::tokens::bearer(&p.tokens, req.header("authorization"), now());
-        let role = match token {
-            Some(t) => Some(t.role),
-            None => p
-                .users
-                .iter()
-                .filter(|(_, a)| a.check(&req).is_none())
-                .map(|(r, _)| *r)
-                .max(),
-        };
+        if req.path.starts_with("/p/") {
+            let host = req.header("host").unwrap_or("");
+            let Some((p, tail)) = self.explorer_project(host, &req.path) else {
+                return password_required();
+            };
+            let base = format!("/p/{}", p.name);
+            let dav = tail == "dav" || tail.starts_with("dav/");
+            req.path = format!("/{tail}");
+            for (k, v) in req.headers.iter_mut() {
+                if k.eq_ignore_ascii_case("destination") {
+                    *v = local_destination(v, &base);
+                }
+            }
+            let mut r = self.serve(p, req);
+            if !dav {
+                set_base(&mut r, &format!("{base}/"));
+            }
+            return r;
+        }
+        let open: Vec<(&Project, Role)> = self
+            .projects
+            .values()
+            .filter_map(|p| Some((p, role(p, &req).0?)))
+            .collect();
+        if open.is_empty() {
+            return password_required();
+        }
+        if !matches!(req.method.as_str(), "GET" | "HEAD") {
+            return Response::text(405, "the explorer only reads");
+        }
+        match req.path.as_str() {
+            "/" => explorer::index(&open),
+            path => match path.strip_prefix("/projects/") {
+                Some(name) => match open.iter().find(|(p, _)| p.name == name) {
+                    Some((p, r)) => explorer::project(p, *r),
+                    None => Response::text(404, "no such project"),
+                },
+                None => Response::text(404, "no such page"),
+            },
+        }
+    }
+
+    /// One request to one project: its user or token, rates, body limit,
+    /// then the route, with a panic answered 500.
+    fn serve(&self, p: &Project, req: Request) -> Response {
+        if req.path == "/robots.txt" {
+            return Response::text(200, "User-agent: *\nDisallow: /\n");
+        }
+        let (role, token) = role(p, &req);
         let Some(role) = role else {
-            return Response::text(401, "password required").with(
-                "WWW-Authenticate",
-                "Basic realm=\"ikam\", charset=\"UTF-8\"",
-            );
+            return password_required();
         };
         // E363: the project's rate, then the token's.
         let at = std::time::Instant::now();
@@ -518,6 +863,19 @@ impl Host {
         // E360: promoting a draft writes the project's main ref, as a merge does.
         if req.path == "/api/tool/draft_promote" && role < Role::Owner {
             return Response::text(403, "the project's owner promotes drafts");
+        }
+        if let (Some(n), true) = (self.heavy_nice, admin) {
+            // E418: on a thread of its own, which takes the nice value and
+            // passes it to the threads the job starts, and ends with it (an
+            // unprivileged thread cannot lower its nice value again).
+            return std::thread::scope(|s| {
+                s.spawn(|| {
+                    set_nice(n);
+                    ui::handle(&p.live, req)
+                })
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e))
+            });
         }
         if req.path == dav::PREFIX || req.path.starts_with("/dav/") {
             dav::handle(&mut p.live.lock().unwrap(), req)
@@ -612,7 +970,7 @@ impl Host {
         }
         let into = l.refname.clone();
         let msg = format!("accept proposal {name}");
-        let out = l.repo.merge(&into, &branch, &msg);
+        let out = l.repo.merge_with(&into, &branch, &msg, merge_options(req));
         let _ = l.sync();
         merged(out.map_err(|e| e.to_string()))
     }
@@ -644,11 +1002,17 @@ impl Host {
             Some(share) => share,
             None => return no_share(),
         };
-        let repo = &mut sl.repo;
         let refused = |e: Refused| match e {
             Refused::Store(e) => Response::text(500, e),
             _ => no_share(),
         };
+        if action == "rank" {
+            return match &s.ranked {
+                Some(cache) => rank(&mut sl, cache, &share, req).unwrap_or_else(refused),
+                None => no_share(),
+            };
+        }
+        let repo = &mut sl.repo;
         let r = match action {
             "files" => repo.share_files(&share).map(|f| {
                 ok_json(Json::Arr(
@@ -677,16 +1041,17 @@ impl Host {
                     .map(|rows| {
                         ok_json(Json::Arr(
                             rows.into_iter()
-                                .map(|(k, v)| {
-                                    Json::Arr(vec![
-                                        Json::Str(k),
-                                        Json::Str(String::from_utf8_lossy(&v).into_owned()),
-                                    ])
-                                })
+                                .map(|(k, v)| Json::Arr(vec![Json::Str(k), crate::json::value(&v)]))
                                 .collect(),
                         ))
                     })
             }
+            "content" => match req.param("id").and_then(|i| i.parse::<Id>().ok()) {
+                Some(id) => repo
+                    .share_content(&share, &id)
+                    .map(|b| Response::new(200).body("application/octet-stream", b)),
+                None => return Response::text(400, "id=HEX"),
+            },
             "fragment" => match req.param("id").and_then(|i| i.parse::<Id>().ok()) {
                 Some(id) => repo
                     .share_fragment(&share, &id)
@@ -744,7 +1109,8 @@ impl Host {
             Err(_) => return no_share(),
         }
         let msg = format!("merge {name} from {}", s.name);
-        let out = import_share(&mut sl.repo, &share, &mut pl.repo, &into, &msg);
+        let opts = merge_options(req);
+        let out = import_share_with(&mut sl.repo, &share, &mut pl.repo, &into, &msg, opts);
         let _ = pl.sync();
         match out {
             Ok(m) => merged(Ok(m)),
@@ -754,6 +1120,75 @@ impl Host {
             Err(Refused::Store(e)) => Response::text(500, e),
             Err(_) => no_share(),
         }
+    }
+}
+
+/// E416: `GET /from/SOURCE/SHARE/rank` on a folder share, after its check:
+/// the scope's files at the share's commit ranked for `q` (and `vector`),
+/// with BM25 over those files alone. Any other scope is refused (404).
+fn rank(l: &mut Live, cache: &Ranked, share: &Share, req: &Request) -> Result<Response, Refused> {
+    if !matches!(share.scope, Scope::Path(_)) {
+        return Err(Refused::Outside);
+    }
+    let q = req.param("q").unwrap_or_default();
+    let k = match req.param("k").map(|k| k.parse::<usize>()) {
+        None => 10,
+        Some(Ok(k)) => k.clamp(1, 1000),
+        Some(Err(_)) => return Ok(Response::text(400, "k=N")),
+    };
+    let vector: Option<Vec<f32>> = match req.param("vector").filter(|v| !v.is_empty()) {
+        None => None,
+        Some(v) => match v.split(',').map(|x| x.trim().parse::<f32>()).collect() {
+            Ok(v) => Some(v),
+            Err(_) => return Ok(Response::text(400, "vector=X,Y,.. (numbers)")),
+        },
+    };
+    let fuse = match (req.param("fuse").as_deref(), req.param("alpha")) {
+        (Some("rrf"), _) => live::Fuse::Rrf,
+        (Some("convex") | None, None) => live::Fuse::Convex(ikam_kernel::fusion::DEFAULT_ALPHA),
+        (Some("convex") | None, Some(a)) => match a.parse::<f32>() {
+            Ok(a) if (0.0..=1.0).contains(&a) => live::Fuse::Convex(a),
+            _ => return Ok(Response::text(400, "alpha is a number from 0 to 1")),
+        },
+        _ => return Ok(Response::text(400, "fuse is convex or rrf")),
+    };
+    let files: BTreeMap<String, Id> = l.repo.share_files(share)?.into_iter().collect();
+    let key = share.encode();
+    let found = {
+        let c = cache.lock().unwrap();
+        c.iter().find(|(k, _)| *k == key).map(|(_, i)| i.clone())
+    };
+    let index = match found {
+        Some(i) => i,
+        None => {
+            let i = Arc::new(l.scope_index(&files).map_err(Refused::Store)?);
+            let mut c = cache.lock().unwrap();
+            if c.len() >= RANKED_SCOPES {
+                c.pop_front();
+            }
+            c.push_back((key, i.clone()));
+            i
+        }
+    };
+    let empty = std::collections::HashMap::new();
+    let (vectors, dim) = match &l.ranker {
+        Some(r) => (&r.vectors, r.dim),
+        None => (&empty, 0),
+    };
+    let hybrid = vector.is_some() && dim > 0;
+    match live::rank_in(&index, &files, vectors, dim, &q, vector.as_deref(), k, fuse) {
+        Ok(hits) => Ok(ok_json(Json::Obj(vec![
+            ("hybrid".into(), Json::Bool(hybrid)),
+            (
+                "hits".into(),
+                Json::Arr(
+                    hits.into_iter()
+                        .map(|(p, s)| Json::Arr(vec![Json::Str(p), Json::Num(s as f64)]))
+                        .collect(),
+                ),
+            ),
+        ]))),
+        Err(e) => Ok(Response::text(400, e)),
     }
 }
 
@@ -783,6 +1218,14 @@ fn merged(out: Result<Merged, String>) -> Response {
                 .collect::<String>(),
         ),
         Err(e) => Response::text(500, e),
+    }
+}
+
+/// E417 (off): `lines=1` on a merge or an accept merges a file both sides
+/// changed line by line; without it, any such file is a conflict.
+fn merge_options(req: &Request) -> MergeOptions {
+    MergeOptions {
+        lines: req.param("lines").as_deref() == Some("1"),
     }
 }
 
@@ -816,11 +1259,12 @@ fn parse_scope(l: &mut Live, s: &str) -> Result<Scope, String> {
                 .map(|i| i.parse::<Id>().map_err(|_| format!("not an id: {i}")))
                 .collect::<Result<_, _>>()?,
         ),
-        "records" => {
+        "records" | "records-content" => {
             let (start, end) = rest.split_once("..").ok_or("records:START..END")?;
             Scope::Records {
                 start: start.into(),
                 end: (!end.is_empty()).then(|| end.into()),
+                content: kind == "records-content",
             }
         }
         "graph" => {
@@ -830,7 +1274,11 @@ fn parse_scope(l: &mut Live, s: &str) -> Result<Scope, String> {
                 prefix: prefix.into(),
             }
         }
-        _ => return Err("scope kinds: path, section, fragments, records, graph".into()),
+        _ => {
+            return Err(
+                "scope kinds: path, section, fragments, records, records-content, graph".into(),
+            );
+        }
     })
 }
 
@@ -857,14 +1305,7 @@ pub fn host_cmd(args: &[String]) -> Result<(), String> {
             loop {
                 std::thread::sleep(Duration::from_millis(250));
                 let stopping = auth::stopping();
-                let mut failed = false;
-                for p in host.projects.values() {
-                    let Ok(mut l) = p.live.lock() else { continue };
-                    if let Err(e) = l.flush(stopping) {
-                        say!("{} {}: commit failed: {e}", live::stamp(), p.name);
-                        failed = true;
-                    }
-                }
+                let failed = host.commit_round(stopping);
                 if stopping {
                     say!("{} stopped ({})", live::stamp(), auth::stop_signal());
                     std::process::exit(failed as i32);
@@ -876,14 +1317,16 @@ pub fn host_cmd(args: &[String]) -> Result<(), String> {
     for p in host.projects.values() {
         say!("{t} project {}: {}", p.name, p.hosts.join(", "));
     }
+    if !host.explorers.is_empty() {
+        say!("{t} explorer: {}", host.explorers.join(", "));
+    }
     say!("{t} host on 127.0.0.1:{}", host.port);
     // Each project's body limit applies before its body is read: the
     // server asks for the limit of the project the Host header names. An
     // unknown host gets no body at all; its answer is 404 either way.
     let b = host.clone();
-    let body_limit: &'static http::BodyLimit = Box::leak(Box::new(move |h: &str| {
-        b.project(Some(h)).map_or(Some(0), |p| p.max_body)
-    }));
+    let body_limit: &'static http::BodyLimit =
+        Box::leak(Box::new(move |h: &str, path: &str| b.body_limit(h, path)));
     let limits = http::Limits {
         body_limit: Some(body_limit),
         ..http::Limits::default()
@@ -956,6 +1399,11 @@ mod tests {
     /// Projects a and b, each with an owner, a writer and a reader, and c
     /// with an owner only; a holds public and private files.
     fn host(name: &str) -> (Host, Vec<PathBuf>) {
+        host_with(name, "")
+    }
+
+    /// `host` with more config lines.
+    fn host_with(name: &str, extra: &str) -> (Host, Vec<PathBuf>) {
         let dirs: Vec<PathBuf> = ["a", "b", "c"]
             .iter()
             .map(|p| dir(&format!("{name}-{p}")))
@@ -971,6 +1419,7 @@ mod tests {
             }
         }
         text += "max-body c 1K\n";
+        text += extra;
         let h = Host::open(Config::parse(&text).unwrap()).unwrap();
         {
             let mut l = h.projects["a"].live.lock().unwrap();
@@ -1025,6 +1474,124 @@ mod tests {
         );
         assert!(Host::open(Config::parse(&t).unwrap()).is_err());
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn explorer_lines_are_checked() {
+        let base = format!("project a /x\nuser a owner {}\n", user("o", "pw"));
+        let parse = |more: &str| Config::parse(&format!("{base}{more}"));
+        let c = parse(
+            "explorer Explorer.Example\ntitle a The  A project\nabout a What a is.\n\
+             link a demo https://x.example/a Demo one\nlink a project file?path=a.md The file\n\
+             link a demo /projects/a Its page\n",
+        )
+        .unwrap();
+        assert_eq!(c.explorers, ["explorer.example"]);
+        let p = &c.projects[0];
+        assert_eq!(p.title.as_deref(), Some("The A project"));
+        assert_eq!(p.about.as_deref(), Some("What a is."));
+        assert_eq!(p.links.len(), 3);
+        assert_eq!(p.links[1].label, "The file");
+        for bad in [
+            "explorer a.localhost",
+            "host a a.example\nexplorer a.example",
+            "explorer x.example:8443",
+            "link a demo javascript:alert(1) x",
+            "link a demo JAVASCRIPT:alert(1) x",
+            "link a demo //elsewhere.example/ x",
+            "link a demo https:// x",
+            "link a Demo https://x.example/ x",
+            "link a demo https://x.example/",
+            "link b demo https://x.example/ x",
+            "title a",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_explorer_shows_and_serves_only_the_projects_a_caller_opens() {
+        let (h, dirs) = host_with(
+            "explorer",
+            "explorer explorer.example\ntitle a Alpha <lab>\nabout a Notes & files.\n\
+             link a project https://a.example/run The running one\n\
+             link a demo file?path=pub/one.md The first note\n\
+             link b demo https://b.example/ Beta demo\n",
+        );
+        let ex = "explorer.example";
+        let ar = Some(("a-reader", "pw"));
+        let aw = Some(("a-writer", "pw"));
+        let text = |r: Response| (r.status, String::from_utf8_lossy(&r.body).into_owned());
+        // No password, a wrong one, or a project it does not open: 401.
+        let r = h.handle(req("GET", ex, None, "/", b""));
+        assert_eq!(r.status, 401);
+        assert!(r.headers.iter().any(|(k, _)| k == "WWW-Authenticate"));
+        assert_eq!(
+            h.handle(req("GET", ex, Some(("a-reader", "no")), "/", b""))
+                .status,
+            401
+        );
+        assert_eq!(h.handle(req("GET", ex, ar, "/p/b/", b"")).status, 401);
+        assert_eq!(h.handle(req("GET", ex, ar, "/p/nope/", b"")).status, 401);
+        // The list holds a only, escaped, with its links.
+        let (st, list) = text(h.handle(req("GET", ex, ar, "/", b"")));
+        assert_eq!(st, 200);
+        assert!(list.contains("Alpha &lt;lab&gt;") && list.contains("Notes &amp; files."));
+        assert!(
+            list.contains("href=\"/p/a/file?path=pub/one.md\""),
+            "{list}"
+        );
+        assert!(list.contains("href=\"https://a.example/run\""));
+        assert!(!list.contains("/projects/b") && !list.contains("Beta demo"));
+        let (st, page) = text(h.handle(req("GET", ex, ar, "/projects/a", b"")));
+        assert_eq!(st, 200);
+        assert!(page.contains("<h2>project</h2>") && page.contains("<h2>demo</h2>"));
+        assert!(page.contains("your role: read"));
+        assert_eq!(h.handle(req("GET", ex, ar, "/projects/b", b"")).status, 404);
+        assert_eq!(h.handle(req("GET", ex, OB, "/projects/a", b"")).status, 404);
+        assert_eq!(h.handle(req("POST", ex, ar, "/", b"")).status, 405);
+        // The project under its path: pages resolve links from there.
+        let (st, files) = text(h.handle(req("GET", ex, ar, "/p/a/", b"")));
+        assert_eq!(st, 200);
+        assert!(files.contains("<base href=\"/p/a/\">") && files.contains("pub"));
+        let (st, note) = text(h.handle(req("GET", ex, ar, "/p/a/dav/pub/one.md", b"")));
+        assert_eq!((st, note.as_str()), (200, "alpha shared\n"));
+        assert_eq!(
+            h.handle(req("PUT", ex, ar, "/p/a/dav/pub/x.md", b"x"))
+                .status,
+            403
+        );
+        assert_eq!(
+            h.handle(req("PUT", ex, aw, "/p/a/dav/pub/x.md", b"x"))
+                .status,
+            201
+        );
+        // MOVE: a Destination in the project, as a URL or a path, lands in
+        // it; one in another project is refused.
+        let mv = |to: &str| {
+            let mut r = req("MOVE", ex, aw, "/p/a/dav/pub/x.md", b"");
+            r.headers.push(("Destination".into(), to.into()));
+            h.handle(r).status
+        };
+        assert_eq!(mv("/p/b/dav/x.md"), 400);
+        assert_eq!(mv("https://explorer.example/p/a/dav/pub/y.md"), 201);
+        let mut l = h.projects["a"].live.lock().unwrap();
+        assert!(matches!(l.stat("pub/y.md"), Ok(Some((Kind::File, _)))));
+        assert!(matches!(l.stat("pub/x.md"), Ok(None)));
+        drop(l);
+        // The project's own host name serves as before, with the root base.
+        let (st, own) = text(h.handle(req("GET", "a.example-host", ar, "/", b"")));
+        assert_eq!(st, 200);
+        assert!(own.contains("<base href=\"/\">"));
+        // Body limits follow the project the path names.
+        assert_eq!(
+            h.body_limit("explorer.example:8750", "/p/c/dav/big"),
+            Some(1024)
+        );
+        assert_eq!(h.body_limit("explorer.example", "/p/a/dav/x"), None);
+        assert_eq!(h.body_limit("explorer.example", "/"), Some(0));
+        assert_eq!(h.body_limit("c.example-host", "/dav/x"), Some(1024));
+        done(dirs);
     }
 
     #[test]
@@ -1155,6 +1722,140 @@ mod tests {
     }
 
     #[test]
+    fn skip_busy_commits_commits_the_others_while_one_project_is_busy() {
+        // E418: project a's lock is held (as by a long repack); b's pending
+        // edit is committed in the same round with the option, and still
+        // when the host stops.
+        let (hst, dirs) = host("busy");
+        let mut text = String::from("skip-busy-commits\n");
+        for (p, d) in ["a", "b"].iter().zip(&dirs) {
+            text += &format!("project {p} {}\n", d.display());
+            text += &format!("user {p} owner {}\n", user(&format!("{p}-owner"), "pw"));
+        }
+        drop(hst);
+        assert!(
+            !Config::parse(&text.replace("skip-busy-commits\n", ""))
+                .unwrap()
+                .skip_busy_commits
+        );
+        let h = Arc::new(Host::open(Config::parse(&text).unwrap()).unwrap());
+        let edit = |p: &str, path: &str| {
+            let mut l = h.projects[p].live.lock().unwrap();
+            l.commit_after = Duration::ZERO;
+            l.apply(vec![live::Op::Put(path.into(), b"x\n".to_vec())])
+                .unwrap();
+            l.head()
+        };
+        let (a0, b0) = (edit("a", "one.md"), edit("b", "one.md"));
+        let (hold, release) = std::sync::mpsc::channel::<()>();
+        let (held, is_held) = std::sync::mpsc::channel::<()>();
+        let h2 = h.clone();
+        let busy = std::thread::spawn(move || {
+            let _l = h2.projects["a"].live.lock().unwrap();
+            held.send(()).unwrap();
+            release.recv().unwrap();
+        });
+        is_held.recv().unwrap();
+        let t = std::time::Instant::now();
+        assert!(!h.commit_round(false));
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "the round waited for a"
+        );
+        assert_ne!(
+            h.projects["b"].live.lock().unwrap().head(),
+            b0,
+            "b committed"
+        );
+        hold.send(()).unwrap();
+        busy.join().unwrap();
+        assert_eq!(
+            h.projects["a"].live.lock().unwrap().head(),
+            a0,
+            "a was passed over"
+        );
+        assert!(!h.commit_round(false));
+        assert_ne!(
+            h.projects["a"].live.lock().unwrap().head(),
+            a0,
+            "a on the next round"
+        );
+        // Stopping waits for a busy project.
+        let a1 = edit("a", "two.md");
+        let (hold, release) = std::sync::mpsc::channel::<()>();
+        let h2 = h.clone();
+        let (held, is_held) = std::sync::mpsc::channel::<()>();
+        let busy = std::thread::spawn(move || {
+            let _l = h2.projects["a"].live.lock().unwrap();
+            held.send(()).unwrap();
+            release.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        is_held.recv().unwrap();
+        hold.send(()).unwrap();
+        assert!(!h.commit_round(true));
+        assert_ne!(
+            h.projects["a"].live.lock().unwrap().head(),
+            a1,
+            "a committed at stop"
+        );
+        busy.join().unwrap();
+        drop(h);
+        done(dirs);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn heavy_nice_runs_maintenance_niced_and_leaves_the_caller_as_it_was() {
+        // E418: the job's thread is niced; the thread that served the
+        // request is not.
+        fn nice() -> i32 {
+            // SAFETY: reads the calling thread's own nice value.
+            unsafe {
+                let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+                libc::getpriority(libc::PRIO_PROCESS, tid)
+            }
+        }
+        let before = nice();
+        assert_eq!(
+            std::thread::spawn(move || {
+                set_nice(before + 7);
+                let inner = std::thread::spawn(nice).join().unwrap();
+                (nice(), inner)
+            })
+            .join()
+            .unwrap(),
+            (before + 7, before + 7),
+            "a niced thread's own threads inherit it"
+        );
+        let (hst, dirs) = host("nice");
+        let mut text = String::from("heavy-nice 10\n");
+        for (p, d) in ["a", "b"].iter().zip(&dirs) {
+            text += &format!("project {p} {}\n", d.display());
+            text += &format!("user {p} owner {}\n", user(&format!("{p}-owner"), "pw"));
+        }
+        drop(hst);
+        for bad in ["heavy-nice 0\n", "heavy-nice 20\n", "heavy-nice x\n"] {
+            assert!(
+                Config::parse(&text.replace("heavy-nice 10\n", bad)).is_err(),
+                "{bad}"
+            );
+        }
+        let h = Host::open(Config::parse(&text).unwrap()).unwrap();
+        for path in ["/api/fsck", "/api/gc", "/api/repack"] {
+            let r = h.handle(req("POST", "a.localhost", OA, path, b""));
+            assert_eq!(r.status, 200, "{path}");
+        }
+        assert_eq!(nice(), before, "the serving thread keeps its nice value");
+        assert_eq!(
+            h.handle(req("GET", "a.localhost", OA, "/", b"")).status,
+            200
+        );
+        drop(h);
+        done(dirs);
+    }
+
+    #[test]
     fn heavy_jobs_take_turns_across_projects() {
         let ms = Duration::from_millis;
         let h = Heavy::new(1, ms(50));
@@ -1264,6 +1965,109 @@ mod tests {
                 .status,
             201
         );
+        done(dirs);
+    }
+
+    #[test]
+    fn records_shares_answer_binary_values_exactly() {
+        let (h, dirs) = host("records-b64");
+        let rows = crate::dbserve::tests::binary_values();
+        {
+            let mut l = h.projects["a"].live.lock().unwrap();
+            let refname = l.refname.clone();
+            let events: Vec<ikam_kernel::Event> = rows
+                .iter()
+                .map(|(k, v)| ikam_kernel::Event::upsert(k, v, k))
+                .collect();
+            let db = l.repo.db_empty().unwrap();
+            let db = l.repo.db_append(&db, &events).unwrap();
+            l.repo.db_commit(&refname, &db, "records").unwrap();
+            l.sync().unwrap();
+        }
+        let issue = h.handle(req(
+            "POST",
+            "a.localhost",
+            OA,
+            "/shares/issue?name=rec&to=b&scope=records:..&right=read&expires=600",
+            b"",
+        ));
+        assert_eq!(
+            issue.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&issue.body)
+        );
+        let get = |q: &str| h.handle(req("GET", "b.localhost", OB, q, b""));
+        let r = get("/from/a/rec/records");
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let j = crate::json::parse(std::str::from_utf8(&r.body).unwrap()).unwrap();
+        let back: Vec<(String, Vec<u8>)> = j
+            .as_arr()
+            .iter()
+            .map(|p| {
+                let p = p.as_arr();
+                let k = p[0].as_str().unwrap().to_string();
+                (k, crate::json::value_bytes(&p[1]).unwrap())
+            })
+            .collect();
+        assert_eq!(back, rows);
+        // UTF-8 values answer as they did before E434, byte for byte.
+        let utf8 = get("/from/a/rec/records?start=u/");
+        assert_eq!(
+            String::from_utf8(utf8.body).unwrap(),
+            r#"[["u/empty",""],["u/marker","{\"base64\":\"AAEC\"}"],["u/text","plain été 😀 \"q\"\n"]]"#
+        );
+        let lone = get("/from/a/rec/records?start=b/lone&end=b/lone0");
+        assert_eq!(
+            String::from_utf8(lone.body).unwrap(),
+            r#"[["b/lone",{"base64":"gA=="}]]"#
+        );
+        done(dirs);
+    }
+
+    #[test]
+    fn records_content_shares_serve_and_merge_named_content() {
+        let (h, dirs) = host("records-content");
+        let (named, other) = {
+            let mut l = h.projects["a"].live.lock().unwrap();
+            let named = l.repo.put_content(b"a state").unwrap().id;
+            let other = l.repo.put_content(b"not named").unwrap().id;
+            let refname = l.refname.clone();
+            let db = l.repo.db_empty().unwrap();
+            let events = [
+                ikam_kernel::Event::upsert("runs/1/state", named.as_bytes(), "1"),
+                ikam_kernel::Event::upsert("lab/1/state", other.as_bytes(), "2"),
+            ];
+            let db = l.repo.db_append(&db, &events).unwrap();
+            l.repo.db_commit(&refname, &db, "records").unwrap();
+            l.sync().unwrap();
+            (named, other)
+        };
+        let issue = h.handle(req(
+            "POST",
+            "a.localhost",
+            OA,
+            "/shares/issue?name=rc&to=b&scope=records-content:runs/..runs0&right=merge&expires=600",
+            b"",
+        ));
+        assert_eq!(
+            issue.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&issue.body)
+        );
+        let get = |q: &str| h.handle(req("GET", "b.localhost", OB, q, b""));
+        let r = get(&format!("/from/a/rc/content?id={named}"));
+        assert_eq!((r.status, r.body), (200, b"a state".to_vec()));
+        assert_eq!(get(&format!("/from/a/rc/content?id={other}")).status, 404);
+        let m = h.handle(req("POST", "b.localhost", OB, "/from/a/rc/merge", b""));
+        assert_eq!(m.status, 200, "{}", String::from_utf8_lossy(&m.body));
+        let mut l = h.projects["b"].live.lock().unwrap();
+        l.sync().unwrap();
+        assert_eq!(l.repo.read_content(&named).unwrap(), b"a state");
+        assert!(!l.repo.has_content(&other).unwrap());
+        assert!(l.repo.fsck().unwrap().is_empty());
+        drop(l);
         done(dirs);
     }
 
@@ -1391,6 +2195,293 @@ mod tests {
             )
             .status,
             400
+        );
+        done(dirs);
+    }
+
+    /// E416: `hits` of a `rank` answer, as (path, score).
+    fn hits(body: &[u8]) -> (bool, Vec<(String, f32)>) {
+        let j = crate::json::parse(std::str::from_utf8(body).unwrap()).unwrap();
+        let hybrid = matches!(j.get("hybrid"), Some(Json::Bool(true)));
+        let hits = j
+            .get("hits")
+            .unwrap()
+            .as_arr()
+            .iter()
+            .map(|h| match h.as_arr() {
+                [Json::Str(p), Json::Num(s)] => (p.clone(), *s as f32),
+                _ => panic!("{h:?}"),
+            })
+            .collect();
+        (hybrid, hits)
+    }
+
+    #[test]
+    fn ranked_and_vector_search_through_a_share_stays_in_its_scope() {
+        let owner = user("o", "pw");
+        let c = Config::parse(&format!(
+            "project a st\nuser a owner {owner}\nshare-rank a\nfile-vectors a v\n"
+        ))
+        .unwrap();
+        assert!(c.projects[0].share_rank);
+        assert_eq!(c.projects[0].file_vectors.as_deref(), Some("v"));
+        let c = Config::parse(&format!("project a st\nuser a owner {owner}\n")).unwrap();
+        assert!(!c.projects[0].share_rank && c.projects[0].file_vectors.is_none());
+        assert!(
+            Config::parse(&format!(
+                "project a st\nuser a owner {owner}\nshare-rank b\n"
+            ))
+            .is_err()
+        );
+        let (h, dirs) = host_with("rank", "share-rank a\n");
+        let post = |host: &str, who, path: &str| h.handle(req("POST", host, who, path, b""));
+        let get = |host: &str, who, path: &str| h.handle(req("GET", host, who, path, b""));
+        // a's files (with near matches outside pub/), and c holding only
+        // a's pub/ files: the answer through the share must be c's own.
+        let files: &[(&str, &[u8], [f32; 2])] = &[
+            ("pub/one.md", b"alpha shared\n", [1.0, 0.0]),
+            ("pub/two.md", b"beta\n", [0.0, 1.0]),
+            ("pub/three.md", b"alpha alpha gamma\n", [0.5, 0.5]),
+            ("priv/secret.md", b"alpha private\n", [1.0, 0.1]),
+            ("priv/near.md", b"alpha alpha alpha gamma\n", [0.9, 0.0]),
+            ("pubx/side.md", b"alpha gamma gamma\n", [1.0, 0.0]),
+        ];
+        let vecs = format!("{}.vecs", dirs[0].display());
+        let paths: String = files.iter().map(|f| format!("{}\n", f.0)).collect();
+        std::fs::write(format!("{vecs}.paths"), paths).unwrap();
+        let flat: Vec<f32> = files.iter().flat_map(|f| f.2).collect();
+        std::fs::write(
+            format!("{vecs}.f32"),
+            ikam_kernel::vectors::from_f32s(&flat),
+        )
+        .unwrap();
+        let vecs = vecs.as_str();
+        for (p, only_pub) in [("a", false), ("c", true)] {
+            let mut l = h.projects[p].live.lock().unwrap();
+            let ops = files
+                .iter()
+                .filter(|f| !only_pub || f.0.starts_with("pub/"))
+                .map(|f| live::Op::Put(f.0.into(), f.1.to_vec()))
+                .collect();
+            l.apply(ops).unwrap();
+            l.flush(true).unwrap();
+            assert!(l.load_file_vectors(vecs).unwrap() >= 3);
+        }
+        let issue = "/shares/issue?name=pub&to=b&scope=path:pub&right=read&expires=600";
+        assert_eq!(post("a.localhost", OA, issue).status, 200);
+        let want = |q: &str, v: Option<&[f32]>, k: usize, fuse: live::Fuse| {
+            let mut c = h.projects["c"].live.lock().unwrap();
+            c.rank_files(q, v, k, fuse).unwrap()
+        };
+        let convex = live::Fuse::Convex(ikam_kernel::fusion::DEFAULT_ALPHA);
+        type Case<'a> = (&'a str, &'a str, Option<&'a [f32]>, usize, live::Fuse);
+        let cases: &[Case] = &[
+            ("alpha", "", None, 10, convex),
+            ("alpha gamma", "&k=1", None, 1, convex),
+            ("alpha", "&vector=1,0", Some(&[1.0, 0.0]), 10, convex),
+            (
+                "gamma",
+                "&vector=0.2,1&alpha=0.3",
+                Some(&[0.2, 1.0]),
+                10,
+                live::Fuse::Convex(0.3),
+            ),
+            (
+                "alpha",
+                "&vector=1,0&fuse=rrf",
+                Some(&[1.0, 0.0]),
+                10,
+                live::Fuse::Rrf,
+            ),
+        ];
+        for (q, more, v, k, fuse) in cases {
+            let r = get(
+                "b.localhost",
+                Some(("b-reader", "pw")),
+                &format!("/from/a/pub/rank?q={}{more}", q.replace(' ', "+")),
+            );
+            assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+            let (hybrid, got) = hits(&r.body);
+            assert_eq!(hybrid, v.is_some());
+            assert!(got.iter().all(|(p, _)| p.starts_with("pub/")), "{got:?}");
+            assert!(!got.is_empty());
+            assert_eq!(got, want(q, *v, *k, *fuse), "{q}{more}");
+        }
+        // Files outside the scope move no score: a's private files change
+        // and a's owner shares again; the answer is the same.
+        let before = get("b.localhost", OB, "/from/a/pub/rank?q=alpha&vector=1,0").body;
+        put_files(&h, "a", &[("priv/more.md", b"alpha alpha beta beta\n")]);
+        assert_eq!(post("a.localhost", OA, issue).status, 200);
+        assert_eq!(
+            get("b.localhost", OB, "/from/a/pub/rank?q=alpha&vector=1,0").body,
+            before
+        );
+        // A malformed query after the check is a 400.
+        assert_eq!(
+            get("b.localhost", OB, "/from/a/pub/rank?q=a&vector=1").status,
+            400
+        );
+        assert_eq!(
+            get("b.localhost", OB, "/from/a/pub/rank?q=a&vector=x").status,
+            400
+        );
+        // Refusals stay 404: another project, the source itself, an unknown
+        // share, a scope that is not a folder, a project without
+        // `share-rank`, and a revoked or expired share.
+        let c_owner = Some(("c-owner", "pw"));
+        assert_eq!(
+            get("c.localhost", c_owner, "/from/a/pub/rank?q=alpha").status,
+            404
+        );
+        assert_eq!(
+            get("a.localhost", OA, "/from/a/pub/rank?q=alpha").status,
+            404
+        );
+        assert_eq!(
+            get("b.localhost", OB, "/from/a/nope/rank?q=alpha").status,
+            404
+        );
+        let sec = "/shares/issue?name=sec&to=b&scope=section:pub/one.md@0-5&right=read&expires=600";
+        assert_eq!(post("a.localhost", OA, sec).status, 200);
+        assert_eq!(
+            get(
+                "b.localhost",
+                OB,
+                "/from/a/sec/read?path=pub/one.md&range=0-5"
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            get("b.localhost", OB, "/from/a/sec/rank?q=alpha").status,
+            404
+        );
+        let cs = "/shares/issue?name=cs&to=b&scope=path:pub&right=read&expires=600";
+        assert_eq!(post("c.localhost", c_owner, cs).status, 200);
+        assert_eq!(get("b.localhost", OB, "/from/c/cs/files").status, 200);
+        assert_eq!(
+            get("b.localhost", OB, "/from/c/cs/rank?q=alpha").status,
+            404
+        );
+        let gone = "/shares/issue?name=gone&to=b&scope=path:pub&right=read&expires=0";
+        assert_eq!(post("a.localhost", OA, gone).status, 200);
+        assert_eq!(
+            get("b.localhost", OB, "/from/a/gone/rank?q=alpha").status,
+            404
+        );
+        assert_eq!(
+            post("a.localhost", OA, "/shares/revoke?name=pub").status,
+            200
+        );
+        assert_eq!(
+            get("b.localhost", OB, "/from/a/pub/rank?q=alpha").status,
+            404
+        );
+        for ext in ["paths", "f32"] {
+            let _ = std::fs::remove_file(format!("{vecs}.{ext}"));
+        }
+        done(dirs);
+    }
+
+    fn put_files(h: &Host, p: &str, files: &[(&str, &[u8])]) {
+        let mut l = h.projects[p].live.lock().unwrap();
+        let ops = files
+            .iter()
+            .map(|f| live::Op::Put(f.0.into(), f.1.to_vec()))
+            .collect();
+        l.apply(ops).unwrap();
+        l.flush(true).unwrap();
+    }
+
+    #[test]
+    fn line_merges_through_shares_only_when_asked() {
+        // E417: with `lines=1`, a merge or an accept keeps both sides'
+        // edits to different lines of one file; the same lines answer 409.
+        let (h, dirs) = host("lines");
+        let post = |host: &str, who, path: &str, body: &[u8]| {
+            let r = h.handle(req("POST", host, who, path, body));
+            (r.status, String::from_utf8_lossy(&r.body).into_owned())
+        };
+        let put = |host: &str, who, path: &str, body: &[u8]| {
+            let r = h.handle(req("PUT", host, who, path, body));
+            assert!(r.status < 300, "{path}: {}", r.status);
+        };
+        let get = |host: &str, who, path: &str| h.handle(req("GET", host, who, path, b"")).body;
+        let issue = "/shares/issue?name=pub&to=b&scope=path:pub&right=merge&expires=600";
+        put(
+            "a.localhost",
+            OA,
+            "/dav/pub/lines.md",
+            b"one\ntwo\nthree\nfour\n",
+        );
+        assert_eq!(post("a.localhost", OA, issue, b"").0, 200);
+        assert_eq!(post("b.localhost", OB, "/from/a/pub/merge", b"").0, 200);
+        // b edits line 1, a edits line 4, and a shares again.
+        put(
+            "b.localhost",
+            OB,
+            "/dav/pub/lines.md",
+            b"ONE\ntwo\nthree\nfour\n",
+        );
+        put(
+            "a.localhost",
+            OA,
+            "/dav/pub/lines.md",
+            b"one\ntwo\nthree\nFOUR\n",
+        );
+        assert_eq!(post("a.localhost", OA, issue, b"").0, 200);
+        let (st, body) = post("b.localhost", OB, "/from/a/pub/merge", b"");
+        assert_eq!(st, 409, "{body}");
+        assert!(body.contains("Path(\"pub/lines.md\")"), "{body}");
+        let (st, body) = post("b.localhost", OB, "/from/a/pub/merge?lines=1", b"");
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            get("b.localhost", OB, "/dav/pub/lines.md"),
+            b"ONE\ntwo\nthree\nFOUR\n"
+        );
+        // Both edit line 2: refused, b's file as it was.
+        put(
+            "b.localhost",
+            OB,
+            "/dav/pub/lines.md",
+            b"ONE\nb2\nthree\nFOUR\n",
+        );
+        put(
+            "a.localhost",
+            OA,
+            "/dav/pub/lines.md",
+            b"one\na2\nthree\nFOUR\n",
+        );
+        assert_eq!(post("a.localhost", OA, issue, b"").0, 200);
+        let (st, body) = post("b.localhost", OB, "/from/a/pub/merge?lines=1", b"");
+        assert_eq!(st, 409, "{body}");
+        assert!(body.contains("Lines"), "{body}");
+        assert_eq!(
+            get("b.localhost", OB, "/dav/pub/lines.md"),
+            b"ONE\nb2\nthree\nFOUR\n"
+        );
+        // A proposal accepted by a's owner merges by lines when asked.
+        let prop = "/shares/issue?name=p&to=b&scope=path:pub&right=propose&expires=600";
+        assert_eq!(post("a.localhost", OA, prop, b"").0, 200);
+        let (st, _) = post(
+            "b.localhost",
+            Some(("b-writer", "pw")),
+            "/from/a/p/propose?path=pub/lines.md",
+            b"one\na2\nthree\nFOUR\nfive, from b\n",
+        );
+        assert_eq!(st, 200);
+        put(
+            "a.localhost",
+            OA,
+            "/dav/pub/lines.md",
+            b"one, a\na2\nthree\nFOUR\n",
+        );
+        assert_eq!(post("a.localhost", OA, "/shares/accept?name=p", b"").0, 409);
+        let (st, body) = post("a.localhost", OA, "/shares/accept?name=p&lines=1", b"");
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            get("a.localhost", OA, "/dav/pub/lines.md"),
+            b"one, a\na2\nthree\nFOUR\nfive, from b\n"
         );
         done(dirs);
     }
@@ -1534,6 +2625,275 @@ mod tests {
                 .body,
             b"x"
         );
+        done(dirs);
+    }
+
+    /// E416 bench: ranking through a folder share against a project that
+    /// holds only the scope (keys and scores), how often whole-store BM25
+    /// statistics would order the scope differently, and the cost. Synthetic
+    /// Zipf text; `E416_FILES` files a side (2,000), `E416_QUERIES` (300).
+    /// `cargo test --release --features embed --bin ikam share_rank_bench --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn share_rank_bench() {
+        use std::time::Instant;
+        let env = |k: &str, d: usize| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
+        };
+        let (n, nq) = (env("E416_FILES", 2000), env("E416_QUERIES", 300));
+        let (h, dirs) = host_with("rankbench", "share-rank a\n");
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Zipf over 20,000 words: cumulative weights 1/(rank+1).
+        let vocab: Vec<String> = (0..20_000).map(|i| format!("w{i:x}q")).collect();
+        let mut cum = Vec::with_capacity(vocab.len());
+        let mut t = 0.0f64;
+        for r in 0..vocab.len() {
+            t += 1.0 / (r as f64 + 1.0);
+            cum.push(t);
+        }
+        let word = |rnd: &mut dyn FnMut() -> u64| {
+            let x = (rnd() >> 11) as f64 / (1u64 << 53) as f64 * t;
+            &vocab[cum.partition_point(|c| *c < x).min(vocab.len() - 1)]
+        };
+        let doc = |rnd: &mut dyn FnMut() -> u64| {
+            let len = 100 + (rnd() % 500) as usize;
+            (0..len)
+                .map(|_| word(rnd).as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+                + "\n"
+        };
+        const DIM: usize = 64;
+        let embed = |text: &str| {
+            let mut v = vec![0f32; DIM];
+            for w in text.split_whitespace() {
+                let h = blake3::hash(w.as_bytes()).as_bytes()[0] as usize % DIM;
+                v[h] += 1.0;
+            }
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+            v.iter().map(|x| x / n).collect::<Vec<f32>>()
+        };
+        let mut files: Vec<(String, String)> = Vec::new();
+        let mut queries: Vec<String> = Vec::new();
+        for i in 0..n {
+            let text = doc(&mut rnd);
+            let ws: Vec<&str> = text.split_whitespace().collect();
+            let q: Vec<&str> = (0..3).map(|_| ws[rnd() as usize % ws.len()]).collect();
+            let q = q.join(" ");
+            if i % 4 == 0 {
+                // A near copy outside the scope that matches the query better.
+                files.push((format!("priv/near{i}.md"), format!("{text}{q} {q}\n")));
+            }
+            if queries.len() < nq {
+                queries.push(q);
+            }
+            files.push((format!("pub/d{i}.md"), text));
+            files.push((format!("priv/p{i}.md"), doc(&mut rnd)));
+            if i % 4 == 1 {
+                files.push((format!("pubx/x{i}.md"), doc(&mut rnd)));
+            }
+        }
+        let t0 = Instant::now();
+        let vecs = format!("{}.vecs", dirs[0].display());
+        let paths: String = files.iter().map(|f| format!("{}\n", f.0)).collect();
+        std::fs::write(format!("{vecs}.paths"), paths).unwrap();
+        let flat: Vec<f32> = files.iter().flat_map(|f| embed(&f.1)).collect();
+        std::fs::write(
+            format!("{vecs}.f32"),
+            ikam_kernel::vectors::from_f32s(&flat),
+        )
+        .unwrap();
+        for (p, only_pub) in [("a", false), ("c", true)] {
+            let mut l = h.projects[p].live.lock().unwrap();
+            // c gets exactly a's pub/ files, host()'s two included.
+            let mut ops: Vec<live::Op> = files
+                .iter()
+                .filter(|f| !only_pub || f.0.starts_with("pub/"))
+                .map(|f| live::Op::Put(f.0.clone(), f.1.clone().into_bytes()))
+                .collect();
+            if only_pub {
+                ops.push(live::Op::Put(
+                    "pub/one.md".into(),
+                    b"alpha shared\n".to_vec(),
+                ));
+                ops.push(live::Op::Put("pub/two.md".into(), b"beta\n".to_vec()));
+            }
+            l.apply(ops).unwrap();
+            l.flush(true).unwrap();
+            l.load_file_vectors(&vecs).unwrap();
+            l.index_files();
+        }
+        let load = t0.elapsed().as_secs_f64();
+        let issue = "/shares/issue?name=pub&to=b&scope=path:pub&right=read&expires=6000";
+        assert_eq!(
+            h.handle(req("POST", "a.localhost", OA, issue, b"")).status,
+            200
+        );
+        let convex = live::Fuse::Convex(ikam_kernel::fusion::DEFAULT_ALPHA);
+        let mut report = String::new();
+        let enc = |v: &[f32]| {
+            v.iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let pct = |mut v: Vec<f64>, p: f64| {
+            v.sort_by(f64::total_cmp);
+            v[((v.len() as f64 - 1.0) * p).round() as usize] * 1e3
+        };
+        for (mode, more) in [("keyword", 0), ("fused convex", 1), ("fused rrf", 2)] {
+            let (mut same, mut outside, mut share_t, mut ref_t, mut own_t) =
+                (0, 0, Vec::new(), Vec::new(), Vec::new());
+            let mut first = None;
+            for q in &queries {
+                let qv = embed(q);
+                let (v, extra, fuse) = match more {
+                    0 => (None, String::new(), convex),
+                    1 => (Some(qv.as_slice()), format!("&vector={}", enc(&qv)), convex),
+                    _ => (
+                        Some(qv.as_slice()),
+                        format!("&vector={}&fuse=rrf", enc(&qv)),
+                        live::Fuse::Rrf,
+                    ),
+                };
+                let target = format!("/from/a/pub/rank?q={}{extra}", q.replace(' ', "+"));
+                let t = Instant::now();
+                let r = h.handle(req("GET", "b.localhost", OB, &target, b""));
+                let dt = t.elapsed().as_secs_f64();
+                if first.is_none() {
+                    first = Some(dt);
+                } else {
+                    share_t.push(dt);
+                }
+                assert_eq!(r.status, 200);
+                let (_, got) = hits(&r.body);
+                outside += got.iter().filter(|(p, _)| !p.starts_with("pub/")).count();
+                let t = Instant::now();
+                let want = h.projects["c"]
+                    .live
+                    .lock()
+                    .unwrap()
+                    .rank_files(q, v, 10, fuse)
+                    .unwrap();
+                ref_t.push(t.elapsed().as_secs_f64());
+                same += (got == want) as usize;
+                let t = Instant::now();
+                let own = h.projects["a"]
+                    .live
+                    .lock()
+                    .unwrap()
+                    .rank_files(q, v, 10, fuse)
+                    .unwrap();
+                own_t.push(t.elapsed().as_secs_f64());
+                let _ = own;
+            }
+            report += &format!(
+                "{mode}: same keys and scores {same}/{}; hits outside the scope {outside}; first call {:.1} ms; share p50 {:.2} ms p95 {:.2} ms; reference (c, in process) p50 {:.2} ms; a's own whole-store rank p50 {:.2} ms\n",
+                queries.len(),
+                first.unwrap() * 1e3,
+                pct(share_t.clone(), 0.5),
+                pct(share_t, 0.95),
+                pct(ref_t, 0.5),
+                pct(own_t, 0.5),
+            );
+        }
+        // Whole-store statistics, filtered to the scope: how often the top
+        // 10 would be ordered differently, and does a private edit move them?
+        let mut differ = 0;
+        for q in &queries {
+            let mut a = h.projects["a"].live.lock().unwrap();
+            let all = a.rank_files(q, None, usize::MAX >> 1, convex).unwrap();
+            let filtered: Vec<String> = all
+                .iter()
+                .filter(|(p, _)| p.starts_with("pub/"))
+                .take(10)
+                .map(|(p, _)| p.clone())
+                .collect();
+            drop(a);
+            let want: Vec<String> = h.projects["c"]
+                .live
+                .lock()
+                .unwrap()
+                .rank_files(q, None, 10, convex)
+                .unwrap()
+                .into_iter()
+                .map(|x| x.0)
+                .collect();
+            differ += (filtered != want) as usize;
+        }
+        report += &format!(
+            "whole-store BM25 filtered to the scope: top 10 ordered differently for {differ}/{} queries\n",
+            queries.len()
+        );
+        // A private file added: does an in-scope score move under each?
+        let q = &queries[0];
+        let score = |h: &Host, scoped: bool| -> f32 {
+            if scoped {
+                let r = h.handle(req(
+                    "GET",
+                    "b.localhost",
+                    OB,
+                    &format!("/from/a/pub/rank?q={}", q.replace(' ', "+")),
+                    b"",
+                ));
+                hits(&r.body).1[0].1
+            } else {
+                let mut a = h.projects["a"].live.lock().unwrap();
+                a.rank_files(q, None, usize::MAX >> 1, convex)
+                    .unwrap()
+                    .into_iter()
+                    .find(|x| x.0.starts_with("pub/"))
+                    .unwrap()
+                    .1
+            }
+        };
+        let (s0, g0) = (score(&h, true), score(&h, false));
+        put_files(
+            &h,
+            "a",
+            &[("priv/extra.md", format!("{q} {q} {q}\n").as_bytes())],
+        );
+        assert_eq!(
+            h.handle(req("POST", "a.localhost", OA, issue, b"")).status,
+            200
+        );
+        let (s1, g1) = (score(&h, true), score(&h, false));
+        report += &format!(
+            "one private file added: best in-scope score through the share {s0} -> {s1}; with whole-store statistics {g0} -> {g1}\n"
+        );
+        let (terms, postings) = {
+            let mut a = h.projects["a"].live.lock().unwrap();
+            let share = a.repo.share_named("pub").unwrap().unwrap();
+            let files: BTreeMap<String, Id> =
+                a.repo.share_files(&share).unwrap().into_iter().collect();
+            let t = Instant::now();
+            let idx = a.scope_index(&files).unwrap();
+            report += &format!(
+                "scope index build: {} files in {:.1} ms\n",
+                files.len(),
+                t.elapsed().as_secs_f64() * 1e3
+            );
+            idx.size()
+        };
+        report += &format!(
+            "files: {} in a ({} under pub/), load {load:.1} s; scope index {terms} terms, {postings} postings\n",
+            files.len() + 3,
+            n + 2
+        );
+        println!("{report}");
+        for ext in ["paths", "f32"] {
+            let _ = std::fs::remove_file(format!("{vecs}.{ext}"));
+        }
         done(dirs);
     }
 

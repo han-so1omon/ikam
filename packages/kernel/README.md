@@ -109,6 +109,15 @@ ikam --store S ask "which file says how to add a paragraph?" [--llm]
   `--max-conns` (503 past that many connections). `--public` sets them to
   25M, 1G and 32 unless given, and closes idle connections after 30 s.
   Header lines over 16 KB or more than 100 headers get 431 everywhere.
+- **Edits a kill would lose** (E398): `live` answers an edit before it
+  commits (after `--commit-after` of quiet), so a `kill -9` or a power cut
+  loses what was answered since the last commit, and everything when a
+  writer never pauses for that long. The store itself stays sound (`fsck`
+  clean every time). `--edit-journal` (off) syncs each edit to
+  `<store>/live-journal` before answering, and the next start commits what
+  it holds: none lost in 40 kills, for about 3% on a PUT. Not with
+  `--deferred-sync`. `ikam mcp` keeps every commit it answered; its edits
+  are pending until the agent commits, as the tools say.
 - **Collecting garbage** (E116): every live edit stores a new working tree,
   and a file written then replaced or removed before a commit is in no
   commit, so a store that is edited often keeps bytes nothing needs.
@@ -129,6 +138,11 @@ read-back against a copy of the tree, search freshness, restart).
 archives; see `docs/experiments/options.md`). Real-world corpora and how the
 kernel does on them: `realworld/README.md`.
 
+`--disk-guard` (E404, off) has `ingest`, `commit DIR` and `repack` check the
+store disk's free space against an estimate first and refuse when short, and
+free what they wrote if the disk still fills (use it where the command is the
+store's only writer).
+
 For an AI agent (E359): `ikam --store S mcp` serves the store as tools over
 the Model Context Protocol's stdio transport, so an agent's MCP client can
 start it as a local server.
@@ -147,6 +161,15 @@ start it as a local server.
   at exit". A tool returns at most 64 KiB of text and says where to read on.
 - One process owns the store, as `live` does. Running both on one store at
   once is not tested.
+- Protocol eras (E406): the `initialize` handshake (2024-11-05 to
+  2025-11-25) and MCP 2026-07-28 (no handshake; `server/discover`, the
+  version and capabilities in each request's `_meta`) over the same tools,
+  in one process, in either order. Handshake-era answers are as before.
+- `--skills [PATH]` (E407, off): MCP skills. The built-in `ikam-store`
+  skill is the server's how-to; with PATH, each folder under PATH with a
+  `SKILL.md` at the ref's head is a skill too (committed files only), each
+  file with its SHA-256. A client without skills reads them as resources at
+  `skill://NAME/FILE`.
 - The same tools over HTTP (E360), in `ikam live` and `host`: `GET
   /api/tools` lists them; `GET /api/tool/NAME?arg=...` runs a tool that
   changes nothing; `POST /api/tool/NAME` with a JSON object of arguments

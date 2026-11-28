@@ -4574,6 +4574,7 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   - Nothing was lost in any run: every put and every seed reads back through a fresh handle and fsck is clean, so the drop's own check held across processes.
   - The failed puts were real failures for the caller: a loop runner would have seen 28% of its writes error out.
   - The shared temporary name never happens across processes (each has its own id); it needs two FsStore handles in one process, which `SharedStore` (one handle, siblings) avoids.
+- Fixed benchmark after the packed index, against the follow-up's run: stored bytes equal on every corpus, bytes, proxy and read scores equal, north 0.3060, cost score 0.2363 (0.2435 before; timing). repo-history's ingest peak fell from 16.97 to 6.23 MB; its repack peak, counted above the heap held when repack starts, rose from 28.5 to 39.1 MB, but that start is 10.6 MB lower because the commit's index is smaller, and repack drops that index: the heap's highest point was 94.2 MB before and 94.3 to 95.9 MB after (two runs each, peak printed locally and not committed).
 - Verdict: **kept** (two fixes, both unconditional: neither has a cost). The kernel suite passes.
 - Not measured: FsStore opened deferred (E227) across processes; a gc or repack during other writes.
 - Run: as above (about 3 minutes).
@@ -6537,3 +6538,2579 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept** (a fix, the paged first build, with no trade-off; `--hnsw-threads` an option, off).
 - Not measured: the Mac; real embeddings (clustered synthetic vectors stand in; recall on real text vectors may differ either way); a wider `ef` (a constant here: 80), which would trade query time for recall at 1M; keeping the graph across restarts; vectors changing while serving at 1M; more than one run each (build times on a shared cloud host move by tens of percent).
 - Run: `python3 -I experiments/vectors-1m/vec_1m.py WORK OUT.jsonl 100000,250000,500000,1000000 "exact=BRANCH:;exact-main=MAIN:;hnsw=BRANCH:--hnsw;hnsw4=BRANCH:--hnsw --hnsw-threads 4;hnsw-main@1000000=MAIN:--hnsw" 200`.
+
+### E392 fold-stream (a deferred catch-up's memory peak)
+- Branch / parent: exp/392-fold-stream / main 437aef6
+- Question: E384 found a fold of deferred kv events (E368) among a loading server's largest owners (47 MB at 200k rows). A catch-up (`db_catch_up`: a read after many unfolded appends, or the first read after a restart) read every waiting event into memory, then folded them in one edit. How high does that go, and can it be lower with the same view?
+- Profile (valgrind massif, 40k rows with `--live --defer-kv 1000000` so nothing folds during the load, then one count; one run, not committed): of a 125 MB peak inside the catch-up, 18 MB was the list of every waiting event with its bytes, 7 MB their decoding, 34 MB the change set and the tree edit (`graph_edit_with`'s merge), 29 MB decode buffers of the stored events.
+- Change:
+  - Fix (no option, the same view): `db_catch_up` (src/db.rs) reads the log 1,024 events at a time (`graph_range` pages) and folds each event as it is read (`db_fold_one`), so it holds the change set but no longer every event and its bytes; `db_fold_finish` writes the edit as before. `db_fold_kv` (an append's own fold) is the same two steps.
+  - Option: `Repo::catch_up_flush` and `db serve --fold-flush N` (off: 0; needs `--defer-kv`, which `--live` implies; not part of `--live`): the catch-up writes the kv view (and kept counts) every N folded events instead of once at the end, so it holds at most N events' changes. The root is the same; each early write leaves chunks only `gc` removes, and a catch-up writes the tree more than once.
+- Results (`experiments/fold-peak/fold_peak.py`: 200k E354 rows, 400k events, loaded with `--live --defer-kv 1000000`, then one count folds them all; one run each, 4-core cloud machine; peak is VmHWM):
+
+  | | main | branch | `--fold-flush 100000` | `--fold-flush 20000` |
+  |---|---|---|---|---|
+  | peak before the catch-up | 147 MB | 148 MB | 148 MB | 148 MB |
+  | peak after it | 614 MB | **369 MB** | **175 MB** | 206 MB |
+  | resident after it | 495 MB | 330 MB | 156 MB | 184 MB |
+  | catch-up (the count's time) | 4.17 s | 4.08 s | 5.55 s | 17.7 s |
+  | head commit | 9921801… | same | same | same |
+  | store | 119.9 MB | 119.9 MB | 123.5 MB (+3%) | 161.1 MB (+34%) |
+
+  Paging takes the catch-up's own growth from 467 to 221 MB with the same commit, the same store bytes and the same time. Writing the view every 100,000 events takes it to 27 MB for 3% more store until `gc` and a third more time; every 20,000 costs more of both and did not lower the peak further (the tree is rewritten twenty times).
+- Checks: `deferred_kv_catches_up_across_pages` (spans of 1,024, 1,025 and 3,000 events across page edges, subtree removes among them; the caught-up view equals appends folded batch by batch, and again with `catch_up_flush` 7 (inside a page), 1,000 and 2,048; the limit is checked after each event, so one below a page still bounds what is held) and `flushed_catch_up_matches_with_counts_and_range_drops` (kept counts, and `db_range_drop`, with early writes every 1,500 events: the same roots). Both fail when a page's next start is wrong.
+- Verdict: **kept** (the paged catch-up is a fix with no trade-off; `--fold-flush` an option, off: less memory for more store until `gc` and more time).
+- Not measured: the Mac; a catch-up on a restart of a server killed mid-load (the same path); a catch-up under `--shared-store`; more than one run each; the 29 MB of decode buffers, which both ways keep.
+- Run: `python3 -I experiments/fold-peak/fold_peak.py IKAM_BIN WORK 200000 "--live --defer-kv 1000000"`, and with `--fold-flush 100000` and `--fold-flush 20000`, on main and the branch.
+### E394 search-off-lock (a first ranked search over a large table, and appends)
+- Branch / parent: exp/394-search-off-lock / main 437aef6
+- Question: a table's first ranked search builds its BM25 view under the writer's lock (`bm25_at`), so appends wait for the whole build. Can the build run on a reader, outside the lock, and keep appends going?
+- Change (option, on the branch only): `db serve --build-off-lock` (off; needs `--concurrent-reads`, which `--live` implies). The first search of a prefix builds the view on a reader at the head it saw (`bm25_build`, factored out of `bm25_at`), outside the lock, one build per prefix at a time (`build_gate`); `bm25_at` then brings it to the head under the lock with `bm25_live_update` (E369's path), as for a view kept from an earlier run, and saves it (`--keep-search`, in `--live`). Test: `a_search_view_built_off_the_lock_is_the_same_view`.
+- Results (`experiments/search-off-lock/off_lock.py`: 1M E354 rows, a restart, then a writer sending 2,000-row batches and a head reader every 0.2 s for 60 s, the first ranked search, and 60 s more; one run each, 4-core cloud machine; peak is VmHWM):
+
+  | 1M rows | `--live` | `--live --build-off-lock` |
+  |---|---|---|
+  | first search | 36.7 s | 147.0 s |
+  | appends while it ran | 1 (it waited 34.7 s) | 81 (p50 157 ms), one waited 51.8 s |
+  | head reads while it ran, p99 | 13 ms | 210 ms |
+  | rows appended over the run | 264,000 | 390,000 |
+  | peak memory | 4,164 MB | 7,453 MB |
+
+  Appends go on while the view is built, but the build takes four times as long with the writer running beside it, and bringing the view from the head it was built at to the head after 80 more batches (about 160,000 rows, then the save) takes longer under the lock than the whole locked build did. The longest stall of an append grew from 35 to 52 s, the search waited four times as long and peak memory rose by 3.3 GB (the reader's build and the writer's caches at once).
+- Verdict: **discarded** (the code stays on the branch, not in the PR). Moving the build alone moves the stall to the update. What could work: bring the view forward outside the lock in rounds until the gap is small, and save it outside the lock, so the lock covers only the last few batches; and an incremental update that costs less per row than a build (here 160,000 changed rows took longer than building 1M).
+- Not measured: the Mac; more than one run; the split of the 52 s between `bm25_live_update` and the save; a smaller table, where the build is short either way.
+- Run: `python3 -I experiments/search-off-lock/off_lock.py IKAM_BIN WORK 1000000 60 60 "--live;--live --build-off-lock"` on the branch's binary.
+### E393 mixed-load (db serve at 1M rows with appends, edits, reads and searches at once)
+- Branch / parent: exp/393-mixed-load / main 437aef6
+- Question: E383 and E385 bounded a loading server's seed index and E368 deferred its kv folds, each measured on a load alone. Does `db serve --live` hold up at 1M rows when appends, edits of old rows, point reads and ranked searches arrive together, and does the seed-index bound (50k, 250k, off) change memory, latency or store bytes there?
+- Harness (`experiments/mixed-load/mixed_load.py`): loads 1M of E354's indexed rows in 2,000-row batches, warms the BM25 view with one search, then for 300 s runs four clients at once: an appender (2,000 new rows a batch), an editor (500 upserts a batch, each a near-copy of an old row it replaces), a reader (point gets of random old rows) and a searcher (one ranked search a second; its pause is not timed). Resident memory every 10 s; after a restart a full count against the rows sent, then `ikam fsck`. One run each, 4-core cloud machine, nothing else running. The binary is E391's branch, so `--lean-ledger` can run beside the others; with it off the branch is main.
+- Results:
+
+  | 300 s mix at 1M rows | `--live --seed-index-max 50000` | `--live` (250k) | `--live --seed-index-max 0` | `--live --lean-ledger` |
+  |---|---|---|---|---|
+  | rows after a restart / sent | 1,106,000 / 1,106,000 | 1,100,000 / same | 1,102,000 / same | 1,098,000 / same |
+  | `fsck` | ok | ok | ok | ok |
+  | failed requests | 0 | 0 | 0 | 0 |
+  | append p50 / p99 | 5.18 / 33.8 s | 2.76 / 32.1 s | 2.01 / 33.4 s | 2.30 / 33.7 s |
+  | edit p50 / p99 | 5.17 / 33.8 s | 2.34 / 32.1 s | 2.01 / 33.4 s | 2.31 / 33.8 s |
+  | get p50 / p99 | 0.9 ms / 9.8 s | 1.0 ms / 10.2 s | 0.9 ms / 9.2 s | 1.0 ms / 10.8 s |
+  | search p50 / p99 | 8.8 / 34.4 s | 9.9 / 32.7 s | 9.4 / 34.0 s | 9.7 / 34.3 s |
+  | resident at the start / end of the mix | 1,688 / 4,320 MB | 1,702 / 3,689 MB | 3,966 / 6,296 MB | 1,011 / 3,491 MB |
+  | store per row | 1,516.1 B | 1,513.6 B | 1,516.4 B | 1,511.5 B |
+
+- What it shows:
+  - Nothing is lost: every acknowledged row is there after a restart and `fsck` is clean in every run.
+  - The seed-index bound costs no store bytes here, even with edits that are near-copies of rows written long before the bound dropped their seeds: 50k, 250k and unbounded store within 0.2% of each other per row. Unbounded costs 2.3 GB more memory for nothing. The 250k default in `--live` stays right; 50k saves no memory once the search view is built (the view dominates).
+  - The latency is the BM25 live view's (E329/E369), not the bound's. Each search brings the view to the head under the writer's lock, so appends and edits wait behind it (p50 2 to 5 s against about 0.1 s alone, E394's run). Every 50,000 changed rows (`merge_rows`, a twentieth of the table) the delta is folded into the base (`bm25_live_update` then `bm25_view_update`), about 33 s under the lock; that is every p99 above, in all four columns, and each fold adds 1.1 to 1.3 GB of resident memory that stays (the steps in the curves at about 120 s and 250 s). Point gets run on readers, yet their p99 is 9 to 11 s too; most likely they wait when a new reader has to be made from the locked writer (not traced).
+  - `--lean-ledger` (E391) starts the mix 0.7 GB lower and grows the same way.
+- Win line (steady p99s, no growth over the run, fsck clean): only fsck clean is met. The cause is one place, named below.
+- Verdict: **measured** (a harness and a finding; no kernel change).
+- Next: fold the BM25 delta into the base outside the writer's lock and swap it in (the lock would then cover only the changes since the fold began; E394 showed a full build off the lock is too slow, a fold of 50,000 rows is not a build); keep the delta's mark count in its stats node instead of listing every mark on each update (`graph_prefix(&delta, "k…")` in `bm25_live_update` reads all marked rows each second); find what holds the 1.1 to 1.3 GB after each fold. Until then, a table searched while it is written heavily pays a stall of about the first build's length every `merge_rows` changed rows.
+- Not measured: the Mac; more than one run each; a longer mix (only two or three folds per run); searches less often than once a second; `--views` beside the search view.
+- Run: `python3 -I experiments/mixed-load/mixed_load.py IKAM_BIN WORK 1000000 300 "--live --seed-index-max 50000;--live;--live --seed-index-max 0;--live --lean-ledger"`.
+
+### E395 sealed-seeds (a seed sidecar for sealed packs), not built
+- Branch / parent: none (reported in E393's PR) / main 437aef6
+- Question: past the seed-index bound (E383, E385), writes that would slice against older contents store them again. Would a sidecar of sorted seeds for each sealed pack, read by interpolation search, recover those bytes at the bound's memory?
+- Plan's win line: store bytes within 1% of unbounded at no more than the bounded memory.
+- Finding (E393, 1M rows with edits that near-copy old rows): the bound already stores within 0.2% of unbounded per row (1,516.1 B at 50k, 1,513.6 B at 250k, 1,516.4 B unbounded). There is nothing for a sidecar to recover on this workload, so it was not built. E383 found the same on a load alone (bounds wrote 2 to 4% fewer bytes in a test of 40 view edits).
+- Verdict: **not-applicable** (no headroom).
+- Where it could matter: large files edited in place or copied with small changes long after they were written (documents, not 150-byte rows), where a slice against old content saves kilobytes per write. That needs a corpus of its own before a sidecar is worth building.
+
+### E396 hash-anchors (seed anchors chosen by hash), not built
+- Branch / parent: none (reported in E393's PR) / main 437aef6
+- Question: on E395's sidecar, keep an anchor when its hash mod K is 0 instead of every K-th, so copies of the same bytes anywhere pick the same anchors.
+- Finding: it stacks on E395, which was not built for want of headroom (above).
+- Verdict: **not-applicable** (depends on E395). It belongs with E395 if a document-sized corpus shows headroom.
+### E390 enwik-speed (why a wiki dump's page tree ingests far slower than zstd or xz compress it)
+
+- Branch / parent: exp/390-enwik-roundtrip / main 437aef6
+- Question: enwik8 split into one file per `<page>` round-tripped byte-exact through `ikam ingest`, but the ingest took minutes where `zstd -19` and `xz -9` take a second or two a megabyte, and enwik9 was slower still. Where does an ingest of a wiki-shaped tree spend its time, and what can be cut without changing the stored bytes?
+- Setup: `experiments/enwik-speed/`. The enwik files themselves were not reachable from the cloud host, so `genwiki.py` writes a MediaWiki-export-shaped stand-in (Markov prose from any large English text, Zipf-popular `[[links]]` and piped links, infoboxes, categories, interwiki lines, 25% redirects, enwik's XML layout) and `splitwiki.py` cuts it into one file per page, in order, so the files concatenate back to the input. 5, 20 and 100 MB (18,497 pages at 100 MB). `ikam --store S ingest PAGES -m t` (commit, repack, verify) with each binary; wall time, user time and peak RSS from `time`; phase times from timers added locally and not committed. Linux cloud, 4 CPUs, 15 GB, one run each.
+- References on the same 100 MB file: `zstd -3` 31.4 MB in 0.6 s; `zstd -19 --long=27` 19.0 MB in 119 s; `xz -9e` 17.1 MB in 153 s; `ikam put` of the single file 0.5 s (one plain blob).
+- Found on main:
+  - Repack is 95% of an ingest (commit about 4%, verify 1%), about 7 s a MB at 20 MB and 9 s a MB at 100 MB.
+  - Repack trains a dictionary, builds three alternative whole-store plans in parallel (`read_weight` under 2: dictionary without and with induced bases, and no dictionary), then recompresses: cheapest plain encodings, then one thread over every 64 KiB group trying block frames (4 and 16 KiB) and context frames (one or two related contents), each built at level 19 and kept only if cheaper.
+  - Most of those trials never win. At 5 MB: block frames 80 tried, 0 kept, 7.3 s; context frames 644 tried, 1 kept, 7.2 s, out of an 18.7 s recompress. At 100 MB: context frames 9,339 tried, 388 kept, 293 s; block frames 2,076 tried, 3 kept, 41 s.
+  - A block frame with a dictionary built a new level-19 compressor for every 4 KiB chunk, which indexes the whole dictionary each time (`ZSTD_updateTree` was 28% of samples in `perf`).
+  - Peak memory is about 14 times the input (1.39 GB at 100 MB): the store and the three plans are all held. At that rate enwik9 needs about 14 GB, close to an 18 GB laptop's memory.
+- Change:
+  - Fix (default): `zstd_frame` with a dictionary keeps the last compressor per thread and reuses it while the same dictionary (by BLAKE3) and level come back. zstd writes the same frames with a reused compressor, so the store is byte-identical.
+  - Option: `Repo::screen_trials`, `ikam --screen-trials` (off). Before a block or context trial is built at level 19, it is built at the measuring level (3) and scaled by the group's own level-19/level-3 size ratio; the trial goes on only if that estimate is within 5% (`SCREEN_MARGIN`) of the current cost. A trial whose estimate is wrong by more than 5% can be skipped though it would have won, so a store can come out slightly larger. The option is part of the repack fingerprint.
+- Results (stored bytes include every object; fsck clean and every file read back exact in all runs):
+
+  | input | binary | wall | repack | peak RSS | stored bytes |
+  | --- | --- | --- | --- | --- | --- |
+  | 5 MB | main | | 29.3 s | | 1,490,192 |
+  | | fix | | 20.4 s | | 1,490,192 |
+  | | fix + `--screen-trials` | | 15.1 s | | 1,490,192 |
+  | 20 MB | main | 149.1 s | 141.9 s | 380 MB | 5,944,876 |
+  | | fix | 111.2 s | 101.7 s | 381 MB | 5,944,876 |
+  | | fix + `--screen-trials` | **78.0 s** | 69.1 s | 339 MB | 5,945,123 (+0.004%) |
+  | 100 MB | main | 946.5 s | 895.8 s | 1,394 MB | 29,396,239 |
+  | | fix | 723.1 s | 673.0 s | 1,459 MB | 29,396,239 |
+  | | fix + `--screen-trials` | **478.3 s** | 428.7 s | 1,458 MB | 29,396,239 |
+
+  At 100 MB with screening, context frames tried fell from 9,339 to 533 with the same 388 kept; the sequential loop went from 373 to 133 s.
+- What is left (100 MB, screened): the three whole-store plans about 220 s, the loop 133 s (block trials about 49 s of it, for 3 wins), training and plain encodings the rest. Ingest is still about 4 times `zstd -19 --long`'s time and its store 55% larger: every page stays its own object, readable alone and shared by content, where a stream compressor sees one 128 MB window. Next to try: plan on a sample past a size instead of three whole-store plans; skip 4 KiB block trials where reads are rare; stream the plans so memory stops growing with the store.
+- Follow-up: keep every trial, run them on all cores, and log them. Screening skips trials, but a trial that loses still says which kinds of content gain from one, so two more options, both off:
+  - `Repo::trial_threads`, `ikam --trial-threads N|all`: before the sequential pass, every plain content's store-level trials run on N threads, largest content first, as if no content were yet encoded against another, and only each trial's length and build time are kept. The sequential pass then reuses a kept length and builds a frame again only to keep it, or when its context differs from the one guessed (a context already taken by a content before it). zstd's frames are deterministic, so every choice and every stored byte is the same; the per-content trial code moved into `Repo::trials` for both passes.
+  - `Repo::trial_log`, `ikam --trial-log FILE`: one tab-separated line per trial: kind, content length, its cheapest plain encoding, bytes decoded and reads, context length and count, best cost before the trial, the fast estimate when screened, the trial's length, cost, whether it won, and its build time.
+
+  | input | binary | wall | repack | peak RSS | stored bytes |
+  | --- | --- | --- | --- | --- | --- |
+  | 20 MB | fix + `--trial-threads 4` | 73.6 s | 66.2 s | 356 MB | 5,944,876 (same as main) |
+  | | + `--screen-trials` | 69.4 s | 61.1 s | 365 MB | 5,945,123 |
+  | 100 MB | fix + `--trial-threads 4` | 518.3 s | 466.8 s | 1,460 MB | 29,396,239 (same as main) |
+  | | + `--screen-trials` | 465.3 s | 412.1 s | 1,443 MB | 29,396,239 |
+
+  On four cores, running every trial ahead is about as fast as screening at 20 MB and 8% slower at 100 MB, with no trial skipped and no more peak memory (each thread's zstd state is small next to the store). Both together save little more: the three whole-store plans are now most of what is left.
+- What the trial log says (100 MB, all trials kept): context frames 9,339 tried, 388 won, 298 s of build time, saving 153,009 B (0.52% of the store); 4 KiB blocks 1,038 tried, 3 won, 25 s, 703 B; 16 KiB blocks 1,038 tried, none won, 18 s. At 20 MB: context 2,291 tried, 36 won, 36 s, 8,194 B; blocks 372 tried, 2 won, 151 B. At 20 MB, context wins were large contents with a context short next to them (medians 40 KB, and a context 6 times the content's length) against 5 KB and 22 times for losses, and nine losses in ten cost at least 5% more than the best encoding they were up against (median 15%).
+- A rule learned from the log, replayed (not built): fit on alternate rows of the 20 MB log, keep the context trials whose context is at most 15 times the content and whose content is at least 16 KiB. On the other 20 MB rows it kept all 26 wins and all their savings at 45% of the context trials' time. On the 100 MB log, which it never saw, it kept 356 of 388 wins and 98.9% of the savings at 50% of the time; content at least 16 KiB alone kept all 388 at 51.5%. A gate like that, fit from a store's own log, is the next thing to build and measure as an option, against real enwik data first.
+- Second follow-up: the commit phase. On real enwik9 (243,000 pages) the commit before repack took 410 times as long as enwik8's for 10 times the data, and the machine swapped. Here commit scales near-linearly (25k to 200k pages of a small-page stand-in), but its peak memory was about 3 times the input, and dropping the matcher's seed index at the end of a commit frees nearly all of it (25k pages: 192.6 MB to 10 MB). The index held a map from each seed to its own small vector of (id, position), about 210 bytes an entry where its notes said about 40, mostly each vector's heap allocation for what is usually one entry.
+  - Fix (default): `matcher::Index` keeps each seed's candidates as a chain through one arena of 16-byte entries (blob number, position, next) and each blob's id once. The same candidates in the same order, so plans and stores are the same.
+
+  | pages | binary | commit wall | user | peak RSS |
+  | --- | --- | --- | --- | --- |
+  | 25k | before | 27.9 s | 11.9 s | 191 MB |
+  | | packed | 28.7 s | 11.0 s | 46 MB |
+  | 50k | before | 55.9 s | 24.0 s | 370 MB |
+  | | packed | 57.2 s | 23.0 s | 81 MB |
+  | 100k | before | 139.7 s | 63.1 s | 718 MB |
+  | | packed | 129.1 s | 56.1 s | 150 MB |
+  | 200k | before | 316.1 s | 138.0 s | 1,416 MB |
+  | | packed | 261.9 s | 114.8 s | 290 MB |
+
+  The store written at 25k pages is identical file for file. The packed index saves memory, but it is not why enwik9's commit was slow (next bullet).
+- Third follow-up: what is slow in enwik9's commit. On the Mac, enwik9 with this branch and `--screen-trials` took 32,062 s (8.9 h; 33,116 s on main): commit about 6.6 h, repack 6,788 s (8,327 s on main), verify 947 s; 284,774,148 stored bytes (+15,023 from screening), fsck clean, rebuilt sha256 equal. During the commit ikam stayed under about 0.5 GB with no swap-outs, so memory does not explain it; the machine swapped in repack instead (peak RSS 6.39 GB, about 19 GB paged out; a VM also held about 2 GB).
+  - A stand-in for the bot-written pages that make up much of enwik9 after enwik8 (one census-stub template, names and numbers varying: `towns.py`) does reproduce it: commit time more than doubles when the page count doubles.
+  - Cause: when a new page's plan supersedes an older page's stored copy (a template shared with its neighbour, say), `apply_candidate` asks `is_needed` whether any stored encoding names that copy. With `needed_index` off, the default, that lists the store and reads every object, each time, so a commit of n near-identical pages reads O(n^2) objects. `perf`: `Store::read` 39% and `Store::ids` 7% of a 5,000-page commit, all under `apply_candidate`.
+  - The fix already exists as an option: `needed_index` (E129, `--needed-index`) keeps that set in memory. It assumes the handle is the store's only writer while open, so it stays off by default; a one-off `ikam ingest` or `commit` with nothing else writing the store fits that.
+
+  | town pages | `--needed-index` | commit wall | user | sys | peak RSS |
+  | --- | --- | --- | --- | --- | --- |
+  | 5,000 | off | 18.0 s | 5.2 s | 4.4 s | 15 MB |
+  | | on | 11.0 s | 3.0 s | 1.7 s | 15 MB |
+  | 10,000 | off | 40.7 s | 12.3 s | 10.8 s | 21 MB |
+  | | on | 24.7 s | 6.0 s | 5.9 s | 21 MB |
+  | 20,000 | off | 93.8 s | 33.2 s | 31.2 s | 31 MB |
+  | | on | 47.2 s | 12.6 s | 9.8 s | 31 MB |
+
+  Off, user time grows 2.4 and 2.7 times per doubling; on, 2.0 and 2.1 times. The 20,000-page stores are identical file for file. What is left on is mostly writing one file per object (wall is still about twice user time here). Not yet measured: enwik9's commit with `--needed-index` on the Mac.
+- Fourth follow-up: the Mac's runs on real enwik8 and enwik9 (one run each, a fresh store each time, nothing else writing it).
+  - enwik9, load step only (`commit`) with `--needed-index` at 35fa6cd: 924.8 s wall (user 169.8 s, sys 167.4 s), peak RSS 0.79 GB, no swap-outs, 461,689,065 new bytes before any repack. The same step took about 23,400 to 23,900 s inside the two full ingests above, so it is about 26 times faster. The commit checks out to a copy of enwik9 equal in sha256 and by `cmp` (checkout 214.7 s, 0.44 GB).
+  - enwik8 with `--trial-threads all` (all cores) at f5a5e29: 254.4 s wall (ingest 53.9 s, repack 188.6 s, verify 8.7 s), peak RSS 1.59 GB, 31,562,039 stored bytes, the same as the branch without options. Fsck clean, rebuilt sha256 equal.
+
+  | enwik8, Mac | wall | repack | peak RSS | stored bytes |
+  | --- | --- | --- | --- | --- |
+  | main 437aef6 | 356.1 s | 286.8 s | 1.90 GB | 31,562,039 |
+  | branch f2e4ea1 | 290.8 s | 219.7 s | 1.93 GB | 31,562,039 |
+  | + `--screen-trials` | 278.2 s | 207.0 s | 1.83 GB | 31,564,201 |
+  | f5a5e29 `--trial-threads all` | 254.4 s | 188.6 s | 1.59 GB | 31,562,039 |
+
+  - The trial log on real enwik8 (8,232 trials): context trials 6,726, 880 won, 59.2 s in all; 4 KiB block trials 753, 12 won, 15.9 s; 16 KiB block trials 753, 10 won, 9.1 s. Block trials cost 25 s for 22 wins; context trials carry most of the gain.
+- Checks: `a_reused_dictionary_compressor_writes_the_same_frames` (a reused compressor's frames equal a fresh one's for 4 KiB chunks at both levels, and after switching dictionaries), `screened_trials_repack_to_an_exact_store` (300 wiki-like pages repacked with and without screening: every file exact, fsck clean, fingerprints differ), `parallel_trials_store_the_same_bytes` (400 pages, screening off and on: every stored object equal with 0 and 4 trial threads, every file exact, fsck clean, the same number of trial log lines), `the_packed_index_keeps_the_candidates_a_plain_map_would` (40 overlapping blobs, some added twice: every seed's candidates equal a plain map of vectors', in order, with full slots). `cargo test --release`: 377 pass, 0 fail (376 before the packed index); clippy `-D warnings` clean.
+- Fixed benchmark (AGENTS.md section 7), this branch against main 437aef6 in the same session: stored bytes equal on every corpus; bytes, proxy and read scores equal (5.7493, 3.8185, 5.7140); north score 0.3060 both; every reconstruction exact and fsck clean. North repack CPU 65.9 s on main, 50.3 s here (wall 86.4 to 63.0 s). Cost score 0.2394 here, 0.2389 on main, within its timing noise. Run again after the follow-up (the trial code moved into `Repo::trials`, options off): the same bytes on every corpus, north 0.3060, cost score 0.2435 (timing; its total time was the lowest of the three runs).
+- Verdict: **kept** (two fixes with no trade-off, the same bytes: the reused compressor and the packed seed index; `--screen-trials`, `--trial-threads` and `--trial-log` options, off). On the Mac `--trial-threads all` stored the same bytes in 12% less time than the branch without it, and `--needed-index` cut enwik9's load step from about 6.6 h to 15 min; both stay options here (one uses every core, the other assumes a single writer). Making `--needed-index` the default for a one-off `ingest` or `commit` is the next step, not done here.
+- Not measured: a full enwik9 ingest (commit and repack) with `--needed-index`; repack's memory on enwik9 (it swapped); this stand-in compresses further than real enwik8 and may have fewer context-frame wins; more than one run each.
+- Run: `python3 -I experiments/enwik-speed/genwiki.py SEED.txt OUT.xml 100000000 1`; `python3 -I experiments/enwik-speed/splitwiki.py OUT.xml PAGES`; `python3 -I experiments/enwik-speed/towns.py PAGES 20000`; `ikam --store S [--screen-trials] [--trial-threads 4] [--trial-log trials.tsv] ingest PAGES -m t`.
+### E406 dual-era (`ikam mcp` answers MCP 2026-07-28 clients beside the handshake era)
+
+- Branch / parent: exp/406-dual-era / main 437aef6
+- Question: MCP's 2026-07-28 revision is stateless: no `initialize` handshake, each request carries the client's protocol version and capabilities in `_meta`, and a server must answer `server/discover` (`docs/research/mcp-2026-07-28.md`). Can one `ikam mcp` process serve both eras over the same handlers, with today's answers unchanged, so that M2 to M6 of `docs/plans/2026-11-24-mcp-skills-tasks-elicitation.md` can build on it?
+- Hypothesis H1: one dispatcher can serve 2026-07-28 requests and `initialize` clients over the same handlers with no change to today's answers. (Source: the versioning page.)
+- Change (`src/bin/ikam/mcp.rs` only; no new tool, no new option, no new default):
+  - A request whose `params._meta` holds `io.modelcontextprotocol/protocolVersion` is a 2026-07-28 request. Nothing else marks one, so a handshake-era client's own `_meta` (a progress token) changes nothing.
+  - `server/discover`: `supportedVersions` (the four handshake versions and `2026-07-28`), the same `capabilities` and `instructions` as `initialize`.
+  - Every 2026-07-28 result adds `resultType: "complete"` and `_meta` with `io.modelcontextprotocol/serverInfo`; `server/discover` and `tools/list` also add `ttlMs` (3,600,000: both are fixed for the life of the binary) and `cacheScope: "private"` (a store's server is one person's).
+  - Errors: a version other than `2026-07-28` in the envelope is -32022 with `requested` and `supported`; an envelope without `io.modelcontextprotocol/clientCapabilities`, or `server/discover` without a version, is -32602; `ping` and `initialize` in the envelope are -32601 (that era has neither).
+  - The handshake path is the same code as before (`initialize` now builds its `capabilities`, `serverInfo` and `instructions` from the helpers `server/discover` shares, with the same bytes).
+  - The plan and the research note it rests on are added as `docs/plans/2026-11-24-mcp-skills-tasks-elicitation.md` and `docs/research/mcp-2026-07-28.md`.
+- Client: the official MCP Python SDK on PyPI, version 2.3.0 (the newest), already speaks 2026-07-28: its `mcp.client.client.Client` in mode `auto` probes `server/discover` and falls back to `initialize` when the probe fails, and its `mcp_types` package carries the revision's wire schema. So both checks below use the official SDK, not a client scripted from the spec. On main, `auto` gets -32601 for the probe and falls back to 2025-11-25; on the branch it adopts 2026-07-28.
+- Results (4-core cloud machine; corpus: this repository's `docs/` and `packages/kernel/src/` at main, 118 files, 3.2 MB, one copy):
+  - E359's `mcp_check.py`, unchanged, against main twice and the branch once, with a tap recording every line each way: 63 requests and 62 answers (470,203 bytes) each, every answer byte-equal to main's once commit ids are named by their order of appearance (a commit id hashes its time, so two runs of main differ in the same places and nowhere else).
+  - `mcp_era_check.py` replays those 63 requests on four copies of one store: as recorded, all in the 2026-07-28 envelope (a `server/discover` first, no `initialize`), odd ones modern and even ones handshake-era, and the other way round. In all four, 61 of 61 answers (all but `initialize`, which has no counterpart) are equal to the handshake-era answers after dropping the four fields only that era adds; every 2026-07-28 answer validates against `mcp_types`'s schema for its method (`DiscoverResult`, `ListToolsResult`, `CallToolResult`).
+  - The SDK's own client, `auto` and then `legacy`, on one store: 2026-07-28 and 2025-11-25 negotiated; 17 tools; search, write, commit, read back and a bad path as a tool error the same in both.
+  - Error cases: -32022 with the supported list (validated as `UnsupportedProtocolVersionError`), -32602, -32602, -32601, -32601 as above; an `initialize` after modern requests in the same process still answers 2025-11-25.
+  - Bytes at connect with the SDK's `auto` client (discover or initialize, `tools/list`, one `status` call): main 6,026 in four answers (a failed probe, then the handshake), the branch 6,333 in three. The envelope's fields cost 144 bytes on `tools/list` and 105 on a call; one round trip fewer at start.
+- Checks: `two_eras_over_one_session` (discover; the modern `tools/list` equal to the handshake one but for its own fields; a modern write read back by a handshake-era read; -32022 with the supported versions, -32602, -32601 for `ping` and `initialize`; a handshake request with its own `_meta` byte-equal to one without). The other six `mcp.rs` tests unchanged. `cargo test --release --features embed`: 377 pass, 0 fail; clippy `-D warnings` clean.
+- Verdict: **kept** (H1 confirmed with the official client; no option is needed because handshake-era answers are byte-equal).
+- Not measured: Claude Code (which era it picks for a stdio server, and whether it reads `ttlMs`) waits for the Mac after Nov 29; the extensions map in `capabilities` (none is on here; M2 adds the first, and the handshake's `initialize` lists `extensions` only when one is); HTTP (`/api` is not MCP; `MCP-Protocol-Version` header checks apply only to MCP over HTTP, M5).
+- Run: `python3 experiments/agent-tools/mcp_check.py TAPPED_IKAM WORK CORPUS 1` (a wrapper that tees the `mcp` process's stdin and stdout), then `python3 experiments/agent-tools/mcp_era_check.py IKAM_BIN WORK CORPUS TAP.in` (needs `TAP.out` beside it).
+
+### E407 mcp-skills (`ikam mcp --skills`: ikam's how-to, and a project's own skills, over MCP)
+
+- Branch / parent: exp/407-mcp-skills / exp/406-dual-era dbe21fb (stacks on E406, PR 87)
+- Question: M2 of `docs/plans/2026-11-24-mcp-skills-tasks-elicitation.md`. MCP's skills extension lets a server ship skills that a client loads only when needed (`docs/research/mcp-2026-07-28.md`). Can `ikam mcp` serve its usage guidance as one built-in skill, and a project's own skills as versioned files in its store, with digests that match the bytes served?
+- Hypothesis H2: (a) moving the usage guidance into a skill cuts the bytes every session pays at start; (b) skills read from the store change with a commit, read back at an old commit, and are never listed half-written. (Sources: the skills extension; E359's characters per task.)
+- Change, `ikam mcp --skills [PATH]` (off; code in `src/bin/ikam/mcp.rs`, the usage line in `main.rs`, one field in `ui.rs`):
+  - Declares `resources` and `extensions` with `io.modelcontextprotocol/skills` and `directoryRead: true`, in `initialize` and in `server/discover`. With the option off neither is listed.
+  - Methods, in both protocol eras: `skills/list` (50 a page, `cursor`), `skills/get` (by `skill://NAME/...` uri), `resources/list` (each skill's `SKILL.md`, so a client without skills can still find them), `resources/read` and `resources/directory/read` over `skill://NAME/FILE`. In the 2026-07-28 era they are cacheable with `ttlMs` 0: a commit can change them.
+  - Built-in skill `ikam-store`: `src/bin/ikam/skills/ikam-store/SKILL.md` (2,514 bytes), compiled in and reviewed like code. It covers revisions, paging with `start_char`, when to use `search`, `passages` or `rank`, edits waiting for `commit`, commit messages, drafts and discarding, and tool errors.
+  - With PATH, each folder under PATH at the head of the session's ref that has a `SKILL.md` at its root is a skill. The head is read, not the working tree, so pending edits are never listed.
+  - Wire shapes as the extension's specification (beta) gives them, after review: a skill entry is `uri` (`skill://NAME/SKILL.md`), `frontmatter` (`name`, `description` and the other top-level keys of the `SKILL.md` frontmatter that have a value on their line, `true`/`false` as booleans) and `resources`, every file once with `sha256:` and 64 hex digits and its size, `SKILL.md` first. `resources/directory/read` answers `resources` of `uri`, `name` and `mimeType`, a folder as `inode/directory` with no trailing `/`, direct children only. `skills/list`, `skills/get` and `resources/directory/read` carry `resultType`, `ttlMs` 0 and `cacheScope` `private` in both eras. SHA-256 is a 68-line local implementation (`mcp::sha256`, FIPS 180-4) rather than the `sha2` crate: the kernel pins its dependencies, `sha2` is not in the lock file and would bring `digest`, `block-buffer` and `cpufeatures` with it, and the digests cover at most 16 MiB a skill.
+  - Refused, never cut: a skill over 512 files or 16 MiB (counted from the tree before any file is read), a folder whose `SKILL.md` names another skill, a `SKILL.md` without `name` and `description`, a store skill named `ikam-store`. A refused skill is left out of `skills/list`, which names it with its reason under `_meta` (`ikam/refused`); `skills/get` and reads of it answer -32602 with the reason; the server also logs the reason to stderr.
+  - The instructions shrink to two lines that point to `skill://ikam-store/SKILL.md`.
+  - Not done: `host` (it serves `/api`, not MCP; a project there lists only its own skills once MCP over HTTP exists, M5); shrinking the tool descriptions (they are already one line each, and changing them is not measurable without a real agent).
+- Client: no skills client in the official Python SDK 2.3.0, so `experiments/agent-tools/mcp_skills_check.py` drives the methods as JSON-RPC, first with the field names in the research note. Review found the entry and directory shapes differed from the extension's specification; both now follow it, and the check asserts them (entry keys, `SKILL.md` first, the cache fields). The SDK's client checks the parts it knows: `resources/list` and `resources/read` of the built-in skill validate in both eras.
+- Results (4-core cloud machine, one run; deterministic):
+  - Digests: a project with two skills (one with a template in a subfolder, one with a 1,024-byte binary file served as base64), plus the built-in: 5 files, 3,776 bytes. Every listed digest and size equals Python's `hashlib.sha256` and the length of the bytes `resources/read` served; every `skills/get` equals its `skills/list` entry.
+  - Commits: an edit to `release-notes/SKILL.md` left every digest as it was until the commit, then changed that file's digest and no other; `read` at the commit before it still gave the old text.
+  - Limits: `huge` (513 files) "more than 512 files (the extension's limit)"; `heavy` (16 MiB plus its `SKILL.md`) "16777264 bytes or more, over 16777216"; `misnamed` "its SKILL.md names it other-name, not misnamed". None listed; the other skills' digests still matched.
+  - Option off: E359's `mcp_check.py`, tapped as in E406, byte-equal to main's answers (63 requests, 62 answers, 470,203 bytes, commit ids named by order); E406's `mcp_era_check.py` still 61/61 in all four orders.
+  - Start bytes (`initialize` plus `tools/list`; `server/discover` plus `tools/list`):
+
+    | | handshake era | 2026-07-28 |
+    | --- | --- | --- |
+    | off | 373 + 5,343 = 5,716 | 526 + 5,487 = 6,013 |
+    | on | 420 + 5,343 = 5,763 | 573 + 5,487 = 6,060 |
+
+    The option costs 47 bytes at start: the instructions shrink from 194 to 154 characters, and the capability ad adds 87. H2(a) is refuted at today's sizes: the guidance that every session pays for is already short (194 characters and 17 one-line descriptions), so there was little to move. What the skill does is offer 2,514 bytes of guidance that no session got before, read only when a client loads it.
+- Checks: `sha256_and_base64_match_known_vectors` (FIPS vectors: empty, abc, the 448-bit message, a million a's, 64 a's; base64 edges), `skills_follow_commits_and_refuse_over_limits` (off is -32601 and lists no extensions; pending skills unlisted; digests against the served bytes; directory entries; new digest after commit, old text at the old commit; wrong name and 513 files refused with reasons; get of a refused skill; `..` refused; entry and folder shapes and the cache fields), `frontmatter_passes_other_top_level_keys_through`, `skills_page_with_a_cursor_and_ride_the_modern_envelope` (61 skills over two pages; `resultType`; discover's capabilities and instructions). `cargo test --release --features embed`: 381 pass, 0 fail; clippy `-D warnings` clean.
+- Verdict: **kept** as an option, off. H2(b) confirmed; H2(a) refuted at start (+47 bytes), and the guidance on demand is new.
+- Not measured: Claude Code (whether it lists `ikam-store`, loads it when asked to edit, and E359's rename task with and without it) waits for the Mac after Nov 29; skills in `host`.
+- Run: `python3 experiments/agent-tools/mcp_skills_check.py IKAM_BIN WORK`; option off as in E406.
+### E397 agent-workload (an AI agent's file work through `ikam mcp`: call costs, store size against git, every version read back)
+
+- Branch / parent: exp/397-agent-workload / main 437aef6
+- Question: ikam is meant to be the service behind projects that use AI to generate and change files. Through `ikam mcp` alone, what does each tool call cost an agent working on a mixed project (notes, code, tables, office files) over many sessions, how big does the store grow against plain files and git holding the same history, and does every commit read back byte for byte? (Night 3 of the trip-week plan; business case: AI file service.)
+- Setup: `experiments/agent-workload/agent_workload.py`, seeded. A project of 40 Markdown notes, 30 Python and 20 Rust sources, 15 CSV tables (200 to 2,000 rows), 8 Word documents and a tar of 5 logs (about 0.8 MB), ingested first (MCP tools carry text only). Then 200 sessions through the official MCP Python SDK's client over one `ikam mcp` process (main's binary, handshake era). Each session lists a folder, searches, asks `passages`, reads a range, reads an office file's extracted text, reads a file at an earlier commit (checked against a model of every commit), makes 1 to 4 code edits and a paragraph rewrite, appends 5 to 50 rows to a table (`write` of the whole file, as an agent does), writes a report half the time, calls `status` and `diff`, and commits with its own message; every fifth session works on a draft and promotes it. After the sessions: `repack`, `gc`, `fsck`, every commit checked out (`ikam checkout`) and compared with the model, and the same history replayed into git (`git add -A`, `git commit`, then `git gc`). Linux cloud, 4 CPUs, two seeds (397, 398), one run each.
+- Results (seed 397 / seed 398):
+
+  | | seed 397 | seed 398 |
+  | --- | --- | --- |
+  | tool calls / commits | 2,894 / 201 | 2,887 / 201 |
+  | wall time, all sessions | 11.4 s | 16.4 s |
+  | reads at an earlier commit equal to the model | 200 / 200 | 200 / 200 |
+  | checkouts equal to the model, byte for byte | 241 / 241 | 241 / 241 |
+  | `fsck` after repack and gc | ok | ok |
+  | head, plain files | 957,926 B | 857,913 B |
+  | every version, plain files | 8,682,837 B | 7,230,700 B |
+  | store after ingest | 201,365 B | 174,567 B |
+  | store after the sessions | 1,567,387 B | 1,533,274 B |
+  | store after `repack` and `gc` | **730,534 B** | **651,842 B** |
+  | git, loose | 4,519,885 B | 3,905,840 B |
+  | git after `git gc` | 767,243 B | 731,220 B |
+
+  Per tool call, ms, p50 / p99 (seed 397; seed 398 in brackets): read 0.60 / 1.59 (0.60 / 2.08), list 0.47 / 4.53 (0.49 / 3.92), search 0.86 / 1.45 (0.84 / 3.62), passages 2.30 / 3.48 (2.17 / 4.52), status 0.57 / 0.97 (0.58 / 1.66), diff 0.43 / 0.91 (0.43 / 1.39), history 1.30 / 2.99 (1.29 / 6.54), commit 1.97 / 3.78 (2.42 / 17.6), draft_open 1.17 / 1.83 (1.52 / 8.88), draft_promote 1.54 / 2.51 (1.99 / 9.40), **edit 7.73 / 45.8 (9.62 / 125)**, **write 8.72 / 45.2 (10.5 / 55.8)**.
+- Reading it:
+  - Every version came back exact: 200 reads at an old commit and 241 checkouts (the promoted drafts fast-forward, so 201 distinct commits), both seeds.
+  - After `repack` and `gc` the store holds the whole history in 5% (seed 397) and 11% (seed 398) fewer bytes than git after `git gc`, and in 8.4% and 9.0% of the plain bytes of every version. Between repacks it grows faster: 1.5 MB after 200 sessions against git's 3.9 to 4.5 MB loose, so a store that an agent writes all day wants a repack now and then (`live --gc-every` does gc, not repack).
+  - Reads, lists, searches, status, diff, commits and drafts all answer in about 2 ms at the median and under 18 ms at p99. Edits and writes are the slow calls, 8 to 10 ms at the median and 45 to 125 ms at p99: each one re-reads and re-indexes the changed file, and the tail falls on the large tables (whole-file writes of up to about 70 KB). Not profiled further tonight.
+- Checks: docs and a script only, no kernel code; the kernel's tests are not affected. Privacy scan clean.
+- Verdict: **kept** (a measurement; no change to ikam).
+- Next: profile edit and write on a 70 KB file (re-index cost per call); a repack trigger by size for `mcp` and `live` (an option), then this run again; the same workload in the 2026-07-28 era once E406 lands.
+- Not measured: the Mac; Claude Code as the client (the SDK client stands in); concurrent agents on one store; office files changed through MCP (tools carry text only, so office files were read, not edited); more than one run per seed.
+- Run: `python3 -I experiments/agent-workload/agent_workload.py IKAM_BIN WORK 200 397` (and seed 398).
+### E398 live-crash (what `ikam live` and `ikam mcp` keep through a kill -9, and `live --edit-journal`)
+
+- Branch / parent: exp/398-live-crash / main 437aef6
+- Question: E374 checked that `db serve` keeps every append it answered through a SIGKILL. Do `ikam live` (WebDAV, watched folders) and `ikam mcp` (the agent tools) keep every edit they answered, and does the store come back clean? (Night 3 of the trip-week plan; business case: AI file service.)
+- Setup: `experiments/crash-safety/kill_live_mcp.py`, 20 trials a setting, seeded. `live`: a fresh store, a writer PUTs small files (10 B to 4 KB) over WebDAV one after another (`live`, no pause) or in bursts of about 15 with 0 to 3 s pauses (`live-burst`, a person saving or a sync tool), and the process gets SIGKILL after 0.2 to 3 s (1 to 10 s for bursts). A PUT answered 201 or 204 counts as acknowledged. Checked: what `main` holds right after the kill, then after the process has started again and stopped cleanly (SIGTERM, which commits pending edits), and `ikam fsck` both times. `mcp`: a scripted client writes 1 to 5 files and commits, over and over, killed the same way; every commit answered must check out exactly and `main` must be the last answered or the one in flight. Linux cloud, 4 CPUs.
+- Found on main: `live` answers an edit before it commits it (after `--commit-after`, 1.5 s of quiet), so a kill loses every edit answered since the last commit, and **everything** under a writer that never pauses for 1.5 s. The edits' objects are in the store (synced one by one), but no tree in any commit names them. The store was sound every time. `mcp` kept every commit.
+- Change: `ikam live --edit-journal` (off). Each edit, before it is answered, is appended to `<store>/live-journal` as one JSON line (a first line names the ref and the commit the edits apply on; a put names its content id) and synced. A commit or a drop empties the journal. On start, a journal left by a killed process is committed on its ref as "live: N edit(s) recovered after a restart"; a last line cut off mid-write was never answered and is left out; if the head already holds the edits (killed between the commit and the emptying), nothing is committed twice. Refused with `--deferred-sync`, where objects are not synced until a commit, so a journal of ids could name content that is gone. `ikam mcp` is left as it is: its edits are pending until the agent's own `commit`, by design (the tools say so), and at exit it leaves them uncommitted.
+- Results (20 kills each; PUT times are each answered PUT's round trip, over all trials):
+
+  | setting | binary | PUTs answered | lost after the kill | lost after a restart | fsck | PUT p50 / p99 | restart |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | `live`, steady writer | main | 2,660 | 2,660 (20 of 20 trials) | 2,660 | 20 / 20 | 7.80 / 186.8 ms | 0.024 s |
+  | | branch, off | 3,474 | 3,474 (20) | 3,474 | 20 / 20 | 8.51 / 15.8 ms | 0.023 s |
+  | | branch, `--edit-journal` | 4,048 | (4,048 not yet committed) | **0** | 20 / 20 | 8.79 / 16.7 ms | 0.042 s |
+  | `live-burst` | main | 1,460 | 696 (15) | 696 | 20 / 20 | 6.36 / 13.7 ms | 0.022 s |
+  | | main, `--deferred-sync` | 1,325 | 947 (18) | 947 | 20 / 20 | 3.22 / 8.9 ms | 0.022 s |
+  | | branch, off | 1,425 | 930 (16) | 930 | 20 / 20 | 6.94 / 16.0 ms | 0.022 s |
+  | | branch, `--edit-journal` | 1,442 | (940 not yet committed) | **0** | 20 / 20 | 7.41 / 15.0 ms | 0.042 s |
+  | `mcp` | main | 1,405 commits | 0 | | 20 / 20, head ok 20 | | 0.023 s |
+  | | branch | 1,204 commits | 0 | | 20 / 20, head ok 20 | | 0.026 s |
+
+  No file was ever torn (a file in `main` with bytes other than one PUT's). The journal costs about 3 to 7% on a PUT's median here (one more sync after the per-object ones). Main's 187 ms p99 in the steady run is one slow stretch on a shared host; the earlier run of the same set gave 7.55 / 14.9 ms.
+- Checks: `the_edit_journal_keeps_answered_edits_across_a_kill` (puts, a folder, a copy, a rename and a removal answered and never committed, the process dropped with no flush; a torn last record; a commit whose journal was not emptied, which must not commit twice). `cargo test --release --features embed`: 377 pass, 0 fail; clippy `-D warnings` clean. The fixed benchmark is not affected (no change to what is stored).
+- Verdict: **kept** as an option, off (one more sync per edit; a choice for a store where answered must mean kept, such as an agent or a sync tool writing over WebDAV).
+- Next: a size or age cap on `--commit-after` under a writer that never pauses (a steady writer here never committed at all, journal or not); the journal for `--watch` folders measured on their own (they use the same path); `ikam mcp --commit-on-exit` if agents want it.
+- Not measured: the Mac (APFS sync costs differ); a power cut of the machine rather than the process (the journal relies on `sync_data` as every store write does); large files; Finder as the client.
+- Run: `python3 -I experiments/crash-safety/kill_live_mcp.py IKAM_BIN WORK 20 "live;live-burst;live-burst:--deferred-sync;mcp"` with main's binary, and `"live;live-burst;live:--edit-journal;live-burst:--edit-journal;mcp"` with the branch's.
+### E402 rowpack (a row codec trained per table, after Kumo's DiskGraph, against zstd with a trained dictionary)
+
+- Branch / parent: exp/402-rowpack / main 437aef6
+- Question: Kumo's storage engine stores each small row encoded on its own against a context trained on a sample of the table (column dictionaries, integer widths, fallback tags), with no general compressor on a read. ikam stores each database event (its idempotency key, row key and JSON value) as content, the smallest of raw, zstd and zstd with a trained dictionary. Would such a context make those rows smaller or cheaper to read, and does it help the fixed benchmark's `structured` corpus? (Night 3 of the trip-week plan, from the Kumo ideas, idea 5.)
+- Change: `src/rowpack.rs`, measured only, with nothing in the kernel writing it. A row is cut into literals and slots: a JSON string in value position is a string slot, and any other run of digits is a digit slot. The literals and slot kinds are the row's shape. `Context::train` keeps every shape seen at least twice, and for each slot the values seen at least twice (a one-byte dictionary), a digit width the sample always shares with a leading zero, and string templates with their digit runs taken out (`word#`, `w# w# w#`). `encode` writes the shape index, two-bit tags (dictionary, number, template, raw) and each slot's payload. It refuses a row of an unknown shape, and it refuses any encoding that does not decode back to the row's bytes. `to_bytes` and `from_bytes` give the context's stored size. Test `rows_come_back_byte_for_byte` covers JSON with escapes, unclosed strings, leading zeros, numbers too big for 64 bits, digits in keys, binary bytes and empty rows. `cargo test --release --features embed`: 377 pass, 0 fail; clippy `-D warnings` clean.
+- Run (Linux cloud, 4 CPUs; `examples/rowpack.rs FILE lines|events`, zstd level 3 as the store writes). Each row is stored as the smaller of raw, zstd, and zstd with the best of zstd's trainer at repack's three dictionary sizes, counting the 5-byte header and the dictionary. Rowpack is counted with the same header and its context. Both are trained on the same sample of every k-th row, at most 10,000. Decode is the fastest of five passes over 50,000 rows, with the dictionary prepared once:
+
+  | rows | raw | zstd + dictionary, per row | rowpack, per row | each row's smaller | decode zstd + dict | decode rowpack |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | E377's 200k rows as events (`[date, word, num, pad]`) | 29.6 MB | 14.33 MB | 8.93 MB | 8.93 MB | 360 ns | 264 ns |
+  | E377's 200k rows as events (`{"date":..}`, the views form) | 35.6 MB | 14.58 MB | 8.93 MB | 8.95 MB | 443 ns | 362 ns |
+  | `structured`'s `changes.ndjson`, line by line (2,906 rows) | 599 KB | 139 KB | 156 KB | 101 KB | 257 ns | 127 ns |
+
+  Rowpack encoded 199,991 of the 200k events (5 shapes, a 3.4 KB context) and every line of the ndjson (2 shapes, 4.8 KB). Every encoded row decoded to its exact bytes. The commit ids in `changes.ndjson` (40 hex digits, unique past the dictionary) stay raw in rowpack, which is why zstd wins there on most rows. Training took 8 to 29 ms.
+- What this does not change: the fixed benchmark stores `changes.ndjson` as one file, and zstd on the whole file is 29.7 KB, a fifth of the best per-row figure. So a per-row codec cannot improve the bench's cost or north score, and this branch leaves both unchanged, since nothing writes rowpack. The gain is for database rows, which are stored one event at a time: 38% smaller than zstd with a dictionary, and a quarter less decode time. In E381's 93.7 MB 200k-row store, the events are about 14 MB of it.
+- Fixed benchmark (`cargo run --release --example bench -- --json`, all eleven cost corpora and the three north corpora), this branch against main 437aef6 in one session: bytes, proxy and read scores 5.7493, 3.8185 and 5.7140, north score 0.3060, all as on main; every reconstruction exact and fsck clean; every non-timing field equal corpus by corpus. Cost score 0.2474 here against 0.2375 on main, its timing noise. Nothing in the store writes rowpack, so neither score can move until it does.
+- Review fix: `Context::from_bytes` checks each length from the bytes before adding it (`checked_add`, `usize::try_from`), so a corrupt or hostile context answers an error, never an overflow. The test adds a context with a `u64::MAX` length and every cut of a real context.
+- Verdict: **kept** as a measured codec (`rowpack.rs`, unused by the store, so off). The next step is to make it a stored encoding the planner picks per row, a tag naming its context as "Y" names its dictionary, with gc keeping the context. Then measure the store bytes and point-read p50 through `db serve`.
+- Not measured: the Mac; zstd level 19 (the run was too slow for the night); hex and base64 strings as their own slot kind; a context per table rather than per sample; repack picking it.
+### E412 collector-load (a collector's database under `db serve`: what grows, and what the reader waits on)
+
+- Branch / parent: exp/412-collector-load / main 437aef6
+- Question: a collector is a set of scheduled jobs, each polling a source every 15 minutes and writing what it saw, with a reader that asks once an hour what changed. How does `db serve --live` carry that load over days: what does a batch append cost, how fast does the store grow and from what, does a read straight after a write see every row, and what does the hourly reader wait on? (Daytime batch of the trip-week plan; business case: records collected on a schedule.)
+- Setup: `experiments/collector/collector_load.py` (synthetic rows, 127.0.0.1 only). 8 jobs of 250 items each; every poll 1% of items turn over, 5% change price, 2% change stock and status; time is simulated, so 96 polls a day run as fast as the server takes them. Each poll writes, per item, an observation row `t/obs/JOB/ITEM/TS` (JSON, about 230 bytes), an index entry `i/obs/by_time/TS/JOB/ITEM` and the item's latest row `t/latest/JOB/ITEM`, and removes the latest row of each item that left; every event carries an idempotency key. `per-job` sends one append per job per poll (8 a poll, 750 events each), `per-tick` one append per poll (6,000 events). After every fourth poll the reader scans one job's latest rows, counts the last hour's index entries and scans the first 500 of them, and checks it saw every row just written. 3 days: 576,000 observations, 1.73M events, 310 MB of keys and values. Main's binary, `--live`, Linux cloud, 4 CPUs, one run each.
+- Results:
+
+  | | per-job | per-tick |
+  |---|---|---|
+  | wall time, 3 days | 175 s | 133 s |
+  | append p50 / p95 (day 3) | 25 / 84 ms | 188 / 1,689 ms |
+  | append max | 1.5 s | 2.1 s |
+  | hourly latest-rows scan p50 (days 1, 2, 3) | 392, 593, 665 ms | 9, 11, 14 ms |
+  | last hour's count / 500-row scan p50 | 5-7 / 3.5-4.5 ms | 6.5-7.4 / 3.4-4.4 ms |
+  | rows the reader missed | 0 | 0 |
+  | store after day 1, 2, 3 | 265, 565, 867 MB | 244, 505, 777 MB |
+  | bytes per observation | 1,505 | 1,348 |
+  | resident (day 3) | 630 MB | 533 MB |
+
+  - Read-after-write held: every hourly read saw every row of the poll just written, in both modes.
+  - The hourly latest-rows scan is slow in `per-job` because it pays the fold: `--live` defers appends (`--defer-kv 20000`) and folds them into the views before a read, and four polls of 6,000 events pass the 20,000 between readings. In `per-tick` the fold lands in the poll's own append just before the reader, so the read is fast and that append is the slow one (p95 1.7 s). Either way one request a reading waits about half a second for the fold.
+  - The store grows by about 300 MB a day, 2.8 times the keys and values written.
+- Where the bytes go (`examples/db_squash.rs` on a copy of the stopped `per-job` store): every append commits the database with the one before as parent, so the store keeps every version of every view chunk an append rewrote, though the head's log and views alone hold the data. Pointing the ref at a commit of the same tree with no parent, collecting what nothing needs and cleaning the packs: **866.6 -> 668.2 MB (-23%)**, 2,444,102 -> 1,962,253 objects (481,850 deleted), in 1.4 s, 25.9 s and 11.2 s; all 1,154,000 keys read the same; the latest-rows scan 10.9 -> 13.5 ms, the count 0.2 -> 0.3 ms (in-process, no fold owed). Then the incremental cold pass (E268) on top: 668.2 -> 580.3 MB (another 13%, 33% in all), but it took 827 s and the latest-rows scan rose to 34.6 ms. With grouping (`cold-group`) the pass had not finished after 45 minutes and was stopped.
+- Found on main: `ikam repack` (and the other commands outside `db serve`) on a pack store open it as a store on disk, see no objects and report `before=0 after=0 applied=false`: they do nothing and say nothing about why.
+- Change (measurement only): the load script; `examples/db_squash.rs`; `Repo::into_store`, which gives up the store, so an example can call a backend's own maintenance (`PackStore::compact`) after `Repo::gc`.
+- Checks: `cargo test --release --features embed` (378 pass, with E414 on top) and clippy `-D warnings` clean; no kernel behaviour changed.
+- Fixed benchmark: not run; no default storage changed.
+- Verdict: **measured**. For a collector: send one append per job per poll (`per-tick` cut store 10% and wall time 24% but made appends 7 times slower at p50); expect about half a second of fold a reading; and a quarter of the store is old view versions only history reaches.
+- Next: E413 folds deferred appends when a database goes quiet, so the reader after a burst does not pay the fold; then a `db squash` command for a stopped pack store, and a clear error from the commands that cannot open one.
+- Not measured: the Mac; real collector rows (synthetic JSON stands in); more than 3 days; `--plain-writes`, E391's lean ledger and E392's catch-up fold (PRs 84 and 83, not merged); dedup of observation rows that repeat the item's last one (most rows here differ only in `observed_at`).
+- Run: `python3 -I experiments/collector/collector_load.py IKAM_BIN WORK 3 8 250 "--live" per-job KEEP`; then `cargo run --release --example db_squash -- COPY_OF_STORE [cold|cold-group]`.
+
+### E415 collector-options (Night 2's lean ledger and catch-up fold, and `--plain-writes`, on E412's collector)
+
+- Branch / parent: exp/415-collector-options / E412
+- Question: three options already built for large loads, not yet merged or not on by default, may suit a collector: `--plain-writes` (on main), E391's `--lean-ledger` (PR 84) and E392's paged catch-up fold (PR 83). Under E412's collector, what does each do to append and read latency, memory and the store?
+- Setup: `experiments/collector/collector_load.py` as E412: 8 jobs of 250 items, `per-job`, 3 simulated days (576,000 observations), `--live` plus each option; E391's and E392's binaries built from their branches with their review fixes (local heads 3270855 and ddb8163). Linux cloud, 4 CPUs, one run each, one after another.
+- Results (per day 1, 2, 3 where three numbers are given):
+
+  | | `--live` (main) | `+ --plain-writes` | E391 `+ --lean-ledger` | E392 (catch-up fold) |
+  |---|---|---|---|---|
+  | wall time | 178 s | **88 s** | 158 s | 165 s |
+  | append p50 | 18, 24, 27 ms | 14, 17, 15 ms | 18, 20, 22 ms | 18, 20, 24 ms |
+  | append p95 | 60, 85, 98 ms | 31, 48, 36 ms | 55, 57, 65 ms | 55, 62, 87 ms |
+  | hourly latest-rows scan p50 | 358, 614, 645 ms | **152, 181, 194 ms** | 309, 588, 546 ms | 364, 488, 622 ms |
+  | resident | 304, 456, 639 MB | **103, 111, 158 MB** | **137, 177, 193 MB** | 221, 369, 504 MB |
+  | store after 3 days | 866.6 MB | 1,194.0 MB (+38%) | 866.6 MB | 866.6 MB |
+  | rows the reader missed | 0 | 0 | 0 | 0 |
+
+  - `--lean-ledger` cuts resident memory to a third (639 -> 193 MB on day 3) with the same store bytes and a little faster appends. It is the one to turn on for a collector.
+  - `--plain-writes` halves the wall time, cuts the reader's wait to a third and memory to a quarter, for 38% more store (it skips compressing view writes). With E414's `db squash` to give back history, that may be the better trade on a laptop with a large disk; not measured together here.
+  - E392's paged catch-up fold lowers memory by a fifth (504 against 639 MB) and changes little else: here the folds are of 20,000 events at a time, not the long catch-ups it was built for.
+- Change: none (a measurement; the options are on main or on their branches).
+- Fixed benchmark: not run; nothing changed.
+- Verdict: **measured**. For a collector: `--live --lean-ledger` once PR 84 is merged; `--plain-writes` where disk is cheap and memory or time is not.
+- Not measured: the Mac; options together (lean ledger with plain writes, with E413's idle fold); `db squash` on a plain-writes store; more than one run each.
+- Run: `python3 -I experiments/collector/collector_load.py IKAM_BIN WORK 3 8 250 "--live;--live --plain-writes"`, and with each branch's binary and its flag.
+### E430 compute-graph (op graphs on ikam: gradients, Newton-CG, sensitivities)
+
+- Branch / parent: exp/430-compute-graph / main 437aef6
+- Question: can a JAX-like engine (graphs of tensor ops, autodiff, solvers) be built from ikam's own pieces, with no new foundation, and does it give right answers on nonlinear mechanics with known solutions? (The owner, Nov 26; plan: `docs/plans/2026-11-26-math-engine.md`.)
+- Change: new crate `packages/compute` (`ikam-compute`), outside the kernel and opt-in. Tensors as content (`ikT1`); `ir::Graph` with ops as graph-object nodes (`put`, `load`, `commit_at`, `load_at`, `inline`); pinned float ops (`pinned.rs`, libm); `grad` (reverse mode) and Hessian-vector products (reverse over reverse) as graph transforms; `solve::Minimizer` (Newton-CG, Armijo with a rounding slack, a step budget option) and `sensitivity` (adjoint at an equilibrium).
+- Results (`examples/engine_numbers.rs`, `tests/engine.rs`, 13 checks):
+  - Gradients against central differences on a mixed graph (matmul, transpose, reshape, broadcast, max, cumsum, slice, concat, pad, unary ops); HVP against differences of the gradient.
+  - Elastica, end-moment bend of 120 degrees: tip error 2.42e-4 L (25 segments), 6.05e-5, 1.51e-5, 3.78e-6, 9.45e-7 L (400), second order; one Newton step each, 0.2 to 5.6 ms.
+  - End load PL^2/EI = 1, 200 segments: tip deflection 0.30172 L, shortening 0.05643 L (the published elastica values), 4 Newton steps.
+  - Adjoint sensitivity of a tip coordinate to a load matches re-solving.
+- Verdict: kept (capability, opt-in crate; no kernel change).
+
+### E431 stored-eval (where evaluation records belong)
+
+- Branch / parent: exp/430-compute-graph / E430
+- Question: should evaluation be stored per op node (like derivations) or per whole graph?
+- Change: `memo.rs`: `eval_stored` (one record per node, key from the op and argument ids) and `eval_graph_stored` (one record per graph and inputs, `memo/g/<hex>`), both in a database with the event's idempotency key equal to the key, so a different answer for the same key is refused; `check` re-runs and compares.
+- Results: 44-node gradient graph: per node 2,332 us first, 542 us rerun, against 9 us plain; per graph 82 us first, 4 us rerun. A tampered stored value is caught by `check`.
+- Found: the derivation ledger can't hold these (WASM floats are off), hence the database.
+- Verdict: kept; record whole steps. Next: E435 (pinned-float functions in the ledger).
+
+### E432 planned-loop (graphs inside a fixed-period loop)
+
+- Branch / parent: exp/430-compute-graph / E431
+- Question: can an interpreted op graph run inside a 1 kHz control loop, and if not, what does?
+- Change: `plan.rs` (`Plan`: fixed buffers, every op pinned, bit-identical to `eval`), `Minimizer::plan` (`PlannedMinimizer`: same steps and bits as the interpreted solver, no allocation per solve), `run.rs` (steps recorded as a stream and committed on `runs/<name>`).
+- Results (4-CPU Linux container): 44-node gradient p50 0.64 us planned against 3.14 us interpreted. A downstream 1 kHz loop (PI and feedforward, two warm-started Newton steps per tick, 24-segment rod): planned compute p50 107 us, p99 198 us, 0 misses in 3,000 ticks (7 in 10,000, container jitter); interpreted p50 895 us, 1,152 misses in 3,000. Telemetry: every step recorded, 0 dropped, writer done 14 ms after the loop; a second run records the same commit.
+- Verdict: kept.
+
+### E433 model-shares (compute graphs and tables across projects)
+
+- Branch / parent: exp/430-compute-graph / E432
+- Question: can one project publish a model (graph and tables) and another use it, through ikam's scoped shares only?
+- Setup: downstream, two projects: one publishes a yielding-section energy graph that fixes no sizes and its moment-curvature tables as records; the other imports both by a graph share and a records share, inlines the graph into its rod energy, and checks the rod against the tables. In-process (`import_share`) and through one `ikam host` serving both projects (`/shares/issue`, `/from/S/N/records`, `/from/S/N/merge`).
+- Results: graph and records arrive; a record outside the share's range does not; the rod on the imported graph reproduces the imported tables (210 solves, worst curvature error 7.7e-5); merging the same shares again gives the same commits; a share for another project, after expiry or after revocation is refused.
+- Found:
+  - A records share copies record bytes only: a content id in a record arrives dangling, so tables keep values inline (E437 proposes an option).
+  - `/from/S/N/records` answers non-UTF-8 values with replacement characters (lossy); merge is exact (E434).
+  - No public tree edit puts a graph at a path; `ikam-compute` carries its own (E438).
+  - Loading a yielding model by a moment past its limit point stalls Newton; prescribed displacements and continuation are needed (E439).
+- Verdict: kept (capability in `ikam-compute`: `Graph::inline`, `commit_at`, `load_at`; findings planned as E434 to E439).
+### E440 explorer (one page that lists a host's projects, links their demos and serves each at /p/NAME/)
+
+- Branch / parent: exp/440-explorer / main 437aef6
+- Question: `ikam host` (the tenant host, E312 onward) picks a project by its Host header, so every project needs its own host name. A front door that gives one host name per port (a reverse proxy, a private network's serve command) cannot reach ten projects from one address. Can one host name list the projects a caller may open, link each to its demos and code, and serve each project's own pages under a path, with projects still kept apart? And is there one demo per thing ikam is used for, built from the repo alone?
+- Change:
+  - Config lines (all optional): `explorer HOSTNAME` names a host that lists projects instead of serving one; `title NAME TEXT`, `about NAME TEXT` and `link NAME GROUP URL LABEL` describe a project. A link's URL is `http(s)://...`, a `/path`, or a path inside the project (`file?path=x`, served under `/p/NAME/`). An explorer name that is also a project's `host` line is refused.
+  - On an explorer host: `/` lists only the projects the caller's password or token opens (no match: 401 asking for a password, as a wrong password does); `/projects/NAME` shows the title, about, the caller's role, a search box and the links by group (404 for a project the caller can't open); `/p/NAME/...` is that project's own server, with its users, roles, rates and body limit (401 for a project the caller can't open, so a name is not confirmed to someone without it).
+  - The ui's links are relative to a `<base href>`, which the host sets to `/p/NAME/` on HTML pages served there (`/` elsewhere, so a project's own host name is as before). A WebDAV MOVE or COPY under `/p/NAME/` keeps its destination in that project; a destination in another project is refused (400).
+  - `BodyLimit` takes the path as well as the Host header, so `/p/NAME/` uploads get that project's `max-body`.
+  - `scripts/explorer-demo.sh` (with `explorer-demo.py`, standard library only) builds one store per use case from the repo and its examples, writes the host config with titles, abouts and links, issues one scoped share, starts the host on 127.0.0.1 and runs its checks. Projects: files (live filesystem, three commits, a copy kept once), search (text search and ask over the docs), lab and partner (a scoped share: partner reads lab's `pub/` only), nets (a night planned on the loop net), loop (a night driven one firing at a time by `loop_drive`, and the net), mcp (a recorded `ikam mcp` session), db (a recorded `db serve` session, read at an earlier commit), math (pointers to the compute engine), and wiki when a MediaWiki dump is given (its first pages one file each, rebuilt byte for byte). `EXTRA` adds link-only projects and `LINKS` more config lines, for deployments that keep their own.
+- Checks: `explorer_lines_are_checked` (bad names, links and an explorer that is also a project host) and `the_explorer_shows_and_serves_only_the_projects_a_caller_opens` (401 with no or a wrong password and for an unknown project, a viewer sees only its projects, titles and labels escaped, links by group, role shown, 404 and 405, the base set under `/p/NAME/` and not on a project's own host or on dav, a read-only role refused a PUT, MOVE kept in the project and refused into another, body limits by path). `cargo test --release --bin ikam`: 65 pass, 2 ignored; clippy `-D warnings` clean. The demo script, Linux cloud, 300 pages of a synthetic MediaWiki dump: 39 of 39 checks (each project listed, its page and its files open, base tag, a read through the share, a file outside the share 404, search finds, unknown project 401), `fsck` ok on all 11 stores, wiki round trip exact, about 10 s after the build.
+- Verdict: **kept** (a capability; nothing changes for a host without `explorer` lines).
+- Not measured: a real enwik8 (the host that serves it refused this cloud; the script reads the first 64 MB of the dump given); a project's own pages under `/p/NAME/` beyond the ui, dav and shares (the `/api` routes take their paths as before and were tried for status and search only); more than one explorer host name in use at once (allowed, tried with two in the script).
+- Run: `ROOT=DIR [ENWIK=enwik8 PAGES=3000] [EXPLORER="NAME"] [VIEWER=user:salt:hash] [SERVE=1] packages/kernel/scripts/explorer-demo.sh`.
+
+### E391 lean-ledger (a loading server's ledger of derivations)
+- Branch / parent: exp/391-lean-ledger / main 437aef6
+- Question: with the seed index bounded (E383, `--seed-index-max`), a 1M-row load through `db serve --live` still grows about 1 MB every 1,000 rows. What holds it, and can it stop growing with the same store?
+- Profile (valgrind massif, 400k rows with `--live --seed-index-max 50000`; one run, not committed): of a 380 MB heap, 170 MB was the arguments of every derivation the ledger keeps decoded in memory (`Vec<Arg>` in `Ledger::by_output`); the ledger is a cache of records already in the store.
+- Change (option): `Repo::lean_ledger` and `db serve --lean-ledger` (off; not part of `--live`). The ledger keeps, for each output, the ids of the records that derive it, not the decoded derivations; a lookup reads those records from the store (`read_derivations`, `each_derivations`). `has_output` and `outputs_from` answer from the ids alone. Repack and the library walk derivations through `each_derivations`, so they work with either ledger.
+- Results (`experiments/seed-index/load_mem.py`: E354's indexed rows in 2,000-row batches; one run each, 4-core cloud machine, with other runs sharing it; resident is VmRSS):
+
+  | 1M rows | `--live --seed-index-max 50000` | + `--lean-ledger` | `--live` (250k bound) | + `--lean-ledger` |
+  |---|---|---|---|---|
+  | resident at 1M | 1,026 MB | **293 MB** | 1,036 MB | **299 MB** |
+  | growth, 500k to 1M rows | 0.98 MB per 1,000 | 0.10 MB per 1,000 | 1.07 MB per 1,000 | 0.15 MB per 1,000 |
+  | load time | 330 s | 355 s | 365 s | 379 s |
+  | store | 1,123.5 MB | same bytes | 1,124.1 MB | same bytes |
+  | count after a restart | 1,000,000 | 1,000,000 | 1,000,000 | 1,000,000 |
+
+  Point reads (`experiments/lean-ledger/read_lat.py`: 200k rows, a restart, then 3,000 random gets, two runs each): p50 0.80 against 0.79 ms, p99 1.55 and 1.76 against 1.29 and 2.22 ms (noise both ways), the same bytes read, resident 100 against 74 MB. The fixed benchmark: bytes, proxy, read and north scores equal to main (5.7493, 3.8185, 5.7140, 0.3060); only timing fields differ.
+- Checks (380 kernel tests pass, release with `--features embed`; clippy `-D warnings` clean; new in tests/lean_ledger.rs): reads and every derivation the same with either ledger; a lean ledger through repack and `gc`, with reads and `fsck` after; a full one the same; a lean handle refreshing derivations another handle wrote. `db_live` checks `--lean-ledger` is not implied by `--live`.
+- Verdict: **kept** (an option, off: memory that stops growing with the load, for a store read on each derivation lookup and a 4 to 8% slower load here).
+- Not measured: the Mac; a workload heavy in derivation lookups (repack of a large store, the library's walks), where each lookup now reads records; more than one load run each; a mixed read and write load (E393).
+- Run: `python3 -I experiments/seed-index/load_mem.py IKAM_BIN WORK 1000000 100000 "--live --seed-index-max 50000;--live --seed-index-max 50000 --lean-ledger;--live;--live --lean-ledger"`, and `python3 -I experiments/lean-ledger/read_lat.py IKAM_BIN WORK 200000 3000 "--live;--live --lean-ledger"`.
+### E399 view-chunk (a smaller chunk target for served views: `db serve --view-chunk BYTES`)
+
+- Branch / parent: exp/399-view-chunks / main 437aef6
+- Question: E381 left the rest of a served view's update after a change (zstd and BLAKE3 on each rewritten index chunk) for later and named a smaller chunk target as one way to cut it. A change to 100 rows rewrites every index chunk those rows fall in, and a chunk is up to 32 KiB, so each update compresses and hashes far more than it changed. Does a smaller target for the views' chunks alone bring the lookup after a change below E381's 59 ms (plain) and 127 ms (planned), and for how much store? (Night 3 of the trip-week plan; business case: databases on ikam with mixed write and read traffic.)
+- Change: `graph.rs`'s content-defined cutting takes its bounds as an argument (`GRAPH_CHUNK`, the old 4 KiB and 32 KiB, is the default), and `Repo::graph_cut` holds them; `sibling` copies them. `db serve --view-chunk BYTES` (off; needs `--views`; 1K to 1M) sets `Served::chunk`: while the served views build or update, `graph_cut` is BYTES/8 to BYTES and is restored after, as `--plain-view-writes` does with `plain_hot_writes`. A graph has to be edited with the bounds it was built with (`splice` re-cuts until a new boundary meets an old one), so the bounds are part of a view's rules text and kept views (`--keep-views`, E380) built with other bounds are built afresh. The database's own graphs keep the default.
+- Checks: `views_follow_appends_and_match_a_build_at_the_head` now runs four ways (planned and plain, with no option, 1 KiB and 2 KiB): the updated views give the same rows as a build at the head. With the option off a fresh store's ingest and a 200k-row store's first view build give byte-identical stores on main and on this branch. `cargo test --release --features embed`: 376 pass, 0 fail; clippy `-D warnings` clean.
+- Run (Linux cloud, 4 CPUs; `experiments/view-writes/view_edit.py` as in E381, 100 rounds of 100 changed rows, a point read, a lookup; the 200k-row store is now made by `experiments/view-writes/make_store.py`, which needs no PostgreSQL). Main 437aef6 and this branch in the same session:
+
+  | rows changed a round | writes | main | 8 KiB | 4 KiB | 2 KiB |
+  | --- | --- | --- | --- | --- | --- |
+  | 100 neighbours | planned | 127.3 ms (112.4 again), 33.5 MB | 73.2 ms, 39.6 MB | 62.3 ms, 44.0 MB | 57.2 ms, 49.3 MB |
+  | 100 neighbours | plain | 57.5 ms (50.1 again), 47.6 MB | 39.4 ms, 48.0 MB | 36.7 ms (36.0 again), 50.7 MB | 31.6 ms, 53.0 MB |
+  | 100 from 100 batches | planned | 147.0 ms, 43.2 MB | 103.9 ms, 49.5 MB | 96.5 ms, 53.6 MB | - |
+  | 100 from 100 batches | plain | 81.8 ms, 56.8 MB | 65.0 ms, 57.8 MB | 62.1 ms, 60.1 MB | - |
+
+  Each cell is the lookup p50 after a change and how much the store grew over the 10,000 changes. Lookup max fell with it (neighbours, plain: 104 to 76 ms at 4 KiB). The first lookup (the build), the point read that folds the changes and the appends are about the same with or without the option.
+- Fixed benchmark (AGENTS.md section 7): unchanged. With the option off the bounds are the old constants, every graph is cut as before, and the stores above are byte-identical; the option is in the server binary only and off by default.
+- Verdict: **kept** as an option (off by default). 4 KiB is about half the lookup after a change, planned (127 to 62 ms) and plain (58 to 37 ms), below E381's line both ways; it costs 3 to 11 MB more store over 10,000 changed rows here, and smaller chunks mean more objects for a cold read of a whole view.
+- Not measured: the Mac; more than 200k rows; a cold scan of a whole view with small chunks; with `--keep-views` across a restart; what `gc` gives back; a cheaper codec for view chunks (the other E381 idea).
+### E403 column-stats (column statistics gathered in the BM25 view build's own pass)
+
+- Branch / parent: exp/403-column-stats / main 437aef6
+- Question: Kumo's ingest keeps column statistics (moments, distinct counts, quantiles, category counts) as it reads a table once, for feature normalization and its planner. ikam's BM25 view build (E382) already reads every row of a table in one pass. Can the same statistics come from that pass for under 5% of the build's time, and do they equal an exact second pass, with distinct counts within HyperLogLog's error? (Night 3 of the trip-week plan, from the Kumo ideas, T4.)
+- Change: `src/colstats.rs`. `TableStats::observe(row)` reads one row's top-level JSON fields (an object's keys, or an array's positions as "0", "1", ...). For each field it keeps count and nulls, and for numbers: Welford mean and variance, min, max, and a merging t-digest (k1 scale, compression 100) for quantiles. Distinct values go into HyperLogLog (2^12 registers, about 1.6% standard error). String and boolean value counts are kept while a column has at most 256 distinct values. `Repo::bm25_view_build_with_stats(db, prefix, &mut stats)` builds the same view as `bm25_view_build` and calls `observe` on each row it already reads. `Repo::put_table_stats` keeps `to_json()` as a derived content: the derived view. Nothing calls them unless asked, so the option is off, and `bm25_view_build` and every other caller are unchanged. Test `stats_match_an_exact_pass` covers 50k rows of objects and arrays, nulls, nested values, booleans, a row that is not JSON and an escaped string. `cargo test --release --features embed`: 377 pass, 0 fail; clippy `-D warnings` clean.
+- Run (Linux cloud, 4 CPUs; E382's `examples/bm25_build.rs 200000`, now with `plain`, the view alone, and `stats`, the view, the stats and the stats kept. In `stats` the example also compares the stats with an exact second pass over the same values):
+
+  | | runs | build p50 | build mean | view root |
+  | --- | --- | --- | --- | --- |
+  | `plain` | 8 | 4.63 s | 4.61 s | same |
+  | `stats` | 8 | 4.75 s | 4.74 s | same |
+
+  The stats cost about 3% of the build (p50 and mean) and no peak memory: 607 MB either way, read right after the build in two more runs of each. The first runs read the peak after the exact pass too, and showed 628 MB, the exact pass's own 21 MB (review fix).
+- Stats against the exact pass (200k rows; columns: row number, date, one of 5,000 words, a float, a run of x's): row count equal. Both number columns: min and max equal, mean and variance within 1e-13 of a two-pass sum, every quantile from 1% to 99% within 0.08% of its rank (56 and 70 centroids). Distinct estimates are off by -1.45%, +0.34%, +0.16%, -0.09% and +1.49% (200,000, 28, 5,000, 199,993 and 120 distinct), inside HyperLogLog's 1.6% standard error. The date column's 28 value counts are exact. The words column (5,000 distinct) is past the 256 kept, so it has no value counts, by design.
+- Fixed benchmark (AGENTS.md section 7): unchanged. The bench builds no BM25 view, and the view the build writes is the same root with or without stats.
+- Verdict: **kept** as an option (a library call, off unless asked): one pass gives the stats for about 3% of a view build, equal to an exact pass within each sketch's error.
+- Not measured: the Mac; `db serve` serving the stats (the endpoint and keeping them up to date with `bm25_view_update` are next); rows with deeper nesting; more than 200k rows.
+### E405 zone-maps (min, max and nulls per zone of rows, from the same pass as E403's stats)
+
+- Branch / parent: exp/405-zone-maps / exp/403-column-stats 66b892f (stacked on E403)
+- Question: Kumo-style zone maps keep, per block of rows, each column's min, max and null count, so a filtered read can skip blocks that cannot match. Can they come from the BM25 view build's pass (E403) for no more than 5% of E403's build time, equal an exact per-zone pass, and how many zones does a filtered read skip? (Night 3 of the trip-week plan, item 7.)
+- Change: `src/colstats.rs`. `TableStats::with_zones(rows)` (off unless asked for; `TableStats::default()` keeps none) adds a zone for each so many rows in the order observed. Per zone it keeps the first and last key and, per field, the rows that have it, its nulls, and the min and max of its numbers and of its strings (as stored, escapes included, compared bytewise). `observe_at(key, row)` is `observe` that also notes the key; the BM25 build now calls it, which changes nothing when there are no zones. `zones_to_read(field, Filter::Range(lo, hi) | Filter::Eq(bytes))` names the zones a matching row can be in. `to_json` adds a `zones` part only when zones are kept, so E403's stats JSON is byte for byte the same without them. Test `zone_maps_match_an_exact_pass_and_skip_what_cannot_match` covers 10 zones of 1,000 rows with nulls and checks keys, counts, nulls and ranges against the rows, and that a row-number range reads one zone, a word outside every range reads none, and an unknown field reads all. `cargo test --release --features embed`: 378 pass, 0 fail; clippy `-D warnings` clean.
+- `db serve` has no range or filter query (its routes are append, search, vsearch, view (eq), head, get, scan, count and span), so there is none to measure. The example measures one in the library instead: a filter read over the whole table (`db_prefix`) against `db_range` over only the zones `zones_to_read` names, which must find the same rows.
+- Run (Linux cloud, 4 CPUs; `examples/bm25_build.rs 200000 zones 4096`, 49 zones of 4,096 rows; keys sort as row numbers):
+
+  | | runs | build p50 | build mean | view root |
+  | --- | --- | --- | --- | --- |
+  | `stats` (E403) | 4 | 5.01 s | 4.96 s | same |
+  | `zones` | 4 | 4.94 s | 4.95 s | same |
+
+  The zones add nothing measurable to the build (the two are within run-to-run noise on this shared host, here with another build running). The stats JSON kept grows to 27.9 KB with the zones.
+
+  | filter | rows found | zones read | whole table p50 | zones only p50 |
+  | --- | --- | --- | --- | --- |
+  | row number 100,000 to 100,999 | 1,000 | 1 of 49 | 1,059 ms | **21 ms** |
+  | float 500 to 500.999 | 185 | 49 of 49 | 1,107 ms | 1,096 ms |
+  | word = word42 | 43 | 49 of 49 | 1,121 ms | 1,128 ms |
+  | date = 2026-01-05 | 7,143 | 49 of 49 | 1,178 ms | 1,132 ms |
+
+  Same rows found each way, in every run. Zone maps pay only on a field that follows key order: the row number (here the key's own order) skips 48 of 49 zones, about 50 times faster. The random float, the word and the date are spread over every zone, so every zone's range covers the filter and nothing is skipped, as zone maps predict.
+- Zones against the exact pass: all 49 zones, all 5 fields, counts, nulls and min and max equal, in all 4 runs.
+- Peak memory 628 MB (`stats`) against 715 MB (`zones`): the difference is the filtered reads after the build (`db_prefix` holds all 200k rows), not the zones.
+- Fixed benchmark (AGENTS.md section 7): unchanged; nothing in the store's write path changes and the view root is the same.
+- Verdict: **kept** as an option (a library call, off unless asked): zone maps exact and free from the same pass, and a 50-fold faster read for a filter that follows key order; no gain for fields spread across keys.
+- Not measured: the Mac; `db serve` using the zones (it would need a filter route first); sorting or clustering rows on a field so its zones narrow; zone sizes other than 4,096; more than 200k rows.
+### E404 disk-guard (`--disk-guard`: refuse what will not fit, and free what a full disk left)
+
+- Branch / parent: exp/404-disk-guard / main 437aef6
+- Question: Kumo's disk manager checks for space before an ingest, marks finished builds and evicts orphans on start. What does ikam do when the disk fills, does anything half-built get read after a kill, and would a check before large writes help? (Night 3 of the trip-week plan, from the Kumo ideas, M4; pairs with E398.)
+- On main (Linux cloud, a 48 MB tmpfs as the store's disk): ingesting 58 MB failed with only `No space left on device (os error 28)`. The ref stayed where it was and fsck passed, but the disk was left 100% full of objects no ref reaches until `ikam gc` removed them (332 and 321 objects in two runs, 1,656 for 3,000 small files). A repack on the full disk did nothing (`applied=false`).
+- Nothing half-built is read: objects are named by their content, and a ref moves only after all it reaches is written, so an interrupted command leaves only unreachable objects. Checked with `experiments/disk-guard/kill_build.py`: `db serve --live` on E399's 200k-row store was killed with SIGKILL 0.5, 1.5 and 2.4 s into a table's first search, which builds the BM25 view and keeps it on a ref (a full build takes 3.0 to 3.3 s here). In 6 of 6 kills the search ref was not there afterwards, the search after a restart built afresh and gave the same hits as an uninterrupted build, and fsck was clean. So the completion markers Kumo needs are not needed here; the gap is the disk left full.
+- Change: `--disk-guard` (off), `src/bin/ikam/diskguard.rs`. Before `ingest`, `commit DIR` and `repack`, the store disk's free space (statvfs) is compared with an estimate. Input counts at least one filesystem block per file. An ingest is estimated at twice its input plus the store (its objects, then repack's rewrite), a commit at its input, a repack at the store's size. Short of the estimate plus a tenth (1 to 64 MiB), the command refuses before writing, saying what it needs and what is free. If a guarded command still runs out of space, the store's `gc` removes the objects no ref reaches, and the message says how many and whether any ref moved (refs are read before and after: an ingest can fill the disk in its repack, after its commit moved the ref). Other commands that fail for a full disk are left as they are (review fix). Like `ikam gc`, that is only safe while the command is the store's only writer (an FsStore has no store-wide lock); the module documents it. Test `the_guard_refuses_what_does_not_fit_and_passes_what_does`.
+- Run (same 48 MB disk, the branch binary):
+
+  | case | main | `--disk-guard` |
+  | --- | --- | --- |
+  | ingest 58 MB | os error 28 after writing; disk 100% full | refused before writing (needs 121.5 MB, 48.8 MB free); disk unchanged |
+  | ingest 1.5 MB | works | works (repack applied, fsck clean) |
+  | commit of 3,000 files of 100 bytes (12 MB as 4 KiB blocks), 6.6 MB free | os error 28; disk 100% full until `gc` | refused before writing (needs 12.3 MB) |
+  | the same before the per-file block was counted, so the estimate passed | | os error 28, then 1,656 objects removed; disk back to 87%; ref and fsck as before |
+
+- Checks: `cargo test --release --features embed`: 377 pass, 0 fail; clippy `-D warnings` clean.
+- Fixed benchmark (AGENTS.md section 7): unchanged. The change is in the CLI binary only and off by default.
+- Verdict: **kept** as an option (off by default). The kill check needs no change, since nothing half-built is reachable.
+- Not measured: the Mac, and its SanDisk drive; a 1M-row view build (200k here); `db serve`'s own writes on a full disk (an append fails and its leftovers wait for `gc`); a store-wide lock, so gc could run beside other writers.
+### E408 packed-postings (BM25 postings packed several to a content, as an option)
+- Branch / parent: exp/408-packed-postings / main 437aef6
+- Question: E382 left one stored content per term in a BM25 view: 405,119 for 200k rows, most of them a term only one row has (its number, its float's digits). Its Next: pack several lists to a content, as an option. What does that save, and what does a search pay for reading a pack to get one list?
+- Change (option, off): `Repo::bm25_pack` (bytes, 0 by default; copied by `sibling`) and `db serve --bm25-pack BYTES`. When it is set, `bm25_view_build` (and so `bm25_live_build`) appends the lists in term order to a pack until the next would take it past the target, stores the pack once, and points each term's node at its range of the pack (`Arg::Range`, as the database's `kv` view points into events); a list as large as the target stays its own content. Updates rewrite the terms they touch as contents of their own, as before; searches and updates read the lists through `node_values`, so a pack is read once however many of a query's terms it holds. With the option off the view is the same graph as on main (same root).
+- Result (`examples/bm25_build.rs`, 200k rows like E382's, MemStore, Linux cloud, 4 CPUs; each mode a fresh process; queries: 200 of four kinds, each run three times and its fastest kept; two runs of off and 64 KiB):
+
+  | pack target | build | objects the build stored | bytes stored | first search, one word | query p50 | query p99 |
+  |---|---|---|---|---|---|---|
+  | off | 4.73 / 5.19 s | 213,801 | 23.78 MB | 8.5 / 10.8 ms | 0.24 / 0.26 ms | 73 / 80 ms |
+  | 4 KiB | 5.01 s | 15,232 | 6.98 MB | 0.20 ms | 0.26 ms | 93 ms |
+  | 16 KiB | 6.24 s | 11,271 | 6.77 MB | 0.29 ms | 0.27 ms | 101 ms |
+  | 64 KiB | 7.52 / 7.52 s | 10,135 | 6.59 MB | 0.35 / 0.37 ms | 0.32 ms | 116 / 88 ms |
+  | 256 KiB | 8.15 s | 9,775 | 6.92 MB | 0.61 ms | 0.56 ms | 100 ms |
+
+  Every mode ranked the 200 queries with the same keys and score bits (one hash, `f51b6d8a35ea863a`). Packing stores 14 to 22 times fewer objects and about 3.5 times fewer bytes: the lists are tens of bytes, too small to compress alone, and compress well together. At 4 KiB the build takes the same time as off; larger packs build slower (more compression work per write) and make a rare term's search read more bytes, so p50 rises from 64 KiB. The first one-word search after the build costs 8 to 11 ms off and 0.2 ms packed; I did not trace why (probably the first read of a small content loading something packs do not need, such as the shared dictionary). p99 is the queries of a common date and word, whose lists are their own contents either way; its spread between the two off runs (73 to 80 ms) and the two 64 KiB runs (88 to 116 ms) is this machine's noise, so I read no difference into it.
+- Checks: `packed_views_rank_as_unpacked` (2,000 rows with empty, repeated and non-ASCII terms; pack targets of 1 byte, 40 bytes, 4 KiB and 64 KiB against off): 49 queries at k of 1, 10 and 5,000 give the same keys and score bits from the built view, the view after an update of 55 upserts and 38 removes, the live view and the live view after the same update (past its merge threshold); at 4 KiB and up the build stores under a twentieth of the objects. `cargo test --release --features embed`: 377 pass; clippy clean.
+- Fixed benchmark: not run. The option is off by default and the benchmark builds no BM25 view (E382), so nothing it measures changes.
+- Verdict: **kept** as an option (off by default). 4 KiB is the setting to try first: fewer objects and bytes at no build cost and about 5% on a median query. It is not on by default because a view built with it is a new format for a kept view (E369) to read back, and the time it saves on disk (fewer files, fewer `fsync`s in a pack store) was not measured here.
+- Not measured: a store on disk (FsStore, `--packs`), where a content is a file or a pack entry and the object count matters most; 1M rows through `db serve --live` (E375's `rss_load.py` is on its own branch); `gc` after updates leave packs part used; the Mac.
+- Next: the same packing for other views made of many small contents; then run E375's 1M-row load with `--live --bm25-pack 4096`.
+- Run: `cargo run --release --example bm25_build -- 200000 build` and `... 200000 packed 4096` (and 16384, 65536, 262144).
+
+### E410 float-planes (float content stored as byte planes, as an option)
+- Branch / parent: exp/410-float-planes / main 437aef6
+- Question: Night 6 item 8. Hugging Face's Xet store regroups the bytes of float tensors before compressing (BG4: byte 0 of every 4-byte value, then byte 1, and so on), chosen by a cheap predictor. Does the same help ikam's stored float content (model weights, embedding vectors, float columns), at what cost to repack and reads, and how well does the predictor choose?
+- Change (option, off): `Repo::float_planes` (false by default; copied by `sibling` and into repack's re-plan). With it on, `encode_cheapest` also tries content of 4 KiB or more that `planes::predict` picks as a zstd frame of its 4 planes, stored as a new plain encoding "V" (`V` then the frame; a length that is not a multiple of 4 keeps its last 1 to 3 bytes after the planes), and keeps it only when its cost (bytes plus read weight) is lower than every other plain encoding, brotli included. The predictor (`planes::divergence`) samples at most 16,384 values, takes each byte position's histogram of set bits (0 to 8) and returns the largest Kullback-Leibler divergence between two positions; `predict` is that above `THRESHOLD`, 0.005. Reading accepts "V" whatever the setting; a range read of "V" decodes the whole frame, then cuts it. `corpus` labels it "content: zstd, byte planes". On the way, the first runs showed the option doing nothing: repack's re-plan builds its repo field by field and did not copy `float_planes`, so the fix copies it there.
+- Result (`examples/float_planes.rs`, MemStore, Linux cloud, 4 CPUs; each corpus written, committed and repacked with the option off and on; stored bytes after repack; reads are every content once after repack):
+
+  | corpus | contents | raw | off | on | change | repack off / on | read off / on |
+  |---|---|---|---|---|---|---|---|
+  | float32 weights (20 checkpoints of 8 tensors, about 1M parameters, each a small step from the last) | 160 | 84.0 MB | 76.93 MB | 71.18 MB | -7.5% | 45.7 / 43.6 s | 0.98 / 0.08 s |
+  | float32 unit vectors (2,000 of 384 dimensions) | 20 | 3.07 MB | 2.82 MB | 2.61 MB | -7.2% | 1.6 / 1.5 s | 33 / 3 ms |
+  | float64 prices (two decimals) | 8 | 1.05 MB | 0.326 MB | 0.326 MB | 0 | 0.9 / 1.0 s | 5 / 5 ms |
+  | float64 measurements (normal) | 8 | 1.05 MB | 0.934 MB | 0.907 MB | -2.8% | 0.6 / 0.5 s | 11 / 1 ms |
+  | source text | 4 | 157 KB | 38.3 KB | 38.3 KB | 0 | 0.2 / 0.2 s | 1 / 1 ms |
+  | JSON rows | 8 | 642 KB | 101 KB | 101 KB | 0 | 1.1 / 1.2 s | 2 / 3 ms |
+  | sorted u32 ids | 8 | 524 KB | 164 KB | 148 KB | -9.4% | 0.5 / 0.5 s | 2 / 0 ms |
+
+  Every content read back exact. With the option off, repack stored the float contents as brotli; with it on, as "V" (weights: 122 "V" and the 40 group members as before). Reads got about ten times faster where "V" replaced brotli, since a zstd frame and a regroup decode far faster than brotli at quality 11; repack time did not change beyond this machine's noise. The prices column (two decimals, so its low bytes are not noise) and text and JSON stayed as they were: planes compress them worse, and the cost check keeps the bytes.
+
+  Per content, against each codec at repack's settings (sums over the contents of 4 KiB or more):
+
+  | corpus | zstd | brotli | zstd, 4 planes | brotli, 4 planes | zstd, 8 planes | brotli, 8 planes |
+  |---|---|---|---|---|---|---|
+  | float32 weights | 77.77 MB | 76.91 MB | 71.17 MB | 70.46 MB | 71.34 MB | 71.77 MB |
+  | float32 vectors | 2.84 MB | 2.82 MB | 2.61 MB | 2.56 MB | 2.62 MB | 2.56 MB |
+  | float64 prices | 395 KB | 325 KB | 638 KB | 604 KB | 650 KB | 618 KB |
+  | float64 measurements | 972 KB | 934 KB | 907 KB | 862 KB | 862 KB | 849 KB |
+  | sorted u32 ids | 172 KB | 172 KB | 148 KB | 115 KB | 147 KB | 125 KB |
+
+  Brotli on planes would save about 1% more on weights and a fifth more on sorted ids, at brotli's read cost; 8 planes help float64 measurements a little more than 4. Neither is in this change.
+
+  The predictor, against which of planes and bytes zstd made smaller, over 196 contents: 176 right at threshold 0, 188 at 0.005, 180 at 0.01 and 0.02, 185 at 0.03, 188 from 0.05 to 0.5. At 0.005 the 8 wrong are the prices columns (divergence 0.025 to 0.032), where planes lose and the cost check then keeps the bytes, so a wrong yes costs one extra compression. At 0.05 the 8 wrong are the measurements (0.006 to 0.01), where planes win and are never tried. Float32 data scored 1.6 to 2.8, sorted ids 8.6 to 10.4, text and JSON 0.0001 to 0.0013.
+- Checks: `planes` unit tests (split and join at every length 0 to 39; floats picked, text and 1,000 bytes not); `float_content_is_stored_as_planes_and_reads_back` (float runs of 160 KB, 20 KB and an odd length, and text: with the option on some are stored "V", with it off none; every content and a 1,001-byte range from its middle read back exact; deep fsck clean). `cargo test --release --features embed`: 379 pass; clippy clean.
+- Fixed benchmark (`cargo run --release --example bench -- --json`, on the branch, the option off as by default): bytes 5.7493, proxy 3.8185, read 5.7140, north 0.3060, the same as main's (E391); every corpus exact, fsck clean.
+- Review (Codex): `float_planes` is now hashed into the repack fingerprint when set, as `slow_codec_max` and `group_size` are, so a store repacked without it is re-planned when it is turned on rather than skipped by the earlier mark.
+- Verdict: **kept** as an option (off by default). On float32 weights and vectors it stores 7% less and reads about ten times faster than the brotli repack picks today, at no repack cost; on content that is not float it does nothing. It is not on by default because "V" is a new stored encoding that older builds cannot read.
+- Not measured: real checkpoints (bf16 and fp16, where Xet reports most of its gain, and trained rather than synthetic weights); a store on disk; content added after the repack (writes stay zstd until the next repack); `db serve` (no flag yet); the Mac.
+- Next: a flag for `db serve`; then brotli or 8 planes as further "V" variants if real checkpoints show the gaps above; bf16 tensors with 2 planes.
+- Run: `cargo run --release --example float_planes`.
+
+### E411 tensor-cuts (safetensors checkpoints cut at tensor boundaries, as an option)
+- Branch / parent: exp/411-tensor-cuts / main 437aef6
+- Question: Night 6 item 5. Training writes a checkpoint after each step or epoch, and a frozen layer or a fine-tune leaves most tensors unchanged. Xet stores checkpoints so unchanged tensors are shared. Does cutting a safetensors file at its tensors, each tensor a content of its own, make ikam store a series of checkpoints in fewer bytes, or write or repack it faster?
+- Change (option, off): `Repo::tensor_cuts` (false by default; copied by `sibling` and into repack's re-plan). `tensors::cuts` parses a safetensors file of 64 KiB or more (an 8-byte length, a JSON header read as JSON, field by field, with `__metadata__` skipped whatever it holds, `data_offsets` for at most 4,096 tensors, no overlaps, every offset inside the data) and returns the header and the data cut at every tensor boundary, gaps kept as pieces, so the pieces concatenated are the file. With the option on, ingest's container step plans such a file as `concat` of its pieces, each put as content, verified before it counts like any candidate. Anything that is not a valid safetensors file goes the usual way.
+- Result (`examples/tensor_cuts.rs`, MemStore, Linux cloud, 4 CPUs; 20 checkpoints of a model of eight float32 tensors, about 1M parameters, 3.94 MB a file, 78.8 MB in all; one run each, so times are rough):
+
+  | training between checkpoints | cuts | stored after writes | after repack | write | repack | read all | objects |
+  |---|---|---|---|---|---|---|---|
+  | every weight changes | off | 73.05 MB | 72.22 MB | 4.1 s | 77.8 s | 0.90 s | 24 |
+  | | on | 73.02 MB | 72.22 MB | 3.0 s | 37.4 s | 0.91 s | 185 |
+  | first four tensors frozen | off | 31.43 MB | 31.41 MB | 2.1 s | 38.6 s | 0.19 s | 46 |
+  | | on | 31.43 MB | 31.10 MB | 2.4 s | 27.2 s | 0.54 s | 109 |
+  | fine-tune (5% of embedding rows, last layer) | off | 13.90 MB | 13.81 MB | 2.4 s | 43.0 s | 0.30 s | 44 |
+  | | on | 13.90 MB | 13.77 MB | 2.4 s | 44.4 s | 0.27 s | 109 |
+
+  Cutting saves no bytes: 0 to 1% after repack. Ingest already shares unchanged tensors without it: its slice planner matches the runs of bytes a new checkpoint shares with the stored ones (frozen layers: 31.4 of 78.8 MB stored either way; fine-tune: 13.9 MB). Repack was faster with cuts in two of the three (37 against 78 s, 27 against 39 s), likely because it re-plans many small contents in place of 20 large ones; that was one run each. Reading every file back was slower with cuts and frozen layers (0.54 against 0.19 s), and the store holds 2 to 8 times more objects. Every file read back exact.
+- Checks: `tensors` unit tests (pieces concatenate to the file with and without gaps between tensors, and an empty tensor; short files, a header length past the end, offsets past the data, random bytes and text are not cut; metadata whose text holds `"data_offsets":[0,4]` and brackets is not taken for a tensor); `checkpoints_cut_at_tensors_read_back_exact` (two checkpoints sharing two tensors and a file with a broken header: every file and a 5,000-byte range from its middle read back exact before and after two repacks, deep fsck clean, more objects with cuts than without). `cargo test --release --features embed`: 379 pass; clippy clean.
+- Fixed benchmark (`cargo run --release --example bench -- --json`, on the branch with the review fixes below, the option off as by default): bytes 5.7493, proxy 3.8185, read 5.7140, north 0.3060, the same as main's (E391); every corpus exact, fsck clean.
+- Verdict: **measured**. The option stays on the branch, off, but is not worth turning on for checkpoints like these: ingest's existing matching already gets the sharing. The faster repack is the one lead, and it needs repeat runs before it counts.
+- Not measured: real checkpoints, with tensors of tens of megabytes (where the slice planner's matching may cost more than a cut), bf16 and fp16, and optimizer state; a store on disk; combined with E410's byte planes (each cut tensor is float content that planes compress); the Mac.
+- Next: rerun the repack times three times each; then cuts plus E410's `float_planes` on a real model's checkpoints, if one can be fetched in the cloud.
+- Review (Codex): the header was first found by a substring scan, so a `__metadata__` string holding the text `"data_offsets":[0,4]` could be taken for a tensor; the plan is checked to rebuild the file before it counts, so such a file was only stored whole. Now read as JSON. `tensor_cuts` is also hashed into the repack fingerprint when set, so a store repacked without it is re-planned when it is turned on.
+- Run: `cargo run --release --example tensor_cuts`.
+
+### E414 db-squash (`ikam db squash`: drop a stopped pack store's view history; other commands refuse a pack store)
+
+- Branch / parent: exp/414-db-squash / E412
+- Question: E412 found a quarter of a collector's store is earlier versions of view chunks that only commit history reaches, and that `ikam repack` and the other commands outside `db serve` do nothing on a pack store without saying so. Can a command give those bytes back on a stopped store, with every database reading the same, and can the other commands say what they cannot do?
+- Change:
+  - `Repo::squash_refs(prefix)`: points every ref under `prefix` at a commit of its current tree with the same message and no parent; refs that name no commit, or a commit with no parent, are left as they are.
+  - `ikam [--store DIR] db squash [--cold [--group]]` (a command the user runs; nothing runs it by itself): on a stopped pack store, counts every database's keys, squashes the `db/` refs, runs `gc` and cleans the packs, optionally runs the cold pass (E268), then counts again and fails if any count changed. A store a server holds is refused (its LOCK is taken: "in use ... stop it first"), and so is a directory that is not a pack store. The databases' history before their heads is given up; kept views (`views/`, `search/`) and other refs keep theirs.
+  - Fix: every command that reads a store on disk now refuses a pack store (a `packs` folder with a pack in it) with an error naming it and pointing to `db serve --live` and `db squash`, before it creates anything there. Before, `ikam repack` printed `before=0 after=0 applied=false` and created an empty `objects` folder.
+- Result (E412's 3-day collector store, 866.6 MB, stopped, a copy; Linux cloud, 4 CPUs, one run): `db squash` in **42.8 s**, peak 1.25 GB resident: 2,444,102 -> 1,962,253 objects, 481,850 deleted, **866.6 -> 668.2 MB (-23%)**, the same as E412's example. `db serve --live` on the result answered 2,000 latest rows and 1,154,000 keys, as before; `db squash` while it served was refused; `ikam repack` on the pack store now exits 1 with the message.
+- Checks: `squashed_database_reads_the_same_and_gc_drops_old_views` (30 commits of 40 keys in a MemStore: the ref moves to a parentless commit with the same message, `gc` deletes the old views, the scan is the same, deep fsck clean, `main`'s two commits untouched, a second squash moves nothing); `db_squash_keeps_reads_and_other_commands_refuse_a_pack_store` (a pack store with 20 commits: `gc` is refused and makes no `objects` folder, a held store is refused, the squash shrinks the store and reads the same, `--group` without `--cold` is a usage error, an empty directory is not a pack store). `cargo test --release --features embed`: 378 pass; clippy `-D warnings` clean.
+- Fixed benchmark: not run; no default storage changed.
+- Verdict: **kept** (a command and a fix). For a collector: run `db squash` with the server stopped, for example once a week; skip `--cold` unless bytes matter more than reads (E412: 13% more, 14 minutes, a 2.5 times slower scan).
+- Not measured: the Mac; with E413's `--fold-idle`, whose extra growth is exactly what this gives back; a squash inside the running server (it would need gc on a live store).
+- Run: `ikam --store STORE db squash`, the server stopped.
+
+### E413 idle-fold (`db serve --fold-idle MS`: fold deferred appends when a database goes quiet)
+
+- Branch / parent: exp/413-idle-fold / E412
+- Question: in E412 the collector's hourly reader waited about half a second on every reading for the fold of the appends written since the last one (`--live` defers them, `--defer-kv 20000`, and folds before a read). A collector is quiet most of the time between polls. If the server folds a database's deferred appends once it has had none for a while, does the reader after a burst find them folded, and what does it cost?
+- Change (option, off): `db serve --fold-idle MS` (needs `--defer-kv N` or `--live`; 0, off, by default; not part of `--live`). The server notes when each database last took an append that left events unfolded; a thread wakes every quarter of MS (at least 5 ms, at most 250) and settles each database that has had no append for MS, as a read would. A read still settles whatever is left, so answers are the same.
+- Result (`experiments/collector/collector_load.py` as E412, 8 jobs of 250 items, `per-job`, 1 simulated day, with `COLLECTOR_GAP=1.0`: one second of real time after each poll's writes, as the quiet between polls; Linux cloud, 4 CPUs, one run each):
+
+  | | `--live` (main) | `--live --fold-idle 300` |
+  |---|---|---|
+  | hourly latest-rows scan p50 / max | 452 / 1,079 ms | **66** / 1,426 ms |
+  | last hour's count / 500-row scan p50 | 7.1 / 4.9 ms | 7.6 / 6.1 ms |
+  | append p50 / p95 / max | 36 / 92 / 981 ms | 35 / 176 / 971 ms |
+  | rows the reader missed | 0 | 0 |
+  | store after the day | 265 MB | 362 MB (+36%) |
+  | resident | 299 MB | 452 MB |
+  | wall time | 153 s | 150 s |
+
+  - The reader no longer pays the fold in most readings (p50 452 -> 66 ms). Its worst case is not better: when a poll's fold takes longer than the quiet, the reader waits behind it (1.4 s).
+  - The cost is the store: folding after every poll writes the views 96 times a day instead of 30 to 50 (at every 20,000 events and at each reading), and every write keeps its earlier chunks reachable from history (E412), so the store grows a third faster. Resident memory rose by half. Appends at p95 doubled, from polls whose appends land while the previous poll's fold is running.
+- Checks: `idle_databases_fold_their_deferred_appends` (two databases with 1,000-event deferral and 40 ms idle: nothing folds before the idle time, both fold after, a second pass has nothing to do, reads answer the same; a server that does not defer owes nothing); `db_live_turns_on_the_live_options` (the option is not part of `--live`); `--fold-idle` without deferral is refused. `cargo test --release --features embed`: 377 pass; clippy `-D warnings` clean.
+- Fixed benchmark: not run; no default changed.
+- Verdict: **kept** as an option, off. It moves the fold off the reader at the price of store growth that only history reaches, so it pairs with E414's `db squash`, which gives those bytes back on a stopped store.
+- Not measured: the Mac; real time between polls (15 minutes, not one second); idle times other than 300 ms; the store after a squash with the option on; more than one day.
+- Run: `COLLECTOR_GAP=1.0 python3 -I experiments/collector/collector_load.py IKAM_BIN WORK 1 8 250 "--live;--live --fold-idle 300"`.
+### E400 self-loop (a self-improvement loop run on IKAM, first round)
+
+- Branch / parent: exp/400-self-loop / main 0a6f0eb. (E391 and up are taken by the trip-week nights, so this takes 400.)
+- Question: can IKAM run a loop that improves IKAM, with the loop's state and history in IKAM, and does a ranking the loop learns for itself find kept changes per test-hour faster than the fixed ranking E322 used?
+- Design: `docs/plans/2026-11-24-self-loop.md`. Two levels on one Petri net (`examples/self_loop.rs`, ref `loop/self` on an FsStore). Level 0: a candidate is one catalog constant changed by one line, committed on its own branch `exp/400-cand-*`, measured north first and kept or closed by the README rule. Level 1: the order candidates are tried in is a policy (weights over seven features of the loop's own history); after a round a meta step proposes 64 variants, judges them leave-one-round-out with `fixed.kept_per_hour` and adopts one only if it beats the current by more than 0.01; it widens its own search radius after an adoption and narrows it after a rejection. Every step is a firing; the loop keeps no other state.
+- Guards (`experiments/self-loop/fixed.py`, which the loop imports and never writes; `guard_test.py`, 11 checks, all pass): the scoring, tolerances and keep rule; the evaluator; a candidate diff must be exactly its catalog line with only the value changed; tests, the bench and its common code, the catalog, `fixed.py`, the guard tests, the seed history, `Cargo.toml`, the lock file, `.github` and the experiments README are hashed at the start of a round and checked before every verdict; the loop may only write `exp/400-*` branches; a policy may hold only weights, a radius and a seed; `merge` is a human transition the net refuses to fire.
+- Seed: 22 results transcribed from E322, E347 and E348 (`seed.tsv`, test time modelled). Policy p0 from the zero policy: held-out area 0.380 -> 0.450, adopted.
+- Round r1 (this cloud workspace, 4 cores, the full run without the four history corpora as in E322): base north 0.30603, cost median 0.2315 (0.2287, 0.2315, 0.2325), cost tolerance 2%. 28 candidates over 17 constants, 1.05 test-hours, about 130 s each.
+
+  | | kept | test-hours in the first half of the pool | kept per test-hour | area |
+  | --- | --- | --- | --- | --- |
+  | policy p0 | 0 | 0.495 | 0 | 0 |
+  | fixed ranking | 0 | 0.496 | 0 | 0 |
+  | random (2,000 orders) | 0 | 0.506 | 0 | 0 |
+
+  Nothing was kept: 8 candidates made north worse beyond 0.5% (worst `GROUP_SIZE` 128 KiB, +6.95%; `HOLE_COST`, `MEASURE_LEVEL`, `SEED` 28, `MATCH_CANDIDATES` 5, `GROUP_SHORTLIST` 4) and 20 held; 12 of the 20 moved north by exactly 0.00% (the dict shortlist, star candidates, neighbours, search and graph chunk sizes, seed positions, related-min 1024), so they do not touch the north corpora at all. None reached the full runs, so the cost score was never needed.
+- Meta step after r1: p1 adopted (held-out 0.379 -> 0.461, radius 1.25 -> 1.56). r1 had no keep, so it adds history but cannot be a held-out round; p1 is still fitted to two rounds. p1 puts the constants that moved north most first, including the ones r1 just found worse: with no keep in r1 there is nothing to tell it which way.
+- Store check: `self_loop STORE check`: 209 firings, replay equal to the marking, every output readable, fsck clean, no merge firing, one policy in use. The 8 `waiting` tokens are the seed history's keeps, already on main. A second `round STORE WORKTREE r1` on the finished round reads every step back from the store (with the policy the round started with) and fires nothing new; a round whose protected files changed since its start stops instead.
+- Verdict: **measured**. The loop runs and its guards hold; the number it was built to raise is 0 for every ordering, because the one-constant catalog is used up at main 0a6f0eb (E322, E347 and E348 already took its keeps). A policy cannot be told apart from the fixed ranking on a pool with no keeps.
+- Next: candidates the catalog does not hold. An agent-written change would enter as a `propose` firing with its diff as output, through the same guards with a path rule instead of the one-line rule; a round should also skip a constant and value already measured on the same base commit, so a policy is not paid to retest them.
+- Not measured: a second round; the Mac; agent-written candidates; the cost score on any candidate; the history corpora.
+- Run: `python3 -I experiments/self-loop/loop.py seed STORE`, then `round STORE WORKTREE r1`, `score STORE r1`, `meta STORE`, and `cargo run --release --example self_loop -- STORE check` (since E401: `loop.py check STORE`, run by `ikam net`).
+
+### E401 self-loop round 2 (the loop as configuration; five Cairn-style ideas)
+
+- Branch / parent: exp/400-self-loop / main 0a6f0eb (round base), merged with main 437aef6. E401 is the next free number after E400; E391 and up stay with the trip-week nights.
+- Question: does the loop find kept changes once it stops retesting what it already knows, builds on weaker variants and combines constants, and can it be configuration any store runs rather than code built into IKAM?
+- Design: `docs/plans/2026-11-24-self-loop.md`, "Round 2". `ikam net` (new subcommand) runs any Petri net from a net file on a store; it replaces `examples/self_loop.rs`. The self loop is `self.net` plus `loop.json`, which names its steps (`steps/catalog.py`, `parents.py`, `novelty.py`, the policy); `fixed.check_config` refuses a config that names a scoring step or key. Ideas: a findings graph in IKAM (`findings.py`, ref `loop/findings`, content-named files that merge by union); re-plan on news only; reopen, don't edit; parents picked from the archive by sigmoid(-dn / 0.5%) / (1 + children) (Darwin Gödel Machine); skip exact repeats and hint-ruled options (ShinkaEvolve). Ideas only; no Cairn code.
+- Guards: `guard_test.py` 19 checks and `loop_test.py` 18 checks (reopen, merge and conflict, refused merge firing, novelty), all pass; `self.net`, `loop.json` and `loop_test.py` are protected.
+- Round r2 (this cloud workspace, 4 cores): base north 0.30603, cost median 0.2395. 30 candidates of 2 to 4 changes, 1.24 test-hours, **0 kept** (16 held, 13 worse, 1 gate-failed), so kept per test-hour 0, as in r1. Each pick skipped 17 to 22 options as repeats or ruled out by hints. All 30 parents had held or been worse; 16 were round-2 candidates.
+- The one candidate past the threshold, `seed` 24 on `group-shortlist` 16, `gap-diff` 256 and `related-min` 4096 (north -1.22%, full runs equal, cost within tolerance), failed `cargo test`: `repack::tests::induction_shares_one_template_across_a_cluster` (rerun by hand, real). A round now records failing test names with the verdict.
+- Re-plan on news: the meta step after r2 saw 24 new graph entries and rejected its variants (held-out 0.461); run again, it fired nothing. Nothing was reversed, so nothing was reopened in the round; `loop_test.py` shows it.
+- Findings graph: 96 entries, 47 KB, about 5% of this log (951 KB). Store check: 336 firings, replay equal, outputs readable, fsck clean, no merge firing.
+- Verdict: **measured**. The loop is now configuration and its knowledge a mergeable tree; combinations of catalog constants at 0a6f0eb do not beat the base, and the best one breaks template induction.
+- Not measured: the `embed` novelty mode (the bge-small weights cannot be downloaded here); the Mac; agent-written candidates; a shared graph merged from a second store.
+- Run: `python3 -I experiments/self-loop/loop.py round STORE WORKTREE r2`, `score STORE r2`, `meta STORE`, `check STORE`; `python3 -I experiments/self-loop/loop_test.py`.
+
+### E419 semantic-defs (semantic definitions as versioned artifacts: Ossie YAML in and out, certification by a person, a shared set merged back on authorization)
+
+- Branch / parent: exp/419-semantic-defs / main 437aef6
+- Question: can a semantic model (datasets, fields, relationships, metrics, an ontology's concepts and mappings, as Apache Ossie writes them) be kept in ikam as content beside the tables it describes, one fragment per definition and linked to the columns it names, so that Ossie YAML round-trips byte for byte, an edit of one metric changes that metric's fragment only, any past commit reads back its own model, certification is a firing only a person can make, and a definition set shared with a second project comes back only when a person authorizes the merge? (Night 4 item 4; Kumo ideas S1, from NVIDIA Auto Ontology and Apache Ossie, plus the sharing step added the same day.)
+- Setup:
+  - Ossie: `git clone --depth 1` of apache/ossie (34e4d37, Apache-2.0) into the run folder, never committed here. Its examples used: TPC-DS (`tpcds_semantic_model.yaml`), flights (semantic model, ontology and mapping) and SAP Business Partner (the same three), plus every other `.yaml` in the clone for the round trip alone. The tests use small synthetic documents of the same shape written for them.
+  - No YAML crate: the cut reads only line indents, `key:` prefixes and `- ` items (block style, which every file in the clone uses). Nothing was added to `Cargo.toml`.
+  - Linux cloud, 4 CPUs shared with other jobs; `FsStore` projects on disk (`a` and `b`), times from two runs (run 2 / run 3).
+- Change (library only, opt-in: nothing in the default paths calls it; no new dependency, no format change):
+  - `src/semantic.rs`. `segment(bytes)` cuts a document into contiguous spans that cover every byte: one per top-level key (`_model/<key>`), per item of `datasets`, `relationships`, `metrics`, `ontology` and `concept_mappings` (named by its `name`, `concept` or `vendor_name`), per field of a dataset (`datasets/<d>/fields/<f>`), and a dataset's own lines before and after its fields (`datasets/<d>/_`, `_rest`). Comments and blank lines go with the definition below them (a comment indented deeper than it stays with the one above). `Repo::defs_import(ref, set, docs)` writes each span as a file under `semantic/<set>/<doc>/` with `_order` listing them, checks the spans join to the input, and commits; `defs_export` joins them back; `defs_list`, `defs_diff` (fragments that differ between two commits), `defs_edit` (replace one fragment and commit).
+  - Links: `semantic/<set>/_links` is a graph rebuilt from the fragments on every write: nodes `f/<doc>/<path>`, `d/<dataset>`, `c/<dataset>/<column>`; `names` edges from a field to its own column, a dataset to its keys, a relationship to its columns, a metric or mapping to the `dataset.column` names in its `sql`/`expression` values; `of` and `in` edges to datasets. Nodes carry no content id, so a text-only edit leaves the graph's id unchanged. `defs_links` reads it; `defs_relink` rebuilds it after a merge in (a path-scope import copies files, not graphs).
+  - Search: `defs_search` builds a `Bm25Mem` keyword index and a vector list over a set's fragments, fused with `fusion::convex`. The run's vectors come from `trigram_vector`, a hashed character-trigram stand-in (no model weights reach this machine, E387), not a learned embedder.
+  - Certification: the `certify` net (places `review`, `certified`; `submit` is an agent transition, `certify` and `reject` are human). Tokens are fragment content ids, so certification belongs to a version: an edited definition is a new, uncertified version and the old commit's version stays certified. A human transition fires only with an `Approval` (person, net, transition, token) sealed with the owner's key; the approval and its seal are the firing's recorded output (`net_fire_output`), so who certified is in the log, and `defs_certified` counts a version as certified only when such sealed evidence (checked against the owner's key, the net, the transition and the token) is recorded, not from the marking alone. Agent paths refuse human transitions, and `net_enabled(auto)` already leaves them out. The kernel cannot tell a person from a program that holds the key: the seal moves the check to the surface that holds it, as share seals do.
+  - Merge in: the receiver's `merge-in` net (`offer` by an agent, `authorize` by a person, `merge` pure). `defs_offer(share)` records a share by its token (BLAKE3 of the share's encoding: scope, commit, right, expiry) and copies nothing; `defs_merge_in` refuses with `NotAuthorized` before reading anything from the other project unless that exact token is authorized and the `authorize` firings on it recorded more distinct sealed approvals (checked with the receiver's owner key) than there have been merges of it, then checks the share (`share_check`, merge right), runs E365's `import_share` unchanged, and fires `merge`, which uses the authorization up.
+  - Review fixes (PR findings): a caller could fire `authorize` or `certify` through the public raw net API (`net_fire`, `db_commit`) and the marking alone was trusted; now both are read from the sealed evidence above, so a raw firing, one with an approval sealed by another key, and a replay of a used approval's evidence are all refused. `defs_edit` accepted `_order` (and any file of the set): it now accepts only a path the document's `_order` lists.
+  - Tests (`tests/semantic.rs`, 8): the cut of a synthetic model (paths, where comments and a block scalar's blank line go, zero-indented sequences, no trailing newline, odd input as one fragment); two property tests (any bytes, and line soups of YAML-like lines, cover the input exactly and import/export round-trips); import/export, a text edit changing one fragment and not the links graph, an expression edit changing that fragment's links, both commits read back; certification only with a sealed approval of a submitted version, the edited version uncertified at the head and certified at the old commit, replay equal to the marking; the sharing flow below; search; `raw_net_firings_neither_certify_nor_authorize` (raw `certify` with no or a wrongly sealed approval leaves nothing certified; raw `offer`/`authorize`, a wrong-key approval and a replayed approval all give `NotAuthorized`); `defs_edit` refuses `_order`, `_links` and other non-fragment paths and writes nothing.
+  - `examples/semantic_defs.rs`: the run.
+- Results (run 2 / run 3; counts were the same in both runs):
+
+  | Check | Result |
+  | --- | --- |
+  | Round trip, every `.yaml` in the clone | 34/34 byte-exact, 183,231 bytes, 643 fragments |
+  | TPC-DS (1 doc, 16,913 bytes) | 58 fragments: 5 model keys, 3 section heads, 6 dataset parts, 32 fields, 4 relationships, 8 metrics; export exact; 49 fragments name 61 columns, 0 names without a field |
+  | Flights (3 docs, 29,710 bytes) | 126 fragments (44 concepts, 11 mappings, 51 fields ...); exports exact 3/3; 62 fragments, 103 column names, 0 without a field |
+  | SAP (3 docs, 17,399 bytes) | 41 fragments; exports exact 3/3; 16 fragments, 28 column names, 0 without a field |
+  | Import time, three sets | 3.0, 9.3, 6.2 ms in memory; 413 to 812 ms on `FsStore` (one durable write per object on a shared disk) |
+  | Store `a` after import | 56,483 bytes on disk for 64,022 source bytes (+ a 200-row synthetic data file) |
+  | Edit `total_profit` text | `defs_diff`: that fragment only; links graph id unchanged |
+  | Edit its expression | that fragment only; its links `ss_net_profit` -> `ss_net_profit`, `ss_quantity`; no other fragment's links changed |
+  | Read back | first commit == original bytes, both edited commits == the expected edited bytes |
+  | Certification, 8 TPC-DS metrics | auto `certify` refused 8/8, forged seal refused; certified 8/8 at the first commit, 7/8 at the head after the edit; replay == marking; 71 to 149 ms a firing on `FsStore` |
+  | Search, 14 judged queries over 225 definitions | hit@1 / MRR@10: keyword 12/14, 0.905; trigram vectors 9/14, 0.784; fused (alpha 0.5) 12/14, 0.917; 0.06 to 0.07 ms for the three lists a query |
+
+  Sharing (TPC-DS set from `a` to a new project `b`, share `Path("semantic/tpcds")` with the merge right):
+
+  | Step | Result |
+  | --- | --- |
+  | Reads through the share | 59/59 in-scope files read; 5/5 outside refused (`Outside`): the data file, the flights and SAP sets, a sibling prefix, a `..` path |
+  | Import into `b` | fast-forward, 18,770 bytes copied; `b`'s export == `a`'s at the share's commit; `b` holds no other set and no data |
+  | Link step (see trade-offs) | `b` shares the unchanged set back; merge before authorization `NotAuthorized`; after, a merge commit with 0 fragments changed |
+  | `b` edits `customer_lifetime_value` | merge before authorization `NotAuthorized`; the edited bytes absent from `a`'s store; `a`'s head unmoved; the earlier share's approval sent again changes nothing (`NotAuthorized`) |
+  | Authorized merge | a merge commit (42 objects written after the review fixes, 41 before; 66 to 548 ms on `FsStore`); fragments changed in `a`: exactly `metrics/customer_lifetime_value`; `a`'s export == `b`'s; flights and SAP sets and the data file unchanged; links unchanged |
+  | Merging again | `NotAuthorized` (used up); a revoked share is refused even when authorized (`Share(Revoked)`, in the test) |
+  | End | `merge-in` replay == marking; fsck clean in `a` and `b`; 129,359 and 19,953 bytes on disk (130,632 for `a` before the review fixes; the approval evidence now carries its seal) |
+
+- Checks: `cargo test --release --features embed`: 384 pass, 0 fail (the 8 new ones included; 383 before the review fixes); clippy `-D warnings` clean (`--features embed --all-targets`); a run after the clippy fixes printed the same results, and one after the review fixes the same except the two counts noted above. The target directory was shared with another worktree's job, whose identical crate hashes left a stale library and a deleted test binary twice; touching the sources and running again gave the clean run above.
+- Fixed benchmark: not run: no default path, encoding or dependency changed (a new module and a `pub mod` line; nothing calls it unless a caller asks), so its scores cannot move.
+- Verdict: **kept** (a capability, opt-in). Every win condition held on Ossie's own examples: byte-exact round trip (34/34 files), an edit changes only that metric's fragment, old commits read back the old model, certification only by a sealed person's approval, the second project reads only the shared scope, its edit stays there until authorized, the authorized merge brings exactly the one changed fragment, and an unauthorized merge is refused.
+- Trade-offs and limits:
+  - E365's path-scope import starts its history on the receiver with no tie to the source's commits, so the first merge back of an edited file would conflict with the source's own copy (an add on both sides against no base). The run first merges the unchanged set back once (the link step, authorized like any merge) so later merges are three-way against it. A base-aware import, and E417's line-level merge for edits to the same fragment on both sides, would refine this; this entry uses main's E365 merge as is.
+  - A path-scope share copies files, not graphs, so the receiver rebuilds the links (`defs_relink`); after a merge in, links are rebuilt on the next write or by `defs_relink`.
+  - The cut reads block-style YAML only; a flow-style document still round-trips exactly but becomes fewer fragments. A comment inside a block scalar right above a split goes with the next fragment (bytes unchanged, only which fragment holds them).
+  - A renamed definition keeps its fragment path (the path is from the import); certification follows content ids, not names.
+  - The search queries were written by this session with the texts at hand, and the vectors are a stand-in: the numbers show the fused path works, not semantic quality.
+- Not measured: a real embedder over the definitions (waits for model weights, E387); definitions linked to real table rows (no TPC-DS data here; item 5 generates it); a `host` route for offers and authorizations (kernel calls only); concurrent writers on the nets' refs; the Mac.
+- Run: `git clone --depth 1 https://github.com/apache/ossie OSSIE`; `cargo run --release --example semantic_defs -- OSSIE WORK`; `cargo test --release --test semantic`.
+
+### E416 share-rank (ranked and vector search through a folder share: the G7 gap)
+
+- Branch / parent: exp/416-share-vectors / main 437aef6
+- Question: E318 left vector and hybrid search through a share unbuilt (the vector index covered the whole store), and E354 lists it under G7. On main a receiving project can only find substrings through a share (`/from/SOURCE/SHARE/search`); E388's `rank` (BM25 over whole files, fused with caller vectors) ranks a project's own tree only. Can a receiver rank a share's files by keywords and vectors so that every hit is in the scope, the ranks and scores are those of a project holding only the scope, and every refusal still answers 404?
+- Change (all off by default; `ikam` binary only, no kernel change):
+  - `ikam host` config line `share-rank NAME`: NAME's folder (`path:`) shares answer `GET /from/NAME/SHARE/rank?q=[&k=][&vector=X,Y,..][&fuse=rrf|convex][&alpha=]` with the read right, after the usual share check, as `{"hybrid": BOOL, "hits": [[PATH, SCORE], ..]}`. Without the line `rank` is an unknown action and answers 404, as on main.
+  - The ranking is E388's, over the scope alone: BM25 (a `Bm25Mem`) over the scope's files at the share's pinned commit, from their extracted text, fused with exact dot products of those files' vectors only. `Live::rank_files` is split into `live::rank_in` (same body), which both call, so the two cannot drift. A project keeps the BM25 index of its 8 most recently ranked shares, keyed by the share's encoding (its commit and scope), so a re-issued share builds a new one; a revoked share fails its check before the index is looked up.
+  - `file-vectors NAME PREFIX`: loads vectors for NAME's files at start, as `--file-vectors` does for `live` and `mcp` (the host had no way to).
+  - Every other scope answers 404 for `rank`: a section's file vector is computed from bytes outside the section, and records, fragments and graph nodes have no ranker.
+  - Statistics from the scope only, not the whole store filtered: whole-store BM25 puts the document frequencies of out-of-scope files into every in-scope score, so a receiver could watch a private file change by watching scores (measured below). Restricting by statistics of the scope is also what "the source restricted to the scope" gives when the source is taken to be a store holding just the scope.
+  - Test `ranked_and_vector_search_through_a_share_stays_in_its_scope` (`host.rs`): projects a (files under `pub/`, `priv/` and a sibling `pubx/` with closer matches and vectors) and c (only a's `pub/` files, same vectors); through b, five queries (keywords, `k=1`, convex fusion, convex with `alpha`, rrf) give exactly c's `rank_files` answer, keys and scores, with no hit outside `pub/`; a private file added and the share issued again leaves the answer byte-equal; a vector of the wrong length or not numbers is 400 after the check; 404 for another project, the source itself, an unknown share, a section share, a project without `share-rank`, an expired and a revoked share. Config parsing of both lines checked.
+- Setup: ignored test `share_rank_bench` (`host.rs`), in process through `Host::handle` (no socket), release build, Linux cloud, 4 CPUs shared with other jobs, two runs. Synthetic text: words from a 20,000-word vocabulary with Zipf weights, 100 to 600 words a file; 5,000 files under `pub/`, 5,000 under `priv/`, 1,250 under `pubx/` and, for every fourth `pub/` file, a near copy in `priv/` with its query words twice more (12,503 files in a, 5,002 in the scope). Vectors: a hashed bag of words, 64 numbers, for files and queries alike (a stand-in for an embedder: the test is of parity, not quality). 300 known-item queries, three words from one `pub/` file each. Reference: project c holding only the 5,002 scope files with the same vectors, ranked by `rank_files` directly.
+- Results (k 10; two runs, the second from a target directory of its own, run 1 / run 2; parity and the leak lines were the same in both):
+
+  | | same keys and scores as c | hits outside the scope | first call | through the share p50 / p95 | c in process p50 | a's own whole-store `rank` p50 |
+  |---|---|---|---|---|---|---|
+  | keywords | **300/300** | **0** | 690 / 565 ms (builds the scope index) | 2.07 / 1.62, p95 3.96 / 3.66 ms | 0.27 / 0.22 ms | 0.63 / 0.51 ms |
+  | fused, convex | **300/300** | **0** | 4.5 / 2.8 ms | 2.70 / 2.18, p95 6.62 / 2.79 ms | 0.90 / 0.77 ms | 2.12 / 1.73 ms |
+  | fused, rrf | **300/300** | **0** | 2.2 / 2.9 ms | 2.77 / 2.37, p95 9.71 / 6.41 ms | 0.98 / 0.82 ms | 2.34 / 1.88 ms |
+
+  - Building the scope's index: 5,002 files in 725 / 599 ms (20,001 terms, 1.1 million postings). The cost through the share beyond c's (1.4 to 1.8 ms) is the share check, the walk of the pinned tree for the scope's files and the request itself; not traced further.
+  - Whole-store statistics filtered to the scope would order the top 10 differently from the scope-only answer for 76 of 300 queries, and adding one private file moved the best in-scope score (0.030971345 to 0.030968728); through the share it stayed 0.03579854.
+- Checks: `cargo test --release --features embed` 377 pass, 0 fail (6 ignored); clippy `-D warnings` clean.
+- Fixed benchmark: not run. Nothing in the kernel or any storage path changed: the change is host routes and config behind two new lines, and `rank_files` moved into a function unchanged.
+- Verdict: **kept** (an option, off). The G7 gap for folder shares: only in-scope hits, the scope-only source's ranks and scores 300/300 in three modes, refusals 404.
+- Not measured: the Mac; real embeddings (the vectors only test that fusion matches); section, records, fragment and graph scopes (refused); over a socket; many receivers at once (8 cached scope indexes a project; their memory not measured); a scope much larger than 5,002 files (the first call grows with the scope, 0.12 to 0.14 ms a file here).
+- Run: `cargo test --release --features embed --bin ikam ranked_and_vector`; `E416_FILES=5000 E416_QUERIES=300 cargo test --release --features embed --bin ikam share_rank_bench -- --ignored --nocapture`.
+
+### E417 share-line-merge (line-level merge for scoped shares: what E365 left)
+
+- Branch / parent: exp/417-share-line-merge / main 437aef6
+- Question: E365 made every scope a share can name mergeable, but "both sides changing the imported file is a conflict, as for path scopes: there is no content-level merge", and its Next proposed a line-level merge for section imports. On main `Repo::merge` still refuses any file both sides changed (`Conflict::Path`). Can a merge keep both sides' edits when they touch different lines of one file, and still refuse edits to the same lines, without changing a default merge?
+- Change (an option, off by default):
+  - `merge::MergeOptions { lines }` and `Repo::merge_with(into, from, message, opts)`; `Repo::merge` is `merge_with` with the default options and behaves as before. With `lines`, a path that is a file on the base and on both sides and changed on both is merged by `merge::merge_lines(base, ours, theirs)`: each side's changes against the base as hunks (the `similar` crate's Myers diff over lines, already a dependency), applied together when no two clash. Two replacements clash when their base ranges overlap; an insertion clashes with a replacement it falls strictly inside and with an insertion at the same place (their order would be a guess); a change made identically on both sides is kept once. Edits to adjacent lines do not clash (git's `merge-file` refuses them; see below). A clash is the new `Conflict::Lines { path, lines }`, naming the base lines (from 0) both sides changed, and nothing is written, as for every conflict. Files holding a NUL byte, files added on both sides, and a file deleted on one side stay `Conflict::Path`.
+  - `share::import_share_with(.., opts)` passes the options to the import's merge (`import_share` is it with the default); E365's section, fragment and graph imports and E316's folder imports all get it, since each re-import is three-way against the last.
+  - `ikam host`: `lines=1` on `POST /from/SOURCE/SHARE/merge` (the receiver's import) and on `POST /shares/accept` (the source taking a proposal) turns it on for that merge; without it, as before, a file changed on both sides answers 409.
+  - `examples/net_two_writers.rs` names the new conflict kind in its exhaustive match.
+- Tests: `tests/merge.rs`: `line_merge_keeps_edits_to_different_lines` (off: `Conflict::Path` and the ref unmoved; on: both edits and an appended line kept, fsck clean), `line_merge_refuses_edits_to_the_same_lines` (`Lines` naming line 1, ref unmoved), `merge_lines_cases` (adjacent lines, the same change on both sides, a deletion beside an edit, an insertion beside a changed line, two insertions at one place refused, an insertion inside a replaced range refused, a deleted line the other side changed refused, a last line without a newline, NUL bytes not text) and `line_merge_leaves_binary_and_added_files_as_conflicts`. `tests/share.rs`: `line_merge_keeps_both_sides_edits_to_a_shared_section` (a section import edited by the receiver while the source edits other lines of the section and the private text outside it: off, a conflict; on, both edits and the receiver's own file kept; then both edit one line: `Lines`, nothing written; fsck clean) and `line_merge_keeps_both_sides_edits_to_a_shared_folder`. `host.rs`: `line_merges_through_shares_only_when_asked` (merge without `lines=1` 409, with it 200 and both edits; same line 409 naming `Lines`, the receiver's file unchanged; an accepted proposal adding a line while the source changed another, 409 then 200 with `lines=1`).
+- Setup: `examples/line_merge.rs`, against `git merge-file -p` (git 2.43, its default Myers diff), 5,000 generated cases: a base of 5 to 44 lines drawn from 160 distinct lines (so alignments are sometimes ambiguous) and two sides with 1 to 4 random edits each (a line changed, deleted, or one or two lines inserted). On every case it also checks that a side merged with the base, or with itself, is that side. Then one large file with 10 edits a side, far apart. Linux cloud, 4 CPUs shared with another job, one run.
+- Results:
+
+  | 5,000 cases | count |
+  |---|---|
+  | clean in both, same bytes | 2,883 |
+  | clean in both, different bytes | **0** |
+  | clean here, refused by git | 1,436 |
+  | refused here, clean in git | **0** |
+  | refused by both | 681 |
+
+  - Wherever both merge, the bytes are git's; nothing git merges is refused here. The 1,436 are cases git refuses for changes that touch without overlapping (the shortest one printed: one side changes lines 1 and 5 of 5, the other inserts before line 1, deletes line 2, inserts after line 3 and after line 5). Not checked one by one that every such case is only adjacency.
+  - The laws held on all 5,000 cases.
+  - One file, 10 edits a side: 1,000 lines (14 KB) 0.06 to 0.12 ms, 10,000 lines (157 KB) 2.2 to 3.6 ms, 100,000 lines (1.6 MB) 22 to 42 ms (two runs; `git merge-file` with its process start 3 to 12, 11 to 15 and 60 to 103 ms), with git's bytes each time.
+- Checks: `cargo test --release --features embed` 383 pass, 0 fail (5 ignored); clippy `-D warnings` clean.
+- Fixed benchmark: not run. The bench does not merge; with the option off `Repo::merge` takes the same path as before, and no storage encoding changed.
+- Verdict: **kept** (an option, off). Two sides editing different lines of one imported file merge; edits to the same lines refuse with the lines named and nothing written.
+- Not measured: the Mac; a diff that gives up on large, very different files (no deadline is set, so a merge of two large rewrites runs Myers to the end: its time is not bounded here); merges of word or byte ranges inside a line; criss-cross histories (the merge base is still the first common ancestor found, as E265).
+- Run: `cargo test --release --test merge --test share`; `cargo test --release --bin ikam line_merges`; `cargo run --release --example line_merge -- WORK 5000`.
+
+### E418 host-load (five projects in one `ikam host`, one of them busy: reads, commits, rates and memory)
+- Branch / parent: exp/418-host-load / main 437aef6
+- Question: E362 and E363 gave `ikam host` a heavy-job queue and per-project rates, each measured on its own. With 3 to 5 projects served at once and one running a large import, an index build, a flood of requests or a repack, does another project's read p99 move by under 2x, do the per-project limits hold, and is the host's total resident memory bounded? (Night 4 item 2.)
+- Setup: `experiments/host/host_load.py` (synthetic text, 127.0.0.1 only). Five projects p0-p4 seeded with `ikam ingest` of 3,000 files each (200-600 words, 38.6 MB of text in all), plus an empty project q for limit checks; fresh copies per config. One reader per project, each its own process on one kept-alive connection: a random file every 10 ms, and every tenth read a two-word search (`/api/search`, about 6 ms). Phases: each project's reader alone 4 s; all readers 20 s (quiet); p0 takes 1,000 new files from 4 writers (import); 4 clients read p0 as fast as they can for 5 s with a read token (flood); p0's first `rank` call, which builds its BM25 file index (index); p0 repacks (repack); p2 and p3 repack at once (repack2). "Others" pools the file reads of every project not running the phase's job (p1-p4; p0, p1, p4 in repack2), against the quiet phase's p1-p4. p1 writes one file in quiet and one during p0's repack; the time until its ref file on disk moves is the commit lag. `limits` adds `heavy-jobs 1`, `rate=200/s` on p0's token, and `max-body 64K` and `max-store 2M` on q. The branch's binary for every config (with no new lines it serves as main). A 4-CPU cloud machine shared with other jobs (load average 11-17 throughout), so absolute times are high and noisy; three rounds (round 3 below; round 1 with main's binary and 1,500 imported files, round 2 with per-project numbers only, agree on every finding).
+- Results (round 3; file-read latency of the other projects, ms; RSS of the host process):
+
+  | phase | `none` p99 (x quiet) | `limits` | `limits` + `heavy-nice 19` | `limits` + all three options |
+  |---|---|---|---|---|
+  | quiet (p50 / p99) | 0.34 / 2.32 | 0.37 / 3.01 | 0.34 / 2.31 | 0.33 / 3.20 |
+  | import (1,000 files, 41-47 s) | 2.44 (1.05) | 3.23 (1.07) | 3.24 (1.40) | 3.00 (0.94) |
+  | flood (p0 answered/s) | 3.19 (1.38), 7,765/s | 2.84 (0.94), 240/s | 3.13 (1.35), 233/s | 3.22 (1.01), 240/s |
+  | repack of p0 (124-154 s) | 4.30 (1.85) | 4.38 (1.46) | 3.95 (1.71) | 3.46 (1.08) |
+  | two repacks at once | 12.36 (**5.33**) | 4.84 (1.61) | 3.59 (1.55) | 3.54 (1.11) |
+  | others' search p99, quiet / repack | 10.7 / 54.3 | 25.5 / 56.9 | 15.5 / 25.6 | 16.1 / 20.1 |
+  | p1's commit lag, quiet / during p0's repack | 2.0 / **143 s** | 1.9 / **153 s** | 1.9 / 135 s | 1.7 / **1.7 s** |
+  | RSS start / after import / peak | 93 / 554 / 917 MB | 93 / 553 / 788 MB | 93 / 555 / 764 MB | 93 / **250** / **494** MB |
+
+  - Reads: one busy project moved the others' file-read p99 by 0.9-1.9x in every phase and config, so the 2x bar holds for a single busy project with nothing configured. Two projects repacking at once without the queue moved it 5.3x (p999 28 ms); `heavy-jobs 1` brings that to 1.6x, as in E362. Each project alone reads at p50 0.34-0.40 ms, p99 0.5-1.3 ms; the quiet p99 of 2-3 ms is five readers plus the machine's other jobs. The index build (`rank` over 4,000 files) took 0.2-0.4 s, too short to move anything measurable (60-120 reads).
+  - Where the time goes in a repack: a repack plans on every core (`repack.rs` spawns a thread per plan option and per core), so CPU-heavy reads suffer most: the others' search p99 went from 10.7 to 54 ms (5x) while file reads moved 1.9x. **`heavy-nice N`** (new, off) runs a maintenance job on a thread of its own at nice N, which the repack's threads inherit: search p99 during a repack 54-57 -> 20-26 ms, file p99 1.46-1.85x -> 1.08-1.71x; the repack took 124-136 s against 144-154 s without it, so on this machine it did not slow the job (with other work at nice 0 it would).
+  - Commits: the host commits every project from one thread that waits for each project's lock in turn, so while p0's repack held p0's lock, p1's edit, already answered 201, stayed uncommitted for 135-153 s (a crash then would lose it; otherwise the timed commit comes 1.5 s after the last edit). **`skip-busy-commits`** (new, off) passes over a project whose lock is held and comes back to it next round (0.25 s); when the host stops it still waits for every project: lag during the repack 143-153 s -> 1.7 s, the same as quiet (round 2: 132 -> 1.6 s).
+  - Memory is not bounded on main: the host grows with the number of edits, not with what it keeps. 1,000 new files (3.6 MB of text) took RSS from 147 to 554 MB, and it reached 917 MB after the repacks and q's 400 writes. The cause: each project's `Live` caches every tree it reads (`trees`, never emptied), and every edit makes a new root tree of about 4,000 entries. **`tree-cache ENTRIES`** (new, off; `Live::tree_cache_max`) empties a project's tree cache when it would pass ENTRIES: with 200,000 entries a project, after the import 554 -> 250 MB, peak 917 -> 494 MB. The rest of the growth comes with the repacks (250 -> 367 MB during p0's, 421 MB after the two others) and was not traced (the repack's in-memory planning stores, kept by the allocator, is the likely part). Each project's byte cache may also hold 256 MB (`BYTE_CACHE`), so five busy projects could add up to 1.3 GB more.
+  - Limits held: p0's token at `rate=200/s` answered 240 a second over 5 s (200 a second plus the bucket's 200) and refused 42,000-45,000 with 429, while the others got no 429 and kept their p99; q refused a 100 KB body with 413 and, at `max-store 2M`, took 101 files of 20 KB and refused the next three with 507 (store 2.09 MB), and every other project still wrote afterwards. Without the lines, q took all 400 (8.8 MB) and the flood got 7,765 answers a second.
+  - Found: an import into a 3,000-file project runs at 21-25 files a second, because each edit walks the whole tree again (`Live::refresh`); the importing project's own reads wait for it (p50 149-164 ms, p99 0.29-0.37 s). That stays inside the project and was not changed.
+- Change (`src/bin/ikam/host.rs`, `live.rs`; config lines, so nothing changes for a config without them): `skip-busy-commits` (`Host::commit_round`, which the commit thread now calls; without the line it locks and commits every project in turn as before); `tree-cache ENTRIES`; `heavy-nice N` (1-19, Linux only, refused elsewhere: per-thread nice through `setpriority` on the thread's id; the job runs on a scoped thread, because an unprivileged thread cannot lower its nice again). Tests: `skip_busy_commits_commits_the_others_while_one_project_is_busy`, `heavy_nice_runs_maintenance_niced_and_leaves_the_caller_as_it_was` (host.rs) and `tree_cache_max_bounds_the_cached_trees` (live.rs).
+- Checks: `cargo test --release --features embed` 379 passed, 0 failed (5 ignored); clippy `-D warnings` clean; privacy scan clean.
+- Fixed benchmark: not run; no kernel code changed and the options are off by default.
+- Verdict: **partial**. The read bar holds with nothing configured for one busy project (at most 1.9x) and with `heavy-jobs 1` for two (1.6x); per-project rates, body and store limits hold. Total memory is not bounded on main (93 -> 917 MB from edits alone); `tree-cache` halves it but repacks still add to it. Two more things a shared host needs, each a config line off by default: `skip-busy-commits` (an unrelated project's answered edit otherwise stays uncommitted for the length of someone else's repack) and `heavy-nice` (CPU-heavy reads during a repack). Whether `skip-busy-commits` and a tree-cache bound should become defaults is the owner's call; neither changes what is stored.
+- Not measured: a quiet machine (other jobs ran throughout); 3 and 4 projects at full size (3 only at 300 files, in the smoke runs); a heavier index build (none of the host's routes builds one that takes long); writes' latency in the other projects; memory over hours; where the repack's remaining memory goes; the Mac.
+- Run: `python3 -I experiments/host/host_load.py IKAM_BIN WORK 5 3000 1000 "none;limits;limits+heavy-nice 19;limits+skip-busy-commits|tree-cache 200000|heavy-nice 19"`; `cargo test --release --bin ikam host live::tests::tree`.
+
+### E421 pinned-answers (answers pinned to a data commit, flagged stale when the rows they read change)
+
+- Branch / parent: exp/421-pinned-answers / main 437aef6
+- Question: an answer to a question over a table (Auto Ontology's answers, Kumo ideas S3) is only as good as the data it read. If each answer is stored as a record of its question, query, definitions version, data commit, result and read set, can a change to the rows mark stale exactly the answers it affects, giving the same flags as rerunning every answer, for a fraction of the work? (Night 4 of the trip-week plan, item 6.)
+- Change: `src/answers.rs` (a library module; nothing calls it unless asked, so the option is off, and no default path or encoding changes):
+  - `Answer`: question, query text, kind (`pure`, a deterministic query that reruns exactly, or `recorded`, an output kept as given that is never rerun), definitions version (an optional id), data commit, read set, result. `encode` / `decode`: a few `key: value` lines (texts hex-encoded) then the result.
+  - `Query`: `get KEY`, `sum START END FIELD` (an f64 sum and a row count) and `count PREFIX FIELD VALUE`, over JSON rows (a field is an array position or an object key, its value the JSON text as stored). `Query::read_set` gives what it reads: key ranges, the fields its result depends on (none: the whole row) and, for a count, a filter.
+  - `ReadSet::touched_by(before, after)`: a changed row in one of the ranges falls in the read set when it starts or stops matching the filter, or when it matches before or after (always, with no filter) and one of the fields read differs. A recorded answer gives its read set by hand.
+  - `Repo::answers_put` (a graph of `a/NAME` nodes, one record content each), `answers_read`, `answer_pure`, `answer_recheck` (rerun at a commit; `None` for a recorded answer) and `answers_flag(set, from, to)`: the rows that differ between the two commits (`kv_delta`, which reads only the chunks the two versions do not share; made `pub(crate)` for this), each answer's ranges looked up in them, and an `s/NAME` node beside each touched record holding the commit that made it stale. Records never change; a second flag over the same change adds nothing.
+  - Tests (`tests/answers.rs`): fields from arrays and objects (escaped quotes, nested values, not JSON); records round trip; on 3,000 rows and 61 answers with 120 changes (a word, a number, the text column, same bytes again, deletes, rows inserted between keys), the flags of the pure answers equal the answers a full recheck finds changed, same-bytes rewrites are not changes, marks sit beside unchanged records, a second flag adds nothing; `touched_by` with fields and filters.
+- Setup (`examples/pinned_answers.rs 200000 400 0.01 SEED`, Linux cloud, 4 CPUs shared with other builds, MemStore): E382's 200k rows (`bm25_build`'s generator, same seed: a row number, a date of 28, one of 5,000 words, a float, a run of x's), committed. 400 answers at that commit: 160 gets, 100 sums of the float over 10, 100 or 1,000 rows, 60 counts of a word and 40 counts of a date over the whole table, and 40 recorded answers (a stand-in for a model's summary of 500 rows' text column). Then 1% of rows (2,000 events; seed 1: 36% the float, 21% the word, 14% the text, 5% the date, 9% the same bytes again, 7% deletes, 8% new rows between keys) appended and committed. Flags from `answers_flag`; a full recheck reruns all 360 pure answers at the new commit and compares results; then only the flagged pure answers are rerun.
+- Results (three seeds of answers and changes):
+
+  | seed | rows changed | flag | flagged (pure + recorded) | changed in full recheck | missed | flagged, unchanged | full recheck | rerun flagged only |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 1 | 1,815 | **439 ms** | 97 + 36 | 93 | **0** | 4 | 112.7 s, 20.0M rows | 52.6 s, 9.8M rows |
+  | 2 | 1,794 | 436 ms | 104 + 34 | 100 | **0** | 4 | 108.3 s, 20.0M rows | 59.3 s, 10.6M rows |
+  | 3 | 1,784 | 447 ms | 99 + 28 | 97 | **0** | 2 | 102.7 s, 20.0M rows | 60.8 s, 11.2M rows |
+
+  - Flags never missed an answer whose result changed, and cost about 0.4% of a full recheck's time (one read of the changed chunks against 360 reruns). Rerunning only the flagged answers gave exactly the full recheck's set in all three runs.
+  - The flags are a superset by 2 to 4 answers of 360, all counts (seed 1: 2 word counts, 2 date counts; seeds 2 and 3: date counts only): a flagged count is unchanged only when one row left its value and another entered it, which a per-row read set cannot see.
+  - By kind (seed 1): gets 1 of 160 flagged; sums 47 of 100, all changed; word counts 9 of 60 (7 changed); date counts 40 of 40 (38 changed); recorded 36 of 40.
+  - The rerun of the flagged is about half a full recheck here because of the date counts: 28 dates over 200k rows, so 1% of rows changing touches every date, and each rerun scans the table (8.0M of seed 1's 9.8M rows). Without whole-table counts on a column of few values, the rerun is a small part of a full recheck; the flags alone are always a small part.
+  - Every pure answer reran at its own commit to the bytes it recorded (360 of 360, each seed).
+  - Bytes: a record is 433 bytes on average (434, 433, 433), 260 bytes stored per answer with the set's graph (the store's compression). Answering took 258 to 302 ms an answer on average, all of it the whole-table counts' scans.
+- Fixed benchmark: not run; no storage path or encoding changes (a new module, and `kv_delta` made visible inside the crate).
+- Checks: `cargo test --release --features embed`: 380 pass, 0 fail; clippy `-D warnings` clean.
+- Verdict: **partial**. No missed stale answer, at 0.4% of a full recheck; the flags equal a full recheck after rerunning the flagged answers, not on their own (2 to 4 extra of 360, counts whose changes cancel); rerunning the flagged costs half a full recheck when answers count a column of few values over the whole table.
+- Not measured: the Mac; `db serve` (the example uses the library on a MemStore; there is no route for answers); zone-level read sets (E405's zones are on an unmerged branch; key ranges and fields are used here); keeping a count up to date from the changed rows instead of rerunning it, which would remove the extra flags and the scans; the answer set kept on a ref (`answers_put` returns a root; nothing keeps it from `gc`); definitions versions from E419's model (the field is there, unset here); Friday item 5's recorded steps (no branch yet; a plain record here); more than 400 answers or other change rates.
+- Run: `cargo run --release --features embed --example pinned_answers -- 200000 400 0.01 SEED` for SEED 1, 2, 3.
+
+### E420 join-keys (join keys proposed by name and kept only when the data confirms them)
+
+- Branch / parent: exp/420-join-keys / exp/405-zone-maps ed2a160 (stacked on E405 and E403, both open PRs, unmerged: the confirmation reads their column statistics and zone maps)
+- Question: NVIDIA Auto Ontology infers joins and keeps one only when the data confirms it. Can ikam propose key pairs from column names, confirm them from E403's statistics and E405's zone maps, then exactly and with a join through `join.rs`, and keep each with its evidence, with precision near 1 and most declared keys found? (Night 4 of the trip-week plan, item 5; Kumo ideas S2.)
+- Change: `src/joinkeys.rs` (a library module; nothing calls it unless asked, so the option is off) and `colstats::field_value` (a row's field as stored, parsed as `observe` parses fields):
+  - `propose(tables, min_score, embedder)`: every column of one table against every column of another. Each table's shared column prefix (`ss_`, `ca_`) is dropped; a key word at the end (`sk`, `id`, `key`) on either side must be the same on both; the parent's other words must each be in the child's name, whole or as a prefix of at least 3 letters (`addr`, `address`); a column named only by its key word stands for its table's name. The score is the share of those words found. An optional name embedder (E387's `Embedder` fits) can vouch for a pair by cosine instead; none was used here (E387's weights are not in the cloud), so names only.
+  - `stats_check`: the parent must be in every row, never null, and unique by its HyperLogLog estimate (95% of rows); value kinds must match (numbers, strings, booleans); the child's min and max inside the parent's and inside some parent zone; child distinct estimate at most 1.05 times the parent's; a child's categories (E403's value counts) all among the parent's.
+  - `Repo::join_key_confirm`: then exactly: the parent's values all different, every child value that is not null among them; then `join_recompute` (`join.rs`) on the two tables keyed by the two columns, which must have rows. `Arrangement::key` is a plain `fn`, so the column names reach it through a thread-local; a key taking a closure, or a field name, would be cleaner if this is kept.
+  - `Repo::put_join_keys`: a graph with a node `CHILD.COLUMN>PARENT.COLUMN` per kept pair, its content the evidence as JSON (name score, rows, nulls, distinct estimates and exact counts, ranges, values contained, join rows and the join's root).
+  - Tests (`tests/joinkeys.rs`): name rules (roles before the parent's words, `addr` for `address`, a key word on one side only, the shared `sk` alone, a column named only `id`); on two small tables, the true key kept with its counts, a name match outside the parent's range rejected by the range, non-unique parents rejected, the evidence graph read back; a repeated parent value the sketch cannot see and a child value inside every range but not a parent value, both caught by the exact pass.
+- Data: `experiments/join-keys/tpcds_gen.py SCALE SEED`, a small deterministic generator of my own (no dsdgen, no download): nine tables with TPC-DS's column names and key layout (a subset of columns), date_dim (73,049 rows) and time_dim (86,400) at their fixed sizes, item, customer, customer_address, store and promotion scaled from their scale-factor-1 sizes, store_sales and store_returns; synthetic values, foreign keys drawn from their parents' keys with about 4% nulls in the fact tables, and decoy columns that point at tables not generated (`ss_cdemo_sk`, `ss_hdemo_sk`, `sr_reason_sk`) with values inside other tables' key ranges. Ground truth: the 20 single-column foreign keys TPC-DS declares among these tables, as the generator writes them, and one composite key (store_returns to store_sales on item and ticket), which this method does not try.
+- Run (Linux cloud, 4 CPUs shared with other jobs, MemStore, one run each; `examples/join_keys.rs ROWS DECLARED 1.0`: rows loaded under `tpcds/TABLE/`, each table's BM25 view built with stats and 4,096-row zones, proposals at score 1.0, then confirmation; names alone and data alone as baselines):
+
+  | | scale 0.01, seed 1 (187,345 rows) | scale 0.05, seed 2 (300,147 rows) |
+  | --- | --- | --- |
+  | proposed by name | 73 | 73 |
+  | ruled out by stats (not unique / range / distinct) | 49 / 1 / 1 | 47 / 3 / 1 |
+  | kept | 22 | 22 |
+  | declared keys kept | **20 of 20** | **20 of 20** |
+  | precision | **0.909** | **0.909** |
+  | names alone: precision, recall | 0.274, 1.0 | 0.274, 1.0 |
+  | data alone (12,084 pairs, 11,697 / 11,644 ruled out by stats): kept, precision | 223, 0.090 | 231, 0.087 |
+  | proposing | 13 ms | 18 ms |
+  | confirming the 73 proposals | 18.9 s | 50.9 s |
+  | data alone, all pairs | 168 s | 297 s |
+
+  - Both runs kept the same two pairs that are not declared: `item.i_rec_start_date > date_dim.d_date` and `store.s_rec_start_date > date_dim.d_date`. Both are date columns whose every value is a date in date_dim: a valid join that TPC-DS does not declare a foreign key for. Counted as false here.
+  - Every declared key's name passed (`ss_sold_date_sk` to `d_date_sk`, `c_current_addr_sk` to `ca_address_sk`, `sr_return_time_sk` to `t_time_sk`), and no declared key was rejected by the data. The decoys pointing at missing tables were never proposed; with the data alone they were confirmed against time_dim (cdemo and hdemo values fall inside its 0 to 86,399 keys) and reason against item, customer and address.
+  - The names are what make it precise: the data alone keeps 223 pairs whose values happen to fit (day of month into item keys, store keys into promotion keys, almost anything into time_dim), and names alone propose 53 false pairs, 51 of them with a parent that is not a key, which the statistics rule out. Together, 2 false of 22.
+  - Time per table (scale 0.01; stats build is the BM25 view with stats and zones, E403's pass; confirmation is charged to the child table): date_dim 3.0 s and time_dim 2.5 s to build, nothing to confirm (no column points out of them); store_sales 1.3 s and 9.9 s; store_returns 0.15 and 2.6 s; customer 0.05 and 2.4 s; item, store and promotion under 0.04 s and 1.2 to 1.5 s. At scale 0.05, store_sales 5.8 s and 40.5 s. Confirming a pair is almost all `join_recompute`, which reads both tables whole (date_dim's 73k rows for each of seven date keys); the statistics checks are instant, and the exact pass reads each column once (cached).
+- Fixed benchmark (AGENTS.md section 7): unchanged, not run: nothing in the store's write path or encodings changes (a new module and a parsing function).
+- Checks: `cargo test --release --features embed`: 382 pass, 0 fail; clippy `-D warnings` clean.
+- Review fixes (after the runs above; both runs redone with them, same generator, scales and seeds):
+  - No fixed key words (AGENTS.md section 3): `KEY_WORDS` (`sk`, `id`, `key`) and the `dim` filter are gone. `joinkeys::markers` learns them from the tables given: the last word of a column that is a key of its table (in every row, never null, distinct estimate at least 95% of rows; its table prefix dropped) when such columns of at least two tables end with it, and the last word of at least two tables' names of more than one word. A child ending in a marker needs a parent ending in the same one (as before); a parent ending in a marker now also takes a child ending in a word that marks no key, so `orders.customer_fk` is proposed for `customer.id` (it scored 0 before, so the data never saw it). The example prints the markers.
+  - Learned here, both runs: `dim`, `id`, `sk` and `zip` (`ca_zip` and `s_zip` are near-unique in their small tables; harmless here: a `zip` column names no table). Proposals 73 to 86: 15 new (a child ending in a non-marker word: `i_rec_start_date` for `d_date_sk`, `d_date_id` and `p_start_date_sk`, the same for `s_rec_start_date`, `i_item_desc` for three `item_sk` columns, `s_store_name`, `p_promo_name`, `c_preferred_cust_flag` and `s_manager` for key columns), all ruled out by the data (not unique, kind, not contained), and 2 gone (`ca_zip` and `s_zip` for each other, the old `Distinct` rejection). Kept unchanged: 22, **20 of 20** declared keys, precision **0.909**, the same two date pairs; names alone 0.233 precision (was 0.274); data alone unchanged (223 and 231 kept). Confirming took 13.0 s and 40.2 s (18.9 s and 50.9 s before; the machine's other load differed).
+  - `colstats::field_value` compares object keys with their escapes decoded, as `observe` does; the exact pass and the join's keys read a string value with its escapes decoded (`colstats::value_text`), so `"\u0041"` and `"A"` are one value there too, as in the statistics.
+  - The evidence JSON escapes table and column names; each kept pair's node has an edge to a node `LABEL/join` that holds the join's root as a graph target, so whatever keeps the evidence graph keeps the joins from `gc`.
+  - Tests: markers learned from two tables (`customer_fk` and an escaped string key confirmed), escaped keys and values, names that need escaping in the evidence, the join root kept through `gc`. 384 pass, 0 fail; clippy clean.
+- Verdict: **partial**. All 20 declared single-column keys found at precision 0.91 on two generated sets, the two extra pairs being undeclared but valid date joins; names and data are each far from that alone (0.27 and 0.09). Not done: Ossie's own TPC-DS model as the declared keys (the declared keys here come from this generator; E419's Ossie import is a separate branch), the BEAVER and BIRD databases (wait for the owner's Mac, where they can be downloaded), composite keys, and `db serve` (loaded through the library on a MemStore; there is no route for this).
+- Not measured: the Mac; an embedder for names (E387's weights are not here); real TPC-DS data from dsdgen (its value distributions, its 24 tables); query logs as a source of proposals; a faster join check (a probe of a few child values against the parent would do for "not empty" without reading both tables whole).
+- Run: `python3 -I experiments/join-keys/tpcds_gen.py OUT 0.01 1` (and `0.05 2`); `cargo run --release --features embed --example join_keys -- OUT/rows.tsv OUT/declared.tsv 1.0`.
+
+### E439 solver-constraints (prescribed values, arc-length continuation, explicit time stepping)
+
+- Branch / parent: exp/439-solver-constraints / exp/430-compute-graph aea44c8 (PR 104, not merged).
+- Question: loading a yielding model by a moment past its limit stalls Newton (E433). Do prescribed values (displacement or rotation control) and arc-length continuation, added to `ikam-compute`, follow such paths through plateaus and limit points, against closed forms? And does explicit time stepping over an energy graph keep the energy?
+- Change (opt-in, new API; `solve.rs` is untouched, so `Minimizer::minimize`, `PlannedMinimizer` and `sensitivity` take the same steps with the same bits, and the 16 E430 to E433 tests pass unchanged):
+  - `path::Linear` (`fix(i, value)`, `combo(terms, value)`: `A x = b`) and `Minimizer::minimize_constrained`: null-space Newton-CG (projected CG, every iterate feasible), returning the multipliers `grad E = A^T lambda` (the reactions). Its line search also accepts a full step that halves the projected gradient (see Found).
+  - `path::Continuation`: an energy with a scalar load input, followed by pseudo arc-length (normal plane, adaptive step, a jump guard that halves a step whose corrected point lies more than 1.5 steps away); the bordered system `[K q; t^T]` is solved densely (`K` from `n` Hessian-vector products, `q` from the same HVP graph in `(x, load)`), so it stays regular at limit points; `det K` sign and `dl/ds` per point; `locate_limit` bisects the arc between two points where `dl/ds` changes sign.
+  - `dynamics::Dynamics`: explicit Euler (contrast only), symplectic Euler and velocity Verlet with a lumped mass, one gradient evaluation per step.
+- Setup (`examples/e439_paths.rs`, generic models, closed forms independent of the graph code): a rod of 20 segments under an end moment with a yielding section `M(k) = My tanh(k/ky) + h k` (energy `ln cosh`), h = 1e-3 and 0, against uniform curvature `M(k)` (bisection for the inverse); a single softening section `M = tanh k - 0.5 k + 0.02 k^3` (a peak and a valley); a shallow two-bar truss (half span 1, rise 0.1, EA 1000, 2 unknowns), limit load `P* = 0.3810871904` in closed form (`l* = (L0 a^2)^(1/3)`); a pendulum (1 rad) and an 8-mass FPU-beta chain over 10^4 steps.
+- Results (4-CPU Linux container):
+
+| case | load control (today's solver) | displacement / rotation control | arc-length |
+|---|---|---|---|
+| rod, h = 1e-3, to k = 20 (M = 1.02 My) | converges, 2 to 5 Newton its per warm step; 7 from rest | 40 steps, 2 to 8 its, worst reaction error 1.9e-11, `|Ax-b|` 0 | 22 points, 1 to 2 corrector its, 0 halvings, worst `|load - M(k)|` 9.2e-13, 20 ms |
+| rod, h = 0 (no equilibrium for M >= My) | M = 0.999: 6 its; M = 1.0: **false convergence** (17 its, k = 12.3, residual 4e-11 under the tolerance); M >= 1.005: runs off to overflow | 40 steps, 0 to 9 its, worst reaction error 1.0e-10; curvatures not unique past k ~ 10 (spread 1.5e2 at k = 20) | to k = 20 with load -> 1, worst error 8.1e-13; `det K` flips at k ~ 19 (K singular in rounding), spread 14 |
+| softening section | jumps from k 0.86 to 4.01 past the peak | 50 steps, reaction error 6.7e-16 (one unknown: no iterations) | 30 points; peak 0.281973244595 and valley 0.031312226533 located to 1.1e-16 and 1.1e-13 |
+| two-bar truss to w = 2.2 rise | at 0.5 and 0.75 P*: **no convergence** in 100 its (`|g|` stuck at 8e-9, 7e-10); past P*: snaps to w = 2.16 rise | 44 steps from u = 1e-3, 87 its, worst error 2.4e-14 against `P(w)` | 68 points, 2.5 corrector its per point, 8 halvings, path error 9.9e-11; limits located at 0.381087190418 (error 3.2e-15) and -0.381087190418 (2.6e-14), w to 7e-15 |
+
+| 10^4 steps | scheme | dt | max `|dE|/E0` |
+|---|---|---|---|
+| pendulum | explicit Euler | 0.01 / 0.005 | 1.16 / 0.23 |
+| pendulum | symplectic Euler | 0.01 / 0.005 | 4.7e-3 / 2.4e-3 |
+| pendulum | velocity Verlet | 0.01 / 0.005 | 2.3e-5 / 5.8e-6 (second order, bounded) |
+| FPU-beta chain | explicit Euler | 0.05 / 0.025 | overflow / 1.41 |
+| FPU-beta chain | velocity Verlet | 0.05 / 0.025 | 7.7e-5 / 1.9e-5 |
+
+- Found:
+  - The stall is not on the plateau but past it: with any hardening, warm-started load control converges in a few Newton steps; with none, a moment at or past My has no equilibrium and Newton either overflows or, worse, reports convergence where `My - M(k)` drops below the absolute tolerance (k = 12.3). Rotation control and arc-length both give the plateau (reactions to 1e-10 or better).
+  - Arc-length needs the jump guard: without it, a step of 0.05 past the truss's second limit point corrected onto the other branch (w = -0.02, 0.23 away), and the path went back through the origin.
+  - Today's `minimize` stalls on the truss at moderate loads: the energy's rounding where `l - l0` cancels (about 1e-16) is larger than the Armijo slack `16 eps |f|` (about 1e-18), so steps are halved away near the solution. `minimize_constrained` with no constraints (full step accepted when it halves the gradient) converges in 4 its at the same loads. Changing `minimize` would change its bits; left as a proposal.
+  - On a flat plateau (h = 0) curvatures along the rod are not unique; the solvers return one of many states with the right moment.
+- Fixed benchmark: not run (the kernel is not changed).
+- Verdict: **kept** (capability, opt-in, `ikam-compute` only).
+- Not measured: a stencil op for cellular automata and lattice solvers (a 1-D stencil can be written now with `Pad`/`Slice` shifts; no dedicated op); nonlinear constraints; sparse or matrix-free bordered solves (the arc-length solve is dense, for up to a few hundred unknowns); localization on a softening rod (only a single softening section); a shallow arch; planned (no-allocation) versions of the new solvers.
+- Run: `cargo run --release --example e439_paths` in `packages/compute`; `cargo test --release` (22 tests, 6 new in `tests/paths.rs`).
+
+### E434 records-base64 (record values that are not UTF-8, read over HTTP byte-exact)
+
+- Branch / parent: exp/434-records-base64 / main 437aef6
+- Question: a records share read over HTTP (`ikam host`, `/from/SOURCE/SHARE/records`) answers JSON pairs and turned a value that is not UTF-8 into replacement characters, so binary records (a content id's 32 bytes, a float array) arrived garbled while a store-to-store merge of the same share is exact. Can every value be read back byte-exact over HTTP, with the answers for UTF-8 values unchanged? (Planned in docs/plans/2026-11-26-math-engine.md on exp/430; business case: the math engine, whose runs record states as content ids.)
+- Found on main: two different behaviours.
+  - `ikam host` `/from/.../records`: lossy. A binary value comes back as text with U+FFFD in it; the bytes cannot be recovered, and nothing in the answer says so.
+  - `db serve` `format=json` (scan, `GET get`, `POST get`, views): not lossy but refused: one value that is not UTF-8 makes the whole answer 415. The default frames (`application/x-ikam-kv`) and `GET get` without `format=json` were exact already.
+- Change:
+  - One value form (`json::value`): a UTF-8 value is a JSON string, as before; any other value is `{"base64":"..."}` (standard alphabet, padded). A string is never an object, so a UTF-8 value whose text looks like a marker stays a string. `json::value_bytes` is the reader's side (used by the tests; the run script's client does the same in Python).
+  - `ikam host` records: this form **by default**. The old answer was plainly broken for binary values (silent, unrecoverable corruption), so no client can depend on it; answers for UTF-8 values are byte-identical.
+  - `db serve` `format=json`: this form only with `binary=base64` (**option, off**). Without it the answer is as on main, 415 included, because a refusal is a documented answer a client may depend on (to fall back to frames), not a broken one.
+- Setup: `experiments/records-base64/records_b64.py`: 18 records, 12 not UTF-8 (16 and 65,536 random bytes, 4,096 f32s and 512 f64s as bytes, 32 random bytes as a content id would be, a lone 0xff, a lone continuation byte, an overlong form, an encoded surrogate, a truncated sequence, invalid bytes inside text, NUL and high bytes) and 6 UTF-8 (empty, ASCII, accents and CJK and emoji, control characters and quotes, text that reads `{"base64":"AAEC"}`, JSON). Written once as binary events through a real `db serve` process, read back through `db serve` with this branch's and main's binary, then through a real `ikam host` process (projects a and b, a read share `records:..` of a's database) with each binary. Linux cloud, one run.
+- Results (values read back byte-exact out of 18):
+
+  | route | main | this branch |
+  | --- | --- | --- |
+  | `db serve` frames, `GET get` | 18, 18 | 18, 18 |
+  | `db serve` `format=json` | 415 | 415 (default kept) |
+  | `db serve` `format=json&binary=base64` | 415 (option unknown) | **18** scan, 18 `GET get`, 18 `POST get` |
+  | `ikam host` `/from/a/rec/records` | **6** (12 values garbled with U+FFFD) | **18** |
+  | answer size, all 18 records | 201,506 bytes (garbled) | 115,447 bytes |
+  | answer for the 6 UTF-8 values (both routes) | 221 bytes | the same 221 bytes |
+
+- Checks: `json_answers_binary_values_as_base64_when_asked` (dbserve: default 415 and UTF-8 answer pinned as text, the option's UTF-8 answer the same bytes, every value back exact on scan, get and POST get, the marker's exact form) and `records_shares_answer_binary_values_exactly` (host: every value back exact through a share, the UTF-8 answer pinned as main's text). `cargo test --release --features embed`: 378 pass, 0 fail (`--no-fail-fast`); clippy `--all-targets -D warnings` clean.
+- Fixed benchmark: not run. Only the server binary's JSON answers change; no store, object or encoding is touched, and the bench runs the kernel library.
+- Verdict: **kept** (the host route a fix, by default; `db serve`'s `binary=base64` an option, off).
+- Not measured: clients outside this repo (none in it read these JSON answers but the tests); the cost of base64 on large binary scans (4/3 of the bytes against frames, which stay the way to read many binary values); `db serve` search hits (keys only, no values).
+- Run: `python3 -I experiments/records-base64/records_b64.py IKAM_BIN MAIN_BIN WORK`.
+
+### E437 share-content (a records share that also carries the content its records name)
+
+- Branch / parent: exp/437-share-content / main 437aef6
+- Question: a `Records` share carries record bytes, not the content a record names, so a record holding a content id (as a compute run's `state` record holds its state's id) arrives dangling in the receiver. Can a share carry that content too, only for the records in its scope and nothing else, with shares and imports without it unchanged? (Planned in docs/plans/2026-11-26-math-engine.md on exp/430; business case: the math engine, whose runs are shared by records scope.)
+- Change (option, off by default):
+  - `Scope::Records` gets `content: bool`. With it a share encodes as a new scope kind (byte 5, where a records share is 3), so a share without it encodes and seals exactly as before, and an older reader refuses one with it rather than reading it as a plain records share. The option is in the sealed share, so the source's owner decides; a receiver cannot ask for it.
+  - A record names content when its whole value is a content id: its 32 bytes or its 64 lowercase hex digits (`share::named_content`). Ids inside longer values are not looked for. A named id that is not content in the source (missing, or a tree, graph or commit) is left out, so only bytes are ever carried, never objects that would bring their subtrees.
+  - `import_share` with the option puts each named content again in the receiver and commits it as `content/<id>` beside the database on the import ref (so it is reachable and survives gc), replaced on every import, so content no record names any more goes. `share_named_content` and `share_content` (read right) list and read it; `share_import_bytes` counts it against a host's store limit. `ikam host`: scope `records-content:START..END` and `/from/SOURCE/SHARE/content?id=`.
+- Setup: `tests/share_content.rs` (in-memory stores) and a host test. The source holds files (one private), and records under `runs/` naming three contents (29 bytes, 300,000 bytes, 5,000 bytes by hex; one named twice), a missing id, a tree id, an id inside text, an uppercase hex id, plus `lab/x/state` outside the scope naming a fourth content. A merge share of `runs/..runs0` is imported into an empty receiver with and without the option.
+- Results:
+
+  | | without the option | with it |
+  | --- | --- | --- |
+  | named contents that resolve in the receiver | 0 of 3 (dangling, as on main) | **3 of 3** (4 records) |
+  | out-of-scope content (named by `lab/`), the private file, the tree a record names | not copied | not copied |
+  | names left unresolved | all | 2: the missing id and the tree id, by design |
+  | receiver objects after gc | 26 | 31 (the 3 contents' 3 objects, the `content` tree and one more) |
+  | fsck and fsck_deep, both sides | clean | clean |
+  | gc in the receiver | drops 2 | drops the same 2 |
+  | import commit, object set, share encoding | the same ids as main 437aef6 (pinned from a run there) | |
+
+  A second import after a record is removed drops that content from `content/`. Through `ikam host`, `content?id=` answers a named content and 404 for content only `lab/` names; a merge brings the named content and not the other; fsck clean.
+- Finding: on main, a records import leaves 2 objects that nothing reaches (gc drops them); the option adds none. Not looked into.
+- Checks: `cargo test --release --features embed`: 383 pass, 0 fail (`--no-fail-fast`); clippy `--all-targets -D warnings` clean. The existing records tests construct `Scope::Records` with `content: false` (the only change to them).
+- Fixed benchmark: not run. The bench makes no shares; without the option the import is pinned equal to main's above, and no default path or encoding changes.
+- Verdict: **kept** (an option, off).
+- Not measured: a real host run over sockets with large content (the host test runs the handler in process); ids inside structured values (JSON or a row of several ids), which would need a declared field rather than a whole-value rule; content a record names through a graph or tree (refused here on purpose); `Scope` is a public enum, so code outside this repo that builds `Scope::Records` must add the field.
+- Run: `cargo test --release --features embed --test share_content -- --nocapture`.
+
+### E438 put-graph (`Edit::PutGraph`: a graph object at a path in a tree edit)
+
+- Branch / parent: exp/438-put-graph / main 437aef6
+- Question: `edit_tree` puts files (`Edit::Put`), directories and moves, but no public edit puts a graph object at a path, so code that commits a graph (the compute crate on exp/430, and `import_share` for a `Graph` scope) writes the tree entry by hand with its own `put_entry`. Can the kernel's tree edits take a graph, with the existing edits and their trees unchanged? (Planned in docs/plans/2026-11-26-math-engine.md on exp/430; business case: the math engine, which keeps op graphs at paths.)
+- Setup: unit tests only (`tests/put_graph.rs`), in-memory stores; graphs of 10 to 3,000 nodes (3,000 and 2,000 are several chunks).
+- Change: `Edit::PutGraph { path, id }`, the same shape as `Edit::Put`: creates or replaces the entry at `path` with kind `Graph`, making missing directories. Unlike `Put` (which names content by id and does not look it up), it reads the object first and refuses an id that is not in the store (`Error::NotFound`) or is not a graph (content or a tree: `Error::WrongKind`); a refused edit list writes no tree. `Rename`, `Copy` and `Remove` already carried any entry kind, graphs included. Nothing else changes: no new object kind, no encoding change, no default path touched.
+- Results (5 tests, all pass):
+
+  | check | result |
+  | --- | --- |
+  | put a 3,000-node graph at `models/solver/net`, commit, read back at the commit | entry kind `Graph`, same id, same nodes; fsck and fsck_deep clean; gc keeps every chunk |
+  | `Copy` and `Rename` of a graph entry | carried as any entry |
+  | second commit replaces the graph (2 of 2,000 nodes changed) | previous commit still reads v1; untouched sibling subtree keeps its id; `graph_diff(v1, v2)` names exactly the 2 nodes; the same graph again gives the same tree id |
+  | missing id, a content id, a tree id, a `..` path | refused (`NotFound`, `WrongKind`, `WrongKind`, `InvalidName`) |
+  | `PutGraph` against a tree written by hand (as exp/430's `put_entry`) | the same tree id |
+  | a fixed list of `Put`, `Mkdir`, `Copy`, `Rename`, `Remove` | tree id `7eaa8d01...` on this branch and on main 437aef6 (pinned from a run there) |
+
+- Fixed benchmark: not run. The change adds an edit that only a caller who names it uses; the bench never does, and the existing edits' trees are pinned equal to main's above.
+- Checks: `cargo test --release --features embed`: 381 pass, 0 fail (with `--no-fail-fast`; a first run stopped at `http::tests::limits_refuse_large_bodies_long_headers_and_extra_connections`, "closed early", a connection-cap timing test in a file this branch does not touch, on a host at load 16; it passed on the rerun); clippy `--all-targets -D warnings` clean.
+- Verdict: **kept** (a new edit, no trade-off; nothing changes for existing callers).
+- Not measured: replacing the compute crate's `put_entry` and `share.rs`'s own `put_entry` (for `Graph` imports) with the edit (left to their own branches, so this one touches nothing else); `Edit` is a public enum without `#[non_exhaustive]`, so a downstream exhaustive `match` on it must add the new arm (none in this repo outside `worktree.rs`).
+- Run: `cargo test --release --features embed --test put_graph`.
+### E441 float-steps (pinned-float and recorded steps, check steps, nets fired through steps)
+
+- Branch / parent: exp/441-float-steps / main 437aef6
+- Question: stored functions run with floats off, because a pure derivation lets repack drop an output and rebuild it anywhere, and NaN bits differ between platforms. Can a step choose, when it is recorded, to use floats and still be rebuilt bit for bit (*pinned-float*), or to use floats, seeds or outside work and keep its bytes, with a rerun as a check and never a rebuild (*recorded*)? Can the tolerance a rerun is held to live in the graph rather than in hard-coded checking code? Can a Petri net's transitions fire through the same steps rather than a path of their own? And which way should the foundation store a recorded step: (A) a derivation in the ledger whose function refuses evaluation, or (B) an object of its own? (Night 5 item 5, moved to daytime; the bound checks on ikam-compute's op graph are E442.)
+- Found before building: the kernel's wasmi is built with `deterministic`, which makes every NaN an operation produces canonical; fused multiply-add is never contracted and reductions run in the module's order. So the pinned interpreter E409's rules 1 to 3 need was already there; floats were only switched off (`Config::floats(false)`). Rule 4 (math functions shipped inside the module, not taken from the host) stays the module's to keep.
+- Change (all options; nothing in the default paths calls them):
+  - `wasm::Floats { Off, Pinned }` and `wasm::run_with`; `run` is unchanged (Off). Compiled modules are cached by (module, floats).
+  - *pinned-float*: `Repo::apply_pinned(module, args)` records the derivation `wasm-float/1(module, args...)`, a new builtin that runs the module with floats on. No format change: it is an ordinary derivation, so repack may drop the output and rebuild it, and fsck re-evaluates it.
+  - *recorded*: `Repo::record_step(func, args, output, check, design)` keeps the output's bytes and a record of the step. With `output` the work was done elsewhere (a command, an agent); without, the kernel runs the module now with floats pinned. `rerun(record, now)` compares a rerun with the output of record and reports same or different; the first output stays.
+  - *check steps*: a record may name a check step `Check { func, args }`. When a rerun differs, `verdict = func(first, now, args...)` is applied as an ordinary derivation, so the bound lives in the graph with the step, versioned and shared like it, and any pure function (builtin or WASM) can be one. `within-f64/1(first, now, spec)` is a builtin check: spec `ulp=N abs=X rel=Y`, an element passes if any bound holds, NaN matches NaN, an infinity only itself; it answers `same`, `within ...` or `outside ...` with the largest ULP, absolute and relative differences.
+  - Both designs, side by side: (A) `Design::Wrapped`, a ledger derivation `recorded/1(func, head, check args..., args...)` whose evaluation is refused, with `head` a small text naming the check function and its argument count; (B) `Design::Run`, an `Object::Run { output, func, args, check }` under a new object tag `E`. `step_records(output)` reads both. gc and repack keep a live output's records (B through `add_runs`, A through the ledger) with their inputs; fsck requires a recorded output's bytes (or a storage plan) and never evaluates it.
+  - Nets: `net_fire_step(db, net, transition, token, key, step)` fires a `pure` transition through `apply` and a `cmd` or `agent` transition through `record_step` (design B); other pairings are refused, and `human` keeps `net_fire`. The firing record gains an optional sixth line, the step's record id, written only when a step ran, so earlier firing records read back unchanged. `net_verify_steps` re-evaluates each pure step and checks each recorded one (kept, and same when the kernel can rerun it).
+- Results (`examples/e441_steps.rs`; E409's five functions on its six inputs, 256 values each, 8x8 matrices; Linux cloud, 4 CPUs, one run):
+  - *pinned-float*: 30 of 30 outputs match a native run with the same arithmetic (no fused multiply-add, sequential sums, the module's own `exp`) bit for bit, apart from NaN payloads on 4 of the 5 `special` inputs, where the native run's NaNs are not canonical and the kernel's are. Every NaN an operation made was `0x7ff8000000000000`; the one other NaN was an input NaN that the module's `exp` returns unchanged, which keeps its payload (a copy is bit-exact on every platform). A repack dropped all 30 outputs (34,497 to 16,658 stored bytes) and every one rebuilt to the same bits; `fsck_deep` clean. Interpreted, a step takes 29 to 94 µs against 0.3 to 16 µs native; on subnormal inputs, where native arithmetic is slow too, 64 to 238 µs against 11 to 167 µs.
+  - *Reruns with host arithmetic* (fused multiply-add, 8-lane sums, the host's `exp`), judged by `within-f64` check steps:
+
+    | spec | within or same |
+    | --- | --- |
+    | `ulp=1` | 16 of 30 |
+    | `ulp=4` | 20 |
+    | `ulp=64` | 27 |
+    | `ulp=100000` | 30 |
+    | `rel=1e-12` | 29 |
+    | `abs=1e-300 rel=1e-9` | 30 |
+
+    8 of 30 came out the same bits. `exp` stayed within 1 ULP; sums and products moved up to 156 ULP; the worst was mean and variance on the cancelling input, 27,127 ULP (the one `rel=1e-12` miss). E442 found the same shape with its own host arithmetic.
+  - *Designs*, 5,000 recorded steps of a command with three f64s out and a check (`none` stores the same outputs and inputs as plain content):
+
+    | design | bytes a record | record | lookup | rerun with check | fsck | gc | repack |
+    | --- | --- | --- | --- | --- | --- | --- | --- |
+    | none | 0 | 9 ms | 1.25 ms | – | 5 ms | 7 ms | 44.9 s |
+    | B, `Run` | 172 | 32 ms | 4.97 ms | 24.5 µs | 7 ms | 26 ms | 45.3 s |
+    | A, `Wrapped` | 201 | 65 ms | 2.30 ms | 28.0 µs | 9 ms | 24 ms | 53.4 s |
+
+    In both, every output was kept through gc and repack, fsck stayed clean and each output's record was found again. (Repack's own time grows faster than linearly with stored entries on the in-memory store, for all three.)
+  - *Nets*: the night net's propose (agent), start (command) and finish (pure, `wasm-float` mean and variance) fired for 500 candidates. Fired through steps against `net_fire_output`: 8.8 against 9.1 ms a firing, 10,253 against 10,283 bytes a firing (the database dominates), replay equal to the marking in both (158 and 150 ms), fsck clean. Through steps, `net_verify_steps` checked all 1,500 steps in 36 ms; `net_fire_output` leaves nothing to check. A retried firing with the same key and step changes nothing.
+  - Fixed bench: bytes 5.7493, proxy 3.8185, read 5.7140, north 0.3060; every corpus exact and fsck clean, the same as main.
+- Findings on the step layer (each one is something it lacked):
+  1. A float mode in the interpreter, chosen per step: `Floats::Pinned`, used only through the `wasm-float` builtin.
+  2. A way to say "keep these bytes and never rebuild them": the ledger only knew derivations that rebuild. Both designs add one.
+  3. A check that is itself a step: the tolerance is a function and its arguments in the store, not a parameter of checking code.
+  4. A firing that names its step: one optional line on the firing record. With it, a net needs no execution path of its own: pure transitions are derivations and recorded ones are recorded steps.
+- A against B, as a decision for the owner. **Recommendation: B.**
+  - A puts a derivation in the ledger that is not a fact, and code that reads the ledger treats its output as derived: repack leaves it out of dictionary training, offers it to the planner as a candidate whose evaluation then fails (repack 19% slower than B here), and ingest will not slice against it. Its check has to travel as text in a `head` content, because a builtin's id names no content and an argument must, so a WASM check function named there is not kept live by gc. It needed guards in `func::run` and fsck, and costs 17% more bytes a record.
+  - B adds an object variant and tag (other encodings unchanged, so existing stores read back as before), and gc and repack each add one pass (`add_runs`). Its cost: lookups scan the store (4.97 ms at 5,000 records), so a projection from output to records is the thing to add when lookups get hot. Its repack time matched the plain baseline.
+  - Lines touched: object.rs 66 (B), func.rs 41 (the builtins; A's guard is a few of them), history.rs 20 (both), repack.rs 4 (B), dict.rs 1 (B), net.rs 118 (steps for nets), wasm.rs 27; new step.rs 322 (both designs).
+- Per step or propagated (with E442): bound each step of anything iterated, end to end only for short feed-forward chains. Here a check names the step it bounds, so a recorded chain is checked step by step, each rerun against its own recorded input.
+- Checks: `tests/steps.rs`, 8 tests (floats still off by default; pinned-float bits equal pinned native and rebuild after a repack; canonical NaN; recorded steps in both designs kept through gc and repack and judged by a check; a random step reruns as different and reads back its first output; `within-f64` on ULP, absolute and relative bounds; gc drops runs of dead outputs and their inputs; a net fired through steps replays and verifies). `cargo test --release --features embed`: 384 pass, 0 fail; clippy `-D warnings` clean.
+- Verdict: **kept** (options, off by default; the A or B choice is the owner's).
+- Not measured or not done: nets as artifacts keyed by content id (firings naming the net version they fired under, several nets in one graph, a net edited mid-run), which is next; a second real platform (host arithmetic stands in for one, as in E409 and E442); the Mac; a seed as a field (a seed is an argument here, like any input).
+- Run: `cargo run --release --example e441_steps -- 5000`.
+
+### E442 float-bounds (bounds on nondeterminism as nodes of the op graph)
+
+- Branch / parent: exp/442-float-bounds / exp/430-compute-graph eb2518e
+- Question: the owner asked for optional bound checks on the nondeterminism of float steps in the graph computation chain, as part of the ikam graph flow rather than a separate hard-coded operation. Can a tolerance be declared in the op graph itself, so that a rerun with other arithmetic (another platform or build) is reported as within or outside the bound instead of only same or different? How far do results move between arithmetics in E409's functions, an elastica Newton solve and 10,000-step loops, and should bounds be put per step or one on the end result?
+- Change (`ikam-compute`, all optional; nothing changes for a graph without bounds):
+  - `Op::Within { ulp, abs, rel, local }` (`ir.rs`, builder `Graph::within`): the identity in value, shape and gradient (`grad` passes the adjoint through, `Plan` copies). An element pair (recorded r, now x) is within when `ulp_distance(r, x) <= ulp`, or `|r - x| <= abs`, or `|r - x| <= rel * |r|`; NaN matches only NaN, an infinity only itself. It encodes as a new op name, `within:<ulp>:<abs bits>:<rel bits>:<0|1>`, so every other op encodes as before and graphs without bounds keep their ids (checked against ids taken on the parent commit). With `local`, a check carries on past the node from the value of record (a per-step bound); without it the rerun's own value carries on and differences accumulate through it (a propagated bound).
+  - `eval::Arith { Pinned, Host }`, `eval_all_with`, `eval_with`, `apply_with`: `Host` stands in for another platform or build, E409's modes at once: `exp`, `ln`, `sin`, `cos`, `tanh`, `sqrt` from the host's library (`f64` methods: glibc here), every multiply-add in a matrix product fused (one chain under 16 terms, 8 lanes of chains from 16), sums in 8 lanes added pairwise (`sum_lanes8`, `dot_host`). `eval` and `eval_all` stay pinned; `Env` and every existing signature are unchanged. `Minimizer::minimize_with(.., arith)` runs Newton-CG with it (the solver's dot products and updates fused too); `minimize` is `minimize_with(.., Pinned)`.
+  - `memo::check_bounded(repo, db, g, env, arith) -> bounds::Report` beside `eval_stored`: evaluates again in memory and compares every node with its record, found under the first run's key (the op over the recorded argument ids), so a value that moved upstream does not make lookups downstream miss. A node whose bits differ must be covered by a Within node (`bounds::coverage`: itself, or one on every path to a graph output), or the check fails with `Error::Nondeterministic` as the exact check does. Each Within node gets a verdict (same, within, outside) with its max ULP, max abs and max rel. It takes the repository shared and computes ids without storing (`Id::of_content`): no memo record and no content is written, so the first run stays the one of record. `memo::check_graph_bounded` does the same against a whole-graph record (`eval_graph_stored`): only outputs were kept, so the bounds are the Within nodes among the outputs. New error `Error::NotRecorded` for a key with no record.
+  - `bounds::predict(g, env, input_err)`: a running error analysis (first order): each basic op adds half an ULP of its result (`U * |v|`, U = 2^-53) to the input errors it propagates through the absolute values of its partial derivatives, a library function one ULP, sums and matrix products the larger of the pinned order's and the host orders' running bounds. Two runs differ by at most twice it (`predicted_difference`). A local Within restarts from zero, as the check does. `bounds::fill_from_prediction(g, env, input_err, factor)` writes each Within's `abs` from it, so the stored graph carries the bound it is checked with; `bounds::insert_within(g, at, bound)` puts a bound after chosen nodes and routes their uses through it.
+- Result (`examples/float_bounds.rs`, Linux x86-64, glibc 2.39, 4 CPUs, Rust 1.97, one run; the differences are deterministic, two runs gave the same tables):
+  - E409's five functions as graphs over its six inputs (its generator, copied), recorded pinned, rerun host. Predicted abs is the predicted difference between two runs. Rows with the same bits (8 of 30: subnormal mean_var, softmax, exp, matmul; cancel softmax; special dot, mean_var, softmax) left out:
+
+    | function | input | elements differing | max ULP | max abs | max rel | predicted abs | tightest passing |
+    | --- | --- | --- | --- | --- | --- | --- | --- |
+    | dot | plain | 1 of 1 | 11 | 1.25e-12 | 1.62e-15 | 1.79e-10 | ulp 64 |
+    | mean_var | plain | 2 of 2 | 6 | 4.26e-14 | 1.25e-15 | 4.01e-12 | ulp 64 |
+    | softmax | plain | 62 of 64 | 3 | 5.55e-17 | 4.57e-16 | 6.83e-15 | ulp 4 |
+    | exp | plain | 8 of 64 | 1 | 5.68e-14 | 1.58e-16 | 8.81e-12 | ulp 1 |
+    | matmul | plain | 38 of 64 | 37 | 5.68e-14 | 6.23e-15 | 2.61e-13 | ulp 64 |
+    | dot | cancel | 1 of 1 | 43 | 3.44e2 | 4.83e-15 | 1.06e5 | ulp 64 |
+    | mean_var | cancel | 2 of 2 | 70,726 | 9.01e15 | 1.19e-11 | 6.47e18 | rel 1e-9 |
+    | exp | cancel | 1 of 64 | 1 | 2.22e-16 | 1.40e-16 | 8.81e-12 | ulp 1 |
+    | matmul | cancel | 43 of 64 | 11 | 3.20e1 | 1.85e-15 | 2.55e2 | ulp 64 |
+    | dot | subnormal | 1 of 1 | 1 | 9.88e-324 | 1.28e-16 | 3.79e-320 | ulp 1 |
+    | dot | wide | 1 of 1 | 5 | 3.64e-11 | 5.89e-16 | 1.43e-8 | ulp 64 |
+    | mean_var | wide | 2 of 2 | 29 | 8.73e-11 | 3.86e-15 | 2.57e-8 | ulp 64 |
+    | softmax | wide | 3 of 64 | 1 | 8.47e-22 | 1.73e-16 | 1.41e-12 | ulp 1 |
+    | exp | wide | 6 of 64 | 1 | 3.84e258 | 1.89e-16 | 8.32e283 | ulp 1 |
+    | matmul | wide | 33 of 64 | 53 | 3.64e-12 | 7.14e-15 | 2.09e-11 | ulp 64 |
+    | dot | edges | 1 of 1 | 8 | 5.82e-11 | 1.73e-15 | 7.50e-9 | ulp 64 |
+    | mean_var | edges | 2 of 2 | 8 | 2.91e-11 | 1.21e-15 | 5.88e-9 | ulp 64 |
+    | softmax | edges | 1 of 64 | 1 | 4.94e-324 | 7.01e-15 | 2.01e-13 | ulp 1 |
+    | exp | edges | 1 of 64 | 1 | 2.00e292 | 1.28e-16 | 7.46e292 | ulp 1 |
+    | matmul | edges | 38 of 64 | 20 | 3.64e-12 | 2.33e-15 | 2.09e-11 | ulp 64 |
+    | exp | special | 8 of 64 | 1 | 5.68e-14 | 1.58e-16 | 8.81e-12 | ulp 1 |
+    | matmul | special | 13 of 64 | 37 | 1.42e-14 | 6.23e-15 | 1.20e293 | ulp 64 |
+
+    Of the 30 pairs, a tolerance of ulp 1 passes 16, ulp 4 17, ulp 64 29, rel 1e-15 17, rel 1e-12 29, rel 1e-9 30. The library functions move by at most 1 ULP (glibc against libm); sums and products move by up to 64 ULP, and a sum that cancels (mean_var on cancel) by 70,726 ULP, rel 1.2e-11. Stored with `Within { ulp: 4, rel: 1e-12 }` on each output and checked on the store: 8 same, 21 within, 1 outside (mean_var cancel). The prediction covered every measured difference; it was 4x (matmul) to about 700x (mean_var cancel) above it, typically 100x.
+  - Elastica Newton-CG, pinned against host (the solve's graphs and its own dot products):
+
+    | case | Newton steps | CG steps | tip pinned vs host | max angle difference | tip error vs exact arc |
+    | --- | --- | --- | --- | --- | --- |
+    | end moment 120 degrees, 100 segments | 1 and 1 | 100 and 100 | 0 | 0 (same bits) | 1.51e-5 L |
+    | end load PL^2/EI = 1, 200 segments | 5 and 5 | 817 and 817 | 0 (tip y 0.301724312264 L both) | 5.55e-17 (1 ULP) | (published 0.30172 L) |
+
+    The end-moment solve gave the same bits: its gradient graph has no sum feeding the gradient vector, and conjugate gradients from a unit end load on this chain keeps every residual to one nonzero element, so every dot product has one term. Along the end-load solve's Newton steps the iterates differ by 2.9e-13 (5,244 ULP) after step 1, then 3.0e-15, 2.3e-15, 1.1e-16 and 5.6e-17 (1 ULP) after steps 2 to 5: Newton contracts the difference as it converges. Against the discretization error (1.5e-5 L at 100 segments) rounding is ten orders of magnitude smaller.
+  - Loops at 1 kHz, 10,000 steps, interpreted (`eval_with`): a chain of 8 masses (stiffness as a matrix product, tanh softening, semi-implicit Euler, dt 1 ms), damped (5 /s) and forced at 3 Hz (contracting), or undamped and free (neutral); the Lorenz system, explicit Euler, 0.005 a tick (chaotic). Chained: each arithmetic carries its own state. Per step: one host step from the pinned state (what a local bound checks). Predicted chained: the bound carried from step to step (`input_err`); predicted per step: from zero each step.
+
+    | system | step | chained max abs | per-step max abs (all steps so far) | predicted chained | predicted per step |
+    | --- | --- | --- | --- | --- | --- |
+    | damped chain | 10 | 1.78e-15 | 1.78e-15 | 1.00e-13 | 4.79e-15 |
+    | | 100 | 3.55e-15 | 1.78e-15 | 5.98e-6 | 4.79e-15 |
+    | | 1,000 | 7.22e-16 | 1.78e-15 | 3.27e72 | 4.79e-15 |
+    | | 10,000 | 3.33e-16 (largest 7.55e-15) | 1.78e-15 | inf | 4.79e-15 |
+    | undamped chain | 100 | 3.55e-15 | 1.78e-15 | 4.83e-6 | 5.58e-15 |
+    | | 1,000 | 1.42e-14 | 1.78e-15 | 3.44e71 | 6.90e-15 |
+    | | 5,000 | 5.06e-14 | 1.78e-15 | inf | 7.24e-15 |
+    | | 10,000 | 7.37e-14 (largest 1.14e-13) | 1.78e-15 | inf | 7.24e-15 |
+    | Lorenz | 100 | 2.22e-16 | 1.78e-15 | 7.70e-9 | 1.20e-14 |
+    | | 1,000 | 3.20e-14 | 1.78e-15 | inf | 1.20e-14 |
+    | | 2,000 | 3.17e-12 | 1.78e-15 | inf | 1.20e-14 |
+    | | 5,000 | 5.58e-6 | 1.78e-15 | inf | 1.20e-14 |
+    | | 10,000 | 1.36e1 (the attractor's size) | 1.78e-15 | inf | 1.20e-14 |
+
+    The difference carried through the loop stays bounded when the dynamics contract (largest 7.6e-15 over 10,000 steps), grows slowly when they are neutral (largest so far 8.0e-15, 3.4e-14 and 1.1e-13 at 100, 1,000 and 10,000 steps: about 4x for ten times the steps, near a random walk's square root), and grows exponentially when they are chaotic (about 100x per 1,000 steps, until by step 10,000 it is the size of the attractor). The per-step difference is the same small number in all three (1.78e-15, at most 32 ULP in Lorenz; in the chain it reaches 262,144 ULP on elements near zero while the abs difference stays 1.8e-15, so ULP tolerances fail near zero and abs works). The per-step prediction is 2.7x (chain) to 6.7x (Lorenz) above the measured per-step difference; the carried prediction explodes even for the contracting chain (3e72 at step 1,000), because absolute values cannot follow the sign changes of an oscillation.
+  - A rod (24 segments, end load) re-solved every tick by two warm-started Newton steps (`Options { max_iter: 2, budget: true }`, E432's pattern) as its end moment varies at 1 Hz, 2,000 ticks: the carried difference was 5.7e-14 after tick 1 and 0 (same bits) at ticks 10, 100, 1,000 and 2,000; the largest per-tick difference was 2.9e-13 (20,462 ULP, near-zero angles). The iterate after each tick is up to 4e-11 from a full solve from zero (|g| about 1e-14): the solver's own convergence error is 100x the rounding difference. Newton contracts differences away, as in the static solve.
+  - Checks on the store, each loop unrolled 1,000 steps into one graph (about 24,000 and 17,000 nodes), recorded pinned with `eval_stored`, checked with host arithmetic:
+
+    | system | bounds | largest abs tolerance | exact check | bounded check, pinned | bounded check, host | differing nodes | same / within / outside |
+    | --- | --- | --- | --- | --- | --- | --- | --- |
+    | damped chain | none | - | 1,125 ms | 1,117 ms | 2 ms | - | refused (`Nondeterministic`) |
+    | damped chain | local on each step, predicted x 1 | 2.38e-15 | 1,162 ms | 1,141 ms | 1,179 ms | 10,188 | 217 / 783 / 0 |
+    | damped chain | final only, predicted x 1 | 1.88e72 | 1,273 ms | 1,276 ms | 1,213 ms | 16,963 | 0 / 1 / 0 |
+    | damped chain | final only, abs 1e-12 | 1e-12 | 1,159 ms | 1,136 ms | 1,130 ms | 16,963 | 0 / 1 / 0 (moved 8.3e-16) |
+    | Lorenz | none | - | 829 ms | 858 ms | 3 ms | - | refused (`Nondeterministic`) |
+    | Lorenz | local on each step, predicted x 1 | 1.20e-14 | 943 ms | 885 ms | 850 ms | 2,635 | 989 / 11 / 0 |
+    | Lorenz | final only, predicted x 1 | inf | 903 ms | 813 ms | 869 ms | 8,672 | 0 / 1 / 0 |
+    | Lorenz | final only, abs 1e-12 | 1e-12 | 811 ms | 787 ms | 813 ms | 8,672 | 0 / 1 / 0 (moved 3.2e-14) |
+
+    Without a bound a host rerun is refused at the first differing node, as before. A local bound on each step, its tolerance written from the prediction, passes every step; a bound written from the carried prediction is useless (1.9e72, infinite). Plain evaluation of the same graphs takes 1 to 4 ms; recording takes 625 to 1,330 ms.
+  - Time: the bounded check costs what the exact check costs (within the run-to-run noise of about 10%; about 45 us a node, the database lookup per node dominates), and the same for a whole-graph record (one record: exact 3 ms, bounded 4 ms). A Within node adds one node and one record to a check.
+- Design choice:
+  - Why a node: the bound is a statement about the computation, so it belongs with the graph: stored with it, versioned and diffed with it, carried by graph shares, inlined with a model, and the same graph id names the same check. A tolerance passed to the check (an argument of `check_bounded`) would be a separate, hard-coded operation the stored graph knows nothing of, which is what the owner asked to avoid. As the identity it costs nothing in `eval`, `grad` and `Plan`, and a graph without it is the graph it was.
+  - Why `local` is in the node: where the bound restarts is the per-step against propagated choice, and it is a property of the model (a loop's state is checked per step, a closed-form result end to end), so the graph says it.
+  - Why coverage: a difference is allowed only where a bound declares it (itself or downstream on every path to an output); anything else is still `Nondeterministic`, so adding one bound cannot silently excuse a whole graph's other outputs.
+  - Why `Host` as one mode: E409 found fused multiply-add, reordered sums and the host's math library are the three ways bits move; one mode with all three is their union, and a check with it exercises every path; a real platform or build takes some of them.
+  - Considered: a check-time tolerance argument (rejected above); a bound stored as a separate database record beside the memo (not versioned with the graph); a new eval mode that resyncs every node from its record (that is a local bound on every node; with bounds as nodes the graph chooses where); interval or affine arithmetic in place of the running bound (tighter for loops, much more work; see Next).
+- Answer, per step or propagated: per step for anything iterated (time loops, unrolled chains, fixed-point iterations). The per-step difference is the same few ULP whatever the dynamics (1.78e-15 in contracting, neutral and chaotic loops), its prediction is 3x to 7x above it, and it checks what portability asks (each step computed correctly from its recorded input). One bound on the end result works only where the dynamics contract, and its tolerance has to come from measurement: the carried prediction explodes within 100 steps even for a contracting loop, and in a chaotic loop the honest end bound after 10,000 steps is the size of the attractor. Propagated (end-to-end) bounds are for short feed-forward computations (E409's functions, a solve's output), where the prediction is finite and about 100x the measured difference. A converging solver (Newton) needs neither inside it: it erases differences as it converges, so bound its output with a tolerance at the solver's own convergence scale.
+- Checks: `tests/bounds.rs` (8): Within round-trips through its encoding and through `Graph::put` and `load`; graphs without bounds keep the ids they had on the parent commit (a graph using every op, and its gradient graph); a bound is the identity in value, gradient and `Plan`; coverage; the exact check unchanged and an uncovered difference still refused, a graph never recorded `NotRecorded`; within and outside by ulp, abs and rel, and nothing written (the store holds the same objects, a plain rerun has 0 misses); a local bound restarts from the record (each step's distance equals one host step from the pinned state); the prediction covers the measured difference and a bound filled from it passes. `tests/engine.rs` (13) unchanged and passing. `cargo test --release`: 21 pass, 0 fail; clippy `--all-targets -D warnings` clean.
+- Fixed benchmark: not run, kernel untouched.
+- Verdict: **kept** (an option, off by default: a graph without Within nodes, `eval`, `eval_stored`, `eval_graph_stored` and `minimize` behave exactly as before).
+- Not measured: a real second platform (ARM64, macOS, Windows; `Host` stands in for them: E409 measured that their bits differ only through these three paths); `Plan` with host arithmetic (planned loops here are checked through the interpreter; `Plan` copies a Within node); a tolerance relative to a tensor's scale (rel is per element, which fails near zero, so the loops needed abs); bounds inside a solver's iteration (Newton contracts differences, so none were needed); the cost of a bounded check through a disk store; more than one run.
+- Next: a `rel` against the tensor's largest element (one option on Within) so a state with near-zero elements needs no abs; running bounds with signs (affine arithmetic) for loops, where absolute values explode; when E435 puts pinned-float functions in the ledger, the same Within node as a check on a recorded derivation.
+- Run: `cargo run --release --example float_bounds`; `cargo test --release` (in `packages/compute`).
+
+### E422 net-files (nets as files, firings that name the version they ran under)
+
+- Branch / parent: exp/422-net-artifacts / exp/441-float-steps (PR 117)
+- Question: a net is an artifact like any other: it should sit at a path in a commit's tree, be versioned, diffed and fragmented like other content, and a graph should be able to hold many. Each firing should name the version of the net it fired under, so the net can be edited while it runs and every earlier firing still replays against the version it ran on. What does that take, and what does it cost?
+- Found before building: a net already had a text form (E270, `Net::parse`, `Net::to_text`) and a graph form (`put_net`, `net_at`), but its marking and firings were keyed by the net's name alone and a firing record did not say which net it ran under. Replay took one `Net` from the caller, so a run whose net changed could not be replayed by any single version.
+- Change (all options; an untracked net records and replays as before):
+  - `Net::version_id`: the content id of the net's canonical text. A hand-written file with comments and its canonical form are the same version.
+  - `Repo::put_net_file(root, path, net)` stores the canonical text as an ordinary file at `path` (an `edit_tree` put) and returns the tree and the version id. `net_file(rev, path)` reads the net a commit or tree holds there (hand-written files parse too); `net_files(rev)` lists every `.net` file in a tree; `net_version(id)` reads a version back by its id.
+  - `Repo::net_track_versions(db, net)`, called once after init with the version that was initialized and before the first firing, turns tracking on for that net (one key, `net/<name>/ver`). From then on every firing, through `net_fire`, `net_fire_output` or `net_fire_step` and with or without a sum hash, keeps the text of the net it was given and adds one last line to its record, `net <version id>`. A retry of a key under another version is refused like any other mismatch.
+  - `Repo::net_replay_versions(db, name)` replays from the first version's initial marking, each firing against the version it names, checking every before and after hash. An edited version fires on the same marking: new places start empty, and initial tokens count only at init.
+  - `Firing` gains a public field `net: Option<Id>` (as `step` did in E441), so code that builds a `Firing` literal must add it.
+- Run (`cargo run --release --example e422_net_files -- 2000`): three nets in one graph (night, train, small) fired interleaved for 2,000 candidates, 13,800 firings; the night net edited nine times, each edit committed as a file, each version renaming its check transition so that no single version holds every transition fired.
+
+  | nets | fire µs each | record bytes each | replay |
+  | --- | --- | --- | --- |
+  | untracked | 10,540 | 141.0 | fails: no one version holds every transition fired |
+  | tracked | 10,805 | 210.0 | equal marking, 6.7 s |
+  | untracked, sum hash | 9,944 | 141.0 | fails, as above |
+  | tracked, sum hash | 9,861 | 210.0 | equal marking, 6.3 s |
+
+  - Tracking costs one key read and one stored-content check a firing, inside the run's noise (−1% to +3%); the firing time itself is the database append on a 13,800-firing log. A record grows by 69 bytes (the version line). Replay reads the whole event log once per net, which is most of its 0.46 ms a firing.
+  - History: 10 commits, the night net read back at each one equal to the version committed (10/10); night firings by the version they name: 600 under version 1, 800 under each of versions 2 to 10; `net_files` on the last commit lists the three nets; fsck_deep clean.
+  - A net as a file (text) against a net as a graph object (`put_net`), ten versions:
+
+    | form | bytes v1 | bytes an edit adds | read µs |
+    | --- | --- | --- | --- |
+    | file | 214 | 235 | 8.1 |
+    | graph | 515 | 396 | 19.7 |
+
+    A text diff from version 1 to 2 is 4 lines of 10. The file is under half the bytes and reads in under half the time, and it diffs and merges as text with the tools that already handle files, so the file is the form the API stores; the graph form stays for walking a net's structure.
+- Checks: `tests/net_files.rs`, 8 tests (a net read back at each commit; a hand-written file is its canonical version; a tree with three nets and a non-net file; three nets interleaved with an edit mid-run, each replaying to its own marking while the first version alone cannot; a retry under another version refused; an untracked record keeps its 4 lines; tracking starts only from the initialized version before any firing; tracking with a sum hash and outputs).
+- Verdict: **kept** (option, off by default).
+- Not measured or not done: a net's version kept live by gc only through the commit that holds its file or the database that names it (a database is not a gc root); a three-way merge of two edits to one net file (text merge works, the merged net is checked on parse); replay that reads only one net's records instead of the whole log.
+
+### E423 mode-matrix (one function run in every execution mode the repo has, bit for bit)
+
+- Branch / parent: exp/423-mode-matrix / main 437aef6
+- Question: E277, E282, E311, E327, E328 and E339 each measured some execution modes for one loop, each in its own harness, and none put every mode side by side. For one function, do the interpreter, Cranelift, clang, MLIR, the lanes loops and the hand-written vector code give the same output bits at every instruction set this machine has, what does each cost to compile and to run, and how does a new mode plug in? (Plan item: a portability matrix across modes and instruction sets, the Apple NEON row left for the Mac.)
+- Setup: the function is E327's inner loop, scoring `n` int8 codes of 256 dimensions against a query, in two forms. `i8`: an int8 query with exact i32 sums, so every mode must give the same bits; this is the form every mode can run, the kernel's interpreter included, since it needs no floats. `f32`: an f32 query (what `vectors::code_dot` computes), where the bits depend on the order of the sums and on fused multiply-adds (E409's rules 2 and 3), so a mode can only match the modes that keep its order. Codes and query from E327's generator (seed 423); `n` of 64, 1,024 and 16,384 codes (16 KB, 256 KB and 4 MB of codes). Each mode is timed as the fastest of 5 runs of at least 200 ms; ns a code is the time of a call divided by `n`. One 4-core cloud Xeon (Linux, x86-64) with SSE4.2, AVX2, FMA, AVX-512 F, BW, CD, DQ and VL, AVX-512 VNNI and AVX-VNNI (from `/proc/cpuinfo`, and checked again at run time); two runs, numbers from the second: the same bits on every row in both, and 121 of 132 timings within 10% of each other; the rest moved by 15 to 63%, all in single rows rather than whole modes (other builds shared the machine).
+- Change: none in the kernel. In `experiments/vector-modes` (separate crate, its own workspace), `src/matrix.rs` and a `matrix` subcommand; the crate now depends on the kernel (for its interpreter) and on Cranelift at net-jit's pinned version (its lock file was started from net-jit's, since the kernel's wasmi 2.0.0 is pinned by lock file only). The modes:
+  - `interp`: the kernel's own path for a stored function. The `i8` function as a WASM module in the kernel's ABI (`wasm.rs`: arguments in, output bytes out), stored as content and applied with `Repo::evaluate` (wasmi with fuel, floats off), each call storing its two arguments first as a caller would.
+  - `rust` and `lanes`: E327's loops as written (one running sum) and with 16 independent sums (`vectors::code_dot_lanes_body`), each compiled at five levels in one binary with `#[target_feature]` wrappers chosen after a run-time check, the mechanism E339 put in the kernel: x86-64 baseline (SSE2), x86-64-v2, x86-64-v3 (AVX2 and FMA), x86-64-v4 (AVX-512) and v4 with AVX-512 VNNI. Plus the kernel's `vectors::code_dot_lanes` itself (the AVX2 dispatch of E339) for `f32`.
+  - Intrinsics for `i8`: E327's AVX2 row (widen to i16, `vpmaddwd`), the same at 512 bits, and the two VNNI forms (`vpdpbusd`, 512-bit AVX-512 VNNI and 256-bit AVX-VNNI). `vpdpbusd` multiplies unsigned by signed bytes, so the query is offset by 128 and 128 times the code's sum is taken back off, which is exact in i32.
+  - `cranelift`: the function built with cranelift-frontend and compiled by cranelift-jit at `opt_level=speed` (as net-jit does), for the host's instruction set or for the baseline (`cranelift_native::builder_with_options(false)`): a scalar loop, and for `i8` a 16-byte SIMD loop (widen to i16, multiply, widen to i32, add; Cranelift 0.137 has no pairwise dot product instruction).
+  - `clang`: E327's C file at `-O3` with `-march=x86-64`, `x86-64-v2`, `x86-64-v3`, `x86-64-v4` and `native`, and for `f32` also `-ffp-contract=off` and `-ffast-math`; built into shared libraries and loaded with dlopen.
+  - `mlir+llc` and `mlir+opt`: E327's vector-dialect lowering, run when `MLIR_BIN` names a folder with `mlir-opt`, `mlir-translate`, `opt` and `llc`.
+  - Every row's output is compared bit for bit with the first row (`rust` at the baseline), and each row names the first row that gave the same bits.
+- Results, `i8` (exact sums; every row gave the reference's bits at every size):
+
+  | Mode | Built for | Compile | ns a code, 64 | 1,024 | 16,384 |
+  | --- | --- | --- | --- | --- | --- |
+  | interp (kernel wasmi) | portable | 0.25 ms | 3,274 | 3,223 | 3,533 |
+  | rust | SSE2 | ahead of time | 62.3 | 61.5 | 62.7 |
+  | rust | x86-64-v2 | ahead of time | 41.2 | 40.5 | 40.4 |
+  | rust | x86-64-v3 | ahead of time | 18.7 | 17.9 | 18.0 |
+  | rust | x86-64-v4 | ahead of time | 15.5 | 15.0 | 15.1 |
+  | rust | v4 + VNNI | ahead of time | 16.3 | 14.9 | 15.2 |
+  | lanes | SSE2 | ahead of time | 44.4 | 43.2 | 44.1 |
+  | lanes | x86-64-v2 | ahead of time | 20.9 | 18.5 | 21.5 |
+  | lanes | x86-64-v3 | ahead of time | 25.3 | 24.5 | 25.7 |
+  | lanes | x86-64-v4 | ahead of time | 19.6 | 19.1 | 24.4 |
+  | lanes | v4 + VNNI | ahead of time | 19.3 | 19.8 | 19.9 |
+  | AVX2 `vpmaddwd` | x86-64-v3 | ahead of time | 12.4 | 11.7 | 13.0 |
+  | AVX-512 `vpmaddwd` | x86-64-v4 | ahead of time | 8.7 | 8.1 | 10.8 |
+  | AVX-512 VNNI `vpdpbusd` | v4 + VNNI | ahead of time | 6.8 | 6.0 | 8.6 |
+  | AVX-VNNI `vpdpbusd` (256-bit) | AVX-VNNI | ahead of time | 6.4 | 6.3 | 9.2 |
+  | cranelift, scalar | host | 0.25 ms | 191.5 | 190.3 | 190.1 |
+  | cranelift, SIMD | host | 0.22 ms | 39.9 | 39.6 | 39.9 |
+  | cranelift, SIMD | SSE2 | 0.32 ms | 45.7 | 44.1 | 45.7 |
+  | clang | x86-64 (SSE2) | 94 ms | 62.3 | 62.8 | 64.6 |
+  | clang | x86-64-v2 | 78 ms | 40.6 | 40.4 | 40.7 |
+  | clang | x86-64-v3 | 95 ms | 18.0 | 17.9 | 17.8 |
+  | clang | x86-64-v4 | 81 ms | 18.3 | 18.0 | 18.0 |
+  | clang | native | 77 ms | 18.2 | 17.6 | 17.9 |
+  | mlir+llc, mlir+opt | host | not run | | | |
+  | NEON | Apple silicon | on the Mac after Nov 29 | | | |
+
+- Results, `f32` (bits against `vectors::code_dot` as written at the baseline; "rows differing" and the worst distance in representable floats are at 16,384 codes; the worst distances are on scores near zero, where a small absolute error is many floats):
+
+  | Mode | Built for | Compile | ns a code, 16,384 | Bits | Rows differing | Worst ULP |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | rust (`code_dot`) | SSE2, v2, v3, v4, v4 + VNNI | ahead of time | 151 to 160 | the reference | 0 | 0 |
+  | cranelift, scalar | host, SSE2 | 0.23 to 0.39 ms | 190 to 193 | the reference | 0 | 0 |
+  | clang | x86-64, x86-64-v2 | 73 to 78 ms | 150 to 151 | the reference | 0 | 0 |
+  | clang `-ffp-contract=off` | x86-64-v4 | 90 ms | 162 | the reference | 0 | 0 |
+  | lanes (`code_dot_lanes_body`) | SSE2 | ahead of time | 70.0 | lanes | 14,804 | 2,688 |
+  | lanes | v2, v3, v4, v4 + VNNI | ahead of time | 37.8, 26.8, 24.3, 23.3 | lanes | 14,804 | 2,688 |
+  | kernel `code_dot_lanes` (E339 dispatch) | AVX2 | ahead of time | 27.1 | lanes | 14,804 | 2,688 |
+  | clang (default `-ffp-contract=on`) | x86-64-v3, v4, native | 81 to 86 ms | 284 to 286 | fused | 12,333 | 1,280 |
+  | clang `-ffast-math` | x86-64-v4, native | 76 to 92 ms | 16.0 to 16.1 | fast-math | 14,807 | 2,504 |
+  | interp (kernel wasmi) | portable | not run: floats off on main (E441's `Floats::Pinned` is not merged) | | | | |
+  | mlir+llc, mlir+opt | host | not run | | | | |
+  | NEON | Apple silicon | on the Mac after Nov 29 | | | | |
+
+- Reading the matrix:
+  - Integer: all 23 rows that ran gave the same bits at every size and every instruction set, from the interpreter to AVX-512 VNNI. An exact integer function is portable across every mode here with nothing to enforce.
+  - Float: the bits fall into four classes, and each class is fixed by the order of the sums and whether a multiply and an add fuse, not by the instruction set. The sequential sum gives the same bits in Rust at all five levels, in Cranelift (host and baseline) and in clang until clang is allowed to contract: at `-march=x86-64-v3` and above, clang's default `-ffp-contract=on` fuses `s += q * c` into an FMA, which changes 75% of the scores and makes the loop 1.9x slower (each step waits on the FMA's latency). `-ffp-contract=off` restores the reference bits. The lanes loop gives one set of bits at every level, and the kernel's dispatched `code_dot_lanes` gives the same (E339's claim, now checked at five levels). `-ffast-math` gives its own bits, the same on v4 and native here, but nothing promises that. So E409's rules 2 and 3 hold here, and rule 2 needs `-ffp-contract=off` whenever C or C++ is a mode; Rust and Cranelift never contract.
+  - Cost: the interpreter is about 55 times slower than the baseline Rust loop and about 500 times slower than AVX-512 VNNI. Cranelift compiles in about a quarter of a millisecond, so against the interpreter it repays itself after about 70 codes, a single small call; its SIMD loop runs at baseline Rust's speed or better, but its scalar loop is 3x slower than baseline Rust. clang compiles in 73 to 95 ms (a process start included) and runs at Rust's speed for the same level; against Cranelift's SIMD loop it repays after about 3.5 million codes (about 210 calls of 16,384). The integer loop vectorizes without lanes (integer addition is associative), so lanes help only up to x86-64-v2 and are slower than the plain loop at v3 and v4. The VNNI instructions are the fastest rows, 2.5x the auto-vectorized v4 loop in cache.
+- The extension point: a mode is a `Mode` (a name, a family, the instruction set it is built for, its compile cost or none when built ahead of time, and a closure with the function's signature), and a new mode is one more builder in `i8_modes` or `f32_modes` that returns the mode or a `Skip` naming why it cannot run here (a tool or a CPU feature missing). The bit comparison, the classes, the timing at each size and the output lines are shared. That is a harness, not a kernel interface. What is missing for one clean interface:
+  1. One source for the function. Each mode here has its own hand-written copy (WAT, Rust, C, Cranelift IR, MLIR text), and the matrix only shows that the copies agree. A clean interface lowers one definition to every mode: the stored WASM module is the natural one, since the kernel already runs it, and a compiled mode would be a WASM compiler (Cranelift through a WASM front end, or a WASM to MLIR or C translation) rather than another copy.
+  2. A numeric contract per function, stated with it: exact integer (every mode may run it), pinned float order (only modes that keep the order and never fuse; for C, `-ffp-contract=off`), lanes order (lanes at any level), or free (fast-math, which must keep its output). The kernel has the first and, with E441's `Floats::Pinned`, the second; nothing names the third or fourth yet.
+  3. A dispatch in the kernel from a function to its modes. `func::run` chooses between a builtin and a WASM module only, and the vector code chooses its instruction set inside each function (`is_x86_feature_detected`, E339); neither knows of the other.
+  4. A compile cache keyed by module, mode and instruction set, as `wasm.rs` caches compiled modules by hash (and E441 by module and floats).
+  5. One calling convention. The interpreter takes length-prefixed bytes in linear memory, the native modes take pointers and lengths, and MLIR's take memref descriptors; each mode here carries its own adapter.
+- Checks: `cargo test --release` in `experiments/vector-modes`: 2 pass (every `i8` mode gives the reference's bits at `d` of 1, 17, 64, 100 and 256, the vector modes at multiples of 64 only; the sequential `f32` modes give `code_dot`'s bits and the lanes modes, the kernel's included, give `code_dot_lanes_body`'s bits); `cargo clippy --release --all-targets -- -D warnings` clean on the crate. Kernel unchanged: `cargo test --release --features embed --no-fail-fast`: 376 pass, 0 fail; clippy `-D warnings` clean; the privacy scan prints nothing.
+- Fixed benchmark: not run; no kernel code, storage path or encoding changed.
+- Verdict: **partial**. The matrix, its costs and the extension point are here and every mode that ran agrees where it must; the MLIR rows did not run, because this machine has no `mlir-opt` or `mlir-translate` (LLVM, `opt`, `llc` and clang 18.1.3 are installed, MLIR's tools are not, and installing system packages was refused here). E327 and E328 measured those rows on another cloud machine with Ubuntu's `mlir-18-tools`; their `i8` scores matched the other modes there.
+- Not measured: the MLIR rows (above); Apple NEON (on the Mac after Nov 29); whole builds with `RUSTFLAGS="-C target-cpu=..."` (the levels here are `#[target_feature]` wrappers in one binary, which is how the kernel picks AVX2, E339); the interpreter's `f32` row with E441's `Floats::Pinned` (E441 measured those bits equal to a pinned native run, apart from NaN payloads); AMX (present on this CPU, not tried); special float inputs (NaN, infinities, subnormals), which E409 covers; other machines.
+- Run: `cargo run --release -- matrix` in `packages/kernel/experiments/vector-modes` (with `MLIR_BIN` set to a folder with `mlir-opt`, `mlir-translate`, `opt` and `llc` for the MLIR rows); `cargo test --release` there.
+
+### E425 learned-planner (decision trees trained on the planner's own records skip candidate plans they predict lose)
+
+- Branch / parent: exp/425-learned-planner / main 437aef6
+- Question: can a small tree model, trained offline on ikam's own planning records, choose among the planner's exact plans well enough to lower the cost score beyond its 2% spread while the north score holds? It may only remove candidates from a choice the planner already makes among exact plans, so a wrong guess costs bytes, never reconstruction. Is the win in bytes or in planning time?
+- Where planning time goes on main (temporary timers, not kept): under the heavy read weight the slice and template searches are already skipped exactly (E092), and so are the codecs whose decode cost alone loses (E088). What remains is the grouping step of each re-plan (`group_small`): it builds five grouping proposals and keeps the one that saves most. Two of them grow groups by measured compression (`similar_groups` with the dictionary) and cost 0.15 to 1.6 s each per re-plan; building them was most of the repack on md (about 5.2 of 5.3 s of grouping over six re-plans) and repo-history (14.9 of 16.6 s). At the heavy weight no proposal saved a byte on any corpus, in any re-plan. Under the archive weight (north) every pass saves, and the five proposals are near ties (the winner varies among four of them). On the north stores, brotli trials in `encode_cheapest` took 58 s of CPU and won 14 of 784 contents. Other choices were checked and left alone: the dictionary re-plan wins 9 of 10 corpora by under 2% (10 records, too few to learn), and the search index (one choice per corpus) prices search CPU, not bytes.
+- Change (all off by default; nothing changes without it):
+  - `src/planner.rs`: `Planner`, decision trees read from plain text (`site candidate node feature threshold left right value`; no library), and `PlanLog`, which records each choice as a JSON line: the site, its features, each candidate's outcome (bytes saved or cost; null when not built) and its build time. A candidate without a tree is always built, so an empty model plans as no model does.
+  - `Repo::planner` and `Repo::plan_log` (both `None` by default), copied into each re-plan, and the model's text added to the repack fingerprint when set.
+  - Site `group` (`group_small`): proposals are built one at a time and a proposal whose tree predicts it loses is not built. Features: items, total bytes, mean item size, share under 1 KiB, a dictionary, log10 of the read weight, stored over plain bytes, share in the proposed order, group size.
+  - Site `codec` (`encode_cheapest`): zstd (candidate 1) and each slow codec (brotli is 3) are skipped when predicted to lose, after the exact decode-cost floor. Raw is always built. Features: size, log10 of the read weight, bytes read over size, order-0 entropy of the first 16 KiB, share of text bytes, a dictionary, slow codecs allowed.
+  - `examples/bench.rs`: `--plan-log FILE` (writes the records of the first of each corpus's fresh stores and every north store, tagged with the corpus) and `--planner FILE` (the option).
+  - `experiments/learned-planner/train.py` (scikit-learn, offline): one tree a site and candidate, depth 3, at least 2 records a leaf. A candidate is labelled worth building when skipping it would lose more bytes than 1 byte a millisecond of its build time, and each record is weighted by that difference. The group site decides for the whole pass (every proposal or none), because the proposals are near ties. `plan_log.jsonl` (2,412 records from one bench run) and `model.txt` (the trained model) are committed; training again on the same log writes the same model.
+- Split: trained on md, office, synthetic-history, generated, transcripts, north/cases and north/tables; held out pdf, invoices, repo-history, repo-graph, structured, multiformat and north/multiformat (multiformat and north/multiformat share their texts, so both are held out).
+- What the trees learned:
+  - group: one split, on the read weight (build when log10 of it is at most -0.66, a weight of about 0.22). With 43 training passes at two weights, that is all the records can teach: at 49 no grouping pays, at 0.00097 every pass does. Training on every corpus gives the same split.
+  - codec: zstd is skipped for content the workload never reads (bytes read over size below about -11.9 in log2), where brotli or raw then wins; brotli is built only for such content, or with a dictionary absent and few reads.
+- Offline, on the plan log (what the skipped candidates would have saved, from their recorded outcomes):
+
+  | split | site | records | candidates skipped | build time saved | bytes lost |
+  | --- | --- | --- | --- | --- | --- |
+  | train | group | 43 passes | 50 | 3.5 of 29.6 s | 0 |
+  | train | codec | 1,227 contents | 558 | 26.9 of 46.3 s | 591 cost units, 12 contents |
+  | held-out | group | 25 passes | 50 | 6.7 of 13.5 s | 0 |
+  | held-out | codec | 1,117 contents | 176 | 31.6 of 49.4 s | 51 cost units, 2 contents |
+
+  At the cost score's own price (`--rate 480`: a millisecond of CPU a month against 480 bytes stored a month), every recorded grouping costs more time than it saves bytes, and that model drops every group on the north stores too (506 K of savings lost on the held-out passes alone). The rate of 1 byte a millisecond is what keeps the north score, which counts bytes only.
+- Results (fixed bench, Linux cloud, 4 CPUs shared with other builds; "removed" is an empty model, so every candidate is built; "shuffled" is a model trained on the same records with each tree's labels permuted, seed 1, as E051's swap test):
+
+  | run | cost score | bytes_score | proxy | read | north | planning CPU (ingest + repack, 11 corpora) | north repack CPU |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | main (before) | 0.2256 | 5.7493 | 3.8185 | 5.7140 | 0.3060 | 28.5 s | 82.3 s |
+  | option off, run 1 / run 2 | 0.2345 / 0.2343 | 5.7493 | 3.8185 | 5.7140 | 0.3060 | 24.9 / 24.9 s | 73.5 / 68.1 s |
+  | model on, run 1 / run 2 | **0.2251 / 0.2277** | 5.7493 | 3.8185 | 5.7140 | **0.3060** | **17.7 / 17.1 s** | **60.1 / 59.1 s** |
+  | removed (empty model) | 0.2265 | 5.7493 | 3.8185 | 5.7140 | 0.3060 | 23.9 s | 67.0 s |
+  | shuffled | 0.2337 | 5.7493 | 3.8185 | 5.7140 | **0.3102** | 23.5 s | 56.6 s |
+
+  The cost score's search timings (40 to 90% of most corpora's cost, microseconds a query) moved it by 4% between main and the option-off runs, with identical plans. So the cost score was also computed with every part but planning (ingest, repack, repack_again) taken from option-off run 1: option off 0.2345 / 0.2344, main 0.2386, model on **0.2260 / 0.2249** (3.6% and 4.1% lower), removed 0.2336, shuffled 0.2335.
+- Per corpus (stored bytes; repack CPU, mean of two runs where there are two; cost ratio of each run):
+
+  | corpus | split | bytes off | bytes on | removed | shuffled | repack CPU off | on | removed | shuffled | cost off | cost on |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | md | train | 303,085 | 303,085 | 303,085 | 303,085 | 1,638 ms | **234 ms** | 1,611 ms | 1,748 ms | 0.2686 / 0.2641 | 0.2249 / 0.2415 |
+  | pdf | held-out | 162,494 | 162,494 | 162,494 | 162,494 | 182 | **93** | 195 | 191 | 0.1711 / 0.1673 | 0.1477 / 0.1602 |
+  | office | train | 4,230,763 | 4,230,763 | 4,230,763 | 4,230,763 | 4,694 | 3,962 | 4,547 | 4,060 | 0.4059 / 0.4084 | 0.3973 / 0.3790 |
+  | invoices | held-out | 86,728 | 86,728 | 86,728 | 86,728 | 68 | 43 | 70 | 75 | 0.6683 / 0.6513 | 0.6033 / 0.6115 |
+  | synthetic-history | train | 689,566 | 689,566 | 689,566 | 689,566 | 545 | 487 | 555 | 556 | 0.6774 / 0.6915 | 0.6454 / 0.6929 |
+  | repo-history | held-out | 6,710,832 | 6,710,832 | 6,710,832 | 6,710,832 | 8,253 | **3,999** | 8,065 | 8,085 | 0.1389 / 0.1386 | 0.1354 / 0.1344 |
+  | repo-graph | held-out | 95,215 | 95,215 | 95,215 | 95,215 | 43 | 43 | 43 | 42 | 0.4339 / 0.4237 | 0.4432 / 0.4257 |
+  | generated | train | 786,932 | 786,932 | 786,932 | 786,932 | 652 | 591 | 630 | 640 | 0.0446 / 0.0448 | 0.0440 / 0.0437 |
+  | structured | held-out | 9,120,810 | 9,120,810 | 9,120,810 | 9,120,810 | 2,012 | 1,980 | 1,875 | 2,004 | 0.0995 / 0.1039 | 0.1089 / 0.1057 |
+  | transcripts | train | 3,646,238 | 3,646,240 | 3,646,238 | 3,646,412 | 1,460 | 1,186 | 1,337 | 1,137 | 0.3769 / 0.3701 | 0.3593 / 0.3678 |
+  | multiformat | held-out | 6,459,599 | 6,459,599 | 6,459,599 | 6,459,599 | 4,106 | 3,515 | 3,734 | 3,770 | 0.1382 / 0.1420 | 0.1416 / 0.1414 |
+  | north/cases | train | 379,432 | 379,432 | 379,432 | 380,079 | 29.1 s | 25.9 s | 26.7 s | 25.6 s | | |
+  | north/multiformat | held-out | 332,388 | 332,388 | 332,388 | **349,978** | 27.0 s | 21.2 s | 25.8 s | 19.4 s | | |
+  | north/tables | train | 135,551 | 135,551 | 135,551 | 133,849 | 14.7 s | 12.5 s | 14.5 s | 11.6 s | | |
+
+- Reading it:
+  - The win is planning time at equal bytes: every stored size is the same as main's but transcripts' (2 bytes larger, one content stored raw where zstd had won), and the north stores are byte-identical. Planning CPU over the 11 corpora fell 30% (24.9 to 17.4 s) and the north repacks 16% (70.8 to 59.6 s). The repack halved on held-out repo-history and pdf as on trained md, because the group tree's one split is on the read weight, which every heavy-weight corpus shares.
+  - The swap test says the model carries information. Removed, the bench plans as main does (same bytes, main's planning time). Shuffled, the trees keep building the groups that never pay at the heavy weight (no cost gain: 0.2335 against 0.2345 planning-only), and skip groups and codecs that pay on the north stores: north/multiformat 5.3% larger and the north score 0.3060 to 0.3102, beyond its 0.5% tolerance.
+  - What the trees learned is mostly the read weight: no grouping saves at weight 49, every one does at 0.00097. A rule written by hand (or an exact bound on a group's read cost, not found here) could give the group site's saving without a model; the codec trees are the part that uses content features (whether the workload reads the content).
+- Checks: `a_model_builds_what_it_predicts_and_everything_it_has_no_tree_for`, `a_planner_only_ever_costs_bytes` (an empty model and the log leave every stored object as no planner does; a model that builds no grouping proposal and no compressed encoding stores more, builds no group, and every file reads back exactly with fsck clean), `the_log_writes_one_json_line_a_choice`. `cargo test --release --features embed --no-fail-fast`: 379 pass, 0 fail (5 ignored); `cargo clippy --release --features embed --all-targets -- -D warnings` clean; `python3 .github/privacy/scan.py --all` clean. Every bench run above was exact with a clean fsck on every corpus.
+- Verdict: **kept**, as an option (off by default; option off, the bench equals main in every deterministic field). The cost score improved beyond 2% on both runs against both option-off runs (4.0% and 2.8%) and in the planning-only score (3.6% and 4.1%), with the north score unchanged; but main's own run scored 0.2256 and the removed run 0.2265, inside the model's range, so the full cost score's noise on this shared host is as large as the gain, and the planning CPU (30% less) is the firmer measure. The gain is time, not bytes.
+- Not measured: a second training set (another weight, or real-world corpora: with two read weights the group site cannot learn more than the weight); the Mac; candidates other sites build (the search index, the dictionary re-plan, container plans); a per-proposal model for the north stores' near ties (offline, a first try lost 84 K of savings on the held-out passes, so the group site decides for the whole pass); an exact bound for groups at a heavy weight.
+- Run: `cargo run --release --example bench -- --json --plan-log LOG` (records); `python3 -I experiments/learned-planner/train.py LOG MODEL [--shuffle SEED] [--all] [--rate R]`; `cargo run --release --example bench -- --json --planner experiments/learned-planner/model.txt`.
+
+### E445 week-scorecard (E354's goals and the business cases, rerun on the week's combined build)
+
+- Branch / parent: exp/445-week-scorecard / main 437aef6. Measured on main 437aef6 and on `trial/merge-order` 13f2369 (39 of the 40 open PRs merged in a checked order, all but E409's).
+- Question: E354 tested the project's stated goals on main d49ac2c and E355 listed what the server lets a project use. After a week of experiments (E385 to E442, mostly unmerged), what moved for each goal and each use case, and what is still the largest gap?
+- Method (4-core cloud machine, synthetic data; other builds ran beside these runs, so times are indicative and bytes are exact):
+  - G2: the fixed bench (`cargo run --release --example bench -- --json`) on main and on the trial branch, one session.
+  - G4: `experiments/goal-scorecard/db_first_write.py` at 200k rows in 2,000-row batches with `base+write-options` (E354's best set) and `--live` (the preset since E356/E372), on binaries built from main and from the trial branch.
+  - G8: `.github/privacy/scan.py --all` on the trial branch.
+  - G1, G3, G5, G6, G7 and the new compute and training uses: the week's log entries and registry rows, and the trial branch's tests (`cargo test --release --features embed`: 471 pass; `ikam-compute`: 30 pass).
+- Results, the fixed bench: every byte field (ingest, repack, exact, fsck and per-kind counts) is equal on all 14 corpora between main and the trial branch; north 0.3060 and sharing 0.9496 on both. Summary cost 0.2391 (main) and 0.2335 (trial), north repack CPU 72.0 and 53.4 s, repack peak 46.3 and 49.5 MB: timing and peak differences are within what a shared host moves by, except the peak (+7%, one run, not explained).
+- Results, the database first-write test at 200k rows:
+
+  | build, flags | load | load batch p50 | first write after restart | later writes p50 | append to the big table | store |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | E354, base | n/a | 649 ms | 5.06 s | 180 ms | n/a | 286.5 MB |
+  | E354, base + write options | n/a | 846 ms | 0.11 s | 146 ms | n/a | 286.5 MB |
+  | main, base + write options | 80.1 s | 841 ms | 0.094 s | 162 ms | 1.23 s | 286.5 MB |
+  | main, `--live` | 29.7 s | 121 ms | 0.071 s | 122 ms | 0.095 s | 167.9 MB |
+  | trial, base + write options | 74.0 s | 789 ms | 0.107 s | 173 ms | 1.11 s | 286.5 MB |
+  | trial, `--live` | 23.8 s | 74 ms | 0.075 s | 65 ms | 0.063 s | 167.9 MB |
+
+- Goals, E354 then now:
+
+  | Goal | E354 (Nov 18) | Now (main, then the trial branch) | Holds |
+  | --- | --- | --- | --- |
+  | G1 file service for AI | WebDAV and `/api` only; no tool interface | `ikam mcp` answers both MCP versions (E406), serves skills (E407, option); 200 agent sessions byte-exact, 5% smaller than git gc (E397); an edit journal keeps every answered write through 20 kills (E398, option) | yes |
+  | G2 one graph | north 0.306, cross-type sharing 5% | north 0.3060, sharing 0.9496, bytes unchanged by the week's options; float planes save 7.5% on float weights (E410, option); cross-type sharing (E366) not started | bytes yes, cross-type weak |
+  | G3 semantic search | not served | ranked whole-file search in `mcp`/`live` (E388), vector search in `db serve` to 1M rows (E389), ranked search over a share's scope (E416), packed postings (E408); a real embedder's weights not fetched here (E387) | yes, quality unmeasured on real text |
+  | G4 the database | first write 5.06 s at 200k with base flags | `--live`: first write 0.07 s, append to a 200k table 0.06-0.10 s, store 41% smaller; 1M rows resident 293 MB with `--lean-ledger` (E391); squash for collector stores (E414); but appends stall up to ~33 s at 1M rows while a BM25 delta folds under the writer lock (E393) | yes to 200k; stalls at 1M |
+  | G5 trade-offs as options | yes | every new behaviour this week is off by default; the fixed bench is byte-equal | yes |
+  | G6 execution modes | CPU yes | one function bit-identical in 23 integer modes (E423); compute graphs, pinned floats and recorded steps (E430, E441); bound checks as graph nodes (E442); 1 kHz loop p99 198 us (E432); MLIR rows not run (tools not installed here) | yes for CPU |
+  | G7 separate, shared by scope | merge for folder and key ranges; no vector search through a share | ranked search through a share (E416), line merges (E417), content in record shares (E437), base64 records (E434); five projects in one host hold their limits (E418) but host memory grows with edits (93 to 917 MB) | mostly |
+  | G8 nothing private | exit 0 | exit 0 on the trial branch | yes |
+
+- Use cases (from the owner's words; A's "running live" and C's "one shared service" are inferred):
+
+  | Case | Moved this week | Still open |
+  | --- | --- | --- |
+  | A a program's records in `db serve` | `--live` 200k rows in 24-30 s with 0.07 s first write; lean ledger; idle fold (E413); squash (E414) | append stalls at 1M (E393); no filter query over zone maps (E405); joins proposed but not served (E420) |
+  | B AI file service with semantic search | MCP both versions, skills, crash journal, ranked files | real embeddings and their quality; vectors kept across restarts |
+  | C one host, separate projects | share ranking, line merge, shared content, explorer pages (E440) | host memory growth (E418); tree cache and skip-busy-commits wait on an owner choice |
+  | D execution modes | mode matrix, compute crate, float steps and bounds | MLIR batch (E424) not built; Apple NEON rows need the Mac |
+  | Compute and training (Nov 23-27 asks) | compute graphs (E430-E439), versioned nets (E422), learned planner (E425); training tables, sampler and trainer, step cache: E426-E444 | depends on those PRs |
+  | N one graph | bytes held at 0.3060 | cross-type sharing (E366) |
+
+- Gap list, largest first: (1) none of the week's work is on main: 40 PRs are open; the trial branch merges 39 of them (all but E409's) cleanly and passes 471 tests; (2) append stalls at 1M rows from the BM25 fold under the writer lock (E393; E394's off-lock build was discarded, catching up in rounds off the lock is next); (3) semantic search quality on real text needs the embedder's weights (E387); (4) host memory grows with edits (E418); (5) no served filter, join or zone-map query (E405, E420); (6) cross-type sharing (E366); (7) MLIR and Apple rows.
+- Verdict: **measured**, no code change.
+- Not measured: the Mac; more than one run each; real data.
+- Run: `cargo run --release --example bench -- --json` on each build; `python3 experiments/goal-scorecard/db_first_write.py IKAM_BIN WORK 200000 2000 base+write-options,live`.
+
+### E427 sampler-trainer (a neighborhood sampler over the fragment graph, and an outside trainer whose run is a recorded step)
+
+- Branch / parent: exp/427-sampler-trainer / exp/422-net-artifacts (bcbe338, on exp/441-float-steps)
+- Question: can the kernel hand an outside neural-net program (candle here) fixed-fanout neighborhoods of its own fragment graph, streamed as batches, without depending on any ML library, and record the training run so that from a weights id a walk names everything needed to reproduce it: the run, its program, its batches and the commit they were sampled from? Is a batch a pure derivation `sample(commit, seed, fanout)`? Does a rerun from the same ids give the same weights bit for bit, on one thread and on several? (Idea note T3, "a neighborhood sampler that streams batches from the fragment graph".)
+- Found before building:
+  - The fragment DAG under a commit is not a function of the commit alone. Which render a file is read through is ledger state (`fragments_of` takes the first `render` derivation of a file), and the ledger can gain derivations for the same content later. So `sample(commit, ...)` cannot be a pure derivation: a builtin sees only its arguments' bytes, and a commit names no ledger. It splits in two: a *view* of the commit's fragment graph, kept as a recorded step, and `sample(view, spec)`, which is pure.
+  - A recorded step (E441) has one output, so the loss log is a second `Run` with the same program and inputs as the weights.
+  - Every id a `Run` names must be content (repack reads each one as content), so the program is a content (a render of its sources), not a tree.
+  - A net's database is not a gc root (noted in E422). The run commits it with `db_commit`, and the outputs as files.
+- Change (all options; nothing in the default paths calls them; no new dependency in the kernel):
+  - `sampler.rs` (new):
+    - `View`: every node of the fragment graph in id order with integer features (kind: file, fragment or render; file type; length) and the whole adjacency as offsets and ordinals, nothing truncated. `Repo::fragment_view(commit)` builds it.
+    - `Repo::view_pin(commit)` is a small text naming the commit and its tree. `Repo::record_fragment_view` keeps the view as the recorded step `fragment-view(pin)`. `Repo::check_fragment_view` rebuilds a view from the commit its bytes name and compares.
+    - `Spec`: canonical text with seed, fanout, hops, batch size, index and targets.
+    - `Sampler::sample(spec)`: integers only. Roots are positions of a seeded Feistel permutation of the targets, a new order each epoch, costing O(batch). Each layer's frontier is sorted and deduplicated, so a hub reached from many parents is read and sampled once a layer. A node with more than `fanout` neighbors gets `fanout` distinct ones by Floyd's algorithm. Every random choice is keyed by counters (seed, index, hop, node), never by the order work is done in.
+    - `Sampler::stream(specs, capacity)`: a producer thread and a `sync_channel` of `capacity` batches.
+  - `func.rs`: two builtins, appended (stored records keep their indices). `sample/1(view, spec)` is a pure derivation recorded by `Repo::apply_sample` (`apply`): repack may drop a batch and rebuild it, and fsck re-evaluates it. Its work counts the view's bytes. `fragment-view/1` is refused when evaluated, as `recorded/1` is.
+  - `step.rs`: `Repo::lineage(id)` walks back to a fixed point through recorded steps (function, arguments, check), pure derivations other than storage plans, and view pins (the commit). It finds `Run` records with one scan of the store, and returns every content reached with the steps that made it, the commits and anything missing.
+  - `experiments/sampler-trainer` (its own crate with its own Cargo.lock, candle-core and candle-nn 0.11.1, CPU):
+    - Reads frames on stdin: the config, the seed, then every batch.
+    - Trains a two-layer MLP predicting a node's class (its file type, or fragment) from its sampled 2-hop neighborhood, with the node's own class hidden.
+    - Weights are drawn from the seed with an integer generator, and AdamW runs one step a batch.
+    - Writes `weights.f64` (every parameter as an f64, so `within-f64` can judge it) and `loss.log`.
+    - One thread unless `RAYON_NUM_THREADS` says otherwise.
+- Method (`examples/e427_sampler.rs`, on an `FsStore`; Linux cloud, 4 CPUs, one run):
+  - `run`:
+    1. The bench's three north corpora go into one commit, each file stored with `put_fragmented`, where blocks shared by two or more files stand alone (E157).
+    2. The view is built.
+    3. Sampling: 2 hops, fanout 10, 256 roots a batch, measured direct and streamed. A synthetic graph of 1.44 M nodes (200,000 files of 8 fragments, two of them from a skewed shared pool) gives the scale.
+    4. A net `trainer`, stored at `nets/trainer.net` with versions tracked (E422), fires `pick` (human), `view` (cmd, the view as a recorded step), and `train` (cmd, through `net_fire_step`). For `train`, the program is a content holding Cargo.toml, Cargo.lock and src/main.rs as fragments plus the built binary's BLAKE3. The inputs are the config, the seed and 136 batches (8 epochs), each a pure `sample` derivation. The output is the weights, with a `within-f64 rel=1e-6` check. The loss log is a second `Run`.
+    5. Outputs and the database are committed. Repack at the archive read weight, then fsck and gc.
+  - `reproduce`, in a new process, from the weights id alone:
+    1. The lineage walk.
+    2. The view rebuilt from its commit.
+    3. Every input read back by id (batches rebuilt by their derivations), and the binary checked against the program's hash.
+    4. The trainer rerun seven times with thread counts and core pinnings; `rerun` compares each output with the output of record.
+    5. Net version 2 adds `reproduce` (pure: `within-f64 ulp=0` of the output of record and a rerun).
+    6. `net_replay_versions`, `net_verify_steps` and fsck.
+  - The program's sources were also written out of the store and rebuilt in another directory with another target directory.
+- Results:
+  - The graph (north corpora, one commit): 1,032 files, 8.9 MB.
+
+    | nodes | files / fragments | edges | max degree | nodes over fanout | view |
+    | --- | --- | --- | --- | --- | --- |
+    | 4,332 | 966 / 3,366 | 8,040 | 354 | 200 | 0.27 MB, 11 file types, built in 0.6 s |
+
+    The ledger holds 8,040 distinct render edges, and the view holds all of them: nothing is truncated in storage, and fanout applies only when sampling.
+  - Sampling, 2 hops, fanout 10, 256 roots (one thread for direct; one producer thread for streamed):
+
+    | graph | mode | batches | batches/s | roots/s | sampled edges/s | peak heap | batch (mean) |
+    | --- | --- | --- | --- | --- | --- | --- | --- |
+    | north | direct | 850 | 5,508 | 1.40 M | 11.0 M | 0.6 MB | 33.3 KB |
+    | north | streamed, channel 1 | 850 | 5,834 | 1.49 M | 11.7 M | 0.2 MB | |
+    | north | streamed, channel 8 | 850 | 6,052 | 1.54 M | 12.1 M | 0.7 MB | |
+    | synthetic, 1.44 M nodes | direct | 2,000 | 4,065 | 1.04 M | 13.7 M | 115.9 MB | 67.3 KB |
+    | synthetic | streamed, channel 1 | 2,000 | 2,894 | 0.74 M | 9.8 M | 0.6 MB | |
+    | synthetic | streamed, channel 8 | 2,000 | 3,183 | 0.81 M | 10.8 M | 1.4 MB | |
+
+    - Peak heap above the view: the direct row's peak includes parsing the view (an 80.5 MB view parses to about 116 MB). A streamed row's peak covers only the batches in flight, which is what the channel bounds.
+    - The sorted frontier reads 1 adjacency list for every 4.41 parent-to-node occurrences (north) and 4.58 (synthetic).
+    - Edge checks: 271,624 sampled edges were checked against the ledger's own render records, read from the derivations and not from the view, and 0 were missing. Every sampled node is present in the store.
+    - The first version shuffled every target for each batch, which ran at 204 batches/s on the synthetic graph. The permutation replaced it.
+  - Recording: the view as a recorded step took 12 ms. The 136 batches as `apply`s took 578 ms (4.5 MB). Training took 312 ms (12,301 weights, 136 steps, train accuracy 0.913, last loss 0.154), and recording it 63 ms. Repack (100 s on the `FsStore`) cut stored bytes from 4.1 to 1.7 MB and dropped all 136 batches' bytes, since they are pure and rebuilt. The weights, the loss log and the view kept their bytes. fsck was clean, and gc deleted nothing live.
+  - The walk from the weights id (new process, 400 ms, 286 contents, none missing):
+
+    | names | found |
+    | --- | --- |
+    | the run | the `Run` of the weights, with its `within-f64` check |
+    | its program | one content: Cargo.lock, Cargo.toml, src/main.rs as fragments of a render (7 pieces), the binary's BLAKE3 |
+    | its inputs | the config, the seed, 136 of 136 batches, each `sample(view, spec)` |
+    | the view | a recorded step `fragment-view(pin)`; rebuilt from its commit, equal to the view of record |
+    | the commit | the commit the batches were sampled from (the one committed in `run`) |
+
+    All 138 inputs read back from their ids (136 rebuilt by their derivations), and every id matched. The binary matched the program's hash. The sources written out of the store equal the crate's files, and rebuilt in another directory with `--locked --offline` they give a byte-identical binary (same toolchain, 1.97.0, and the same machine).
+  - Reruns from the same ids:
+
+    | rerun | threads | cores | trainer ms | trainer CPU ms | weights | loss log |
+    | --- | --- | --- | --- | --- | --- | --- |
+    | 0 | 1 (of record) | any | 292 | 253 | bit-identical | bit-identical |
+    | 1 | 1 | any | 252 | 243 | bit-identical | bit-identical |
+    | 2 | 4 | any | 2,934 | 3,470 | bit-identical | bit-identical |
+    | 3 | 2 | any | 1,753 | 1,727 | bit-identical | bit-identical |
+    | 4 | 1 | core 3 | 279 | 257 | bit-identical | bit-identical |
+    | 5 | 4 | cores 0-3 | 2,930 | 3,547 | bit-identical | bit-identical |
+    | 6 | 4 | core 0 | 3,828 | 3,727 | bit-identical | bit-identical |
+
+    candle's thread pool was used (CPU time over wall time with 4 threads), and the weights did not change: candle's CPU matmul splits work over output blocks, not along the reduction. On this model, 4 threads are 10 times slower than one. Net version 2's `reproduce` firing gave `same`. The net replays by versions to its marking (pick, view and train under version 1, reproduce under version 2). `net_verify_steps` passes 3 of 3, and fsck is clean.
+  - Fixed bench: bytes 5.7493, proxy 3.8185, read 5.7140, north 0.3060, sharing_kernel 0.9496; every corpus exact and fsck clean, the same as the parent and main.
+- Findings:
+  1. A batch is a pure derivation of a view, and a view is not one of a commit: the fragment graph is ledger state. The kernel needed a pin (a content naming the commit) to put the commit in a recorded step's arguments, because arguments must be contents. Like E441's design A head, the pin's commit is not kept live by gc through the pin. Here the ref's history keeps it.
+  2. Sorting the frontier matters on a hub-heavy graph: 4.4 to 4.6 parent-to-node occurrences per adjacency read. Roots from a seeded permutation, rather than a shuffle, are what make throughput independent of graph size (204 to 4,065 batches/s at 1.44 M nodes).
+  3. A recorded step needs one output per `Run`, so a program with two outputs records two `Run`s with the same function and arguments. A firing names one of them (the weights). The loss log is found as the run with the same program and inputs.
+  4. Reproducibility on one machine was complete here: the same weights from the same ids at 1, 2 and 4 threads and under pinning, and the same binary rebuilt from the stored sources. This holds by construction for the batches (integers, counter-keyed choices) and as a measurement for the trainer.
+- Checks: `tests/sampler.rs`, 7 tests (a view holds every render edge with a hub's whole adjacency; batches are pure, seeded, cover every node once an epoch, keep to the fanout, and every edge is a render in the ledger; batches rebuild after a repack at the archive weight while the view and a recorded output keep their bytes; evaluating a view step is refused; specs are canonical; a stream hands over every batch in order; a recorded run walks back to the commit through its batches and view). `cargo test --release --features embed`: 399 pass, 0 fail; clippy `-D warnings` clean.
+- Verdict: **kept** (options, off by default; no kernel dependency on candle).
+- Not done / Next:
+  - A second machine or platform (the bit-identical result is one machine's). The toolchain version is not yet in the program content, and it should be.
+  - Weighted and most-recent sampling, which graph-learning samplers commonly offer (uniform only here).
+  - A view kept up to date incrementally (it is rebuilt per commit, 0.6 s here, mostly reading every node's length).
+  - `lineage` and `step_records` scan the store for runs; a projection from output to runs is the next thing when they get hot (E441 said the same).
+  - The loss log is not named by the firing record, only by a sibling `Run`.
+  - Arrow or another standard batch format (it would be a dependency).
+  - The 100 s repack on an `FsStore` is the store's cost, not the sampler's.
+- Run: `cargo run --release --example e427_sampler -- run <trainer binary> experiments/sampler-trainer <dir> 8`, then `-- reproduce <trainer binary> <dir>`; the trainer is built with `cargo build --release` in `experiments/sampler-trainer`.
+
+### E428 step-cache (a platform-keyed cache for recorded and float steps)
+
+- Branch / parent: exp/428-step-cache / E441 (exp/441-float-steps fe6d593)
+- Question: pure derivations are already a memo (`apply` never runs one twice), but E441's recorded and float steps had none: the same training step on the same machine ran from scratch every time. Can such a step be keyed as Bazel's action cache keys an action, by (function id, input ids, kind, platform tag), so a second run on one platform returns the recorded output without running, while a run under another platform tag records its own output beside the first, so where platforms differ is visible in the store? (Idea note M2, from Bazel's remote execution action cache.)
+- Change (an option, off: nothing calls it unless a caller chooses it):
+  - `stepcache.rs`: `StepKey { func, args, kind, platform }` with `StepKind::{Recorded, Float}` (work done outside the kernel, or a WASM function the kernel runs with floats pinned). `Repo::step_cached(key, check, outside)`: on a hit returns the recorded output and runs nothing; on a miss runs the step (the caller's closure for `Recorded`, the kernel for `Float`), keeps the output as an E441 recorded step (design B, a `Run`) and files it under the ref `steps/<group>/<platform>`, where `<group>` is a BLAKE3 of the key without its platform. A failed run files nothing. `step_cache_get` reads one entry (and refuses a record that is not the step its key names); `step_cache_entries` lists every platform's result of one step side by side.
+  - `Run` gains `props`, name and value pairs stored with the record (here the kind and the platform). They are encoded only when set, so every record made without the cache keeps E441's bytes (checked in the test).
+  - gc: a ref that names a `Run` keeps its output live (one arm in `reachable_from`), and E441's `add_runs` then keeps its inputs; fsck already requires a recorded output.
+  - `experiments/step-cache`: `train-gd`, a training-like outside command: least squares on 4,096 seeded rows of 64 features, 400 iterations of full-batch gradient descent, weights and final mean squared error out as f64s.
+- The second platform, simulated: three builds of the same source on this machine. `x86-64-plain` is `-C target-cpu=x86-64`; `x86-64-v3` is `-C target-cpu=x86-64-v3` alone (Rust never contracts a multiply and an add on its own, so the same bits are expected; the binary has no `vfmadd`); `x86-64-v3-fma` is `-C target-cpu=x86-64-v3 --cfg fused`, whose dot products use fused multiply-add into four lanes summed at the end, as a vectorising build on an FMA machine would (36 `vfmadd` in the binary). The function's id is the program's source, so the three builds are one function on three platforms. A second real machine was not used.
+- Results (`examples/e428_step_cache.rs`, an FsStore; Linux cloud, 4 CPUs shared with other builds; three runs, same bits every run):
+
+  | # | platform tag | build | result | ms (runs 1 / 2 / 3) |
+  | --- | --- | --- | --- | --- |
+  | 1 | `x86-64-plain` | target-cpu=x86-64 | miss, ran | 130.6 / 211.9 / 132.9 |
+  | 2 | `x86-64-plain` | same | **hit** | 0.053 / 0.031 / 0.036 |
+  | 3 | `x86-64-plain` | same | **hit** | 0.017 / 0.016 / 0.016 |
+  | 4 | `x86-64-v3` | target-cpu=x86-64-v3 | miss, ran | 180.6 / 128.7 / 217.4 |
+  | 5 | `x86-64-v3-fma` | target-cpu=x86-64-v3, cfg fused | miss, ran | 69.9 / 73.3 / 65.0 |
+  | 6 | `x86-64-v3-fma` | same | **hit** | 0.028 / 0.028 / 0.030 |
+
+  A hit costs 0.016 to 0.053 ms (a ref read, the record and a has-content check) against 65 to 217 ms for a run (the command, its 2.1 MB input and process start): about 127 to 138 ms saved a hit on average over the three runs, more than 99.9% of the step.
+
+  Side by side under the one key, each judged against the plain build's output by a `within-f64` check step applied as a derivation (E441):
+
+  | platform | output | same bits as plain | max ULP over the weights | final mse | `within-f64 ulp=4` |
+  | --- | --- | --- | --- | --- | --- |
+  | `x86-64-plain` | `969e5a4ef669` | yes | 0 | 7.953928e-6 | same |
+  | `x86-64-v3` | `969e5a4ef669` | yes | 0 | 7.953928e-6 | same |
+  | `x86-64-v3-fma` | `2a18d18d3c9a` | no | 667 | 7.953928e-6 | outside, abs 1.1e-16, rel 1.1e-13 |
+
+  The target-cpu build alone matched bit for bit; the fused build moved weights by up to 667 ULP (relative 1.1e-13) after 400 iterations, with the same loss to seven digits. Both outputs stay in the store as their own records; a cache keeping one answer per step would have hidden which.
+  - A float step (E441's `matmul` module, 8x8, run by the kernel with floats pinned): 1.1 to 1.6 ms the first time (compiling the module), 0.022 to 0.037 ms the second (a hit). The kind is in the key: the same function and inputs as outside work is another key (test).
+  - gc removed 5 objects (the unreferenced check verdicts and their spec; nothing of the cache), repack ran (2.7 to 3.1 s), all 4 cache refs and every output read back, `fsck` and `fsck_deep` clean, and the next call after repack was still a hit.
+- Checks: `tests/step_cache.rs`, 4 tests (a second run is a hit and runs nothing, another platform sits beside it with its props, outputs and inputs kept through gc and repack, fsck clean; the kind is in the key and a float step runs in the kernel, refusing outside work, while a recorded one needs it; recording a step without the cache files nothing and a record without props keeps E441's layout, an empty props list is refused on decode; a failed run files nothing and bad platform names are refused). `cargo test --release --features embed`: 388 pass (E441's 384 and these 4), 0 fail; clippy `-D warnings` clean.
+- Fixed bench: north_score 0.3060, sharing_kernel 0.9496; bytes 5.7493, proxy 3.8185, read 5.7140; every byte field of all 16 lines equal to main's; every corpus exact and fsck clean.
+- Verdict: **kept** (an option, off by default; every win line met: the second same-platform run is a hit, saving about 130 ms a step here; cross-platform records sit side by side and the fused build's differ visibly; fsck clean; existing tests unchanged).
+- Not done: a second real machine (three builds stand in); keying by more than one tag (E443: exact-match platform properties, timeout, salt, do-not-cache); eviction (entries are refs and live until removed); `net_fire_step` through the cache; design A records (the cache files design B only, as E441 recommends); check verdicts are not kept by the cache (commit them to keep them).
+- Run: build `experiments/step-cache` three times (`RUSTFLAGS="-C target-cpu=x86-64"`, `"-C target-cpu=x86-64-v3"`, `"-C target-cpu=x86-64-v3 --cfg fused"`), then `cargo run --release --example e428_step_cache -- WORK PLAIN V3 FUSED`.
+
+### E443 cache-keys (step cache key rules: timeout, salt, do-not-cache, exact-match platform properties)
+
+- Branch / parent: exp/443-cache-keys / E428 (exp/428-step-cache 05d4c83)
+- Question: E428 keys a cached step by (function, inputs, kind, platform tag). Bazel's `Action` and DVC's run cache key by more, and each field closes a way a cache answers wrong. Does E428's cache give the expected hit or miss once (1) the timeout is part of the key, so a step allowed less time never reuses a result that may have needed more; (2) a salt can disown every result made by a function version later found buggy, without deleting any; (3) a step marked always different is never cached (DVC refuses to cache `always_changed` stages; Bazel has `do_not_cache`); (4) the platform is a set of properties matched exactly, stored with each result along with what ran it? (Idea note M8 and the second pass's "Action key fields" line.)
+- Change (each off by default; a key that sets none is E428's key and is filed where E428 filed it, checked in a test against E428's byte layout):
+  - `StepKey` gains `properties`, `timeout_ms`, `salt` and `do_not_cache`, with `with_properties`, `with_timeout_ms`, `with_salt` and `not_cached`.
+  - The timeout and the salt go into the key's group hash, each only when set. The caller's runner enforces the timeout; the cache keys by it (a kernel-run float step is bounded by fuel, not time).
+  - Properties are sorted and must have distinct names; the platform's place under the group becomes the tag (or `p`) and a hash of the tag and the properties, so fewer, more or different properties are another place, a miss, and side by side under the same group. A hit also checks that the record's own `platform.*` props equal the key's, exactly.
+  - Each result's `Run` props now hold the kind, the tag, every property (`platform.NAME`), `timeout-ms`, `salt`, `ran-by` and `cache=no`, sorted. `step_cached_by(key, check, outside, ran_by)` stores what ran the step; it is not part of the key (as Bazel's worker is not), so another runner with the same properties hits.
+  - A do-not-cache step is never looked up, even when the same step was filed without the mark; it runs, its output is kept as a recorded step with `cache=no`, and no ref files it.
+- Method (`examples/e443_cache_keys.rs`, an FsStore, E428's `train-gd` builds and inputs): E428's runs, then one case per rule, each call with its expected answer; `ran-by` is each build's file hash. The always-different step is the same command with `jitter=clock` (a start offset from the clock). The caller commits the do-not-cache outputs it keeps, as it would any output it uses, then gc, repack and fsck, counting cache refs and recorded steps before and after. Linux cloud, 4 CPUs shared with other builds; three runs.
+- Results (all three runs gave the same answers and the same output ids):
+
+  | # | rule | call | expected | got | ms (runs 1 / 2 / 3) |
+  | --- | --- | --- | --- | --- | --- |
+  | 1 | E428 | `x86-64-plain` | miss | miss | 133.4 / 119.5 / 118.6 |
+  | 2 | E428 | `x86-64-plain` again | hit | hit | 0.036 / 0.053 / 0.057 |
+  | 3 | E428 | `x86-64-v3` | miss | miss | 133.3 / 122.7 / 120.6 |
+  | 4 | E428 | `x86-64-v3-fma` | miss | miss | 69.4 / 68.6 / 67.9 |
+  | 5 | E428 | `x86-64-v3-fma` again | hit | hit | 0.055 / 0.035 / 0.036 |
+  | 6 | timeout | 60 s | miss | miss | 132.5 / 115.4 / 117.6 |
+  | 7 | timeout | 60 s again | hit | hit | 0.038 / 0.058 / 0.040 |
+  | 8 | timeout | 10 s | miss | miss | 118.5 / 119.2 / 118.7 |
+  | 9 | timeout | 20 ms | timed out, nothing filed | timed out | 21.3 / 20.7 / 21.2 |
+  | 10 | timeout | 20 ms again | timed out | timed out | 21.2 / 20.8 / 21.3 |
+  | 11 | timeout | 60 s once more | hit | hit | 0.042 / 0.058 / 0.043 |
+  | 12 | salt | `fixed-1`, `x86-64-plain` | miss | miss | 117.2 / 119.3 / 120.3 |
+  | 13 | salt | `fixed-1`, `x86-64-v3-fma` | miss | miss | 65.6 / 81.7 / 67.7 |
+  | 14 | salt | `fixed-1`, `x86-64-plain` again | hit | hit | 0.050 / 0.036 / 0.035 |
+  | 15 | salt | no salt, `x86-64-plain` (the old key) | hit | hit | 0.027 / 0.019 / 0.020 |
+  | 16 | do not cache | `jitter=clock`, marked | miss | miss | 117.5 / 126.2 / 126.8 |
+  | 17 | do not cache | marked, again | miss | miss | 121.0 / 116.2 / 119.4 |
+  | 18 | do not cache | `jitter=clock`, unmarked | miss | miss | 122.8 / 117.1 / 124.5 |
+  | 19 | do not cache | unmarked, again | hit | hit | 0.056 / 0.030 / 0.052 |
+  | 20 | properties | `arch=x86_64 cpu=x86-64-v3 fma=on` | miss | miss | 67.4 / 71.5 / 69.0 |
+  | 21 | properties | the same in another order, another runner | hit | hit | 0.129 / 0.099 / 0.119 |
+  | 22 | properties | `fma` left out | miss | miss | 124.8 / 129.3 / 128.0 |
+  | 23 | properties | `fma=off` | miss | miss | 135.9 / 131.1 / 124.5 |
+  | 24 | properties | `fma=on` and `os=linux` added | miss | miss | 80.1 / 71.8 / 68.6 |
+
+  **24 of 24 as expected** in each run.
+  - Timeout: the 20 ms runs were killed at the deadline (the step takes about 120 ms), filed nothing, and the next 20 ms call ran again rather than reusing the 60 s or 10 s result. A hit there would have handed a 20 ms caller a result its own budget could not have produced.
+  - Salt: both platforms missed under the new salt and the old key still hit its old results: 12 cache refs and 14 recorded steps both before and after gc and repack, gc removed 0 objects. Disowning is a change of key, not a delete; the old results stay readable for anyone who asks with the old salt, and for comparing a fixed version with the buggy one.
+  - Do not cache: the two marked runs gave two different outputs (`aba760681386`, `5574d2eebec9`) and both are kept with `cache=no`, no ref; the unmarked control's second call was a hit that returned the first unmarked run's output, which is the stale answer the mark exists to prevent.
+  - Properties: same set in another order with another `ran-by` was a hit, and the record still says the first runner (`train-gd 2215ca3ed58b`); a subset, a changed value and a superset each missed and were filed side by side. What is stored with a result, for example: `kind=recorded, platform.arch=x86_64, platform.cpu=x86-64-v3, platform.fma=on, ran-by=train-gd 2215ca3ed58b`, or under a tag with a timeout, `kind=recorded, platform=x86-64-plain, ran-by=train-gd 48a857138fae, timeout-ms=60000`.
+  - After gc and repack every output read back and fsck was clean.
+- Checks: `tests/cache_keys.rs`, 5 tests (a key with no new field is E428's key and E428's place; a timeout or a salt changes the group, the mark does not; a 10 s timeout never hits a 60 s result and no timeout is a third key, a timed-out run files nothing; a salt disowns results on two platforms, nothing is deleted, the old key still hits, gc keeps them, fsck clean; a do-not-cache step runs every time even with a filed result, is kept with `cache=no` and filed nowhere; properties hit in any order with another runner, store the first runner, miss on fewer, more or different properties, and a repeated name is refused). E428's 4 tests unchanged and passing. `cargo test --release --features embed`: 393 pass (E428's 388 and these 5), 0 fail; clippy `-D warnings` clean.
+- Fixed bench: not rerun. E443 changes nothing outside `stepcache.rs` (and adds a test and an example), which the bench never calls; E428's bench on the shared code was equal to main in every byte field.
+- Verdict: **kept** (options, off by default; every case as expected, nothing deleted, fsck clean).
+- Not done: the kernel does not enforce a timeout on work it runs itself (fuel bounds a float step); a store-level record of which salt is current for a function (here the caller holds it, as a Bazel client does); listing or pruning disowned results; keying by the environment (variables, working directory) or by output names as Bazel's `Command` does; DVC's other refusal, steps with persistent outputs (no step here writes outside its output); a second real machine.
+- Run: E428's three `train-gd` builds, then `cargo run --release --example e443_cache_keys -- WORK PLAIN V3 FUSED`.
+
+### E426 train-tables (point-in-time training tables pinned to commits)
+
+- Branch / parent: exp/426-train-tables / main 437aef6
+- Question: every commit is an immutable, content-addressed snapshot, so "the database as it was" is a commit id, not a time filter that can leak. Can a training table, rows of (row key, observation commit, target from later commits), be built from a database's history as content pinned to the commit it was read from, with every feature read provably at or before its row's observation commit, the same id on a rebuild, and a size and build time that work at 200k rows? (Owner's request, from the idea notes' T1, after a point-in-time "seed table" in a graph-learning system: labels from a window after each row's time, features only from before it, the table pinned to one parent snapshot.) Win line: no read past an observation commit, and the same table id on a rebuild.
+- Change (library only, off: nothing in a default path calls it; no new dependency, no format change for existing objects):
+  - `src/train.rs`. `TrainRule { prefix, horizon, every }` (encoded as content): rows are the keys under `prefix`, observed at every `every`-th commit of the first-parent chain from its first commit while `t + horizon` is in the chain; the label is "the row's value differs in one of the `horizon` commits after `t`" (a removal is a change; writing the same bytes again is not).
+  - Step 1, a run: `Repo::train_history(tip, rule)` walks the first-parent chain ending at `tip`, checks that each commit's db log is a prefix of the tip's (its last log node equals the tip's node at that position, heads never go back), folds the tip's log once with the db fold's semantics (upsert, remove, remove of a subtree, remove of a range) and writes, per key, the commits where its value changed and the new value as an integer (the value itself when decimal, else its length in bytes). Output: one content, `ikam-train-history/1` (the chain's commit ids, the keys, the changes in columns). This step reads commits, trees and graphs, which are objects. A kernel function sees only its arguments' bytes, and arguments must be content (repack re-plans content alone into a fresh store, gc and `closure` keep and read a derivation's arguments as content), so it cannot be a derivation without changing those paths; passing the history as content arguments instead would take one argument per event (769,044 here). So it is recorded as a run: its output is plain content (never derived, so never dropped) and the pin commit records where it was read from.
+  - Step 2, a derivation: builtin `train-table/1(rule, history)` (appended to the builtin list; integer-only, deterministic), recorded with `apply`. Table bytes, `ikam-train-table/1`: rows by observation commit then key, columns `row` (index into the history's keys), `obs` (index into its commits), `label`, and three features as of `obs`: `value`, `changes` (count up to and including `obs`), `age` (commits since the last change); 25 bytes a row before compression.
+  - Point-in-time check, asserted: every feature is read through `Reads::feature(change_commit, obs)`, which counts reads of a change logged after the row's observation commit; the builtin refuses to give a table when the count is not 0, so the check runs on every evaluation (the first build, a repack's re-plan, fsck, `fsck_deep`). Label reads are counted apart and are the only reads after `obs`.
+  - `Repo::train_table(pin_ref, tip, rule) -> table id`: runs step 1, stores rule and history, applies step 2, and writes the pin: a commit whose only parent is `tip` and whose tree holds `history`, `rule` and `table`, on `pin_ref`. From the table id the graph leads back: its derivation names the rule and the history, the history lists every commit read, `used_by` finds the pin's tree, and the pin's parent is the tip (which also keeps the history alive for gc once the database's own ref moves or goes). Readers: `train_rows(table)` (keys and commit ids resolved through the history), `train_inputs(table)`, `train::decode_table` for the integer rows; `train_verify(pin)` reruns step 1 from the pin's parent, compares the history id, and evaluates step 2 again.
+- Method: `examples/e426_train_tables.rs`. A synthetic database of 200,000 integer rows `t/0000000`... over 50 commits (MemStore; batches of 20,000 events logged with `db_append_deferred`, one `db_catch_up` and `db_commit` a commit): commit 0 writes every row; after it a hot fifth of the rows (`i % 5 == 0`) changes with probability 0.2 a commit and the rest with 0.01, another 0.01 of rows a commit is written again with the same value, and the 200 rows with `i % 1000 == 7` are removed at commit 20 and written again at 30; 769,044 events in all. Rule prefix `t/`, `every` 10 (observations at commits 0, 10, 20, 30, 40), horizon N 1 and 5. Rebuild: the run again and the builtin evaluated again through `evaluate` (not a memo hit), and `train_table` again. Point-in-time check against the database itself: 2,004 rows of each table (every 499th) re-read with `db_get` at `db_at` of their observation commit, and their label from `db_at` of each of the N commits after. Linux cloud, 4 CPUs shared with other builds, one run.
+- Results, 200k rows:
+
+  | | N = 1 | N = 5 |
+  | --- | --- | --- |
+  | table rows | 999,800 | 999,800 |
+  | label 1 (share; expected from the rates) | 48,368 (4.84%; 4.80%) | 174,093 (17.41%; 17.37%) |
+  | history run (step 1) | 2.83 s | 3.04 s |
+  | build (step 2, the builtin) | 0.19 s | 0.19 s |
+  | `train_table` in all (run, puts, apply, pin) | 5.00 s | 3.94 s |
+  | table bytes, raw / stored | 24,995,027 / 2,814,002 | 24,995,027 / stored as a plan of the N = 1 table |
+  | store grew by `train_table` | 5,819,591 B (history, table, rule, pin) | 147,042 B |
+  | history bytes, raw / stored | 14,010,643 / 3,005,174 | the same content |
+  | feature reads / past the observation commit / label reads | 1,962,254 / **0** / 390,539 | 1,962,254 / **0** / 390,539 |
+  | same ids on a rebuild (history, table) | **yes** | **yes** |
+  | rows re-read at `db_at`, mismatches | 2,004, 0 | 2,004, 0 |
+
+  999,800 rows: 5 observations of 200,000 rows less the 200 removed at commit 20. Loading the database took 447.5 s (store 275.8 MB, peak resident 1.9 GB for the whole example). fsck 18.3 s and `fsck_deep` (evaluating the tables again) 18.2 s, 0 failures each. The N = 5 table differs from N = 1 only in its label column; ingest at the default read weight stored it as a plan over the N = 1 table, so a second horizon cost 147 KB.
+- Repack (`repack` flag; the table's bytes dropped, fsck evaluating them):
+
+  | rows | store before / after | repack | tables' bytes dropped | fsck after | read back equal, pins verify |
+  | --- | --- | --- | --- | --- | --- |
+  | 5,000 | 7.08 / 4.20 MB | 320.2 s | both | 1.6 s, 0 failures | yes, yes |
+  | 20,000 | 27.99 / 17.79 MB | 1,367.2 s | both | 8.6 s, 0 failures | yes, yes |
+
+  Repack at 200k rows was not run: a repack re-plans every live content, here every event of the database (769,044), and took 320 s on 5,000 rows' 19,161 events and 1,367 s on 20,000 rows' 76,770 (both tables' labels and reads at 20k as at 200k: 4.86% and 17.37%, 0 reads past an observation commit, same ids on a rebuild); that cost is the database's, not the tables'. The tables, a recorded fact, are re-recorded by the re-plan and their bytes dropped at the default read weight; the history, a run's output, is kept.
+- Checks (`tests/train.rs`, 4 tests, and 2 unit tests in `train.rs`): every row of three rules (N 1, 3, 5; `every` 1, 2, 4) over 14 commits of 120 rows with same-value writes, a removal, keys under a key removed as a subtree, a range removal, keys coming back and a key outside the prefix, against `db_prefix` at every commit: row set, value, change count, age and label all equal; a rebuild in the same store and from scratch in another gives the same commits, history, table and pin ids, and the graph leads back (derivation, rule, history's commits, pin tree and parent); repack drops the table's bytes, keeps the history as stored content, fsck is clean, the bytes read back equal and `train_verify` passes, also after the database's ref is deleted and gc runs; a pin whose parent was changed is refused. Mutation check (not committed): reading features one commit ahead (`commit <= t + 1`) made every table build fail with "N feature reads past their observation commit" (283 in the first test). `cargo test --release --features embed`: 382 pass, 0 fail; clippy `-D warnings` clean; the fixed bench: every size and other non-timing field equal to main's, `north_score` 0.3060, `sharing_kernel` 0.9496.
+- Findings:
+  - Both parts of the win line hold at 200k rows: 0 of 1,962,254 feature reads past an observation commit, checked on every evaluation, and the same history and table ids on a rebuild (and the same commit and pin ids from scratch in another store).
+  - Cheap at this size: about 3 s to read the history of 769k events and 0.2 s to build a million rows; 2.8 MB stored a table and 3.0 MB the history. The cost is reading the log, once per build.
+  - Label shares match the generating rates to 0.04 points, and the sampled rows match the database read at their own commits exactly.
+  - The step that reads commits cannot be a kernel derivation as the kernel stands (arguments are content), so the table is pure over a stored history and the history is a recorded, re-checkable run.
+- Verdict: **kept** (a capability, off: a library API nothing in a default path calls; the builtin is appended to the list, existing records unchanged).
+- Not done / Next:
+  - Repack at 200k rows (the database's repack cost, above).
+  - Commits as derivation arguments, so the whole table is one derivation of (commits, rule): needs repack's re-plan, gc and `closure` to follow an object argument's closure; an owner choice.
+  - Features beyond the row's own (other keys, joins through the graph, values that are not integers); several observation times per row sampled rather than a fixed stride; a split rule (train/validation by commit, start/end windows).
+  - A model trained on a table; the Mac.
+- Run: `cargo test --release --features embed --test train`; `cargo run --release --example e426_train_tables -- 200000 50 10 2000`; `cargo run --release --example e426_train_tables -- 5000 50 10 500 repack` (and `20000 50 10 1000 repack`).
+
+### E429 affected-batches (rebuild only the table rows and batches a changed row reaches)
+
+- Branch / parent: exp/429-affected-batches / dbe9651 (the merge of exp/427-sampler-trainer and exp/426-train-tables)
+- Question: after a full build of a training table (E426) and of sampled batches (E427), 1% of a database's rows change. Can a lineage from rows to table rows and to batches, like `propagate`'s from a fragment to the files that render it, rebuild only the table rows and batches whose inputs or neighborhoods hold a changed row, and give exactly what a full rebuild gives (same ids)? How much of the work is left? (Owner's request, from the idea note's M3, after a pipeline system's per-datum lineage: each output knows the input datums it came from, and a change reruns only the datums it touches.) Win line: equal to a full rebuild at a fraction of the work. Option, off by default.
+- Found before building:
+  - Under E426's rule a new commit never changes an existing table row: a row observed at commit `t` reads labels up to `t + horizon`, which the old tip already held. A new commit only adds the rows of a new observation commit, for every key. So "a changed row" that reaches existing table rows is a changed history: a correction of earlier writes (a re-import, a backfill). The run changes history that way.
+  - E426's table is one derivation over the whole history, and the history names every commit id: any change makes it a new derivation of every row.
+  - E427's view numbers nodes by id. A changed row changes its fragment's id and its files' ids, so most nodes get new numbers, and a batch holds numbers and the view's id: after any change every batch differs. Measured below as "Ids order": a full resample.
+  - A batch is a function of the whole view (the builtin reads all of it), so `sample(new view, spec)` is a new derivation even when the neighborhood did not change. Reuse needs a claim recorded without evaluating, checked by fsck.
+- Change (all options; nothing in a default path calls them; no new dependency; the existing encodings and builtin list unchanged):
+  - `train.rs`: a history *unit* (`Shard`, `ikam-train-shard/1`): some keys and their changes, only in the commits the rule reads (`window`: up to the last observation's horizon), with the commit count but no commit ids, so a unit whose keys did not change keeps its bytes when the chain is rebuilt. `History::units(rule, unit_of)` cuts a history; `changed_keys(rule, old, new)` is the forward lineage (keys whose windowed changes differ). The builtin `train-table/1` also takes a unit as its second argument (same table layout; rows index the unit's keys). `History`'s bytes are unchanged (encode and decode share a helper now).
+  - `sampler.rs`: `Order::{Ids, Paths}`. `fragment_view_ordered(commit, Paths)` numbers files in path order, then each file's fragments depth first in render order, a node where it is first reached (view magic `ikam-fragment-view/2`); an edit that keeps the graph's shape keeps every number. The pin says `order paths`, and `check_fragment_view` rebuilds in the view's order. A batch of such a view (`ikam-sample-batch/2`) names no view and carries each node's id, so it is a function of the nodes it holds, the spec and the view's targets only. `Batch::nodes()`. `Order::Ids` (the default) is E427's view and batch byte for byte.
+  - `lineage.rs` (new):
+    - Table: `Unit::{Row, Prefix(n), Table}`. `Repo::train_table_units(pin, tip, rule, unit, force)`: the history run, the cut, then per unit `train-table/1(rule, unit)`; a unit whose derivation is already recorded is not evaluated again (content addressing is the lineage: an unchanged unit has the same id). A manifest (`ikam-train-units/1`: rule, unit, each unit's name, slice and table) is the table's id; the pin commit holds the history, rule, manifest and every slice and table, like E426's. `units_reached(unit, keys)`.
+    - Batches: `view_delta(old, new)`: the nodes whose batch record changed (id, kind, label, size bits, neighbors), or `All` when the views are not numbered by paths or their nodes or targets differ. `BatchIndex`: which batches hold each node (a projection the caller keeps, like `FragmentIndex`), updated as batches are resampled. `Repo::fragment_view_after(old, commit)` builds the new view from the old one, reading only the files whose ids changed and their renders (a tree diff, then renders matched position by position), or says the shape changed. `Repo::resample(index, old, new, specs, old_batches)`: batches that hold a changed node are sampled again with `apply`; every other one is recorded as `sample(new view, spec)` with its old output, unevaluated. fsck and `fsck_deep` evaluate those records like any other.
+- Method (`examples/e429_affected.rs`, MemStore; Linux cloud, 4 CPUs shared with other builds; one run each):
+  - Size: 50,000 rows x 40 commits (E426's generator; 163,197 events), rule `every` 5, horizon 3 (8 observations, 399,900 table rows). Chosen so three loads, two fresh rebuilds and 4 batch configurations x 2 layouts run in about 6 minutes; E426's 200k rows and repack sizes were left alone.
+  - The database is loaded three times into one store: as generated (`a`), and with 1% of rows (500) corrected: every value of a corrected row from a commit of its own on raised by 1,000,000, and one write at that commit when it had none. `random`: rows spread by hash; `block`: 500 consecutive rows.
+  - Table: units per row (50,000 units). First build of `a`, then for each change the units build in the same store (units found recorded are reused), and a full build in a fresh store with the changed database loaded alone (every content new, as a real rebuild); manifests compared.
+  - Batches: the tip exported as files whose fragments are its rows, `key,value` lines cut by `put_cut`: `range/` (32 consecutive keys a file) and a second layout, `hash/` (32 keys a file by hash) or `window/` (32 consecutive keys offset by 16), so every row is in two files: 53,126 nodes (50,000 rows, 3,126 files), 100,000 edges, view 3.30 MB. Batches: one epoch over every node, fanout 10, 2 hops with 256, 64 and 16 roots, and 1 hop with 16. The changed rows' lines are propagated into the export (`propagate`, each from `a`'s fragment index), the view built from the old one, and the batches resampled. The fresh store builds export, view and every batch from scratch; trees, views and every batch id compared.
+  - `plain`: both stores write new contents as they are (E261's `plain_hot_writes`), so the times are the lineage's and the builtins', not the slice search's (see the planner row). The same example at 10,000 rows without `plain` gives the default planner's times.
+- Results, 50,000 rows, `plain`:
+  - Table, units per row:
+
+    | change | keys changed | units rebuilt / all | rows rebuilt / all | units build after the change | full rebuild (fresh store) | history run | same manifest | units reached = rebuilt |
+    | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+    | random | 488 | 488 / 50,000 (0.98%) | 3,902 / 399,900 (0.98%) | 0.24 s | 1.22 s | 0.43 s | **yes** | yes |
+    | block | 485 | 485 / 50,000 (0.97%) | 3,878 / 399,900 (0.97%) | 0.25 s | 1.25 s | 0.46 s | **yes** | yes |
+
+    12 and 15 of the 500 corrected rows were corrected only at commit 39, which no row reads (the window ends at 38), so they reach no unit. E426's table built at once: 0.62 s. The units build after a change still cuts every unit and hashes it (that is most of its 0.24 s); the history run reads the whole log either way.
+  - The export and the view after the change:
+
+    | layout, change | files changed | nodes changed | propagate 500 rows | export from scratch | view from the old one | view from scratch | same tree, same view |
+    | --- | --- | --- | --- | --- | --- | --- | --- |
+    | hash, random | 861 | 1,361 | 0.14 s | 0.35 s | 0.051 s | 0.31 s | yes, yes |
+    | window, random | 871 | 1,371 | 0.13 s | 0.27 s | 0.050 s | 0.28 s | yes, yes |
+    | hash, block | 448 | 948 | 0.13 s | 0.37 s | 0.033 s | 0.25 s | yes, yes |
+    | window, block | 33 | 533 | 0.09 s | 0.27 s | 0.013 s | 0.28 s | yes, yes |
+
+  - Batches (rebuilt = held a changed node; "by features" = batches that hold a node whose record changed in more than its id, what E427's id-free records would need):
+
+    | layout, change | hops, roots | batches | nodes a batch | rebuilt | by features | resample | full (fresh store) | same ids |
+    | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+    | hash, random | 2, 256 | 208 | 5,176 | 208 (100%) | 37 | 1.73 s | 1.39 s | yes |
+    | hash, random | 2, 64 | 831 | 1,391 | 831 (100%) | 42 | 4.76 s | 4.38 s | yes |
+    | hash, random | 2, 16 | 3,321 | 355 | 3,321 (100%) | 53 | 17.28 s | 16.30 s | yes |
+    | hash, random | 1, 16 | 3,321 | 55 | 3,321 (100%) | 2 | 16.49 s | 16.12 s | yes |
+    | window, random | 2, 16 | 3,321 | 326 | 3,320 (99.97%) | 42 | 14.93 s | 13.79 s | yes |
+    | window, random | 1, 16 | 3,321 | 55 | 3,320 (99.97%) | 3 | 14.15 s | 13.56 s | yes |
+    | hash, block | 2, 16 | 3,321 | 355 | 3,314 (99.79%) | 34 | 17.11 s | 16.66 s | yes |
+    | hash, block | 1, 16 | 3,321 | 55 | 3,306 (99.55%) | 2 | 16.19 s | 16.54 s | yes |
+    | window, block | 2, 256 | 208 | 4,815 | 193 (92.8%) | 40 | 1.31 s | 1.25 s | yes |
+    | window, block | 2, 64 | 831 | 1,280 | 411 (49.5%) | 28 | 2.09 s | 3.92 s | yes |
+    | window, block | 2, 16 | 3,321 | 326 | **532 (16.0%)** | 44 | **2.29 s** | 14.50 s | yes |
+    | window, block | 1, 16 | 3,321 | 55 | **530 (16.0%)** | 4 | **2.18 s** | 13.49 s | yes |
+
+    The rows not shown (window at 256 and 64 roots under `random`, hash at 256 and 64 under `block`) rebuilt 100% (208 of 208, 831 of 831), all with the same ids. A batch costs about 4 to 5 ms whatever its size, since the builtin parses the whole 3.3 MB view to sample it. fsck after the run: clean (3.5 s).
+  - Ids order, for comparison (reasoned from the encodings and checked in a test): a view numbered by id gives `Delta::All`, every batch resampled.
+  - The default planner (10,000 rows, no `plain`): the first units build took 35.9 s for 10,000 units (3.6 ms a unit), against 0.1 s for 5,000 units with `plain` at 5,000 rows; almost all of it is `put_content`'s slice search for each small new table. The full rebuild in a fresh store took 12.0 s after the random change and 1.0 s after the block change (the search's cost depends on what the store holds), against 0.68 and 0.49 s for the units build after the change: the same 96 units and same manifests. The batch rows matched the 50,000-row run in shape (window, block, 2 hops 16 roots: 143 of 665 rebuilt, 2.3 s against 11.9 s); fsck clean. At 50,000 rows the default planner's first units build had not finished after 20 minutes and the run was stopped.
+- Findings:
+  1. The table: the win line holds. A change to 1% of rows rebuilds 1% of the units and rows, and the result is the full rebuild's manifest, both for spread and for clustered changes. Content addressing does the lineage: a unit with unchanged keys has an unchanged id, so its derivation is the recorded one; `changed_keys` computed forward gives the same units. The time saved is small here (1.2 s to 0.25 s) because E426's table is cheap (0.6 s at once for 400k rows) and the history run, which reads the whole log, is not incremental.
+  2. Batches: always equal to a full resample, but a fraction of the work only where both the change and the neighborhoods are local (consecutive rows changed, export files of consecutive rows, small batches): 16% of batches, 6.3 times faster. Everywhere else 93 to 100% are rebuilt. The cause is hubs: a file node's id changes when any of its 32 rows changes, so 1% of rows changed 27% of the files under a spread change, and a batch of 16 roots holds 32 or more files. Pachyderm's datums are files; here a batch's datum is a neighborhood of a few hundred to a few thousand nodes, and P(untouched) is about (1 - share of nodes changed) to the power of that size.
+  3. What a batch carries decides it. With E427's records (kind, label, size bits, degree, no id), only 2 to 4 nodes changed in what a batch sees (a file crossing a power of two in size), and 0.06 to 19% of batches would need resampling, but such a batch cannot tell a trainer which row it holds. With ids, any change to a held node's bytes reaches the batch. Ids are what makes reuse safe to claim and check.
+  4. Numbering by paths is what makes partial rebuild possible at all; numbering by id renumbers most nodes on any change.
+  5. Reusing a batch without evaluating it is a claim; fsck (and `fsck_deep`) evaluate it like any record, and a mutation (lineage by features only) failed the equality test.
+  6. The default planner makes many small contents expensive (3.6 ms a unit table at 10,000 rows): fine units want plain writes or a planner that skips small contents.
+- Checks: `tests/lineage.rs`, 4 tests: a units table rebuilt after a correction of 4 rows of 120 is the table built at once (manifest, every unit evaluated, units reached = rebuilt) for units per row, prefix and table, and its rows equal E426's whole table's at both tips; a correction after the last label reaches no unit; batches resampled where they hold a changed node (3 rows changed through `propagate`, the tree equal to a fresh export, the view from the old one equal to one from scratch) equal a full evaluation for 1-hop and 2-hop specs, fewer than half resampled for single-root batches, and the updated index equals one built from the new batches; a change of shape (a new row) builds the view again, an id-numbered view gives `All`, and one changed row changes 3 nodes. fsck and `fsck_deep` clean after both. Mutation (not committed): resampling only batches whose nodes changed in features failed the equality test. `cargo test --release --features embed`: 409 pass, 0 fail; clippy `-D warnings` clean; the fixed bench's last line north_score 0.3060, sharing_kernel 0.9496, as main's (every integer field of its 16 lines equal).
+- Verdict: **partial**. The table meets the win line (equal, 1% of the work); batches are always equal but rebuild a fraction only for local changes in a local export (16% at 16 roots), and nearly all for a spread 1% change.
+- Not done / Next:
+  - The history run is not incremental: it reads the whole log (0.43 s at 50k rows, 2.8 s at 200k in E426). For appended commits it could fold only the new ones; a corrected history needs the log read again.
+  - A batch builtin that reads only the nodes it needs rather than parsing the whole view (4 to 5 ms a batch here, whatever its size).
+  - Batches whose roots follow key order (local batches) would turn a clustered change into few batches; the sampler's permutation spreads them on purpose.
+  - Units chosen by pattern over keys (E444, next).
+  - A unit's put under the default planner (slice search per small content).
+- Run: `cargo run --release --example e429_affected -- 50000 40 5 3 row plain` and `-- 10000 40 5 3 row`; `cargo test --release --features embed --test lineage`.
+
+### E444 rebuild-units (the unit of rebuild chosen by a pattern over keys)
+
+- Branch / parent: exp/444-rebuild-units / dca90c2 (E429)
+- Question: E429 cuts the training table into units of rebuild fixed by kind (per row, per key prefix of `n` bytes, one for the table). Can the user choose the unit by a pattern over keys instead, as a pipeline's glob pattern chooses its datums (per row, per key prefix, per table, or anything between), and does every unit so chosen give the full rebuild's table after E429's 1% change, with finer units rebuilding less? (Owner's request, from the idea note's M9 and its second pass, "units of rebuild chosen by pattern".) Win line: every unit equals a full rebuild, and finer units rebuild less. Option, off by default.
+- Change (an option; nothing in a default path calls it; no new dependency; no encoding, builtin or stored byte changed):
+  - `lineage.rs`: `Unit::Pattern(p)`, written `glob P` in the manifest. A key's unit is the longest prefix of the key that the pattern matches whole (`glob_prefix(pattern, key)`); a key no prefix of which matches is a unit of its own. In a pattern `*` matches any run of characters but `/`, `?` one character but `/`, any other character itself. With keys `t/0012345`: `*/` is one unit for the table (`t/`), `*/?????` one for each key prefix of 100 keys (`t/00123`), `*/*` one a row; `t/01*` groups nothing (every key that matches it is matched whole) and is per row.
+  - Everything else is E429's: the units are cut from the history by `History::units`, each is `train-table/1(rule, unit)`, and a unit whose derivation is already recorded is reused. Content addressing makes units shared across patterns too: a unit with the same keys and changes has the same id whatever pattern cut it.
+  - `examples/e429_affected.rs` takes `glob:PATTERN` as a unit.
+- Method (`examples/e429_affected.rs`, MemStore; Linux cloud, 4 CPUs shared with other builds; one run each): E429's database and change, table only (`nobatch`). 50,000 rows x 40 commits, rule `every` 5, horizon 3 (399,900 table rows); 1% of rows corrected, spread (`random`) or in a block of 500 consecutive rows (`block`). Six patterns from finest to coarsest: `*/*` (one row), `*/??????` (10 keys), `*/?????` (100), `*/????` (1,000), `*/???` (10,000), `*/` (the table). For each: the first build of `a`, the units build after the change in the same store (units found recorded are reused), and a full build in a fresh store with the changed database alone; manifests compared. `plain` writes (E261), as in E429, so the times are the lineage's; the same run at 10,000 rows with the default planner below. Size chosen so the whole run takes about a minute (56 s; 95 s at 10,000 rows with the planner).
+- Results, 50,000 rows, `plain` (time = cutting the units and building them; the history run, 0.46 to 0.63 s, reads the whole log either way and is not in it):
+
+  | change | pattern | keys a unit | units rebuilt / all | rows rebuilt / 399,900 | units build after the change | full rebuild (fresh store) | same manifest |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | random | `*/*` | 1 | 488 / 50,000 | 3,902 (0.98%) | 0.305 s | 1.486 s | **yes** |
+  | random | `*/??????` | 10 | 470 / 5,000 | 37,590 (9.4%) | 0.103 s | 0.474 s | **yes** |
+  | random | `*/?????` | 100 | 311 / 500 | 248,740 (62.2%) | 0.090 s | 0.145 s | **yes** |
+  | random | `*/????` | 1,000 | 50 / 50 | 399,900 (100%) | 0.097 s | 0.126 s | **yes** |
+  | random | `*/???` | 10,000 | 5 / 5 | 399,900 (100%) | 0.093 s | 0.143 s | **yes** |
+  | random | `*/` | all | 1 / 1 | 399,900 (100%) | 0.100 s | 0.146 s | **yes** |
+  | block | `*/*` | 1 | 485 / 50,000 | 3,878 (0.97%) | 0.324 s | 1.411 s | **yes** |
+  | block | `*/??????` | 10 | 51 / 5,000 | 4,078 (1.02%) | 0.078 s | 0.347 s | **yes** |
+  | block | `*/?????` | 100 | 6 / 500 | 4,798 (1.20%) | 0.049 s | 0.152 s | **yes** |
+  | block | `*/????` | 1,000 | 2 / 50 | 15,996 (4.0%) | 0.046 s | 0.128 s | **yes** |
+  | block | `*/???` | 10,000 | 1 / 5 | 79,980 (20%) | 0.051 s | 0.135 s | **yes** |
+  | block | `*/` | all | 1 / 1 | 399,900 (100%) | 0.101 s | 0.136 s | **yes** |
+
+  In every row the units rebuilt are the units the changed keys reach (`units_reached`). First builds of `a`: 1.36 s per row (50,000 units), 0.36 s at 10 keys, 0.11 to 0.13 s from 100 keys up; E426's table at once 0.58 s. fsck clean (2.6 s), `fsck_deep` clean (3.2 s).
+- The default planner (10,000 rows, no `plain`; 96 keys changed): every manifest equal to the fresh full build's again (12 of 12). Rows rebuilt fall the same way (random: 766, 7,278, 48,788, then all 79,980; block: 768, 880, 1,600, 7,998, then all). The first build costs what the slice search costs per new content: 37.1 s per row (10,000 units), 9.7 s at 10 keys, 1.8 s at 100, 0.25 s at 1,000. After the change, per row 0.58 s (random) and 0.44 s (block) against full rebuilds of 10.6 s and 1.1 s; at 10 keys 0.91 s and 0.08 s against 4.5 s and 5.3 s. Times under the planner depend on what the store already holds and are not monotone (random at 100 keys: 1.76 s after the change against 0.72 s from scratch). Here `*/???` cuts one unit with every key, the same shard as `*/`, which was built after it and reused it: 0 units evaluated for `*/`, with the same manifest as from scratch.
+- Findings:
+  1. The win line holds. All 24 builds (two changes, six patterns, two sizes) equal the full rebuild, and rows rebuilt never grow as the unit gets finer. Under the block change they fall at every step (100%, 20%, 4.0%, 1.2%, 1.02%, 0.97%). Under the spread change every unit of 1,000 keys or more holds a changed key, so those rebuild everything, and the fall starts at 100 keys (62%, 9.4%, 0.98%). A unit is untouched with probability about (1 - share of keys changed) to the power of its keys, as for E429's batches.
+  2. Rows rebuilt and time part ways. The per-row unit rebuilds the fewest rows but is the slowest after the change (0.31 to 0.32 s against 0.05 to 0.10 s), because every one of its 50,000 units is cut, hashed and looked up in the ledger whatever changed. The fastest is 100 to 1,000 keys a unit for the block change (0.05 s, a seventh of the per-row time and a third of the full rebuild) and anything from 10 keys up for the spread one (0.09 to 0.10 s, a third of the per-row time). The best unit depends on how the changes cluster against how the keys are named, and that is what a pattern lets the user say.
+  3. A pattern is the general form of E429's fixed units: `*/*` cuts the same shards and tables as `row`, `*/??` the same as `prefix 4`, `*/` the same as `table` (tested). Units cut by different patterns share ids where they hold the same keys, so switching patterns reuses what both cut alike.
+  4. Under the default planner fine units are costly to build the first time (3.7 ms a unit), as E429 found; coarse patterns avoid most of it.
+- Checks: `tests/lineage.rs`, 2 new tests (6 in the file): `glob_prefix` on 11 cases (`*` stops at `/`, `?` needs one character but `/`, no match is `None`, the longest match wins), `Unit::parse(text)` round trip, a key no prefix of which matches being its own unit; after E429's correction of 4 rows of 120, each of `*/`, `*/??`, `*/???`, `*/*` gives the manifest of a full build in a fresh store, rows equal to E426's whole table, units rebuilt equal to units reached (1, 1, 3, 4) and rows rebuilt falling strictly from coarse to fine; `*/*`, `*/??` and `*/` give the same shards and tables as `row`, `prefix 4` and `table`; `t/01*` is per row and reuses every shard `*/*` built. fsck and `fsck_deep` clean. Mutation (not committed): a pattern's unit taken as the whole key failed both new tests. `cargo test --release --features embed`: 411 pass, 0 fail; clippy `-D warnings` clean. The bench was not run: no default path, encoding or builtin changed (E429's bench, on this branch's parent, matched main).
+- Verdict: **kept**. Every pattern equals a full rebuild, and finer units rebuild fewer rows: strictly under a clustered change, from 100 keys down under a spread one. The time after a change is lowest at middle units (10 to 1,000 keys), not per row.
+- Not done / Next:
+  - Patterns over the batches' graph (E429's other half): a unit of a batch's roots chosen by key, so a clustered change reaches few batches (E429's "local batches").
+  - A pattern language beyond `*` and `?`: character classes, `**` across `/`, several patterns at once, as a pipeline's union of inputs.
+  - Choosing the unit from the change history (the unit that would have rebuilt least over the last N changes), against the cost of a unit per row.
+  - The history run is still a full read of the log (0.5 s here), more than any units build after the change above.
+- Run: `cargo run --release --example e429_affected -- 50000 40 5 3 'glob:*/*' 'glob:*/??????' 'glob:*/?????' 'glob:*/????' 'glob:*/???' 'glob:*/' nobatch plain deep` and the same at `10000` without `plain` and `deep`; `cargo test --release --features embed --test lineage`.
+
+### E446 net-fragments (nets as connected fragments, versions chained by commits, deltas as views over the walk)
+
+- Branch / parent: exp/446-net-fragments / exp/422-net-artifacts (PR 118)
+- Question: E422 stores a version of a net as one canonical text file; its id names the whole text, and a delta is a text diff computed on demand. The owner asked for nets stored as versioned artifacts in a git-like way, so that parts of the chain are reused through connected fragments and a delta is a view over the traversal paths. When a net is stored as content-addressed fragments (places, transitions with their arcs, the net's node lists) chained by commits, how much of each new version is reused, what do a version and a read cost, and can a delta be computed by walking two version roots and pruning the fragment ids they share?
+- Found before building:
+  - The old graph form (`put_net`, E269) is already a prolly tree of graph chunks whose nodes point at content, so it is the machinery this needs. Two things keep it from being a fragment form: each transition's content holds its position, so an insert rewrites every transition after it (136 KB a version at 10,000 transitions, up to 912 KB), and it returns places in label order, not the net's.
+  - The store already shares text versions: contents, trees and graph chunks are planned as slices of earlier content at write time (`DEFAULT_READ_WEIGHT` 0.001), so at 1,000 and 10,000 transitions an edited text costs about 800 B, not a copy. E422's 235 B an edit was a 214 B net, where no slice pays.
+  - `Net::parse` ran `Net::check` after every line, and `check` found an arc's place by a linear scan: a 1,000-transition net parsed in 1.0 s, a 3,000 one in 21 s, so E422's file could not be read at 10,000. Parse now checks each line against sets of the names so far, refusing exactly what `check` would on that line, and `check` uses a set: 2.0 ms and 6.1 ms. Every error case in `net::text`'s test, three of them new, prints the same message before and after. Stored bytes do not change.
+- Change (all options; E422's file form and every default path are unchanged):
+  - `Repo::put_net_fragments(net, layout)`: each line of the net's canonical text (the `net` line, each `place` line, each `transition` line with its arcs and weights) is a content of its own, and a graph names them: nodes `net`, `p/<place>` and `t/<transition>`, each pointing at its fragment. Order is kept by edges, not positions: the head's edges `place` and `transition` name the first of each, and each element's edge `next` names the one after it. An edge's label carries its target's label, so a node's links read without any other node. The same net always has the same nodes, whatever its history. The root's id is the version id.
+  - `Layout::Flat`: one chunk holding every node, so an edit rewrites it whole. `Layout::Tree`: the prolly tree `put_graph` cuts, so an edit rewrites the chunks it falls in and the path above them. A net small enough for one chunk has the same root in both.
+  - `put_net_fragment_file(tree, path, net, layout)` puts the root at a path as a graph entry (new `Edit::PutGraph`), so commits chain the versions as they chain files, and gc keeps them through the commit. `net_fragment_file(rev, path)` reads it back. `net_fragments(root)` reads every node and fragment, follows the order from the head, and refuses a root whose nodes are not exactly the ones that net would be stored with.
+  - Firings: `net_track_fragments(db, net, layout)` is `net_track_versions` with versions named by fragment root. The tracking key holds `<root> <layout>`, so each firing stores its net as fragments (an earlier version's fragments are found, not written) and names the root in the record's `net` line. `net_version` reads a fragment root as it reads E422's text id, so `net_replay_versions` replays either kind. E422 records and keys are unchanged.
+  - Delta: `net_delta(a, b)` walks both roots a level at a time with E249's walk: a chunk id on both frontiers is dropped unread. It compares the nodes of the leaves left and reads only the fragments of nodes that differ, then returns places and transitions added, removed and changed, the arc weights that changed, the elements only relinked (a neighbour changed), the later version's order links on every node that differs, and the chunks and fragments it read. Nothing is stored. `NetDelta::apply(a)` gives the later version exactly, order included. `net_delta_with(a, b, false)` lists every leaf instead (the same delta). `graph_diff` now counts its chunk reads inside (`graph_diff_counted`), with the same results. The database's `views` module (E242) is about rows of a database, not graphs in the store, so the delta is a plain function over the walk, not one of those views.
+- Method (`examples/e446_net_fragments.rs`, Linux cloud, 4 CPUs, MemStore, one run): synthetic nets of 10, 1,000 and 10,000 transitions over n/2 places (at least 4), each through 25 versions of mixed edits, one per version in turn: add a transition and a place at a position, remove a place (its arcs move or drop), a burst of 20 reweighted transitions in one region, rename a transition, change an arc weight. Four forms, each committed at a path in a tree, one commit a version (the commit's bytes left out of "a version adds"): E422's text file, `put_net`'s graph (held in the tree as a graph entry so repack keeps it), and fragments, flat and tree. Bytes are the store's growth at the default weight, and again at the bench's heavy weight (48.8, where slices of earlier content rarely pay). Reuse counts the version's own objects (contents, chunks) that an earlier version already wrote, by number and by logical bytes. Times are the fastest of at least 3 runs and 200 ms. The text form's delta is both texts read and line-diffed (`similar`). The graph form's delta is `graph_diff` with `prune_diff`, which gives nodes and no net delta.
+- Results, stored bytes (25 versions; repack run up to 1,000 transitions):
+
+  | transitions | form | bytes v1 | a version adds, mean / max | objects reused | bytes reused | after repack | heavy weight: v1, a version adds |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 10 | text (E422) | 331 | 352 / 367 | 0% | 0% | 3,907 | 331, 352 |
+  | 10 | graph (`put_net`) | 1,127 | 882 / 1,216 | 72.0% | 14.7% | 16,764 | 1,127, 1,035 |
+  | 10 | fragments (one chunk: flat = tree) | 1,433 | 1,003 / 1,489 | 74.9% | 25.6% | 13,550 | 1,433, 1,299 |
+  | 1,000 | text (E422) | 8,405 | 782 / 1,239 | 0% | 0% | 16,378 | 8,405, 8,441 |
+  | 1,000 | graph (`put_net`) | 101,095 | 16,313 / 98,109 | 90.6% | 76.5% | 360,593 | 101,095, 23,239 |
+  | 1,000 | fragments, flat | 113,576 | 2,668 / 5,459 | 99.5% | 39.5% | 145,196 | 113,576, 63,902 |
+  | 1,000 | fragments, tree | 118,782 | 2,536 / 4,961 | 99.2% | 87.8% | 152,522 | 118,782, 14,110 |
+  | 10,000 | text (E422) | 84,647 | 849 / 2,231 | 0% | 0% | – | 84,647, 85,295 |
+  | 10,000 | graph (`put_net`) | 1,065,420 | 135,838 / 911,565 | 91.5% | 87.0% | – | 1,065,420, 157,450 |
+  | 10,000 | fragments, flat | 1,173,899 | 3,204 / 5,895 | 99.9% | 41.9% | – | 1,173,899, 626,254 |
+  | 10,000 | fragments, tree | 1,232,063 | 3,098 / 4,876 | 99.9% | 98.1% | – | 1,232,063, 22,544 |
+
+- Results, time (µs; a delta is the mean over the 24 consecutive pairs; chunks read with the shared-subtree skip, and without it in brackets):
+
+  | transitions | form | write a version | read v1 | read v25 | delta | delta reads | v1 to v25 delta | delta applied gives the later version |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 10 | text | 92 | 10.4 | 12.1 | 7.5 | 38 lines | 11.3 | – |
+  | 10 | fragments, tree | 411 | 40.9 | 52.8 | 49.4 | 4.0 chunks (4.0), 8.7 fragments | 77.2 | 25/25 |
+  | 1,000 | text | 2,243 | 1,212 | 1,265 | 533 | 3,008 lines | 597 | – |
+  | 1,000 | graph | 8,509 | 2,076 | 2,101 | 1,030 | – | 3,567 | – |
+  | 1,000 | fragments, flat | 4,244 | 4,044 | 3,989 | 2,299 | 4.0 chunks (4.0), 15.0 fragments | 2,772 | 25/25 |
+  | 1,000 | fragments, tree | 5,263 | 4,406 | 4,358 | 540 | 15.5 chunks (42.8), 15.0 fragments | 3,245 | 25/25 |
+  | 10,000 | text | 20,934 | 14,834 | 15,597 | 6,172 | 30,008 lines | 6,577 | – |
+  | 10,000 | graph | 99,712 | 28,475 | 29,087 | 6,469 | – | 42,799 | – |
+  | 10,000 | fragments, flat | 43,376 | 54,626 | 50,423 | 25,747 | 4.0 chunks (4.0), 15.0 fragments | 28,004 | 25/25 |
+  | 10,000 | fragments, tree | 39,384 | 55,134 | 50,592 | 706 | 20.7 chunks (367.7), 15.0 fragments | 10,073 | 25/25 |
+
+  fsck and fsck_deep found nothing in any form and size. The v1-to-v25 delta at 10,000 read 238 chunks: 24 versions of edits spread over the whole net touch most leaves.
+- Results, firings (E422's night net edited 9 times, 300 candidates, 1,170 firings): tracked by text, 4,448 µs a firing; by flat fragments, 4,245; by tree fragments, 4,106 (in noise; the database append dominates). 210.7 record bytes a firing in all three (a root and a text id print the same length), 10 versions named, and replay equal to the marking. The three runs end in the same marking.
+- Findings:
+  1. Reuse is what the owner asked for: in the tree layout a version's fragments and chunks are 99.9% already stored at 10,000 transitions (98.1% of its bytes), and a read of version 25 reaches fragments version 1 wrote. The flat layout reuses the fragments too but rewrites its one chunk (41.9% of bytes reused). `put_net` reuses 91.5% of objects, yet an insert rewrites everything after it (max 912 KB a version).
+  2. The delta as a view over the walk works and is the clear win. In the tree layout a delta skips shared chunks (20.7 read against 367.7 at 10,000 transitions) and reads 15 fragments, and it takes 0.71 ms against 6.2 ms to read and line-diff the two texts. Almost 9x faster at 10,000, equal at 1,000, slower at 10 (49 against 7.5 µs). Every one of 75 deltas applied to its earlier version gave the later one exactly. The flat layout has nothing to skip, so its delta reads every node (25.7 ms).
+  3. Bytes depend on the read weight. At the default weight the store already slices each text version against the last, so text costs 849 B a version against the tree layout's 3,098 B at 10,000 transitions. Under the heavy weight, where slices do not pay, text stores each version whole (85,295 B) and the tree layout adds 22,544 B, 3.8x less. At 1,000 transitions text is still smaller under the heavy weight (8,441 against 14,110). The tree layout's first version is 14.6x the text (1.23 MB against 85 KB): a 32-byte id and a node per element do not compress the way repeated text lines do. After repack at 1,000 transitions the tree layout is 152 KB against text's 16 KB.
+  4. Reads are slower: 51 to 55 ms for a 10,000-transition version against 15 ms for the text (one content read and decoded per element, then the canonical check). Writes are about 2x the text's.
+  5. Firings that name a fragment root replay to the same marking as E422's text-named run, at the same record size and firing cost.
+- Verdict: **partial** (options, off by default). Fragment versions, the git-like chain and the delta view are added and correct. The delta and the heavy-weight version cost beat the text file at 10,000 transitions. The first-version bytes, the default-weight version bytes and the read time all lose. Mutation check: with the shared-subtree skip removed in `leaves_not_shared`, `a_delta_skips_the_chunks_both_versions_share` fails (178 chunks pruned and unpruned). With the skip over-eager (every chunk dropped from a level that shares one), it and `a_delta_applied_gives_the_later_version_exactly` fail.
+- Owner's choice raised: whether the fragment form should become the stored form of a net. On this evidence, not as the only form. Text stays smaller to store and faster to read at the default weight and at small sizes. Fragments pay when deltas, structural queries or the heavy-weight per-version cost matter, on nets of thousands of transitions. Both can be held: the text file as the stored form, and the fragment root kept beside it (or built on demand) for deltas.
+- Checks: `tests/net_fragments.rs`, 8 tests (read back in both layouts and through `net_version`, one root for one net; 22 versions chained by commits writing under 60 objects each after the first and read back after gc, fsck and fsck_deep clean; every delta applied exactly, pruned equal to unpruned; a one-weight edit to a 5,000-transition net read in at most 10 chunks and 2 fragments, under a tenth of the unpruned walk; rename, removal and relink named as such; a root whose nodes are not the net's refused; firings named by fragment roots replay to the text-tracked run's marking; a graph entry beside files). `cargo test --release --features embed`: 400 pass, 0 fail. clippy `-D warnings` clean. Fixed bench: bytes 5.7493, proxy 3.8185, read 5.7140, north 0.3060, sharing 0.9496, every corpus's byte figures equal to main.
+- Not done / Next: a repack at 10,000 transitions (repack time grows faster than linearly on the in-memory store); a fragment form whose fragments share compression (grouping fragments per leaf chunk at repack, or holding the fragment graph only as an index beside the text); a three-way merge of two fragment versions through the delta; rename detection (a rename is a removal and an addition); a fragment root kept live by gc through the database that names it (as in E422, a database is not a gc root); FsStore, where per-object overhead would weigh against the fragment form further.
+- Run: `cargo run --release --example e446_net_fragments -- 10,1000,10000 300`.
+
+### E447 net-inline (elements' bytes inline in graph leaf chunks: a node costs its bytes, not an object)
+
+- Branch / parent: exp/447-net-inline / exp/446-net-fragments
+- Question: E446's fragment tree stores the first version of a 1,000-transition net in 14.1x the bytes of E422's text (118,782 against 8,405) and adds 2,536 B a version against 782. Where do those bytes go, and how far does storing each element's bytes inside the leaf chunk (no content object, no 32-byte id, no order edges) bring them down while an edit still rewrites only the chunks it falls in? Win line: v1 at most 1.5x text at 1,000 and 10,000 transitions, a version adding at most text's bytes at the default weight, reads no slower than E446's tree, reuse at or above 99% of elements. The owner widened the scope mid-run to graphs in general, so the same lever is measured on graphs stored with `put_graph`.
+- Found before building (byte breakdown of E446's first version, `e447_net_inline` part 1):
+
+  | 1,000 transitions | E446 tree | inline: line + E446 edges | inline: line + next | inline: compact | inline: compact, one chunk |
+  | --- | --- | --- | --- | --- | --- |
+  | stored bytes, v1 | 118,782 | 35,926 | 18,052 | 13,483 | 9,925 |
+  | element contents (an object each) | 50,355 | 0 | 0 | 0 | 0 |
+  | leaf chunk bodies (stored compressed) | 67,018 | 34,450 | 16,924 | 12,638 | 9,728 |
+  | leaf pointer objects, parent chunks, trees | 1,409 | 1,476 | 1,128 | 845 | 197 |
+  | leaf chunks raw | 74,186 | 75,025 | 63,750 | 34,616 | 34,598 |
+  | raw: target ids (tag + 32 bytes) | 49,533 | 0 | 0 | 0 | 0 |
+  | raw: inline payloads | 0 | 48,854 | 54,635 | 25,530 | 25,530 |
+  | raw: edge keys (8 bytes) / edge labels | 12,000 / 2,011 | 12,000 / 2,019 | 0 | 0 | 0 |
+  | raw: labels / counts and lengths | 1,587 / 7,554 | 1,591 / 9,060 | 1,568 / 6,046 | 1,548 / 6,037 | 1,500 / 6,008 |
+
+  E446's bytes were 42% element objects (each line stored apart, 37 B for a 36 B line) and 56% leaf chunks that do not compress (raw 74 KB to 67 KB stored), because two thirds of a leaf is 32-byte ids and 8-byte edge keys. At 10,000 transitions the shares are the same (548 KB of objects, 671 KB of leaves). Prolly-tree internal nodes and trees are about 1%.
+- Change (all options; default stored bytes and behaviour unchanged):
+  - `Target::Inline(Vec<u8>)` (graph layer, `object.rs`): a node target that is the bytes themselves, encoded as tag 3, a varint length and the bytes, in compact chunks only. Only a caller that builds such a node writes one, so every existing chunk encodes as before (pinned by a test). gc and fsck have nothing to follow; the chunk, stored as content like every graph chunk, is compressed and sliced against earlier versions as a whole. `graph_scan` and decode read it, so lookups, edits, slices and diffs work unchanged.
+  - `Repo::put_payload(bytes, inline_max)`: a target inline when at most `inline_max` bytes, else a content of its own.
+  - `Repo::graph_chunk: (min, max)`, default `(4096, 32768)`, the sizes `put_graph`, `graph_edit` and `graph_drop_range` cut chunks between (they were constants).
+  - Nets (`net/fragments/inline.rs`): `Repo::put_net_inline(net, codec)` and `Layout::Inline` (tracking key `inline`): E446's nodes and labels (`net`, `p/<place>`, `t/<transition>`) with each element's bytes inline. Codecs, to measure each step alone: `Lines` (E446's canonical line inline, E446's order edges kept), `LinesNext` (the line, then the next element's name; no edges), `Compact` (what `Layout::Inline` uses: the next name too, and only what the label does not already say: `c bench:2*p8,p12>p3`, kind as a letter). Every payload rebuilds its element's canonical line, so `to_text` and E422's text id are one step away; the version id is the inline root, as in E446 it is the fragment root. `Layout::InlineFlat` holds the same nodes in one chunk. `net_fragments`, `net_delta`, `net_version`, `net_fragment_file`, `net_track_fragments` and `net_replay_versions` read both through E446's code (one dispatch in `read_node`), and `net_fragments` still refuses nodes the net it reads would not be stored with.
+- Method: `examples/e447_net_inline.rs` (E446's generator and 25-version chain copied, so the examples build apart) at 10, 1,000 and 10,000 transitions, E446's text and tree rows from the same runs, MemStore, default and heavy (48.8) read weight. Element reuse is counted two ways: in a chunk stored before (or, for E446, its own object), and also when a slice of earlier content covers its bytes in a rewritten chunk (the derivation's ranges against the encoding's node spans). Timings: median of at least 5 runs inside each run, then the median of 3 whole runs; other builds ran on the machine throughout, so absolute times are about 1.5x an earlier quieter run (whose 10,000 numbers are given in brackets). `examples/e447_graph_inline.rs`: a power-law link graph (100,120 nodes, 1.14M edges, 2.6 MB of short titles) and a property graph (10,120 nodes, 28.6 MB of 1-4 KB texts), 25 versions of local edits each (5 edges added and removed, 3 payloads edited, a 5-node subgraph added) through `graph_edit`.
+- Results, nets, bytes (deterministic, equal in all 3 runs):
+
+  | transitions | form | bytes v1 | x text | a version adds (mean / max) | heavy: v1, adds | elements in chunks kept | elements reused (slices too) | 25 versions after repack |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 10 | text (E422) | 331 | 1.00 | 352 / 367 | 331, 352 | – | – | 3,907 |
+  | 10 | fragments, tree (E446) | 1,433 | 4.33 | 1,003 / 1,489 | 1,433, 1,299 | 78.9% | 78.9% | 13,550 |
+  | 10 | inline, compact | 384 | 1.16 | 423 / 463 | 384, 423 | 0.0% | 0.0% | 8,682 |
+  | 1,000 | text (E422) | 8,405 | 1.00 | 782 / 1,239 | 8,405, 8,441 | – | – | 16,378 |
+  | 1,000 | fragments, tree (E446) | 118,782 | 14.13 | 2,536 / 4,961 | 118,782, 14,110 | 99.5% | 99.5% | 152,522 |
+  | 1,000 | inline: line + E446 edges | 35,926 | 4.27 | 2,022 / 3,539 | 35,926, 7,866 | 78.1% | 95.9% | 55,313 |
+  | 1,000 | inline: line + next | 18,052 | 2.15 | 1,854 / 3,491 | 18,052, 4,744 | 70.3% | 95.3% | 37,584 |
+  | 1,000 | inline, compact (`Layout::Inline`) | 13,483 | 1.60 | 1,619 / 2,703 | 13,483, 4,352 | 59.1% | 93.0% | 30,217 |
+  | 1,000 | inline, compact, one chunk (`InlineFlat`) | 9,925 | 1.18 | 1,187 / 1,975 | 9,925, 10,050 | 0.0% | 91.8% | 22,300 |
+  | 10,000 | text (E422) | 84,647 | 1.00 | 849 / 2,231 | 84,647, 85,295 | – | – | not run |
+  | 10,000 | fragments, tree (E446) | 1,232,063 | 14.56 | 3,098 / 4,876 | 1,232,063, 22,544 | 100.0% | 100.0% | not run |
+  | 10,000 | inline: line + E446 edges | 359,695 | 4.25 | 2,817 / 5,198 | 359,695, 13,819 | 97.6% | 99.8% | not run |
+  | 10,000 | inline: line + next | 176,389 | 2.08 | 2,563 / 4,630 | 176,389, 9,822 | 96.6% | 99.7% | not run |
+  | 10,000 | inline, compact (`Layout::Inline`) | 124,676 | 1.47 | 2,224 / 4,314 | 124,676, 7,858 | 95.5% | 99.6% | not run |
+  | 10,000 | inline, compact, one chunk (`InlineFlat`) | 86,245 | 1.02 | 1,275 / 1,984 | 86,245, 86,638 | 0.0% | 95.4% | not run |
+
+  With `graph_chunk = (16384, 131072)` (one run): inline compact v1 11,178 (1.33x) and 111,941 (1.32x), adds 1,555 and 2,096, heavy adds 7,858 and 16,468, elements reused with slices 92.6% and 98.9%, delta 1.7 ms and 4.1 ms. With `short_records` (E104) on for every form at 1,000: text adds 635, inline compact 1,239.
+- Results, nets, time (µs; median of 3 runs on a loaded machine; [quieter single run]):
+
+  | transitions | form | write a version | read v25 | delta | applied exactly | fsck problems |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 10 | text | 98 | 15 | 9 | – | 0 |
+  | 10 | fragments, tree (E446) | 836 | 65 | 58 | 25/25 | 0 |
+  | 10 | inline, compact | 90 | 39 | 37 | 25/25 | 0 |
+  | 1,000 | text | 2,988 | 1,500 | 687 | – | 0 |
+  | 1,000 | fragments, tree (E446) | 8,017 | 8,880 | 690 | 25/25 | 0 |
+  | 1,000 | inline, compact | 4,549 | 3,253 | 1,002 | 25/25 | 0 |
+  | 1,000 | inline, one chunk | 3,687 | 3,128 | 2,179 | 25/25 | 0 |
+  | 10,000 | text | 31,291 [20,057] | 23,255 [14,262] | 10,881 [7,422] | – | 0 |
+  | 10,000 | fragments, tree (E446) | 67,243 [41,984] | 120,489 [62,845] | 900 [805] | 25/25 | 0 |
+  | 10,000 | inline, compact | 38,102 [29,143] | 56,960 [38,810] | 1,168 [1,049] | 25/25 | 0 |
+  | 10,000 | inline, one chunk | 34,061 [25,393] | 53,950 [34,567] | 30,688 [20,080] | 25/25 | 0 |
+
+  fsck and fsck_deep clean before and after a gc in every form; every version read back after the gc. Firings (the night net edited 9 times, 300 candidates): tracked by text, by E446's tree and by `Layout::Inline`, all replay to the same marking with 10 versions named; firing cost in noise (7.2 ms each on the loaded machine).
+- Results, general graphs (one run; times are medians of runs within it):
+
+  | graph | payloads | bytes v1 | a version adds | heavy: v1, adds | chunks reused | write µs | read all µs | delta µs |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | links, 100k nodes, 1.14M edges | a content each (as E446) | 16,833,437 | 6,968 | 16,833,437, 80,739 | 99.3% | 82,269 | 472,578 | 6,149 |
+  | links | inline | 12,759,722 | 6,829 | 12,759,722, 79,083 | 99.3% | 13,490 | 228,685 | 3,985 |
+  | props, 10k nodes of 1-4 KB | a content each (as E446) | 12,897,122 | 10,677 | 12,897,122, 53,462 | 91.7% | 10,336 | 132,469 | 3,045 |
+  | props | inline | 11,121,420 | 11,126 | 11,121,420, 87,789 | 99.1% | 14,771 | 88,282 | 2,395 |
+  | props | `put_payload` up to 2,048 B | 12,650,033 | 12,697 | 12,650,033, 65,570 | 97.4% | 13,069 | 135,214 | 2,564 |
+
+- Findings:
+  1. The bytes were ids, not data. Dropping the element objects and their ids (line inline) cuts v1 3.3x; dropping the order edges for a next name in the payload halves it again; the compact codec takes another quarter. Inline compact is 1.60x text at 1,000 transitions and 1.47x at 10,000 (E446: 14.1x and 14.6x); in one chunk, 1.18x and 1.02x. A small net (10 transitions, the size of E422's night and train nets) is 384 B against text's 331 and E446's 1,433.
+  2. What is left over text at 1,000 is chunking: nine leaves of about 3.8 KB each compress apart (34.6 KB raw to 12.6 KB, where the whole text compresses 5.8x), in label order rather than the net's. Larger chunks (16/128 KB) bring v1 to 1.33x at both sizes, at the price of slower deltas (4.1 ms at 10,000) and a larger heavy-weight version.
+  3. A version still adds 2.1x (1,000) and 2.6x (10,000) text's bytes at the default weight. The edit's own bytes are sliced well (99.6% of elements reused at 10,000 counting slices), but every version rewrites at least the head's leaf (its `net s K` line carries the version), the edit's leaves and the parent, each paying its own concat record (about 135 B with full ids), a 34 B chunk pointer and a new 32-byte id in the parent (which is stored plain, 342 B at 1,000); text pays one record. The one-chunk layout pays one record but still 1.5x text, because order links and sorted labels make more change sites per edit than lines do (a rename moves a node and relinks its predecessor). Short records (E104) cut both forms by about a fifth and keep the ratio.
+  4. Under the heavy weight the tree wins clearly: a version adds 4,352 B against text's 8,441 at 1,000 and 7,858 against 85,295 at 10,000 (E446: 14,110 and 22,544).
+  5. Reuse: an edit still rewrites only the chunks it falls in (one leaf for one weight in a 4,000-transition net, tested). By chunk, 95.5% of elements are reused at 10,000 and 59.1% at 1,000 (a 1,000-transition net is nine leaves, and the head's leaf is rewritten every version); counting slices of earlier content, 99.6% and 93.0%. E446's 99% by element came from an object and a 32-byte id per element, which is the 14x; under content addressing the two cannot both hold at 1,000.
+  6. Reads: version 25 reads in 0.37x (1,000) and 0.47x (10,000) of E446's time, but still 2.2x and 2.4x text's (it rebuilds sliced leaves and checks the canonical nodes). A delta is 1.3x to 1.45x E446's (a leaf holds about 150 nodes instead of 85), still 9x faster than a text diff at 10,000. Writes are 0.55x E446's, 1.2x to 1.5x text's.
+  7. Beyond nets: inline payloads cut the link graph's v1 by 24% (edges' 8-byte keys are now most of it), writes 6x faster and reads 2x; the property graph's v1 by 14% and reads by a third, but its heavy-weight version costs 64% more (a 1-4 KB payload edit rewrites a leaf of them). `put_payload` with a limit is the rule: inline small payloads, keep large ones apart.
+  8. Where nets are used: the night, train and other small nets of E422's run cost about their text (384 B against 331 at 10 transitions, E446 1,433); `net_fire*` with `net_track_fragments` under `Layout::Inline` names the same versions and replays to the same marking, and the recorded steps of E441 and E422 name a version id, which is the inline root here as the fragment root was in E446, so nothing in them changes. `Target::Inline` and `put_payload` are in the graph layer, so any `put_graph` user (graph objects; tables or file indexes kept as graphs) can use them; files and tables stored as content are not touched.
+- Verdict: **partial** (options, off by default). v1 meets the 1.5x line at 10,000 (1.47x) and misses at 1,000 (1.60x) with the default chunk sizes; it meets both with 16/128 KB chunks (1.33x, 1.32x) or one chunk (1.18x, 1.02x). The version cost at the default weight misses (2.1x to 2.6x text; 1.5x in one chunk); at the heavy weight it beats text 2x to 11x. Reads beat E446's tree (0.37x to 0.47x); deltas do not (1.3x to 1.45x). Element reuse is at or above 99% only at 10,000 counting slices. Mutation checks: with the next link dropped from the inline reader, 5 of 9 tests in `tests/net_inline.rs` fail; with the inline encoder writing half the payload, 8 of 9 fail (the pinned-bytes test passes, as it should).
+- Owner's choice raised: (a) for nets, `Layout::Inline` with default chunks (local edits, fast deltas) or `InlineFlat` (at or under text's v1, one record a version, slow deltas); (b) whether to attack the per-chunk overhead in the store, which every graph pays: a chunk stored as content without its 34 B pointer object, abbreviated child ids in parent chunks, short derivation records (E104) by default for graph chunks. Finding 3 says that is where the default-weight version cost now is.
+- Checks: `tests/net_inline.rs`, 9 tests (every codec and both layouts read back, through `net_version` too, one root for one net; 16 versions chained by commits, every delta applied exactly and pruned equal to unpruned, read back after gc, fsck clean; one weight rewrites at most two leaves of a 4,000-transition net; five kinds of bad inline nodes refused; firings tracked inline replay to the text-tracked marking and a known version writes nothing; inline targets decode, encode, look up, `graph_nodes_in` and `graph_edit` equal `put_graph`, gc keeps a committed graph; older target kinds encode to pinned bytes and default chunk sizes are (4096, 32768); other chunk sizes edit consistently; an inline net beside a file). `cargo test --release --features embed --no-fail-fast`: 409 passed, 0 failed (400 before, plus these 9). clippy `-D warnings` clean on all targets. bench: north_score 0.3060, sharing_kernel 0.9496, every corpus's bytes equal to E446's run.
+- Not done / Next: chunk-local edge references or a per-chunk key table (the link graph's 8-byte keys); the store-level per-chunk savings in (b); a per-net zstd dictionary for small leaves; a repack at 10,000; FsStore; why a sliced leaf reads slower than one stored plain.
+- Run: `cargo run --release --example e447_net_inline -- 10,1000,10000 300` (env `E447_CHUNK=min,max` and `E447_SHORT=1` for the sweeps); `cargo run --release --example e447_graph_inline -- links,props 1`.
+
+### E449 net-read-path (fragment nets and graphs read, written and fired faster: decode once, a shared chunk cache, delta writes, reads by key)
+
+- Branch / parent: exp/449-net-read-path / exp/446-net-fragments (9dffb34)
+- Question: E446's fragment form reads a net about 3.5x slower than E422's text file and writes a version about 2x slower. Where does that time go, and can it be brought to the text's time or under, for a read of version 25 and a version's write at 1,000 and 10,000 transitions, and for a firing on a 10,000-transition fragment net? The owner widened the question to graphs in general: the same lever on `put_graph` graphs (a sparse power-law link graph and a property graph) through 25 versions of local edits, including traversal (k-hop reads, reads by key).
+- Found before building (profile, `e449_net_read_path profile`, version 25):
+  - E446's read at 10,000 transitions (75.5 ms): fetch and decode the graph chunks 6.8 ms, `read_content` of 15,006 fragments 7.3 ms, `Net::parse` of every line (about 1 µs each), `Net::check` 3.3 ms, then the canonical check rebuilds every node (print each element with `to_text`, 4.2 ms; hash each line, 1.3 ms; clone the net, 2.5 ms) and compares. The text read is 19.7 ms, nearly all `Net::parse`.
+  - E446's write: a write of a version already stored still takes 53 ms at 10,000 (`put_graph` of every node 24.3 ms, `put_content` of every line 7.9 ms), against the text's 11.7 ms. In a write of new chunks, the planner's template search (`object_templates`, E144) is the largest part.
+  - A chunk's bytes are stored as slices of earlier chunks, so a cold chunk read may rebuild a chain of slice derivations across versions; this is the floor of a cold read.
+- Change (every behaviour an option, off by default; default reads, writes and stored bytes are unchanged; new code in `graph_fast.rs` and `net/fast.rs`):
+  - Graph layer (`graph_fast.rs`, for any graph): `Repo::graph_cache` (count, 0 = off) holds decoded objects keyed by (chunk id, kind) behind `Arc`, FIFO, shared with siblings, emptied by gc. Ids name content, so a kept entry is valid in every version that holds the chunk. `graph_chunk_cached`, `graph_leaf_ids` (lists the leaves from the height-1 chunks without reading the leaves), `graph_nodes_cached`, `graph_read(root)` (every leaf with its payloads, one read each, kept per leaf), `graph_node_cached` (one node by key: walk from the root, binary search the leaf), `graph_nodes_in_cached`, `graph_hops(root, starts, k, follow)` (k-hop neighbourhood by key), `graph_decoded` for a caller's own decoded form of a leaf, `graph_cache_stats` and `graph_cache_clear`. `Repo::read_threads` (0 = off) decodes cold leaves on scoped threads (`graph_read_par`, `graph_decoded_par`). With the cache off, contents are read and verified straight from the store, skipping the read cache's copy.
+  - Fast net read (`Repo::net_fast_read`, `net_fragments_fast`): each leaf is decoded once into its elements and kept in the cache as kind `net-leaf`. A line is parsed by a strict canonical parser that accepts exactly what `Net::to_text` prints, so nothing is printed or hashed again to compare. Each edge's key is checked against its target, then the order links are followed through an Fx-hashed map with counts and arc places checked, and `Net::check` runs with hash sets. A forged root is refused as the full read refuses it (14 forged cases in the tests); the full check stays in `net_fragments_full` and `fsck_deep`.
+  - Delta write (`Repo::net_delta_write`): `put_net_fragments` keeps the last net written under each name with its root. The next version is diffed with it (positional alignment, then by name), and only the nodes whose element or `next` link changed go to `graph_edit` with their new lines. An unchanged net returns the kept root at once, which removes the net write from a firing. The roots are those of the whole write, so stored bytes are equal.
+  - Reads by key: `net_fragments_part(root, transitions)` reads the head, those transitions and their places only. `net_fire_at(db, root, transition, token, key)` fires one transition of a fragment-tracked net reading only that part, and records the firing as `net_fire` does (`fire_inner` takes the version root). `net_fragments_par` is the threaded read.
+- Method (`examples/e449_net_read_path.rs`, reusing E446's synthetic nets and its 25-version edit chain; Linux cloud, 4 CPUs, MemStore; other experiments' builds ran on the machine throughout, load average 4.7 to 9, so times are noisy). Times are medians: 15 runs at 1,000 transitions, 7 at 10,000, 5 for the graphs, 3 runs of the firing loop. "After reading v24" reads v25 with the cache kept from reading v24 (what a process following the chain sees). "Cold" empties the cache before each read. Bytes are the store's growth at the default weight and at the bench's heavy weight (48.8), the E446 rows from the same run. The graphs: a link graph of 100,000 nodes and 997,238 edges with short titles (4.1 MB of payloads), and a property graph of 10,000 nodes of 1 to 4 KB (26 MB), each through 25 versions of 10 edges toggled, 5 payloads edited, and every third version a 5-node subgraph added.
+- Results, nets (µs; reads of version 25, writes the mean of versions 2 to 25):
+
+  | transitions, weight | text write | E446 write | E449 delta write | text read | E446 read | E449 cold | E449 after v24 | E449 one transition by key, cold / cached |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 1,000, default | 4,248 | 5,743 | 3,578 | 1,520 | 4,704 (3.09x) | 2,060 (1.35x) | 540 (0.35x) | 166 / 9 |
+  | 10,000, default | 22,789 | 44,816 | 10,436 | 15,341 | 84,558 (5.51x) | 36,313 (2.37x) | 5,374 (0.35x) | 212 / 23 |
+  | 1,000, heavy | 1,710 | 6,167 | 1,840 | 1,439 | 4,621 (3.21x) | 1,960 (1.36x) | 615 (0.43x) | 127 / 8 |
+  | 10,000, heavy | 14,222 | 44,841 | 11,736 | 22,337 | 74,929 (3.35x) | 29,853 (1.34x) | 5,401 (0.24x) | 188 / 23 |
+
+  Each idea alone, same run: the fast read with no cache is 2,221 / 44,433 / 2,181 / 25,725 µs in the four rows (1.46x, 2.90x, 1.52x, 1.15x text); with v25 kept (hot) 361 / 5,402 / 417 / 9,118. The threaded cold read (3 threads) gained nothing on the loaded machine (4,142 / 37,478 / 2,179 / 38,660). E446's own delta applied to a held v24 is 2,400 / 42,424 / 2,281 / 34,213. With `object_templates` off the delta write is 2,248 / 10,007 / 1,723 / 10,576 µs, at 2,461 against 2,536 B a version at 1,000 (default weight) and equal bytes otherwise. After reading v24, reading v25 decoded 3 chunks and took 16 from the cache at 1,000, 5 and 176 at 10,000. Bytes v1 and bytes a version adds are E446's exactly (118,782 and 2,536 at 1,000; 1,232,063 and 3,098 at 10,000; 14,110 and 22,544 at heavy weight), 99.2% and 99.9% of objects reused. fsck and fsck_deep: 0 problems in every store.
+- Results, firings (µs a firing; replay of the whole run; three runs, median):
+
+  | net | text (E422) | fragments (E446) | E449 delta write + fast read | E449 `net_fire_at` by key |
+  | --- | --- | --- | --- | --- |
+  | night net, edited 9 times, 300 candidates | 4,951 (replay 62 ms) | 4,711 (70 ms) | 4,845 (75 ms) | 4,903 (62 ms) |
+  | night net inside 10,000 more transitions, 100 candidates | 13,040 (430 ms) | 49,500 (1,027 ms) | 8,795 (203 ms) | 7,021 (223 ms) |
+
+  The four runs end in the same marking, and each replays to it.
+- Results, general graphs (25 versions; µs):
+
+  | | link graph (100k nodes, 1M edges) | property graph (10k nodes, 1-4 KB) |
+  | --- | --- | --- |
+  | bytes v1 | 20,741,606 | 8,683,972 |
+  | bytes a version adds, default / heavy weight | 12,894 / 150,656 | 8,587 / 80,953 |
+  | objects reused | 100.0% | 99.8% |
+  | write a version: `put_graph` every payload, default / heavy | 1,127,434 / 981,755 | 139,186 / 107,301 |
+  | write a version: `graph_edit` touched payloads, default / heavy | 210,430 / 7,528 | 25,153 / 6,242 |
+  | read v25 whole: plain (`graph_nodes` + `read_content`) | 429,688 | 143,398 |
+  | read v25 whole: `graph_read`, no cache / cold / after v24 | 550,506 / 446,273 / 7,941 | 159,558 / 152,891 / 15,159 |
+  | read v25 whole: `graph_read_par`, 3 threads, cold | 460,148 | 109,517 |
+  | delta v24 to v25 (`graph_diff`, shared chunks skipped) | 15,956 | 8,851 |
+  | 100 nodes by key: plain `graph_node` / cached cold / kept | 10,732 / 22,721 / 135 | 14,186 / 8,489 / 45 |
+  | 2-hop of 10 starts: plain `graph_nodes_in` / `graph_hops` cold / kept | 50,673 / 100,050 / 3,758 (973 nodes) | 3,469 / 6,144 / 186 (120 nodes) |
+
+  `graph_edit` and `put_graph` give the same roots and bytes. fsck and fsck_deep: 0 problems.
+- Findings:
+  1. The time E446 added was work done twice. A read decoded every chunk, parsed every line, then printed and hashed every element again to prove it canonical. Parsing a line strictly once is as strict and removes the second pass: a cold read drops from 3.1-5.5x the text to 1.15-2.4x, with no cache at all. The rest of a cold read is fetching chunks and fragments whose bytes are stored as slices of earlier versions, which this change does not alter.
+  2. A shared decoded-chunk cache pays whenever versions are read in turn. Version 25 after version 24 decodes 3 to 5 chunks and takes the rest decoded, so it reads in 0.24-0.43x the text's time at both sizes and weights. The same holds for general graphs: the link graph's v25 reads in 7.9 ms after v24 against 430 ms plain (54x), the property graph's in 15 ms against 143 ms. Reads by key and hops from kept chunks are 80-300x faster than the plain walks.
+  3. A delta write that diffs against the last written net and edits only those nodes meets the text's write time at 10,000 transitions (10.4 against 22.8 ms; 11.7 against 14.2 ms heavy) and at 1,000 at the default weight (3.6 against 4.2 ms). At 1,000 under the heavy weight it misses slightly (1,840 against 1,710 µs). With `object_templates` off it is 1,723, in noise of the text. For general graphs `graph_edit` with the touched payloads is 5x (default weight) to 130x (heavy weight) faster than `put_graph` of the whole graph. At the default weight its time is mostly the planner slicing the rewritten chunks.
+  4. Firing on a 10,000-transition fragment net goes from 3.8x slower than text (49.5 against 13.0 ms) to faster (8.8 ms; 7.0 ms by key), and replay is 2x faster than text. An unchanged net is no longer written again at each firing. On the night net nothing changes beyond noise, because the database append dominates a firing there, as in E446.
+  5. Cold cache misses cost: a cache filled from cold is slower than the plain path for scattered reads by key (22.7 against 10.7 ms for 100 keys on the link graph) and for hops (2x). Decoding a whole leaf to keep it costs more than one binary search through a leaf read once. The cache pays from the second touch of a chunk.
+  6. The threaded decode showed no gain for nets on a loaded machine; on the property graph's cold read it gave 110 against 153 ms. It needs free cores to judge.
+- Fit with the places nets are used: E422's night, train and small nets are a few transitions. A firing on them is the database append, so the change neither helps nor hurts there. `net_fire`, `net_fire_step` and E441's recorded steps all go through `fire_inner`, so the delta write's memo removes the per-firing net write for each of them when `net_delta_write` is on. `net_fire_at` serves the large-net case. `net_replay_versions` gains from the cache, since a replay reads each named version in turn. Beyond nets, the cache, `graph_read`, the keyed reads and `graph_hops` are in the graph layer and serve any `put_graph` object. The database views and the tree's graph entries could use them, but neither is wired here.
+- Verdict: **partial** (options, off by default). Met: a version's write at 10,000 at both weights and at 1,000 at the default weight; a firing on a 10,000-transition net (faster than text); a read of version 25 when the previous version was read (0.24-0.43x text); reads by key (0.01-0.11x). Missed: a cold read of version 25 (1.34-2.37x text, at best 1.15x with no cache under the heavy weight), and the write at 1,000 under the heavy weight (1.08x; equal with `object_templates` off). Mutation checks: with `list_edits` ignoring a changed `next` link, `delta_writes_give_the_whole_writes_roots` and the firing test fail. With the cache key ignoring the chunk id, 6 of the 8 tests fail. With the parser taking a written weight of 1, `the_fast_read_refuses_what_the_full_read_refuses` fails.
+- Owner's choices raised: (a) `object_templates` off for fragment writes: about 1.6x faster small-net delta writes, for 3% more bytes a version at 1,000 transitions at the default weight and none at 10,000. (b) A cold read can only reach the text's time with a different stored form, fragments held inline in their leaf chunk (the bytes lever a sibling experiment measures) so that a read fetches chunks only, or with parallel decode on free cores. (c) Whether the decoded-chunk cache, a count of `Arc`s kept in memory, should be on by default for long-lived processes (db serve, replay).
+- Checks: `tests/net_read_path.rs`, 8 tests:
+  - fast read equal to full read at every version, both layouts;
+  - reading the next version decodes at most 12 chunks;
+  - delta writes give the whole write's roots over 26 versions, a repeat writes no objects, flat layout, gc, fsck, read back, and an invalid net refused;
+  - 14 forged roots refused by the fast read as by the full read;
+  - firings by key record and replay as whole-net firings do;
+  - a firing by key needs fragment tracking;
+  - cached graph reads, keyed reads and hops equal the plain ones and an in-memory BFS;
+  - kept chunks shared with siblings and dropped by gc.
+
+  `cargo test --release --features embed --no-fail-fast`: 408 pass, 0 fail, 5 ignored. clippy `--all-targets -D warnings` clean. Fixed bench: bytes 5.7493, proxy 3.8185, read 5.7140, north 0.3060, sharing 0.9496, as on the parent. Privacy scan: `scan.py --all` exits 0.
+- Not done / Next:
+  - a step variant of `net_fire_at` (`net_fire_step` still takes the whole net from its caller);
+  - db views and tree graph entries using the cached reads;
+  - the inline-fragment stored form for cold reads;
+  - the threaded decode measured on an idle machine;
+  - a bound on the cache by bytes rather than count;
+  - FsStore, where a cold fetch costs more and the cache would weigh more.
+- Run: `cargo run --release --example e449_net_read_path -- nets 1000,10000`, `-- fire 300`, `-- graphs 1.0`, `-- profile 1000,10000`.
+
+### E448 chunk-deltas (a rewritten graph chunk stored as a frame against the chunk it replaces, and the prolly tree's chunk bounds)
+
+- Branch / parent: exp/448-net-chunk-deltas / exp/446-net-fragments
+- Question: in E446's tree layout a version of a 10,000-transition net adds 3,098 B at the default weight, 3.7x the text file's 849 B. What does one edit rewrite, and can the bytes a version adds be brought to the text's or below, at the default and the heavy read weight, at 1,000 and 10,000 transitions, by storing a rewritten graph chunk as a delta of the chunk it replaces, by tuning the prolly tree, or by repack, while keeping the delta view (shared chunks skipped by id, every delta applied exactly) and reads of version 25 within 1.2x of E446? The owner widened the scope to general graphs: the same lever on `put_graph` objects, a sparse power-law link graph and a property graph, each through 25 versions of local edits.
+- Found before building (anatomy of a version, `examples/e448_net_chunk_deltas`, mode `anatomy`):
+  - A version rewrites 6.5 chunks at 10,000 transitions (3.8 leaves, 1.7 at level 1, 1.0 at level 2) and 4.4 at 1,000. 92% of a rewritten leaf's bytes at 10,000 (81% at 1,000) are a prefix and suffix the replaced chunk already holds.
+  - The premise that graph chunks are stored whole is wrong at the default weight: a chunk's content (`g 2 content`) is already planned as slices of earlier contents. What a version pays at 10,000 transitions (3,098 B) is 1,175 B of `concat` records (two ids, then a source id and a range for every piece, for every chunk on the path), about 1,100 B of literals, 221 B of chunk and tree wrappers and 295 B for the 7.2 new fragments. Text pays one record and one literal for the whole file. At the heavy weight (48.8) no slice pays, so every rewritten chunk is stored whole (22.5 KB).
+- Change (all options, off by default; default stored bytes and behaviour are unchanged, the fixed bench equal):
+  - `Repo::object_contexts` (new module `chunk_delta.rs`): when ingest stores the content of a tree or graph chunk, it may store it as "Q", a zstd frame with a related stored content as its context, the encoding repack already writes (E057). The base is the most related stored content the seed index finds (3 tried); when that content is itself a frame, its own base is tried in its place. The frame competes on the planner's own score (bytes plus `read_weight` times decode work) against the slice and template plans and the plain encoding, so at the heavy weight it is never chosen. Chains are capped at one step: a base is always stored plain (not "Q", "M" or "S"), so a read decodes at most one base, as for repack's frames. gc keeps a frame's base through `needs`, and ingest's drop of a stored copy checks it. A chain of frames was measured as a hack and dropped: it saved nothing (1,743 B against 1,717 at 1,000) and breaks the one-base read.
+  - `Repo::graph_chunks` (`ChunkSizes { leaf, parent }`, default `(MIN_CHUNK, MAX_CHUNK)` for both, so the default math is unchanged): the prolly tree's minimum and maximum chunk size, separately for leaves and parent levels (the fanout). `put_graph`, `graph_edit`'s splice and range drops cut with the same bounds, so an edit gives the same root as storing the edited graph whole.
+  - Repack: `unshare_trees` turned every graph chunk whose content no derivation names back into object form, so with frames it stored each version of a chunk whole again (1,000 transitions: 161.8 KB before repack, 228.1 KB after, against 152.5 KB without frames). With `object_contexts`, a content stored as a frame, or that a frame is framed against, now stays content, and repack re-plans it with the rest (after the fix, 152.4 KB at 1,000 and 1,069.6 KB at 10,000, the same as or below E446's repack). Without the option nothing changes.
+  - `graph_diff_counted` made public, so a graph's delta can count chunk reads outside the net code. The key order was left as it is (the net's node labels), and the boundary rule is E249's, with only its bounds made settable.
+- Method (`examples/e448_net_chunk_deltas`, Linux cloud, 4 CPUs shared with other builds (load about 7 to 8), MemStore): E446's synthetic nets and 25 versions of mixed edits, copied from `e446_net_fragments.rs`. The text and tree rows come from the same run as the option rows. Bytes are the store's growth a version (the commit left out) at the default weight and again at the heavy weight. Times in the bytes run are the median of three fastest-of runs. Reads of version 25 come from a separate run where the rows alternate over 7 rounds (median), so load falls on every row alike. Repack is run on the default-weight store. General graphs: a power-law link graph of 100,000 nodes with Zipf sources and targets, 1M draws giving 718,017 distinct edges, titles of 8 to 40 bytes; and a property graph of 10,000 nodes with 1 to 4 KB payloads and 30,000 edges. Each goes through 25 versions of local edits in turn: add or remove edges, edit payloads, add a subgraph of 5 to 20 nodes. The text form is one canonical file of the graph's lines, sliced by the store like a net's text, and its delta is a line diff. The tree form is `put_graph`, and its delta is `graph_diff_counted` with the shared-chunk skip, applied to the earlier version.
+- Results, nets, bytes (25 versions; "+C" is `object_contexts`, "P16K" is parent bounds 16,384:131,072, "S256" is leaf and parent bounds 256:2,048):
+
+  | transitions | form | bytes v1 | a version adds, default weight | a version adds, heavy weight | after repack |
+  | --- | --- | --- | --- | --- | --- |
+  | 1,000 | text (E422) | 8,405 | 782 | 8,441 | 16,378 |
+  | 1,000 | tree (E446) | 118,782 | 2,536 | 14,110 | 152,522 |
+  | 1,000 | tree +C | 118,782 | 1,717 | 14,110 | 152,432 |
+  | 1,000 | tree +C P16K | 118,782 | 1,717 | 14,110 | 152,432 |
+  | 1,000 | tree S256 | 138,679 | 3,717 | 5,471 | 164,328 |
+  | 1,000 | tree leaf 128:1,024, parent 256:2,048 | – | 3,901 | 5,138 | – |
+  | 1,000 | tree +C S256 | 138,679 | 2,405 | 5,471 | 170,114 |
+  | 10,000 | text (E422) | 84,647 | 849 | 85,295 | 71,572 |
+  | 10,000 | tree (E446) | 1,232,063 | 3,098 | 22,544 | 1,071,255 |
+  | 10,000 | tree +C | 1,232,063 | 1,965 | 22,544 | – |
+  | 10,000 | tree +C P16K | 1,231,908 | 1,753 | 23,199 | 1,069,593 |
+  | 10,000 | tree S256 | 1,432,099 | 4,363 | 7,779 | 1,219,198 |
+  | 10,000 | tree leaf 128:1,024, parent 256:2,048 | – | 4,524 | 6,969 | – |
+  | 10,000 | tree +C S256 | 1,432,099 | 2,727 | 7,779 | – |
+
+  Objects reused stay at E446's (99.2% at 1,000, 99.9% at 10,000). The anatomy with frames at 1,000 transitions (1,717 B): 733 B of frames for 3.2 chunks, 217 B of wrappers, 270 B of fragments, 279 B of records and 123 B of literals left on chunks still sliced, 95 B other. Wider sweeps (sweep files in the run directory): at the default weight smaller chunks always cost more (leaf 256:2,048 alone, 3,440 at 1,000) and larger parents help a little with frames. At the heavy weight smaller leaves and parents help (best 5,138 and 6,969), and frames change nothing.
+- Results, nets, time (µs; read v25 from the interleaved run, median of 7; delta and chunks from the bytes run):
+
+  | transitions | form | read v25, default store | read v25, heavy store | write a version | delta | delta chunks read (unpruned) | applied exactly | fsck |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 1,000 | text | 1,235 | 1,206 | 2,846 | 589 | – | – | 0 |
+  | 1,000 | tree (E446) | 4,249 | 3,912 | 5,956 | 604 | 15.5 (42.8) | 25/25 | 0 |
+  | 1,000 | tree +C | 4,335 | 4,108 | 8,494 | 601 | 15.5 (42.8) | 25/25 | 0 |
+  | 1,000 | tree +C P16K | 4,345 | 4,172 | 10,512 | 591 | 15.5 (42.8) | 25/25 | 0 |
+  | 1,000 | tree S256 | 4,232 | 4,015 | 8,474 | 187 | 30.7 (341.4) | 25/25 | 0 |
+  | 1,000 | tree +C S256 | 4,201 | 4,015 | 7,077 | 174 | 30.7 (341.4) | 25/25 | 0 |
+  | 10,000 | text | 15,855 | 14,839 | 27,647 | 6,842 | – | – | 0 |
+  | 10,000 | tree (E446) | 58,928 | 57,123 | 53,654 | 770 | 20.7 (367.7) | 25/25 | 0 |
+  | 10,000 | tree +C | 59,565 | 58,330 | 60,216 | 737 | 20.7 (367.7) | 25/25 | 0 |
+  | 10,000 | tree +C P16K | 59,422 | 57,192 | 59,974 | 810 | 17.3 (363.7) | 25/25 | 0 |
+  | 10,000 | tree S256 | 60,780 | 57,269 | 75,640 | 249 | 35.9 (3,278.9) | 25/25 | 0 |
+  | 10,000 | tree +C S256 | 58,550 | 57,144 | 66,577 | 213 | 35.9 (3,278.9) | 25/25 | 0 |
+
+  Every read is within 1.03x of E446's tree. Write times in the bytes run are noisy under the shared load (the interleaved run's single-pass writes put +C between 0.8x and 1.3x of E446).
+- Results, general graphs (`put_graph`, 25 versions; delta in µs, its chunks read with the skip and without it):
+
+  | graph | form | bytes v1 | a version adds, default | a version adds, heavy | read v25 µs | delta µs | delta chunks (unpruned) | applied |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | links, 100k nodes, 718k edges | text | 2,752,534 | 984 | 2,753,330 | 303,246 | 254,327 | – | – |
+  | links | tree | 14,906,308 | 2,510 | 82,313 | 1,064,345 | 10,998 | 18.4 (3,639.8) | 24/24 |
+  | links | tree +C | 14,719,966 | 1,682 | 82,313 | 1,005,670 | 8,581 | 18.4 (3,639.8) | 24/24 |
+  | links | tree +C P16K | 14,718,214 | 1,708 | 99,139 | 1,526,857 | 16,194 | 17.8 (3,619.8) | 24/24 |
+  | links | tree S256 | 16,985,365 | 3,644 | 67,226 | 1,466,863 | 10,333 | 28.7 (27,960.4) | 24/24 |
+  | properties, 10k nodes, 1-4 KB | text | 7,866,493 | 986 | 7,867,110 | 313,407 | 574,925 | – | – |
+  | properties | tree | 10,952,846 | 2,902 | 23,258 | 197,431 | 992 | 18.2 (297.3) | 24/24 |
+  | properties | tree +C | 10,952,846 | 1,931 | 23,258 | 113,625 | 939 | 18.2 (297.3) | 24/24 |
+  | properties | tree +C P16K | 10,952,696 | 1,809 | 23,594 | 111,105 | 936 | 15.2 (293.3) | 24/24 |
+  | properties | tree S256 | 11,101,301 | 3,688 | 7,498 | 168,503 | 179 | 27.7 (2,628.4) | 24/24 |
+
+  fsck clean in every row. These general-graph timings are from one run under load.
+- Findings:
+  1. Frames cut what a version adds at the default weight by a third or more, with nothing else changed. With frames and larger parents, a version adds 1,717 B at 1,000 transitions and 1,753 B at 10,000, against E446's 2,536 and 3,098 (32% and 43% less). The same lever cuts general graphs by about a third: the link graph from 2,510 to 1,682 B and the property graph from 2,902 to 1,809 B. Reads, deltas, chunk reuse and the shared-chunk skip are unchanged: a frame is an encoding of the same content id.
+  2. The win line is missed at the default weight: 1,717 against text's 782 at 1,000 transitions (2.2x) and 1,753 against 849 at 10,000 (2.1x). The general graphs miss in the same way (1.7x and 1.8x text). What is left is mostly structural. Each version still pays 3 to 4 frames of about 230 B each (a 33 B header and zstd's frame overhead around 40 to 80 bytes of change), 217 B of `g` and `t` wrappers, and 270 B for new fragments. The fragments alone are a third of the text's whole cost. With chunk deltas at zero, wrappers and fragments would still be about 490 B, so a tree form can only reach the text's level by also shrinking those.
+  3. The win line is met at the heavy weight by chunk size, not frames: leaf and parent bounds 256:2,048 give 5,471 B at 1,000 and 7,779 B at 10,000, against text's 8,441 and 85,295 (leaf 128:1,024 with parent 256:2,048: 5,138 and 6,969). The same bounds give the property graph 7,498 B against text's 7.87 MB. The bounds that win at the heavy weight lose at the default weight (3,717 and 4,363 without frames, 2,405 and 2,727 with them). No single setting meets both weights. The bounds would need to follow the read weight.
+  4. Smaller chunks also make deltas 3x faster (174 µs against 604 at 1,000; 213 against 770 at 10,000), but the unpruned walk grows 9x, so a full listing costs more.
+  5. Repack: frames now survive repack. Repack re-plans them into the same store as without them: 152.4 KB at 1,000 and 1,069.6 KB at 10,000, against E446's 152.5 and 1,071.3 KB. Repack does not fold chains below that. The text after repack is still 9x smaller at 1,000 (16.4 KB) and 15x at 10,000 (71.6 KB), because version 1's fragments dominate.
+  6. Where nets are used: firings tracked by framed fragments (`net_track_fragments`, `net_fire`) replay to the same marking as without frames (test below). Recorded steps (E441) name contents by id and are unaffected. Small nets (night, train, under one chunk) have chunks under 4 KB whose frames rarely pay over the slices; the option matters for nets of thousands of transitions. Beyond nets, the frame is in the store's ingest path for any tree or graph chunk content, so `put_graph` objects and file trees benefit alike. The general graphs show the same one-third cut.
+- Verdict: **partial** (options, off by default). Frames cut a version's bytes by a third to 43% for nets and general graphs, with reads within 1.03x of E446. Small chunk bounds meet the heavy-weight win line at both sizes. The default-weight win line is missed (2.1x to 2.2x text), and no one setting wins at both weights. Mutation checks:
+  - Frames allowed to chain on a frame: 5 of 8 tests fail.
+  - Frames never chosen: 3 fail (bytes, gc, firings).
+  - gc's `needs` ignoring a frame's base: the gc test fails with NotFound.
+  - Repack's keep of framed contents removed: `repack_after_frames_reads_back_and_keeps_frames` fails (175,846 B after against 116,739 before).
+- Owner's choices raised:
+  - Whether `object_contexts` should become the default for tree and graph chunks: it would change stored bytes, so it is left as an option.
+  - Whether the prolly tree's chunk bounds should be chosen by the read weight (large parents at the default weight, 128 to 256 B leaves at the heavy weight).
+- Checks: `tests/chunk_deltas.rs`, 8 tests:
+  - Off by default; the same roots with frames; later versions under 0.8x the bytes; read back; fsck and fsck_deep clean.
+  - A frame's base is never a frame.
+  - Deltas over frames skip shared chunks and apply exactly.
+  - gc keeps a frame's base when only the frame's branch is live.
+  - Repack after frames reads back and does not grow the store.
+  - Smaller bounds cut more chunks of the same graph.
+  - `graph_edit` cuts with the same bounds as `put_graph`.
+  - Firings tracked by framed fragments replay to the same marking.
+
+  `cargo test --release --features embed`: 408 pass, 0 fail. clippy `-D warnings` clean. Fixed bench: north 0.3060, sharing 0.9496, every corpus's byte figures equal to main's (only timings differ). Privacy scan clean.
+- Not done / Next:
+  - A frame without the `g 2` wrapper, and a short base reference (the 33 B header is about 15% of a frame).
+  - Grouping a version's new fragments into one content: the remaining floor that E447's inline form addresses.
+  - Bounds chosen by the read weight.
+  - A key order that keeps an edit's neighbours in one leaf. The net's labels sort places and transitions by name, so the order follows names, not the net's.
+  - Repack at 10,000 transitions for every row: one repack takes about 4 minutes here.
+  - FsStore.
+- Run: `cargo run --release --example e448_net_chunk_deltas -- nets 1000,10000 "text,tree,tree+contexts,..."`, `-- graphs links,props "text,tree,tree+contexts,..."`, `-- reads 1000,10000 ROWS`, `-- repack 1000,10000 contexts+parent=16384:131072`, `-- anatomy 1000,10000 base,contexts`.
+
+### E450 graph-compute (computations over any graph, kept up to date from its delta and stored as fragments)
+
+- Branch / parent: `exp/450-graph-compute` / `exp/446-net-fragments`.
+- Question: the owner asked to include fragment computation over graphs in general. Can E446's net delta be generalised to any `put_graph` graph, and can computations over a graph (degree, k-hop, connected components, an iterative one) be kept up to date from that delta, stored as versioned, shared, fsck-checked fragments, reading only what the delta reaches? Can such computations be recorded as checkable steps, and what would the derivation and step model have to change?
+- Change (all opt-in, nothing in a default path calls it; stored bytes and defaults unchanged): new module `src/graph/compute.rs` (exported as `ikam::graph_compute`), one line each in `src/graph.rs` and `src/lib.rs`.
+  - `Repo::graph_delta(a, b)`: a `GraphDelta` (node changes plus chunks read) over E249's walk, so chunks both versions share are skipped. It applies exactly and names added and removed edges for any graph.
+  - `Compute`: `Index` (key to label plus in-edges, which the rest need because edges name targets by an 8-byte key only), `Degree`, `Hops { roots, k }` (k-hop distance, or reachability with no k), `Components` (weakly connected; a component is labelled by its smallest label), `PageRank { iters, quantum }` (fixed point, integer arithmetic, so it is exact and repeatable).
+  - Each result is itself a `put_graph` graph: one node per key (16 hex digits), the value carried on an edge to key zero whose label is the value text. A result version is the previous result with edits put through `graph_edit`, so it shares every untouched chunk and its root equals the full recompute's root.
+  - `Repo::graph_compute` (full, over fragments) and `Repo::graph_compute_update(prev, graph, delta, computes)` (incremental). Index and degree update from the delta alone. k-hop and reach run a dynamic BFS: level-by-level invalidation with a support check over in-neighbours' values (read progressively), then best-first settling. Components run a split check (searches from each side of a removed edge that merge when they meet and stop once at most one is still live) and merges by union over labels. PageRank is recomputed in full.
+  - `MemGraph`: the same computations and updates in memory, as the baseline.
+  - Steps: `put_graph_step(computed, spec, from)` records a graph with nodes `func` (content `ikam/graph-compute/1 <spec>`), `input`, `output`, `index` and `from` (provenance only), as objects, so gc keeps the whole input and output graphs through a commit. `graph_step_check(step)` rebuilds in full and compares roots.
+- Method (`examples/e450_graph_compute.rs`, Linux cloud, 4 CPUs shared with three sibling builds (load about 8), MemStore; medians of 3 runs): four synthetic workloads, each through 25 versions of local edits around a moving centre (edges removed and added, payloads changed, a small subgraph added, a node removed every 4th version).
+  - link: 100,000 pages, 956,620 edges, Pareto out-degree (mean 10) with preferential targets.
+  - prop: a property graph of 10,000 records, typed edges, 1 to 4 KB bodies.
+  - net1k and net10k: E446's synthetic nets (1,000 and 10,000 transitions) as arc graphs, edited by E446's chain; roots are the marked places.
+  - Full recompute over fragments (reads every node, then writes the results, in its own store), the incremental update (and with the delta and the index update added), and the in-memory full and incremental baselines. Every version checks incremental against full and in-memory against full. Reuse is the share of a result's chunks (by count and by encoded bytes) already in the version before. Two store configurations: default options, and "fast" (existing options `plain_hot_writes`, `read_cache`, `read_memo`). k-hop is k = 2 from fixed roots (10 pages on link, 5 records on prop, the marked places on the nets); reach uses the same roots with no bound.
+- Results, link (100k nodes), fast options, µs a version:
+
+  | computation | full over fragments | incremental | speedup | incl. delta + index | speedup | in-memory full | in-memory incremental | chunks read full / incr. | keys changed | adds a version (bytes) | reused (count / bytes) | incr. = full |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | index | 1,048,060 | 18,615 | 56.3x | 21,961 | 47.7x | 196,192 | 812 | 2,236 / 55.5 | 32.2 | 303,787 | 97.6% / 97.3% | 24/24 |
+  | degree | 615,755 | 16,372 | 37.6x | 19,718 | 31.2x | 23,169 | 88 | 2,235 / 45.0 | 36.7 | 97,881 | 93.7% / 93.6% | 24/24 |
+  | k-hop (k = 2) | 451,488 | 1,877 | 240.5x | 23,838 | 18.9x | 534 | 79 | 2,235 / 24.2 | 0.8 | 1,041 | 84.7% / 87.1% | 24/24 |
+  | reach | 826,893 | 77,494 | 10.7x | 99,455 | 8.3x | 226,693 | 327 | 2,235 / 574 | 63.2 | 117,122 | 90.3% / 90.3% | 24/24 |
+  | components | 692,025 | 23,788 | 29.1x | 45,749 | 15.1x | 95,757 | 1,299 | 2,235 / 241 | 5.2 | 27,606 | 98.8% / 98.5% | 24/24 |
+  | pagerank (exact, full) | 770,199 | 784,445 | 1.0x | 784,445 | 1.0x | 152,436 | (= full) | 2,235 / 2,235 | – | 1,303,065 | 0% / 0% | 24/24 |
+
+  Input graph: v1 12.4 MB stored in 2,236 chunks, a version's write 3.7 ms, delta 3.3 ms reading 54 chunks; loading the whole graph into memory takes 347 ms. In-memory incremental = in-memory full 24/24 for every computation. gc, fsck and fsck_deep clean; the last version's 6 steps rebuilt equal after gc.
+- Results, other workloads, fast options (speedup of the update alone / including delta and index; reuse by chunk count; incremental = full 24/24 everywhere):
+
+  | workload | index | degree | k-hop | reach | components | pagerank |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | prop (10k, 49,700 edges) | 11.4x / 9.0x, 87% | 7.2x / 5.4x, 70% | 43.9x / 2.7x, 92% | 4.8x / 2.4x, 79% | 3.5x / 2.0x, 94% | 0.9x, 0% |
+  | net1k (1,500 nodes) | 3.8x / 2.4x, 72% | 5.2x / 2.3x, 76% | 3.4x / 0.8x, 78% | 3.9x / 1.2x, 82% | 2.9x / 1.0x, 88% | 0.9x, 53% |
+  | net10k (15,000 nodes) | 27.2x / 20.6x, 95% | 31.8x / 19.4x, 96% | 18.9x / 5.6x, 97% | 16.3x / 7.3x, 97% | 9.7x / 5.5x, 98% | 0.9x, 58% |
+
+- Results, default store options (one run; link did not finish within the run's time limit, since every result write goes through the planner at 100k nodes; µs a version, speedup of the update alone / including delta and index; bytes a version adds at the default weight / at the heavy weight 48.8):
+
+  | workload | computation | full | incremental | speedup | adds a version, default / heavy (bytes) |
+  | --- | --- | --- | --- | --- | --- |
+  | prop | index | 129,442 | 50,978 | 2.5x / 2.4x | 1,476 / 86,186 |
+  | prop | degree | 82,249 | 31,717 | 2.6x / 2.4x | 680 / 38,062 |
+  | prop | k-hop | 34,274 | 1,026 | 33.4x / 0.6x | 17 / 209 |
+  | prop | reach | 71,776 | 36,647 | 2.0x / 0.8x | 690 / 24,298 |
+  | prop | components | 56,412 | 24,467 | 2.3x / 0.7x | 180 / 9,259 |
+  | prop | pagerank | 69,941 | 70,812 | 1.0x | 141,293 / 141,374 |
+  | net10k | index | 73,813 | 7,903 | 9.3x / 7.9x | 476 / 27,021 |
+  | net10k | degree | 44,687 | 2,988 | 15.0x / 10.2x | 207 / 6,979 |
+  | net10k | k-hop | 26,566 | 2,284 | 11.6x / 2.3x | 31 / 1,530 |
+  | net10k | reach | 43,210 | 4,535 | 9.5x / 3.1x | 163 / 5,706 |
+  | net10k | components | 42,834 | 6,513 | 6.6x / 2.7x | 156 / 4,655 |
+  | net10k | pagerank | 82,900 | 88,358 | 0.9x | 52,445 / 81,682 |
+
+  net1k at default options: 2.1x to 3.0x for the update alone, 0.5x to 1.9x with delta and index; a version adds 81 to 431 bytes a result at the default weight. All 24/24 equal, fsck and fsck_deep clean, steps rebuilt equal after gc. The fast options store what the heavy weight stores, since `plain_hot_writes` skips the planner whatever the weight.
+
+- Results, PageRank approximate (measured only, in memory, not stored as a result): re-iterating the nodes within 2 hops of the delta for 20 iterations from the previous ranks took 397 ms a version on link against 152 ms for the exact in-memory recompute (2,619 nodes re-iterated); largest error against exact 3.59 (relative), mean 2.6e-3; 64% of stored values equal to exact. On prop: 12.8 ms against 7.0 ms, 4% equal. It is both slower and inexact, so the exact full recompute stays the default and PageRank is recorded as a full-recompute step.
+- Mutation checks: (1) with the k-hop invalidation cascade to the next level disabled in `update_hops`, `every_incremental_result_equals_a_full_recompute` fails ("version 12: incremental differs from full") and so does `steps_record_inputs_and_outputs_and_gc_keeps_them`. (2) With the components split check skipped (a removed edge never splits), `every_incremental_result_equals_a_full_recompute` fails at version 5 and `an_update_reads_only_what_the_delta_reaches` fails. Restored after each.
+- Findings:
+  1. Exactness holds: across 4 workloads, 24 updates each and 6 computations, every incremental result has the same root as a full recompute, and the randomized test (3 seeds by 40 versions, dangling edges, removed and re-added nodes) agrees too.
+  2. The 10x line is met on the 100k graph for index, degree, k-hop and components, even with the delta and the index update counted (47.7x, 31.2x, 18.9x, 15.1x). Reach meets it for the update alone (10.7x) and misses with delta and index (8.3x): an edit near the core of a link graph moves the levels of about 63 nodes a version and the support checks read 574 chunks. PageRank misses (1.0x): it is a global fixed point, recomputed in full.
+  3. The within-2x-of-in-memory line is missed by 20x to 200x. In memory an update touches a few hash entries (79 µs for k-hop); over fragments the same update pays per chunk read, decoded and rewritten. This is the store's per-chunk cost (E449's lever), not the algorithm: chunks read are 1% to 25% of a full pass. Against a full in-memory recompute that must first load the graph (347 ms on link) the fragment update wins for everything but PageRank.
+  4. Reuse of at least 95% holds on link for index (97.6%) and components (98.8%), and on net10k for all but index (94.9%) and PageRank; degree 93.7%, reach 90.3%, k-hop 84.7% on link. Results are keyed by the hash of the label, so a local edit's keys scatter across the result's chunks; k-hop's small result (7.8 KB, 2 chunks) rewrites a large share for any change.
+  5. Locality: the index and results are in key-hash order, so a 200-node local walk touches many index chunks (the read-bound test needed half the index for components). A result ordered by label, or by a locality-preserving key, would cut both reads and rewritten bytes.
+  6. Bytes against time is the store's existing trade. At the default weight the planner slices each result version against the one before, so a version adds tens to hundreds of bytes a result (1,476 against 86,186 for prop's index), but the writes cost 2x to 7x more and the speedups on prop and net10k fall to 2x to 15x. The fast options (existing ones, off by default) write plain chunks and store what the heavy weight stores.
+  7. On small graphs (net1k, 12 chunks) the delta and index cost as much as a full pass; the incremental path pays from about 10k nodes.
+- The fundamentals question (what the derivation and step model would need):
+  1. A `Derivation`'s args and a `Run`'s are content (`Arg::Whole` / `Range`) and its output is a content id. gc's closure follows args as content, so a graph root as an arg would keep only its root chunk, and the ledger's `by_output` would treat a graph root as content. Graph computations need an object form of `Arg` and of the output that gc walks with `reachable_from`. This branch works around it by recording steps as graphs whose nodes point at the input and output as objects.
+  2. Functions take bytes. A graph function needs a read interface over the graph (node, nodes in a range, delta), read lazily; serialising the graph into one content (as E427 did for its sampler view) loses the delta. For WASM this means read-only host imports, deterministic because inputs are content-addressed.
+  3. The recorded fact is f(input) = output. The incremental update (previous output, delta) is a plan for reaching that output, as a slice is a plan for bytes; the memo key (spec, input root) has no history, and `from` is provenance only. A rebuild check is a full recompute and root comparison.
+  4. `fsck_deep` does not know graph steps; `graph_step_check` is a separate call.
+  5. A node has no value field, so values ride on an edge to key zero (13 bytes of framing plus the value).
+  6. Edges name targets by key only, so every traversal needs a key-to-label and in-edge index, itself a maintained result. That index is also the persisted reverse index `used_by` in exec.rs currently gets by scanning the whole store.
+- Use cases: nets (the spread of a marking as reach from the marked places, kept per net version; not firing semantics, which need AND-enabledness); E426's training tables and E427/E429's batches (E427 keeps a 2-hop sampler view per commit as a recorded step, which k-hop plus the delta could update rather than rebuild); the explorer and search over linked records (backlinks through the index, related records through k-hop, clusters through components, degree for ranking).
+- Verdict: **partial** (options, off by default). The general delta, five exact delta-driven computations stored as fragments, and recorded, checkable steps work and agree with full recompute everywhere. The 10x line is met on the 100k graph for four of six computations, reuse of 95% for two, and within-2x of in-memory for none; PageRank stays a full recompute.
+- Integration should take `src/graph/compute.rs` and the two export lines; nothing in a default path calls them. The example and tests stay with it.
+- Owner's choices raised: whether to add an object form of `Arg` and output, and graph-reading functions, to the derivation model (point 1 and 2 above); whether nodes should get a value field; whether results and the index should be ordered by label or a locality-preserving key instead of key hash.
+- Checks: `tests/graph_compute.rs`, 4 tests (every incremental result equals a full recompute over 3 seeds by 40 random versions, also in memory; an update reads only what the delta reaches on a 20k-node graph; steps record inputs and outputs, survive gc with fsck and fsck_deep clean, and a wrong step fails its check; a graph delta applies exactly and names its edges). `cargo test --release --features embed --no-fail-fast`: 404 pass, 0 fail (5 ignored). clippy `-D warnings` clean. Fixed bench: north 0.3060, sharing 0.9496, equal to main. Privacy scan clean.
+- Not done / Next: a label-ordered or locality-preserving result layout; an exact incremental PageRank (for example a residual push with an error bound, or a recorded approximate step with its bound checked); directed strongly connected components; making `fsck_deep` run graph step checks; FsStore, where per-chunk overhead would weigh more; the object `Arg` itself.
+- Run: `cargo run --release --example e450_graph_compute -- link,prop,net1k,net10k 3 fast` and `cargo run --release --example e450_graph_compute -- link,prop,net1k,net10k 1` (default options).
+
+### E451 net-integrate (E447's inline nets under E449's read path, with E448's frames, and E450's graph computations on the combined options)
+
+- Branch / parent: exp/451-net-integrate / 7066968 (E446, E447 and E449 merged), then E448 (exp/448-net-chunk-deltas, 0d7e81c) and E450 (exp/450-graph-compute, 348110f) merged in.
+- Question: E447 (nets as inline compact fragments) and E449 (a faster read, write and firing path for E446's fragments) were built side by side, so E449's options did not work over E447's layouts. Do they once joined, for both inline layouts (Inline and InlineFlat), with every read path giving the same nets, deltas and markings? With E448's chunk frames on as well, how close do the combined options come to the text file (E422) on v1 bytes (line: 1.5x text), a version's bytes, a cold read of version 25 (line: text's or under), a version's write (line: text's or under) and a firing on a 10,000-transition net (line: faster than text)? Can the per-chunk overhead that E448 names (about 490 B a version) be cut? The owner's widened ask: the same options for E450's computations over general graphs.
+- Change (every behaviour an option, off by default; default reads, writes and stored bytes unchanged, the fixed bench equal):
+  - E449's fast read over E447's inline nodes (`net/fast.rs`): an inline node is decoded straight from its payload by a strict compact parser (`decode_compact`: canonical numbers, weights of 1 never written, `h` arcs without a capability, element rules of `Net::check` applied to the element alone). Other inline payloads (E447's line codecs) are parsed by E447's reader and printed back under each codec to tell which they are. Each decoded node records the stored forms it is exactly the node of (content per line, line codec with or without `next`, compact), and a version's nodes must share one form. This is the same canonical rule as the full read (the nodes must equal `inline_nodes(net, codec)` or `fragment_nodes(net)`), so a forged or mixed chunk is refused, not read.
+  - The cache, the threaded read (`_par`), reads and firings by key (`net_fragments_part`, `net_fire_at`) take inline leaves the same way. `graph_read` and the graph hops treat an inline target's bytes as the node's payload (`graph_fast.rs`).
+  - Delta writes (`net_delta_write`) for `Layout::Inline`: only the changed compact nodes go to `graph_edit`, and no content is put. The roots equal the whole write's, which is tested. InlineFlat keeps its one-chunk whole write.
+  - A merge artifact fixed: whole writes in the inline layouts went through E446's node builder when the E449 options were on. `put_net_fragments` now goes to the inline builders for both inline layouts.
+  - One chunk-size option: E447's `Repo::graph_chunk` (min, max) and E448's `Repo::graph_chunks` (`ChunkSizes { leaf, parent }`) are now one option, `graph_chunks`; E447's pair is `ChunkSizes::uniform(min, max)`. Defaults unchanged.
+  - `Repo::short_chunk_records` (part 3): E104's short derivation records (`short_records`, ids cut to 8-byte prefixes) for the chunk contents of trees and graphs only, the records the planner writes while it stores an object. Nothing else changes, and the store's other records keep their long form.
+  - E450's computations read chunks through `graph_chunk_cached`, so with `graph_cache` on, the per-computation chunk map shares chunks decoded by other reads and earlier versions. With the cache off (the default) each chunk is decoded as before.
+  - Test-only switch (feature `test-net-options`, never in default features): `IKAM_NET_OPTIONS` (`fast`, `delta`, `cache=N`, `threads=N`, `inline`) turns the options on in every `Repo::new`, and `inline` maps the Tree and Flat layouts to Inline and InlineFlat, so existing tests run over the combined path unchanged.
+- Method (`examples/e451_net_combined.rs`, the E446/E447 method; Linux cloud, 4 CPUs shared with other experiments' builds (load 4 to 8), MemStore): E446's synthetic nets, 1,000 and 10,000 transitions, 25 versions of E446's mixed edits, at the default read weight (0.001) and the heavy weight (48.8). Bytes are the store's growth (the commit left out). Times are the median of 3 runs, each the median of 5. A cold read of version 25 empties the graph cache first. "After v24" reads v25 with the cache kept from reading v24. Firings: E422's night net edited 9 times mid-run, alone (300 candidates) and inside 10,000 more transitions (100 candidates), each replayed to its marking. General graphs: E449's power-law link graph (100,000 nodes, 997,238 edges) and property graph (10,000 nodes, 1 to 4 KB payloads), 25 versions of local edits. E450's harness was rerun with `E450_E451=1`, which turns on the cache, frames with P16K bounds, short chunk records and payloads of up to 256 B inline for the input graph and every result graph.
+  - Rows: "+E449" is `net_fast_read`, `graph_cache` and `net_delta_write`. "Frames" is E448's `object_contexts`. "P16K" is leaves 4,096:32,768 and parents 16,384:131,072. "S256" is 256:2,048 at every level. "SCR" is `short_chunk_records`.
+- Results, nets, 1,000 transitions, default weight:
+
+  | form | bytes v1 (x text) | a version adds (x text) | reused | write µs (x text) | read v25 cold µs (x text) | after v24 µs | delta µs | fsck |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | text (E422) | 8,405 (1.00x) | 782 (1.00x) | 0.0% | 1,938 (1.00x) | 1,326 (1.00x) | – | 607 | 0 |
+  | E446 tree | 118,782 (14.13x) | 2,536 (3.24x) | 99.2% | 4,245 (2.19x) | 4,446 (3.35x) | – | 627 | 0 |
+  | E447 inline | 13,483 (1.60x) | 1,619 (2.07x) | 60.8% | 2,885 (1.49x) | 2,774 (2.09x) | – | 841 | 0 |
+  | E447 inline-flat | 9,925 (1.18x) | 1,187 (1.52x) | 0.0% | 2,155 (1.11x) | 2,596 (1.96x) | – | 1,685 | 0 |
+  | E448 tree + frames P16K | 118,782 (14.13x) | 1,717 (2.19x) | 99.2% | 4,986 (2.57x) | 4,181 (3.15x) | – | 618 | 0 |
+  | E449 tree + E449 options | 118,782 (14.13x) | 2,536 (3.24x) | 99.2% | 2,155 (1.11x) | 2,011 (1.52x) | 530 | 597 | 0 |
+  | inline +E449 | 13,483 (1.60x) | 1,619 (2.07x) | 60.8% | 1,882 (0.97x) | 1,418 (1.07x) | 603 | 842 | 0 |
+  | inline-flat +E449 | 9,925 (1.18x) | 1,187 (1.52x) | 0.0% | 2,687 (1.39x) | 1,515 (1.14x) | 1,468 | 1,861 | 0 |
+  | inline + frames P16K | 13,483 (1.60x) | 903 (1.15x) | 60.8% | 3,670 (1.89x) | 2,686 (2.03x) | – | 898 | 0 |
+  | inline + frames P16K +E449 | 13,483 (1.60x) | 903 (1.15x) | 60.8% | 2,670 (1.38x) | 1,561 (1.18x) | 583 | 1,011 | 0 |
+  | inline-flat + frames +E449 | 9,925 (1.18x) | 702 (0.90x) | 0.0% | 4,541 (2.34x) | 1,941 (1.46x) | 1,926 | 1,865 | 0 |
+  | inline + frames P16K +E449 + SCR | 13,483 (1.60x) | 897 (1.15x) | 60.8% | 2,580 (1.33x) | 1,343 (1.01x) | 542 | 775 | 0 |
+  | inline +E449 + SCR | 13,483 (1.60x) | 1,239 (1.58x) | 60.8% | 1,916 (0.99x) | 1,418 (1.07x) | 617 | 843 | 0 |
+  | inline +E449 + short_records (all records) | 13,483 (1.60x) | 1,239 (1.58x) | 60.8% | 1,916 (0.99x) | 1,431 (1.08x) | 597 | 847 | 0 |
+  | inline + S256 +E449 | 27,608 (3.28x) | 2,610 (3.34x) | 90.1% | 1,789 (0.92x) | 1,850 (1.40x) | 393 | 268 | 0 |
+
+- Results, nets, 10,000 transitions, default weight:
+
+  | form | bytes v1 (x text) | a version adds (x text) | reused | write µs (x text) | read v25 cold µs (x text) | after v24 µs | delta µs | fsck |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | text (E422) | 84,647 (1.00x) | 849 (1.00x) | 0.0% | 20,390 (1.00x) | 14,333 (1.00x) | – | 7,172 | 0 |
+  | E446 tree | 1,232,063 (14.56x) | 3,098 (3.65x) | 99.9% | 37,332 (1.83x) | 51,236 (3.57x) | – | 805 | 0 |
+  | E447 inline | 124,676 (1.47x) | 2,224 (2.62x) | 95.2% | 20,799 (1.02x) | 31,457 (2.19x) | – | 998 | 0 |
+  | E447 inline-flat | 86,245 (1.02x) | 1,275 (1.50x) | 0.0% | 22,198 (1.09x) | 30,712 (2.14x) | – | 18,515 | 0 |
+  | E448 tree + frames P16K | 1,231,908 (14.55x) | 1,753 (2.06x) | 99.9% | 37,533 (1.84x) | 55,559 (3.88x) | – | 828 | 0 |
+  | E449 tree + E449 options | 1,232,063 (14.56x) | 3,098 (3.65x) | 99.9% | 8,666 (0.43x) | 20,853 (1.45x) | 4,652 | 832 | 0 |
+  | inline +E449 | 124,676 (1.47x) | 2,224 (2.62x) | 95.2% | 7,037 (0.35x) | 13,427 (0.94x) | 4,386 | 994 | 0 |
+  | inline-flat +E449 | 86,245 (1.02x) | 1,275 (1.50x) | 0.0% | 25,512 (1.25x) | 15,043 (1.05x) | 14,217 | 18,990 | 0 |
+  | inline + frames P16K | 124,676 (1.47x) | 1,202 (1.41x) | 95.2% | 22,330 (1.10x) | 31,173 (2.17x) | – | 1,020 | 0 |
+  | inline + frames P16K +E449 | 124,676 (1.47x) | 1,202 (1.41x) | 95.2% | 7,949 (0.39x) | 13,433 (0.94x) | 4,267 | 981 | 0 |
+  | inline-flat + frames +E449 | 86,245 (1.02x) | 727 (0.86x) | 0.0% | 36,987 (1.81x) | 17,655 (1.23x) | 17,854 | 22,705 | 0 |
+  | inline + frames P16K +E449 + SCR | 124,676 (1.47x) | 1,053 (1.24x) | 95.2% | 8,457 (0.41x) | 14,066 (0.98x) | 4,422 | 1,004 | 0 |
+  | inline +E449 + SCR | 124,676 (1.47x) | 1,639 (1.93x) | 95.2% | 7,433 (0.36x) | 13,391 (0.93x) | 4,622 | 994 | 0 |
+  | inline +E449 + short_records (all records) | 124,676 (1.47x) | 1,639 (1.93x) | 95.2% | 7,321 (0.36x) | 13,189 (0.92x) | 4,293 | 1,001 | 0 |
+  | inline + S256 +E449 | 288,157 (3.40x) | 3,463 (4.08x) | 98.8% | 6,802 (0.33x) | 17,777 (1.24x) | 4,574 | 292 | 0 |
+
+- Results, nets, heavy weight (48.8), a version adds and the times:
+
+  | form | 1k: adds (x text) | 1k: write µs | 1k: cold read µs | 10k: adds (x text) | 10k: write µs | 10k: cold read µs |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | text (E422) | 8,441 (1.00x) | 970 (1.00x) | 1,296 (1.00x) | 85,295 (1.00x) | 10,991 (1.00x) | 13,251 (1.00x) |
+  | E446 tree | 14,110 (1.67x) | 3,235 (3.34x) | 4,154 (3.21x) | 22,544 (0.26x) | 34,074 (3.10x) | 51,426 (3.88x) |
+  | E447 inline | 4,352 (0.52x) | 2,296 (2.37x) | 2,474 (1.91x) | 7,858 (0.09x) | 22,792 (2.07x) | 32,948 (2.49x) |
+  | E447 inline-flat | 10,050 (1.19x) | 1,558 (1.61x) | 2,632 (2.03x) | 86,638 (1.02x) | 15,502 (1.41x) | 29,043 (2.19x) |
+  | E448 tree + frames P16K | 14,110 (1.67x) | 3,279 (3.38x) | 3,908 (3.02x) | 23,199 (0.27x) | 38,909 (3.54x) | 49,520 (3.74x) |
+  | E449 tree + E449 options | 14,110 (1.67x) | 1,137 (1.17x) | 1,895 (1.46x) | 22,544 (0.26x) | 6,704 (0.61x) | 19,310 (1.46x) |
+  | inline +E449 | 4,352 (0.52x) | 1,232 (1.27x) | 1,285 (0.99x) | 7,858 (0.09x) | 6,409 (0.58x) | 13,448 (1.01x) |
+  | inline-flat +E449 | 10,050 (1.19x) | 1,905 (1.96x) | 1,415 (1.09x) | 86,638 (1.02x) | 20,103 (1.83x) | 14,281 (1.08x) |
+  | inline + frames P16K | 4,352 (0.52x) | 2,113 (2.18x) | 2,665 (2.06x) | 7,858 (0.09x) | 20,755 (1.89x) | 30,636 (2.31x) |
+  | inline + frames P16K +E449 | 4,352 (0.52x) | 1,268 (1.31x) | 1,297 (1.00x) | 7,858 (0.09x) | 7,784 (0.71x) | 13,995 (1.06x) |
+  | inline-flat + frames +E449 | 10,050 (1.19x) | 1,826 (1.88x) | 1,314 (1.01x) | 86,638 (1.02x) | 17,764 (1.62x) | 13,506 (1.02x) |
+  | inline + frames P16K +E449 + SCR | 4,352 (0.52x) | 1,270 (1.31x) | 1,326 (1.02x) | 7,858 (0.09x) | 6,148 (0.56x) | 13,843 (1.04x) |
+  | inline +E449 + SCR | 4,352 (0.52x) | 1,239 (1.28x) | 1,212 (0.94x) | 7,858 (0.09x) | 6,162 (0.56x) | 13,365 (1.01x) |
+  | inline +E449 + short_records (all records) | 4,352 (0.52x) | 1,191 (1.23x) | 1,245 (0.96x) | 7,858 (0.09x) | 5,983 (0.54x) | 13,153 (0.99x) |
+  | inline + S256 +E449 | 3,226 (0.38x) | 760 (0.78x) | 1,716 (1.32x) | 4,992 (0.06x) | 5,869 (0.53x) | 17,357 (1.31x) |
+
+- Results, larger leaves ("L16K": 16,384:131,072 at every level, with frames, +E449 and SCR; one run, median of 5, beside P16K and the text in the same run):
+
+  | transitions / weight | form | bytes v1 (x text) | a version adds (x text) | write µs (x text) | read v25 cold µs (x text) | delta µs |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 1000 / 0.001 | text | 8,405 (1.00x) | 782 (1.00x) | 2,075 (1.00x) | 1,377 (1.00x) | 599 |
+  | 1000 / 0.001 | inline + frames P16K +E449 + SCR | 13,483 (1.60x) | 897 (1.15x) | 2,873 (1.38x) | 1,276 (0.93x) | 856 |
+  | 1000 / 0.001 | inline + frames L16K +E449 + SCR | 11,178 (1.33x) | 889 (1.14x) | 4,861 (2.34x) | 1,160 (0.84x) | 1,602 |
+  | 1000 / 48.8 | text | 8,405 (1.00x) | 8,441 (1.00x) | 2,035 (1.00x) | 1,150 (1.00x) | 516 |
+  | 1000 / 48.8 | inline + frames P16K +E449 + SCR | 13,483 (1.60x) | 4,352 (0.52x) | 1,147 (0.56x) | 1,275 (1.11x) | 775 |
+  | 1000 / 48.8 | inline + frames L16K +E449 + SCR | 11,178 (1.33x) | 7,858 (0.93x) | 2,002 (0.98x) | 1,076 (0.94x) | 1,299 |
+  | 10000 / 0.001 | text | 84,647 (1.00x) | 849 (1.00x) | 19,644 (1.00x) | 13,493 (1.00x) | 6,874 |
+  | 10000 / 0.001 | inline + frames P16K +E449 + SCR | 124,676 (1.47x) | 1,053 (1.24x) | 7,606 (0.39x) | 16,833 (1.25x) | 1,012 |
+  | 10000 / 0.001 | inline + frames L16K +E449 + SCR | 111,941 (1.32x) | 1,163 (1.37x) | 12,178 (0.62x) | 17,770 (1.32x) | 3,384 |
+  | 10000 / 48.8 | text | 84,647 (1.00x) | 85,295 (1.00x) | 13,974 (1.00x) | 12,288 (1.00x) | 6,194 |
+  | 10000 / 48.8 | inline + frames P16K +E449 + SCR | 124,676 (1.47x) | 7,858 (0.09x) | 7,003 (0.50x) | 12,063 (0.98x) | 887 |
+  | 10000 / 48.8 | inline + frames L16K +E449 + SCR | 111,941 (1.32x) | 16,468 (0.19x) | 8,794 (0.63x) | 26,679 (2.17x) | 3,039 |
+
+- Results, what a version adds, by entry (default weight, mean of versions 2 to 25, bytes):
+
+  These count the entries new in the store by id after a version and its commit (the last byte column holds the tree and the commit). For the rows with frames they are 74 B above the nets table's growth (the commit). For the rows without frames they are 0.6 to 1.7 KB above, and for the text 0.4 and 3.6 KB above (1,200 and 4,444 B against 782 and 849). The cause of these larger gaps was not found, so read this table for the split within a form, not across forms.
+
+  | transitions | form | adds | chunk pointers | derivation records (count) | contents | trees, commits, other | leaves / parents rewritten |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 1,000 | text (E422) | 1,200 | 0 | 461 (1.0) | 597 | 142 | 0.0 / 0.0 |
+  | 1,000 | E446 tree | 4,257 | 149 | 847 (4.8) | 3,120 | 142 | 3.4 / 1.0 |
+  | 1,000 | E447 inline | 2,217 | 133 | 701 (3.6) | 1,240 | 142 | 2.9 / 1.0 |
+  | 1,000 | E447 inline-flat | 1,666 | 34 | 521 (1.0) | 969 | 142 | 1.0 / 0.0 |
+  | 1,000 | E448 tree + frames P16K | 1,791 | 149 | 279 (1.2) | 1,221 | 142 | 3.4 / 1.0 |
+  | 1,000 | inline + frames P16K | 977 | 133 | 10 (0.0) | 692 | 142 | 2.9 / 1.0 |
+  | 1,000 | inline-flat + frames +E449 | 776 | 34 | 104 (0.3) | 496 | 142 | 1.0 / 0.0 |
+  | 1,000 | inline + frames P16K +E449 + SCR | 971 | 133 | 4 (0.0) | 692 | 142 | 2.9 / 1.0 |
+  | 1,000 | inline +E449 + SCR | 1,837 | 133 | 322 (3.6) | 1,240 | 142 | 2.9 / 1.0 |
+  | 1,000 | inline + S256 +E449 | 2,788 | 290 | 801 (4.8) | 1,554 | 142 | 4.8 / 3.7 |
+  | 10,000 | text (E422) | 4,444 | 0 | 496 (1.0) | 3,805 | 142 | 0.0 / 0.0 |
+  | 10,000 | E446 tree | 4,157 | 221 | 1175 (5.8) | 2,619 | 142 | 3.8 / 2.7 |
+  | 10,000 | E447 inline | 2,940 | 160 | 1049 (5.0) | 1,588 | 142 | 3.7 / 1.0 |
+  | 10,000 | E447 inline-flat | 4,934 | 34 | 664 (1.0) | 4,094 | 142 | 1.0 / 0.0 |
+  | 10,000 | E448 tree + frames P16K | 1,827 | 164 | 209 (0.8) | 1,312 | 142 | 3.8 / 1.0 |
+  | 10,000 | inline + frames P16K | 1,276 | 160 | 262 (0.8) | 711 | 142 | 3.7 / 1.0 |
+  | 10,000 | inline-flat + frames +E449 | 801 | 34 | 215 (0.8) | 410 | 142 | 1.0 / 0.0 |
+  | 10,000 | inline + frames P16K +E449 + SCR | 1,127 | 160 | 114 (0.8) | 711 | 142 | 3.7 / 1.0 |
+  | 10,000 | inline +E449 + SCR | 2,355 | 160 | 464 (5.0) | 1,588 | 142 | 3.7 / 1.0 |
+  | 10,000 | inline + S256 +E449 | 3,634 | 415 | 1261 (7.8) | 1,816 | 142 | 5.0 / 7.2 |
+
+- Results, firings (µs a firing; replay of the whole run; median of 3):
+
+  | tracked by | night alone: fire µs | replay µs | inside 10,000 transitions: fire µs (x text) | replay µs | marking |
+  | --- | --- | --- | --- | --- | --- |
+  | text (E422) | 4,490 | 61,607 | 11,058 (1.00x) | 384,566 | equal marking |
+  | E446 tree | 4,543 | 63,328 | 41,857 (3.79x) | 755,916 | equal marking |
+  | E447 inline | 4,272 | 55,996 | 28,009 (2.53x) | 519,357 | equal marking |
+  | E449 tree + options | 4,142 | 63,301 | 6,692 (0.61x) | 181,011 | equal marking |
+  | E449 tree, net_fire_at by key | 4,128 | 59,819 | 6,239 (0.56x) | 174,647 | equal marking |
+  | E451 inline + E449 options | 4,299 | 57,252 | 7,220 (0.65x) | 167,356 | equal marking |
+  | E451 inline, net_fire_at by key | 4,504 | 60,603 | 6,664 (0.60x) | 172,014 | equal marking |
+  | E451 inline-flat + E449 options | 4,135 | 55,668 | 7,893 (0.71x) | 321,610 | equal marking |
+
+  Final markings are equal across all rows.
+
+- Results, cold read of version 25 by threads (µs; rows interleaved with the text over 5 rounds, median):
+
+  | transitions | form | text µs | 1 thread | 2 threads | 3 threads |
+  | --- | --- | --- | --- | --- | --- |
+  | 1,000 | E449 tree + options | 1,342 | 1,851 | 5,342 | 4,948 |
+  | 1,000 | E451 inline + E449 options | 1,439 | 1,322 | 4,060 | 3,341 |
+  | 1,000 | E451 inline + frames P16K + E449 options | 1,393 | 1,262 | 4,897 | 4,018 |
+  | 10,000 | E449 tree + options | 15,602 | 21,703 | 27,251 | 17,905 |
+  | 10,000 | E451 inline + E449 options | 16,248 | 14,124 | 12,399 | 12,419 |
+  | 10,000 | E451 inline + frames P16K + E449 options | 15,827 | 13,782 | 22,064 | 15,995 |
+
+  In this interleaved run, inline with E449's options reads cold under the text with one thread at both sizes (0.92x and 0.87x). Threads help only at 10,000 transitions (2 threads: 12.4 ms). On this shared machine they cost more than they save at 1,000.
+
+- Results, general graphs (`put_graph`, 25 versions; µs):
+
+  Link graph (100,000 nodes, 997,238 edges, 4.1 MB of payloads):
+
+  | form | bytes v1 | a version adds | heavy: adds | reused | write µs | read v25 cold µs | after v24 µs | delta µs | fsck |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | payloads as contents (E446), plain reads | 20,741,606 | 12,894 | 150,656 | 100.0% | 143,780 | 396,712 | – | 381,119 | 0 |
+  | inline up to 256 B (E447), plain reads | 14,923,788 | 12,649 | 134,006 | 99.1% | 22,191 | 214,208 | – | 395,973 | 0 |
+  | payloads as contents, E449 graph_read + cache | 20,741,606 | 12,894 | 150,656 | 100.0% | 154,532 | 322,354 | 4,139 | 378,383 | 0 |
+  | E451: inline up to 256 B + E449 graph_read + cache | 14,923,788 | 12,649 | 134,006 | 99.1% | 24,730 | 218,777 | 3,718 | 376,326 | 0 |
+  | payloads as contents + frames P16K (E448) | 20,738,660 | 6,381 | 188,467 | 100.0% | 29,657 | 411,337 | – | 412,653 | 0 |
+  | E451: inline up to 256 B + frames P16K + E449 graph_read + cache | 14,920,206 | 5,863 | 172,814 | 99.2% | 24,717 | 204,107 | 4,105 | 376,414 | 0 |
+  | E451: inline + cache + short_records (all records) | 14,923,788 | 9,464 | 134,006 | 99.1% | 23,275 | 197,432 | 3,627 | 356,650 | 0 |
+  | E451: inline + cache + SCR | 14,923,788 | 9,464 | 134,006 | 99.1% | 25,886 | 210,223 | 3,716 | 385,357 | 0 |
+
+  Property graph (10,000 nodes, 25,002 edges, 26.0 MB of payloads):
+
+  | form | bytes v1 | a version adds | heavy: adds | reused | write µs | read v25 cold µs | after v24 µs | delta µs | fsck |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | payloads as contents (E446), plain reads | 8,683,972 | 8,587 | 80,953 | 99.8% | 19,248 | 106,201 | – | 23,278 | 0 |
+  | inline up to 2048 B (E447), plain reads | 8,240,241 | 10,896 | 76,714 | 99.7% | 16,760 | 96,122 | – | 49,318 | 0 |
+  | payloads as contents, E449 graph_read + cache | 8,683,972 | 8,587 | 80,953 | 99.8% | 17,576 | 106,627 | 10,783 | 17,584 | 0 |
+  | E451: inline up to 2048 B + E449 graph_read + cache | 8,240,241 | 10,896 | 76,714 | 99.7% | 16,608 | 94,707 | 3,632 | 44,924 | 0 |
+  | payloads as contents + frames P16K (E448) | 8,683,972 | 5,653 | 80,953 | 99.8% | 13,570 | 102,843 | – | 19,869 | 0 |
+  | E451: inline up to 2048 B + frames P16K + E449 graph_read + cache | 8,198,088 | 6,416 | 76,509 | 99.7% | 20,616 | 99,819 | 3,717 | 53,212 | 0 |
+  | E451: inline + cache + short_records (all records) | 8,240,241 | 7,953 | 76,714 | 99.7% | 18,334 | 95,236 | 3,644 | 45,146 | 0 |
+  | E451: inline + cache + SCR | 8,240,241 | 8,285 | 76,714 | 99.7% | 15,850 | 91,983 | 3,550 | 44,962 | 0 |
+
+- Results, E450's computations with the combined options (`E450_E451=1`, "fast" store options as in E450, median of 3; speedup is full recompute over fragments / incremental update, and the in-memory columns are E450's in-memory baselines in the same run):
+
+  Link graph and 10,000-transition net (E450 row: one run in this session, same harness without `E450_E451`):
+
+  | workload | computation | form | full over fragments µs | incremental µs | vs full | incl. delta + index µs | vs full | in-memory full µs | vs in-memory full | in-memory incremental µs | vs in-memory incremental | incr. = full |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | link | index | E450 (fast) | 868,290 | 17,521 | 49.6x | 20,663 | 42.0x | 177,382 | 8.58x | 697 | 0.034x | 24/24 |
+  | link | index | E451 options | 894,981 | 12,722 | 70.3x | 16,204 | 55.2x | 173,113 | 10.68x | 736 | 0.045x | 24/24 |
+  | link | degree | E450 (fast) | 519,388 | 14,658 | 35.4x | 17,799 | 29.2x | 21,706 | 1.22x | 85 | 0.005x | 24/24 |
+  | link | degree | E451 options | 477,032 | 10,636 | 44.9x | 14,119 | 33.8x | 21,308 | 1.51x | 94 | 0.007x | 24/24 |
+  | link | k-hop | E450 (fast) | 392,340 | 1,443 | 271.9x | 22,107 | 17.7x | 329 | 0.01x | 74 | 0.003x | 24/24 |
+  | link | k-hop | E451 options | 344,451 | 1,480 | 232.7x | 17,685 | 19.5x | 346 | 0.02x | 78 | 0.004x | 24/24 |
+  | link | reach | E450 (fast) | 691,537 | 63,286 | 10.9x | 83,949 | 8.2x | 190,815 | 2.27x | 324 | 0.004x | 24/24 |
+  | link | reach | E451 options | 659,954 | 33,240 | 19.9x | 49,444 | 13.3x | 199,964 | 4.04x | 335 | 0.007x | 24/24 |
+  | link | components | E450 (fast) | 588,484 | 20,569 | 28.6x | 41,232 | 14.3x | 82,458 | 2.00x | 1,048 | 0.025x | 24/24 |
+  | link | components | E451 options | 542,533 | 9,321 | 58.2x | 25,525 | 21.3x | 86,075 | 3.37x | 1,130 | 0.044x | 24/24 |
+  | link | pagerank | E450 (fast) | 673,148 | 627,568 | 1.1x | 627,568 | 1.1x | 134,149 | 0.21x | 134,149 | 0.214x | 24/24 |
+  | link | pagerank | E451 options | 627,510 | 629,474 | 1.0x | 629,474 | 1.0x | 142,398 | 0.23x | 142,398 | 0.226x | 24/24 |
+  | net10k | index | E450 (fast) | 63,779 | 2,362 | 27.0x | 3,095 | 20.6x | 9,852 | 3.18x | 36 | 0.011x | 24/24 |
+  | net10k | index | E451 options | 57,859 | 1,833 | 31.6x | 2,551 | 22.7x | 9,752 | 3.82x | 37 | 0.015x | 24/24 |
+  | net10k | degree | E450 (fast) | 37,920 | 1,177 | 32.2x | 1,910 | 19.9x | 2,965 | 1.55x | 32 | 0.017x | 24/24 |
+  | net10k | degree | E451 options | 32,102 | 946 | 33.9x | 1,664 | 19.3x | 3,012 | 1.81x | 28 | 0.017x | 24/24 |
+  | net10k | k-hop | E450 (fast) | 25,914 | 1,331 | 19.5x | 4,426 | 5.9x | 1,774 | 0.40x | 149 | 0.034x | 24/24 |
+  | net10k | k-hop | E451 options | 20,511 | 592 | 34.6x | 3,143 | 6.5x | 1,788 | 0.57x | 141 | 0.045x | 24/24 |
+  | net10k | reach | E450 (fast) | 39,788 | 2,285 | 17.4x | 5,380 | 7.4x | 8,178 | 1.52x | 162 | 0.030x | 24/24 |
+  | net10k | reach | E451 options | 34,655 | 1,133 | 30.6x | 3,684 | 9.4x | 7,114 | 1.93x | 164 | 0.045x | 24/24 |
+  | net10k | components | E450 (fast) | 39,300 | 3,927 | 10.0x | 7,022 | 5.6x | 4,175 | 0.59x | 77 | 0.011x | 24/24 |
+  | net10k | components | E451 options | 33,427 | 1,258 | 26.6x | 3,809 | 8.8x | 4,286 | 1.13x | 78 | 0.020x | 24/24 |
+  | net10k | pagerank | E450 (fast) | 41,961 | 49,889 | 0.8x | 49,889 | 0.8x | 6,664 | 0.13x | 6,664 | 0.134x | 24/24 |
+  | net10k | pagerank | E451 options | 37,228 | 46,803 | 0.8x | 46,803 | 0.8x | 6,596 | 0.14x | 6,596 | 0.141x | 24/24 |
+
+  "vs in-memory" is the in-memory time over the stored update's time with the delta and index (above 1x: the stored update is faster). The in-memory baselines start from a loaded graph (loading it takes 260 to 280 ms for the link graph).
+
+  Other workloads and the default store options (each cell: speedup of the update alone / with the delta and index over the full recompute, then the in-memory full time over the update with the delta and index):
+
+  | workload | form | index | degree | k-hop | reach | components | pagerank |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | prop | E450 (E450's run) | 11.4x / 9.0x, 1.27x | 7.2x / 5.4x, 0.27x | 43.9x / 2.7x, 0.01x | 4.8x / 2.4x, 0.45x | 3.5x / 2.0x, 0.19x | 0.9x / 0.9x, 0.13x |
+  | prop | E451 options | 11.0x / 8.7x, 1.46x | 5.5x / 4.3x, 0.28x | 38.0x / 2.1x, 0.01x | 6.2x / 2.6x, 0.59x | 8.5x / 2.8x, 0.31x | 0.8x / 0.8x, 0.16x |
+  | net1k | E450 (E450's run) | 3.8x / 2.4x, 0.36x | 5.2x / 2.3x, 0.29x | 3.4x / 0.8x, 0.06x | 3.9x / 1.2x, 0.17x | 2.9x / 1.0x, 0.09x | 0.9x / 0.9x, 0.12x |
+  | net1k | E451 options | 4.3x / 2.6x, 0.36x | 4.7x / 2.1x, 0.21x | 4.1x / 0.7x, 0.08x | 5.0x / 1.3x, 0.24x | 5.6x / 1.2x, 0.13x | 0.9x / 0.9x, 0.14x |
+
+  | workload | form | index | degree | k-hop | reach | components | pagerank |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | net10k | E450, default store | 9.4x / 8.1x, 1.14x | 15.4x / 10.8x, 0.76x | 12.4x / 2.7x, 0.16x | 10.2x / 3.4x, 0.59x | 7.3x / 2.9x, 0.27x | 0.9x / 0.9x, 0.08x |
+  | net10k | E451 options, default store | 9.2x / 8.1x, 1.34x | 13.8x / 10.2x, 0.90x | 15.8x / 2.3x, 0.21x | 13.3x / 3.5x, 0.70x | 14.4x / 3.4x, 0.40x | 0.9x / 0.9x, 0.11x |
+  | prop | E450, default store | 2.3x / 2.2x, 0.21x | 2.2x / 2.1x, 0.07x | 34.5x / 0.6x, 0.00x | 2.3x / 0.8x, 0.09x | 2.5x / 0.7x, 0.04x | 1.0x / 1.0x, 0.09x |
+  | prop | E451 options, default store | 3.7x / 3.4x, 0.45x | 2.5x / 2.3x, 0.11x | 25.5x / 0.7x, 0.01x | 3.4x / 1.2x, 0.20x | 3.8x / 1.1x, 0.11x | 0.9x / 0.9x, 0.13x |
+  | net1k | E450, default store | 2.3x / 1.8x, 0.17x | 2.5x / 1.8x, 0.10x | 3.2x / 0.6x, 0.04x | 2.3x / 0.8x, 0.09x | 2.2x / 0.7x, 0.05x | 1.0x / 1.0x, 0.13x |
+  | net1k | E451 options, default store | 1.9x / 1.5x, 0.14x | 2.2x / 1.5x, 0.11x | 2.7x / 0.3x, 0.03x | 2.3x / 0.6x, 0.09x | 2.9x / 0.6x, 0.05x | 1.0x / 1.0x, 0.13x |
+
+- Integration (part 4):
+
+  - `IKAM_NET_OPTIONS=fast,delta,cache=4096,threads=2,inline` with `--features embed,test-net-options` (every `Repo::new` with E449's options and threads, and the Tree and Flat layouts mapped to Inline and InlineFlat), before the fix below: 434 pass, 4 fail, 5 ignored. Without `inline`: 437 pass, 1 fail.
+  - The failure in both runs, `net_inline::other_chunk_sizes_give_valid_graphs_that_edit_consistently`, was a real bug: with `net_delta_write`, a net written again after `graph_chunks` changed got the root kept from the earlier bounds. Fixed in `put_net_fragments_delta` (the kept net records the bounds its root was cut with, and is not reused under others) and covered by `a_delta_write_after_the_chunk_bounds_change_gives_the_whole_writes_root` (Tree and Inline).
+  - The other three fail only with `inline`, because they pin E446's tree layout, and are not bugs. `net_fragments::versions_chain_through_commits_and_reuse_fragments` expects version 1 to write over 3,000 store entries (inline writes 41). `net_fragments::a_root_that_is_not_the_nets_own_nodes_is_refused` and `net_read_path::the_fast_read_refuses_what_the_full_read_refuses` forge a graph by clearing a `next` edge or changing an edge key, and inline nodes have no edges, so the "forged" graph is the good one (or the forging closure finds no edge). The inline counterparts of these forgeries are in `net_combined`.
+  - After the fix: with `inline`, 436 pass, 3 fail (the three layout-pinned tests above), 5 ignored. The run without `inline` was not repeated after the fix; its one failure was the bug's.
+  - Every other test passes in both runs, including the firing replays (`net_fragments`, `net_inline`, `net_read_path`, `chunk_deltas`, the `net` unit tests for firing, retries, checkpoints and sum hashes) and the search and session-search tests. The night, small-net and planning examples track nets as text (`net_track`), which these options do not change, so they were not rerun under the switch.
+
+- Findings:
+
+  1. E449's options now work over E447's inline form in both inline layouts. Every read path (full, fast, cached, threaded, by key, `net_version`, cold after a cache clear) gives the same net in all four layouts. Deltas are the same in every layout, delta writes give the whole writes' roots, and firings replay to the same marking, whole and by key. Seventeen forged inline nodes (a weight of 1 written, a leading zero, an `h` arc with a capability, one node in another codec or with E446's edges, a cycle, a node no link reaches, no head, and others) are refused by the fast and threaded reads as by the full read.
+  2. The combined form meets most of the speed lines. Inline nodes with E449's options read version 25 cold in 13.4 ms at 10,000 transitions against the text's 14.3 ms (0.94x; E449's tree took 20.9 ms, E447's inline read 31.5 ms). A version's write takes 7.0 ms against 20.4 (0.35x). A firing on the 10,000-transition net takes 7.2 ms against the text's 11.1 ms (6.7 ms by key; E446 41.9, E447 28.0). At 1,000 transitions the write meets the line (1,882 µs against 1,938, 0.97x) and the cold read misses by 7% (1,418 against 1,326). With frames and SCR the 1,000-transition cold read is 1,343 µs (1.01x), but that row's write is 1.33x.
+  3. The v1 line (1.5x text) is met at 10,000 transitions (1.47x) and missed at 1,000 (1.60x) with the default bounds. With 16 to 128 KiB chunks at every level (L16K) v1 is 1.33x at 1,000 and 1.32x at 10,000, and the 1,000 cold read improves (1,160 µs against 1,377, 0.84x), but writes slow down (4.9 ms against 2.1 at 1,000) and the 10,000 cold read was 1.32x in that run. No single bound setting meets every line at both sizes.
+  4. Bytes a version adds, the line not met at the default weight: frames bring inline to 903 B at 1,000 and 1,202 B at 10,000 (1.15x and 1.41x text), from E447's 1,619 and 2,224 and E448's tree with frames at 1,717 and 1,753. SCR takes 10,000 to 1,053 B (1.24x). Only InlineFlat with frames is under the text (702 and 727 B, 0.90x and 0.86x), at the cost of a 4.5 ms and 37 ms write and a 1.9 ms and 22.7 ms delta (text 0.6 and 7.2 ms), because its one chunk is rewritten whole. At the heavy weight every inline row is far under the text (4,352 and 7,858 B against 8,441 and 85,295; S256: 3,226 and 4,992).
+  5. What is left of a version's bytes (10,000 transitions, inline + frames P16K + E449 + SCR, 1,127 B in the breakdown's count): 711 B of chunk contents (frames and literals for 3.7 leaves and 1 parent rewritten), 160 B of chunk pointers (`g 2` and a 32-byte content id per rewritten chunk), 114 B of derivation records, and 142 B of tree and commit entries that the text pays too. The inline form removes E448's ~270 B of fragment objects (an element's bytes are in its leaf), and SCR cuts the records from 262 to 114 B. Dropping the pointer object would save up to the 160 B, and shorter child ids in parent chunks would cut part of the parent's frame. Neither was built: both change the chunk's stored form, which gc, repack, ingest and the history walk read in six places (see Next).
+  6. `short_chunk_records` is as good as `short_records` for these nets (1,239 against 1,239 B a version at 1,000 without frames; reads and writes within noise) while leaving every other record long. With frames it saves 6 B at 1,000 and 149 B at 10,000. On the general graphs it saves 3,185 B a version on the link graph (12,649 to 9,464, the same as `short_records`), and 2,611 B on the property graph (10,896 to 8,285).
+  7. General graphs: inline payloads of up to 256 B with frames and the cache take the link graph's v1 from 20.7 to 14.9 MB and a version from 12,894 to 5,863 B. A version's write drops from 144 ms to 25 ms, the cold read of version 25 from 397 to 204 ms, and the read after v24 is 4.1 ms. On the property graph (1 to 4 KB payloads) inline helps v1 by 5% and frames cut a version by a third (8,587 to 5,653 B as contents; 6,416 B inline), and the read after v24 is 3.7 ms against about 100 ms cold. Inline payloads make the property graph's delta slower (45 to 53 ms against 18 to 23 ms), because a payload edit rewrites a leaf of large nodes.
+  8. E450's computations with the combined options (the cache shared across versions, frames, P16K, SCR and inline titles): on the link graph the incremental update beats the full recompute over fragments by 70x (index), 45x (degree), 233x (k-hop), 20x (reach) and 58x (components), against E450's 50x, 35x, 272x, 11x and 29x in the same session. With the delta and the index update counted it is 55x, 34x, 20x, 13x and 21x. Against the in-memory full recompute (with the graph already loaded), the stored update is 10.7x faster for the index, 1.5x for degree, 4.0x for reach and 3.4x for components, and 50x slower for k-hop (0.35 ms in memory, against a 16 ms delta and index update the stored k-hop waits on). Against the in-memory incremental update it is 22x to 250x slower: the stored form pays for reading chunks and writing result graphs. On net10k: 32x, 34x, 35x, 31x and 27x over full (E450: 27x, 32x, 19x, 17x and 10x). Against E450 in the same session, the update alone is 1.0x to 3.1x faster with the options (components and reach gain most; the base run is one run, the options run the median of 3), and 1.15x to 1.84x with the delta and index counted. Exact PageRank is recomputed in full by both, 0.8x to 1.0x. Every update equals the full recompute and the in-memory result in all 24 versions of every workload. With the default store options, frames and SCR cut a 10,000-transition net's update store growth from 102.9 KB to 48.0 KB (prop 198 to 131 KB, net1k 18.7 to 11.2 KB). That total is mostly PageRank's rewritten result; the small results (index, degree, k-hop) grow by more, from 476 B to 1,199 B for the index; the cause was not analysed.
+  9. Integration found one real bug, from E448's and E449's options meeting: a delta write kept its last root after `graph_chunks` changed, so it returned or edited a tree cut with the old bounds. It is fixed (the kept net records its bounds) and tested. Three more failures under the test-only switch come from tests that pin E446's tree layout (store entry counts, forging by clearing a `next` edge or an edge key that inline nodes do not have), and are not bugs.
+
+- Verdict: **partial** (options, off by default). E449's read path, cache, delta writes, part reads and firings now work over both inline layouts, with every read path and every layout giving the same nets, deltas and markings. At 10,000 transitions the combined form meets v1 (1.47x), cold read (0.94x), write (0.35x) and firing (0.65x) lines. At 1,000 transitions it meets the write line (0.97x) and misses v1 (1.60x; 1.33x with L16K bounds) and the cold read by 7% in the three-run median (0.92x in the interleaved run). A version's bytes stay above the text at the default weight (1.15x at 1,000 and 1.24x at 10,000 with frames and SCR) except in InlineFlat with frames (0.86x to 0.90x, slow writes and deltas). The per-chunk pointer drop and short child ids were not built. E450's updates over the link graph and the 10,000-transition net run 1.0x to 3.1x faster with the options than in E450 in the same session (1.15x to 1.84x with the delta and index counted). Every result stays exact.
+- Checks:
+
+  - `tests/net_combined.rs`, 9 tests: every read path reads every layout; deltas the same in every layout (and pruned equal to unpruned); delta writes give the whole writes' roots (a repeat writes nothing, an invalid net is refused); a delta write after the chunk bounds change gives the whole write's root; firings replay to the same marking in every layout, whole and by key, options on and off; the fast read refuses 17 forged inline nodes (full, fast, threaded and part reads); graph reads and hops treat inline payloads as contents; frames and P16K bounds with inline and the E449 options (same roots, deltas, gc, reads, fsck); one chunk-size option.
+  - `tests/graph_compute.rs`, one test added: with the cache, frames, P16K, SCR and inline titles, every computation gives the plain store's values over 20 versions, the update equals the full recompute, and fsck is clean.
+  - Mutation checks (outputs `mutation1.txt` to `mutation4.txt` in the run directory):
+    - The one-form check in `assemble` removed: `the_fast_read_refuses_forged_inline_nodes` fails.
+    - The compact parser takes a written weight of 1: the same test fails.
+    - The delta write builds E446 nodes for Inline: 5 of 9 tests fail.
+    - The kept net's bounds ignored: `a_delta_write_after_the_chunk_bounds_change_gives_the_whole_writes_root` fails.
+  - `cargo test --release --features embed --no-fail-fast`: 439 pass, 0 fail, 5 ignored. clippy `-D warnings` clean, with and without `test-net-options`. Fixed bench: north 0.3060, sharing 0.9496, as before. Privacy scan clean.
+
+- Not done / Next:
+
+  - Drop the `g 2` pointer object per chunk (up to 160 B of a version's 1,053 to 1,127 B at 10,000 transitions), and shorter child ids in parent chunks. Both change the stored form of a chunk, which `tree_content` and its six callers (gc, repack, ingest, history) read; built as options they need a second chunk encoding everywhere a chunk is walked.
+  - Chunk bounds chosen by size and read weight: L16K meets the v1 and 1,000-transition cold-read lines but slows writes; S256 wins at the heavy weight.
+  - A faster InlineFlat delta and write (one chunk rewritten whole): it is the only form under the text's bytes a version at the default weight.
+  - With the default store options, E450's small results (index, degree, k-hop) add more bytes a version with the options than without (the cause was not analysed); result graphs may want their own bounds.
+  - A rerun on an idle machine: cold reads at 1,000 transitions are within 10% of the text and moved between runs by more than that.
+  - FsStore.
+
+- Run: `cargo run --release --example e451_net_combined -- nets 1000,10000 5` (3 runs, median), `-- breakdown 1000,10000`, `-- fire 300`, `-- graphs 1.0`, `-- par 1000,10000 5`, `E451_FORMS="L16K,text,P16K + E449 + short_chunk" ... -- nets 1000,10000 5`; `E450_E451=1 cargo run --release --example e450_graph_compute -- link,net10k,prop,net1k 3 fast` and the same without `E450_E451` (`link,net10k 1 fast`); both again with the default store options (`net10k,prop,net1k 1`); `IKAM_NET_OPTIONS=fast,delta,cache=4096,threads=2,inline cargo test --release --features embed,test-net-options --tests --no-fail-fast` (and without `inline`).
+
+### E452 graph-derivations (graph roots as derivation arguments and outputs, a read interface for graph functions, a link index, results by label)
+
+- Branch / parent: `exp/452-graph-derivations` / `exp/450-graph-compute` (E450 on E446).
+- Question: E450 found that computations over graphs cannot be ordinary derivations or runs: arguments and outputs are content (gc would keep only a graph's root chunk, the ledger would take a graph root for content), functions take bytes, a node has no value field, and edges name targets by key so every traversal needs a key-to-label and in-edge index (which would also replace `used_by`'s full scan). It also found results keyed by label hash reuse little and updates are 20-200x slower than in memory. Can the fundamentals E450 names be prototyped as options, and what do they buy in reuse, bytes and update time? Win lines: 95% reuse, and an incremental update within 5x of the in-memory incremental.
+- Change (all options, off by default; nothing in a default path makes any of it, and content records encode to the same bytes): new modules `src/graph/derive.rs` (exported as `ikam::graph_derive`) and `src/graph/wasm_read.rs` (`ikam::graph_wasm`); small hooks in `object.rs`, `history.rs` (gc, fsck, delete order), `repo.rs` (two fields, a guard), `dict.rs` (the tag), `compute.rs` (the layout option), and one error arm at each of the six places that match on `Arg` (`claims.rs`, `join.rs`, `range.rs` (3), `repo.rs`), plus one arm in `examples/e446_net_fragments.rs`.
+  1. Graph roots as arguments and outputs. `Arg::Graph(id)` (encoded `2 id[32]`) and `Object::GraphDerivation { output, func, args }` (tag `H`: `"H" output[32] func[32] nargs:u32 { arg }`), whose output is a graph root and whose args may be graph roots. Only `H` records decode tag 2: derivations, runs, claims and node targets still refuse it, so their bytes and ids are unchanged (pinned by a test that builds the `D` and `E` encodings by hand); `record` and `record_step` refuse a graph argument, and content functions return an error for one. The records live outside the content ledger in a graph ledger of their own (memo by `Derivation::key(func, args)`, and by output), so a graph root never becomes content: `derivations(root)` stays empty and `read_content(root)` fails. gc keeps a record while its output graph is live, walks every graph it names with `reachable_from` (the whole graph, its chunks and node targets) and the content it names (the function's text, content arguments) through `closure`, to a fixed point. fsck checks the graphs and function are stored; `fsck_deep` recomputes a built-in computation in full in a scratch `MemStore` and compares roots (and reruns a WASM graph function, below); a native function it does not know is checked shallowly. `delete_readers_first` orders an `H` record before what it names.
+  2. A read interface for graph functions. `GraphRead` (node by label, a key's label and a node's in-edges through the index, out-neighbours, label range, chunks read) with `FragRead` over a stored graph and its index, each chunk read once. `GraphFn` is a native function over it; E450's computations are one (`Builtin`, a full recompute through a range read). `Repo::graph_derive(c, input)` is a memo hit for a known `(spec, input root)` and otherwise runs the function through `GraphRead` and records `H`; `graph_derive_from(c, input, prev, delta)` is a hit, or an incremental update from `(c, prev)`'s output (the index first, the same way), recorded as `(c, input) -> output`: the update is a plan, the record the same whichever way the output was reached. `graph_derive_fn` records any `GraphFn` (`ikam/graph-fn/1 <name>`). WASM: `run_graph_module` gives a module three read-only host imports in module `ikam_graph` (`out_edges`, `in_edges`, `range`, each writing lines into the module's memory and returning the length, -1 for an absent node, or the length needed), and refuses any other import; reads are of content-addressed roots, so a run stays a pure function of its arguments. `graph_derive_wasm(module, input, args)` records `module(Graph(input), args...)`; its output lines `label TAB value` become a result graph.
+  3. A link index for `used_by`: `LinkIndex` puts the store's object links into a graph (one node per object, labelled by its id in hex, an edge per link labelled as `Object::links` labels it) and E450's `Compute::Index` over it (key to label and in-edges, stored as fragments). `link_index_update(src, prev)` brings it up to date from the ids the source store gained and lost (a `GraphDelta` built from them, the index updated by E450's delta path); `used_by_indexed` answers by index lookup. It lives in a store of its own (a projection), because indexing a store into itself would index its own chunks.
+  4. Results by label: `Repo::graph_result_layout = Layout::Label` labels every result but the index by the input node's own label (a key that only edges name: NUL and the key in hex; an input label starting with NUL is refused), so a result is in the graph's order. The index stays by key, since edges name keys and it is what resolves them. An incremental update resolves each key's label before and after (the delta's nodes, the earlier index for the rest) and moves an entry when a node appears or goes. The function text names the layout (`ikam/graph-compute/1 label <spec>`), so the two layouts are different derivations.
+  5. A node value field: not built. Measured instead what it would save: E450 carries each value on an edge to the zero key, so a value field would save that 8-byte key a node (less a flag), measured in encoded bytes at v1.
+- Method (`examples/e452_graph_derive.rs`, E450's example with the layout as a fourth argument; Linux cloud, 4 CPUs shared with a sibling build (load about 4.5), MemStore; E450's method: four synthetic workloads, 25 versions of local edits around a moving centre, medians of 3 runs, fast store options). Each workload runs in the hash layout (E450's, the default) and in the label layout. Each version also records an `H` record for each result and times a rerun with the same input root (`graph_derive`, asserted to be a memo hit naming the same record) against the full recompute it replaces. The value field is estimated as 8 bytes for each node that carries a value, against the result's encoded bytes at v1. `links 20000` grows a store by commits of four-file edits until it holds 20,949 trees and commits (43,027 stored ids), builds the link index, compares 200 `used_by` lookups (20 timed for the scan) with the index, then adds 100 commits five times and updates the index, checking 50 lookups again. One run with default store options (net1k, net10k, prop; link did not finish under the planner in E450) checks the layout with weighed writes.
+- Results, link (100k nodes, 1M edges), fast options, µs a version, hash / label layout (incremental = full 24/24 for every computation in both layouts; gc deleted 29, fsck and fsck_deep 0 failures, all 6 steps rebuilt equal after gc):
+
+| computation | incremental | in-memory incremental | incremental / in-memory | incl. delta and index | chunks read | reused (by count) | result v1 stored bytes | a version adds (bytes) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| index | 15,290 / 15,561 | 832 | 18x / 19x | 18,579 / 18,708 | 55.5 / 55.5 | 97.6% / 97.6% | 10,795,876 (both) | 303,787 (both) |
+| degree | 14,189 / 17,387 | 93 | 152x / 187x | 17,478 / 20,534 | 45.0 / 78.6 | 93.7% / 93.5% | 1,274,660 / 485,654 | 97,881 / 48,695 |
+| k-hop | 1,772 / 8,861 | 84 | 21x / 105x | 20,351 / 27,569 | 24.2 / 119.5 | 84.7% / 80.8% | 7,843 / 3,190 | 1,041 / 550 |
+| reach | 74,132 / 115,258 | 316 | 235x / 365x | 92,711 / 133,966 | 574 / 1,163 | 90.3% / 90.0% | 1,064,741 / 266,623 | 117,122 / 39,038 |
+| components | 21,094 / 21,794 | 1,116 | 19x / 20x | 39,673 / 40,502 | 241 / 285 | 98.8% / 99.4% | 1,027,429 / 168,466 | 27,606 / 5,712 |
+| PageRank (full recompute) | 655,135 / 704,458 | 130,711 (full) | 5.0x / 5.4x | same | 2,235 | 0% | 1,302,145 / 511,769 | 1,303,065 / 512,317 |
+
+  Store growth from an update (index and every result): 1,842,359 bytes (hash) against 907,327 (label).
+
+- Results, other workloads, fast options, hash / label (incremental = full 24/24 everywhere; fsck and fsck_deep 0 failures):
+
+| workload | computation | incremental / in-memory | reused (by count) | result v1 stored bytes | a version adds (bytes) |
+| --- | --- | --- | --- | --- | --- |
+| net10k (15k nodes) | index | 60x / 63x | 94.9% / 94.9% | 546,659 (both) | 27,021 (both) |
+| | degree | 38x / 39x | 96.3% / 96.9% | 166,134 / 18,940 | 6,979 / 2,293 |
+| | k-hop | 8x / 14x | 96.8% / 97.1% | 50,635 / 9,555 | 1,530 / 426 |
+| | reach | 15x / 22x | 97.1% / 97.6% | 169,945 / 34,611 | 5,706 / 2,292 |
+| | components | 42x / 48x | 98.0% / 98.4% | 158,796 / 24,881 | 4,655 / 2,718 |
+| | PageRank (full) | 7x / 8x | 57.5% / 57.8% | 186,074 / 49,901 | 81,682 / 24,461 |
+| prop (10k nodes) | index | 89x / 85x | 87.3% / 87.3% | 687,153 (both) | 86,186 (both) |
+| | degree | 129x / 141x | 70.4% / 71.4% | 124,776 / 38,612 | 38,062 / 12,655 |
+| | k-hop | 19x / 68x | 91.7% / 93.1% | 2,500 / 1,007 | 209 / 76 |
+| | reach | 129x / 207x | 78.5% / 81.8% | 108,272 / 25,718 | 24,298 / 5,991 |
+| | components | 40x / 43x | 93.8% / 96.6% | 106,486 / 16,088 | 9,259 / 3,202 |
+| | PageRank (full) | 7x / 8x | 0% / 0% | 140,901 / 55,239 | 141,374 / 55,657 |
+| net1k (1k nodes) | index | 53x / 49x | 71.9% / 71.9% | 53,847 (both) | 14,695 (both) |
+| | degree | 39x / 43x | 76.0% / 74.5% | 17,490 / 1,976 | 3,962 / 628 |
+| | k-hop | 20x / 26x | 78.1% / 83.3% | 5,334 / 1,206 | 958 / 228 |
+| | reach | 41x / 45x | 81.8% / 80.7% | 17,703 / 3,541 | 2,874 / 634 |
+| | components | 31x / 31x | 87.8% / 88.5% | 16,443 / 2,594 | 1,797 / 441 |
+| | PageRank (full) | 9x / 7x | 53.1% / 54.2% | 21,896 / 7,705 | 10,298 / 3,744 |
+
+  Store growth from an update: net10k 127,573 / 59,212 bytes, prop 296,620 / 162,068, net1k 34,583 / 20,370.
+
+- Results, derivations (fast options, median over the versions): recording a result's `H` record takes 6-33 µs and 102 bytes; a rerun with the same input root is a memo hit in 2.3-15 µs (10-12 µs on link) against a full recompute of 2.3-66 ms (345-882 ms on link), and names the same record. An update recorded by `graph_derive_from` is keyed by `(spec, input root)`, so the same input reached by a different path is the same hit.
+- Results, a node value field (not built; encoded bytes at v1, which compression narrows): it would save 8 bytes for each node with a value, 5.9-13.3% of the index and 24-30% of the other results in the hash layout, 40-52% in the label layout (where labels are shorter, so the zero key weighs more).
+- Results, link index against `used_by` (20,949 trees and commits, 43,027 stored ids; equal answers 250/250; at 3,298 objects the scan took 49 ms and the index 250 µs):
+
+| measure | value |
+| --- | --- |
+| `used_by`, full scan (median of 20) | 500 ms |
+| `used_by` through the link index (median of 200) | 478 µs (1,046x faster) |
+| index build (20,949 objects read) | 3.4 s |
+| index stored (graph and index, plain writes) | 16,981,049 bytes (about 810 bytes an object) |
+| update after 100 commits (median of 5; 1,374 objects added, 1,474 index chunks read) | 1,158 ms |
+
+- Results, default store options (one run, µs a version and bytes at the default weight, hash / label): the label layout halves or better the store growth from an update (net10k 102,888 / 36,577 bytes, prop 198,110 / 100,002, net1k 18,665 / 9,980), with update times mostly within noise of the hash layout (net10k degree 3,228 / 1,994 µs faster; k-hop slower, prop 961 / 3,303). Under the planner the label layout adds more bytes a version for degree, reach and components (prop degree 680 / 2,014, net10k components 156 / 244), since a moved entry touches a slice the planner had kept shared; PageRank, which rewrites everything, falls 2.5-3.2x (prop 141,293 / 55,657).
+- Findings:
+  1. Graph roots work as derivation arguments and outputs without touching content: the content encodings and ids are pinned unchanged by a test, tag 2 decodes only inside `H` records, gc keeps every graph a live record names (dropping gc's graph walk fails a test), and `fsck_deep` recomputes a built-in result and catches a wrong record. The memo makes a rerun on an unchanged root 3-5 orders of magnitude cheaper than recomputing (a memo key that ignores the arguments fails a test). Keeping the records out of the content ledger (a graph ledger of their own, rebuilt by a scan of `H` records) is what keeps `derivations(root)` and `read_content(root)` honest; it costs a scan of the store the first time the ledger is used.
+  2. The read interface is enough to write E450's computations, a native function (in-degree) and a WASM function (three read-only host imports) as recorded, memoized derivations that `fsck_deep` can rerun. The interface reads chunk by chunk, so a function pays the same per-chunk cost as E450's updates.
+  3. Results by label cut stored result bytes 2.5-9x (net10k degree 166,134 to 18,940; link components 1,027,429 to 168,466) and what a version adds 2-5x, and halve the store growth an update brings, at every size. The stored bytes fall far more than the encoded ones (net10k degree: encoded about 433k to 229k, stored 166k to 19k): entries in label order sit next to similar labels and values and compress well, entries in hash order do not. Reuse is equal or slightly higher (0-3 points), except k-hop on link (84.7% to 80.8%). It costs update time where labels must be resolved through the earlier index: link k-hop 1.8 to 8.9 ms, link reach 74 to 115 ms, prop k-hop 0.6 to 2.1 ms; degree, components and the index change by 0-23%.
+  4. Win lines. 95% reuse: met on link by the index (97.6%) and components (98.8% / 99.4%), on net10k by degree, k-hop, reach and components in both layouts (index 94.9%), on prop only by components in the label layout (96.6%), on net1k by none; PageRank never (a full recompute). Within 5x of in-memory incremental: missed by every incremental computation in both layouts (best: net10k k-hop 8x hash, link index and components 18-20x); PageRank on link, a full recompute on both sides, is at 5.0x / 5.4x. The read layout does not move the per-chunk cost that makes the gap (an update reads 12-1,163 chunks, in memory reads none); that is E449's lever.
+  5. The link index answers `used_by` about 1,000x faster than the scan at 21k objects and grows with the store (the scan is linear in it), but it is large (about 810 bytes an object) and its update is slow: 1.16 s for 100 commits, since objects are labelled by id, so each new object lands in a different chunk of a hash-ordered index (1,474 chunks read for 1,374 objects). It pays off once a store sees more than two or three `used_by` lookups for each 100 commits.
+  6. Nets and other graph uses: a net kept as E446 fragments is a graph root, so an analysis of a net version (reachability, components over places and transitions, a WASM check) can now be recorded against that root, memoized across reruns, kept whole by gc, and updated from E446's delta. The label layout suits nets well, since their labels are ordered names. The link index answers "which commits, trees, runs or net versions name this object" for any store; a reverse index over a graph's own edges is E450's index, which a graph function reads through `in_edges`.
+- Verdict: **partial** (options, off by default). Graph-root arguments and outputs (with gc, fsck, a separate graph ledger and memo), the read interface with native and WASM functions, the link index, and the label layout all work and agree with full recompute; the label layout cuts stored result bytes 2.5-9x with equal reuse. The 95% reuse line is met for 7 of 24 computation-workload pairs in the label layout (6 in the hash layout); the 5x line is missed by every incremental computation.
+- Integration should take `src/graph/derive.rs`, `src/graph/wasm_read.rs`, the `Arg::Graph` and `H` hooks in `object.rs`, `history.rs`, `repo.rs`, `dict.rs`, `step.rs` and the error arms, and the layout option in `compute.rs`; nothing in a default path makes an `H` record, a graph argument or a label-layout result. The example and tests stay with it.
+- Owner's choices raised: whether `Arg::Graph` and the `H` object join the derivation model (a new tag, decodable only inside `H`; content records stay as they are), and whether graph records should sit in the main ledger instead of a ledger of their own; whether the label layout becomes the default (it changes stored result bytes, and the function text, so the two layouts are different derivations); whether nodes get a value field (it changes the node encoding); whether the link index becomes a maintained projection of the repo, and at what size; the WASM import names and ABI (`ikam_graph`: `out_edges`, `in_edges`, `range`).
+- Checks: `tests/graph_derive.rs`, 6 tests (content encodings pinned and graph args refused outside `H`; label-layout incremental equals full over 30 versions and equals the hash layout's values; memo, gc, fsck and fsck_deep for both layouts, including a wrong record and a missing graph; a native graph function read through the interface and memoized; the link index equals `used_by` including after gc; a WASM graph function through host imports, an import refused, a wrong record caught). Three mutations caught: dropping the old label's delete when a label layout entry moves, gc not walking graph arguments, and a memo key that ignores the arguments. `cargo test --release --features embed --no-fail-fast`: 410 passed, 0 failed (5 ignored). `cargo clippy --release --features embed --all-targets -- -D warnings` clean. Fixed bench: north_score 0.3060, sharing_kernel 0.9496, every corpus's byte figures equal to E450's. Privacy scan clean.
+- Not done / Next: the per-chunk cost, which the 5x line needs (E449's lever; FsStore, where it weighs more); a chunk cache shared between a computation's view and the earlier index, to cut the label layout's resolution reads; the value field itself, and its stored (compressed) cost; the link index as a projection kept by the repo, with an index ordered by id prefix or commit to cut its update scatter; an exact incremental PageRank; WASM functions that write results through the interface instead of output lines.
+- Run: `cargo run --release --example e452_graph_derive -- <net10k|prop|net1k|link> 3 fast <hash|label>`, `cargo run --release --example e452_graph_derive -- links 20000`, and `cargo run --release --example e452_graph_derive -- <net1k|net10k|prop> 1 default <hash|label>`.
+
+### E464 graph-embedders (embedders built as graphs of stages: WordLlama, E387's BERT, any other; corpora re-embedded through graph derivations)
+
+- Branch / parent: `exp/464-graph-embedders` / `trial/merge-order` f5478c8 (PRs 80-134 except 97 merged together).
+- Question: the owner, Nov 28: "Sounds like a good idea to have any embedder be able to be implemented on ikam in the computation and graph processing framework", and to try it on OfficeQA. E387 has one hard-coded embedder (a BERT, CLS pooling, L2). Can an embedder instead be a graph of ikam nodes (tokenizer, lookup table, pooling, normalization, a candle layer), with an id from the graph so vectors from different embedders never mix, so that WordLlama (one embedding matrix, mean pooling, Matryoshka widths) and E387's BERT are two graphs of the same kinds, equal to their direct implementations, and so that re-embedding a corpus where a few documents changed runs only those documents through ikam's derivation memo? And what is the entry point a retrieval benchmark calls?
+- Which framework, and why: the kernel's graph derivations (E452: `H` records with graph roots as arguments and output, memo by `(func, args)`, a graph delta between versions, E450's `graph_delta`), not `ikam-compute` (E430-E433). `ikam-compute`'s ops are pinned f64 tensors with no text, integer or candle values, and its per-node memo records go to a database at about 2.3 ms a node (E431); an embedder needs a tokenizer, f32 candle kernels (gemm, BERT layers) and memo per document over corpora of thousands. A corpus is naturally a graph (a node a document), its vectors a graph (a node a document), and "only the changed documents" is exactly a graph delta between corpus versions; E452 already records `output = f(graph)` facts that gc and fsck understand. The embedder's own graph is stored the same way (a `put_graph` graph, a node a stage). Nothing new was added to the store or object model; the module composes `put_graph`, `graph_edit_with`, `graph_delta`, `graph_memo`, `record_graph_derivation`, `put_derived` and candle.
+- Change (all behind the existing `embed` feature, nothing on a default path; E387's `Embedder` unchanged): new module `src/embed_graph.rs` (`ikam_kernel::embed_graph`), `tests/embed_graph.rs`, `examples/e464_graph_embedders.rs`, two lines in `lib.rs`, an `[[example]]` in `Cargo.toml`. No new crates.
+  1. Stages. A `Stage` trait (kind, parameters as sorted `key=value` text with weights and tokenizers by BLAKE3, what it takes and gives: texts, tokens, states, vectors, and its width) and the kinds the kernel knows: `tokenize` (a `tokenizer.json`, `max_tokens`, special tokens on or off; a batch padded to its longest and masked), `lookup` (a row of an embedding table a token; optionally BERT's position and token-type tables and layer norm), `bert-encoder` (candle's `BertEncoder` layers, masked as candle's `BertModel` masks them: a candle-backed layer node), `pool` (`mean`, `cls`, `max`, over unmasked tokens; mean as one batched gemm), `truncate` (Matryoshka: the first `dims`), `l2` (unit length; a zero vector stays zero). A caller can add its own kind by implementing `Stage`.
+  2. An embedder is an `EmbedGraph`: a chain of stages from texts to vectors, checked when built (each stage takes what the one before gives, widths agree, the last gives vectors). WordLlama is `tokenize, lookup, pool mean, [truncate], l2`; E387's BERT is the same shape with one more node: `tokenize, lookup (positions, types, norm), bert-encoder, pool cls, l2`.
+  3. The id rule: `id(first i+1 stages) = BLAKE3("ikam-embed-graph/1" || id(first i) || len||kind || len||params)`, starting from a fixed root; the embedder's id is the chain's last. Any changed node, parameter, weight file (by its BLAKE3), tokenizer, config, `max_tokens`, pooling, width or order gives another id (E387's guarantee for any graph). Every prefix has its own id, which two graphs that share a prefix (WordLlama at 1024 and at 64 dims share tokenize, lookup and pool) share. The id does not depend on how the spec is stored (a `put_graph` root can depend on store options; the chain cannot). The BERT graph's id differs from E387's `Embedder::id` though the vectors are bit-equal (owner choice below).
+  4. A spec is an ikam graph (`EmbedGraph::spec`): nodes `NN kind`, parameters inline (`Target::Inline`, E447), an edge `in` to the node before. `EmbedGraph::from_spec(nodes, dir)` builds the kernel's kinds from a spec, reading each file it names from the model folder once and checking it against its pinned BLAKE3 (a spec read back from a store builds the same embedder, or refuses other weights); parameters must be canonical. Weights are never bundled or downloaded.
+  5. Loaders: `wordllama_spec` / `wordllama(dir, WordLlamaOptions { dims, max_tokens: 512, special: false })` read a WordLlama folder (`tokenizer.json` and one `.safetensors`; the matrix is the file's only tensor, else the first of `embedding`, `embedding.weight`, `embed_tokens.weight`, `model.embed_tokens.weight`, `weight`; f16, bf16 or f32, computed in f32; names read from the header alone). `bert_spec` / `bert(dir, max_tokens)` read E387's folder (`config.json`, `tokenizer.json`, `model.safetensors`, weights at the root or under the model type, as candle's `BertModel`).
+  6. Corpora as derivations: `Repo::embed_corpus(graph, corpus, prev, CorpusOptions)`. A corpus is any `put_graph` graph whose nodes point at their texts as content; the output is a graph with a node a document (its label, its vector as content, f32 LE). It is recorded as an `H` record `ikam/embed-graph/1 <id>(Graph(spec), Graph(corpus))`: a memo hit for a corpus seen before (36-50 µs at 10k documents); given `prev`, an earlier corpus version embedded by the same graph, only the documents the graph delta shows with a changed text are run and the earlier output is edited (`graph_edit_with`, `Keys::Any`), so the root equals a from-scratch build (checked in every run); otherwise every distinct text is run once. `CorpusOptions::keep` (off by default): keep the vectors after a prefix (e.g. `pooled_at()`, the pooled vectors before truncation) as a derivation of their own, and run the rest of the graph from them, so another Matryoshka width starts from the kept vectors; kept vectors update from the delta the same way. gc and fsck treat the records as E452's (fsck_deep checks them shallowly: a function the kernel does not recompute).
+  7. Entry point for retrieval (OfficeQA): `ikam_kernel::embed_graph::TextEmbedder::open(dir: &Path, dims: Option<usize>) -> Result<TextEmbedder, EmbedError>` (a BERT folder when `config.json` has `num_hidden_layers`, with bge's query prefix; else WordLlama at `dims`, no prefixes), then `embed(&self, texts: &[&str], role: Role) -> Result<Vec<Vec<f32>>, EmbedError>` with `Role::Query` or `Role::Passage` (unit vectors, in order, batches of `batch` = 32), `id()` (the key for stored vectors) and `dims()`. For stored, memoized corpus vectors: `repo.embed_corpus(&e.graph, &corpus, prev, &CorpusOptions::default())` and `repo.corpus_vectors(&output)`.
+- Weights: huggingface.co is refused by this machine's network policy, so neither WordLlama's nor bge's real weights were fetched, pinned or scored; nothing was taken from any other host. Everything below runs on random weights in the models' shapes (a forward pass costs the same whatever the values) and synthetic texts of words `w1 w2 ...`. The real-weight run is the owner's: `e464_graph_embedders folder MODEL_DIR` on the downloaded folder.
+- Method (`examples/e464_graph_embedders.rs`; Linux cloud, 4 CPUs shared with four other experiments, load 9-11, MemStore, one run each unless said; texts of 64 words): `synth 32000 1024 10000` (a 32,000 x 1,024 f32 matrix, smaller than WordLlama's vocabulary for speed, and a corpus of 10,000 documents), `full-shape` (WordLlama l3-supercat's 128,256 x 1,024, f16 on disk: 262,668,376 bytes), `bert-shape 128` (random bge-small-shaped BERT: 12 layers, 384 wide, 30,522 words). The direct WordLlama is a plain loop (each text alone, sum its tokens' rows over the first `dims` columns, divide, normalize); the direct BERT is E387's `Embedder::embed`. Memory is the heap's peak during a call (a counting allocator), and the process's peak resident at the end. Corpus updates replace 1% and 10% of the documents' texts and are compared with embedding the new version from scratch in a fresh store. Default store options, and E452's fast options (plain hot writes, read cache, read memo; `IKAM_E464_FAST=1`).
+- Results, graph against direct (ms per 1,000 texts; equality is the largest absolute difference of any vector element):
+
+  32,000 x 1,024 f32 matrix, 1,000 texts of 64 words, medians of 3 runs (heap peak and difference from the first run):
+
+  | dims | graph, batch 1 | graph, batch 32 | direct (plain loop) | graph / direct (batch 32) | heap peak, graph (batch 32) / direct | largest difference |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 1,024 | 146.6 | 146.2 | 84.6 | 1.73x | 12.9 / 4.4 MB | 1.0e-7 |
+  | 512 | 175.2 | 130.1 | 109.5 | 1.19x | 10.7 / 2.1 MB | 8.9e-8 |
+  | 256 | 136.2 | 126.8 | 66.8 | 1.90x | 9.7 / 1.1 MB | 1.2e-7 |
+  | 128 | 203.4 | 142.8 | 81.6 | 1.75x | 9.2 / 0.6 MB | 1.2e-7 |
+  | 64 | 175.3 | 129.0 | 58.6 | 2.20x | 9.0 / 0.3 MB | 1.2e-7 |
+
+  Full shape (128,256 x 1,024, f16 file), one run: 1,024 dims 163 / 164 ms (batch 1 / 32) against 157 direct; 64 dims 193 / 112 against 65. An earlier version of `pool mean` (a masked strided sum over tokens) took 283 ms at batch 32 against 160 at batch 1 (256 dims); as one batched gemm it is 97.
+
+- Results, opening a model: 32k x 1024 f32 (131 MB file): graph 0.30 s, heap peak 267 MB, direct 0.32 s, 267 MB. Full shape 128,256 x 1,024 f16 (263 MB file): graph 1.14 s, heap peak 809 MB (the file, its f16 tensor and the f32 table), direct 1.30 s, 1,334 MB; process peak resident 1,375 MB; embedding 1k texts at 1,024 dims 163-164 ms (graph) against 157 ms (direct), equal to 8.2e-8. bge-small shape BERT: E387 0.26 s / 266 MB, graph 0.23 s / 271 MB.
+- Results, BERT (random bge-small shape, 128 texts, batches of 32): 16 words: graph 31.4 s / 1k, E387 30.4 s / 1k; 62 words: 104.7 against 91.4 s / 1k (one run under load; the stages are the same candle calls, so the difference is noise and the extra copies between stages). Vectors **bit-equal** to E387's in both (`max_abs_diff` 0); heap peak 9.2 / 20.2 MB and 54.3 / 54.4 MB.
+- Results, a corpus of 10,000 documents (1,024 dims, 64 words each):
+
+  | step | default options: time | texts run | reused | from scratch | faster | store added | fast options: time | from scratch | faster | store added | root equal to from scratch |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | v1, all | 2.53 s | 10,000 | 0 | | | 38,742,960 B (3,874 a document) | 1.80 s | | | 38,743,147 B | |
+  | rerun (memo hit) | 50 µs | 0 | all | | | 0 | 37 µs | | | 0 | same record |
+  | 1% changed | 0.210 s | 100 | 9,900 (99.0%) | 2.57 s | 12.2x | 403,603 B | 0.031 s | 2.08 s | 67.8x | 612,137 B | yes |
+  | 10% changed | 1.509 s | 1,000 | 9,000 (90.0%) | 2.08 s | 1.4x | 3,925,587 B | 0.241 s | 1.97 s | 8.2x | 4,185,761 B | yes |
+
+- Results, Matryoshka widths (10,000 documents): with `keep` at the pooled stage, the first width (1,024) runs every text and stores both the pooled and the final vectors; each further width runs only `truncate` and `l2` from the kept vectors:
+
+  | dims | texts run from the start | from kept vectors | time, default (fast) | from scratch, default (fast) | store added | root equal to no `keep` |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 1,024 | 10,000 | 10,000 | 3.04 s (2.36) | 2.07 s (2.12) | 77,475,891 B | yes |
+  | 512 | 0 | 10,000 | 0.49 s (0.21) | 1.83 s (1.26) | 19,736,642 B | yes |
+  | 256 | 0 | 10,000 | 0.33 s (0.25) | 1.88 s (1.22) | 10,392,162 B | yes |
+  | 128 | 0 | 10,000 | 0.41 s (0.15) | 1.48 s (1.81) | 5,476,693 B | yes |
+  | 64 | 0 | 10,000 | 0.28 s (0.23) | 1.64 s (1.99) | 2,916,715 B | yes |
+
+  Truncation itself (the `truncate` and `l2` stages over 10,000 kept vectors) is 0.15-0.49 s, mostly writing the new vectors; in the graph, embedding at 64 dims from texts costs what 1,024 does (table above).
+
+- Findings:
+  1. Any embedder of these kinds is now a graph: WordLlama and E387's BERT are two specs of the same six kinds, built through one path (`from_spec`), each equal to its direct implementation (WordLlama to 1.2e-7 at every width, in batch and alone, f32 and f16 weights; BERT bit-equal to E387, in a batch, and to 1e-5 alone). A new kind is a `Stage`; its parameters enter the id.
+  2. The id chain gives E387's guarantee for any graph and more: a prefix shared by two embedders has one id, so its outputs can be kept once and shared (the Matryoshka case).
+  3. The graph costs 1.2-2.2x the plain loop on WordLlama in batches of 32 (127-146 against 59-110 ms per 1k texts of 64 words, medians under load; up to 3.0x one text at a time), in the extra tensors between stages (`[n, len, 1024]` states before pooling) and in truncation coming after the lookup: the plain loop sums only the first `dims` columns, the graph looks up all 1,024 and truncates after pooling, so truncation saves nothing in the graph (64 dims costs what 1,024 does) while it saves 2-3x in the loop. Either way a WordLlama text costs well under a millisecond, 300-1,000 times less than a bge-small text (E387: 30-100 ms).
+  4. Reuse is exactly the unchanged documents (99.0% and 90.0%), and the incremental root equals the from-scratch root in every run. Time: at 1% changed, 12x faster than from scratch with default store options and 68x with fast options; at 10%, 1.4x and 8.2x. With default options the update's time is the store's write planner on the edited output graph (1,000 edits of 10,000 took 643-772 ms to write, against 25-180 ms for a whole graph written into an empty store: the planner searches the earlier version's chunks for a base), not the embedding (54 ms for 1,000 texts).
+  5. Stored bytes: a document's vector at 1,024 dims adds 3,874 bytes (4,096 raw: the output graph, records and spec are small; random floats barely compress); an update adds about 4.0 KB a changed document (4.2-6.1 KB with fast options, which skip delta encoding). An `H` record is about 100 bytes a corpus version. `keep` doubles the first width's bytes (77.5 MB for 10,000 documents at 1,024) and saves 3.7-13x on each further width (0.15-0.49 s against 1.2-2.0 s).
+- Verdict: **met** as an option behind `embed` (on synthetic weights): every requested node kind, the id rule, WordLlama and E387's BERT as graphs equal to their direct implementations (BERT bit-equal), memoized re-embedding that runs only changed documents (99% / 90% reuse, roots equal to from scratch) and a documented entry point. The real-weight run and OfficeQA quality are not measured here (weights refused by the network policy; OfficeQA is another experiment's). The graph is 1.2-2.2x slower than a plain loop for WordLlama and gains nothing from truncation without a planning step.
+- Not done: the real weights and their quality on OfficeQA (above; the other experiment calls `TextEmbedder`); a Llama 3 tokenizer (tests use a whitespace word vocabulary; WordLlama's real tokenizer is a byte-level BPE, which `tokenize` reads like any `tokenizer.json`); a check that WordLlama's released folder layout, tensor name, special-token setting and 512-token truncation match the loader's defaults (owner run); a plan that moves `truncate` before `lookup` (mean pooling is linear, so the same vectors from a narrower table) without changing the id; DAG-shaped graphs (stages are a chain; BERT's mask travels with the states); per-text memo across corpora (two corpora with the same text each run it once; E255's `embeds` cache does that by content and could take a `TextEmbedder` as its callback); a stage for int8 or binarized vectors; the Mac.
+- Owner choices: (1) whether a graph embedder's vectors should be stored under the graph id (as here) or whether the BERT graph should reuse E387's `Embedder::id`, since their vectors are bit-equal (sharing would let E387's stored vectors serve the graph); (2) WordLlama defaults to confirm on the real folder: no special tokens (no begin-of-text), truncation at 512 tokens, the tensor-name list, and which Matryoshka width OfficeQA should use (64-1,024; `keep` makes trying several cheap); (3) whether `keep` (a second stored vector a document for the first width) should be on for corpora that will be asked at several widths; (4) whether graph embedders belong in `embeds` (E255) and `db serve` (E358) as a vector source; (5) whether to stop the write planner from searching for bases when editing a derived output graph (the default-options update cost).
+- Checks: `tests/embed_graph.rs`, 7 tests: WordLlama's graph equals a plain loop to 1e-5 (f32 and f16 weights; 1,024, 64 and 16 dims; batches of all, 1 and 5; an empty text gives zeros, unknown words, a 700-word text truncated at 512); `cls` and `max` pooling equal a plain loop and share the lookup prefix's id; E387's BERT as a graph equals `Embedder::embed` (bit-equal in E387's batch, 1e-5 in batches of 1 and 2, query and passage roles through `TextEmbedder`); ids differ for 7 variants (width, no truncation, `max_tokens`, special tokens, tokenizer bytes, weights; BERT `max_tokens` and config), a spec read back from a store builds the same id and vectors, other weights under a pinned name are refused, an unknown kind, a reordered chain, non-canonical parameters and chains that do not end in vectors are refused; a corpus of 201 documents (one duplicate text) embeds 200 distinct texts, reruns as a memo hit, re-embeds 6 after 5 changes, a removal and an addition (195 reused) with the root of a from-scratch build in another store, another graph over the same versions runs in full, fsck and fsck_deep clean; `keep` serves a second width from the kept pooled vectors (0 texts run, 60 resumed, same root as without `keep`) and updates both from a delta; the entry point opens a WordLlama folder at a width and refuses a width wider than the matrix. Mutations (not committed), each caught: the id chain ignoring parameters (2 tests fail), an update keeping removed documents (1), mean pooling ignoring the mask (2), an update treating a changed text as unchanged (2), the weights' pin skipped (1), `l2` without the zero guard (1). `cargo test --release --features embed --no-fail-fast`: 560 passed, 0 failed, 6 ignored. `cargo clippy --release --features embed --all-targets -q -- -D warnings` clean; rustfmt clean on the new files. Fixed bench (`cargo run --release --features embed --example bench -- --json`, the feature only adds modules): north_score 0.3060, sharing_kernel 0.9496, as main. Privacy scan (`.github/privacy/scan.py --all`) clean. `ikam-compute` not touched.
+- Run: `cargo test --release --features embed --test embed_graph`; `cargo run --release --features embed --example e464_graph_embedders -- synth 32000 1024 10000` (and with `IKAM_E464_FAST=1`), `-- full-shape`, `-- bert-shape 128`; on a machine with the model: `-- folder MODEL_DIR [DOCS]`. Raw outputs are not committed.

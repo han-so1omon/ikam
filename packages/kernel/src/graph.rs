@@ -16,7 +16,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::object::{Found, graph_scan};
-use crate::{Error, Graph, Id, Node, Object, Repo, Store, node_key};
+use crate::{Arg, Error, Graph, Id, Node, Object, Repo, Store, Target, node_key};
+
+/// E450: computations over graphs kept up to date from deltas (opt-in).
+pub mod compute;
+/// E452: graph derivations, the read interface for graph functions, and
+/// the link index (opt-in).
+pub mod derive;
+/// E452: WASM graph functions reading through read-only host imports.
+pub mod wasm_read;
 
 /// A node that differs between two graphs: `(label, before, after)`.
 pub type NodeChange = (String, Option<Node>, Option<Node>);
@@ -38,13 +46,43 @@ pub enum Keys {
     Any,
 }
 
+/// Bounds on a prolly tree's chunk sizes, in encoded bytes (E448): `leaf`
+/// for node chunks, `parent` for the levels above. The default is the
+/// store's fixed rule, 4 KiB to 32 KiB at every level; other bounds give
+/// other (equally valid) trees of the same graph, so one graph has one
+/// root per setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkSizes {
+    pub leaf: (usize, usize),
+    pub parent: (usize, usize),
+}
+
+impl ChunkSizes {
+    /// The same bounds at every level (E447's `(min, max)`).
+    pub fn uniform(min: usize, max: usize) -> ChunkSizes {
+        ChunkSizes {
+            leaf: (min, max),
+            parent: (min, max),
+        }
+    }
+}
+
+impl Default for ChunkSizes {
+    fn default() -> Self {
+        ChunkSizes {
+            leaf: (MIN_CHUNK, MAX_CHUNK),
+            parent: (MIN_CHUNK, MAX_CHUNK),
+        }
+    }
+}
+
 /// True if a chunk of `size` bytes ends after the entry labelled `label`:
-/// the boundary probability rises linearly from 0 at `MIN_CHUNK` to 1 at
-/// `MAX_CHUNK`, decided by the label's hash alone.
-fn ends_chunk(label: &str, size: usize) -> bool {
+/// the boundary probability rises linearly from 0 at the lower bound
+/// (`MIN_CHUNK` by default) to 1 at the upper (`MAX_CHUNK`), decided by
+/// the label's hash alone.
+fn ends_chunk(label: &str, size: usize, (min, max): (usize, usize)) -> bool {
     let h = u64::from_be_bytes(node_key(label)) as f64 / u64::MAX as f64;
-    size >= MAX_CHUNK
-        || (size >= MIN_CHUNK && h < (size - MIN_CHUNK) as f64 / (MAX_CHUNK - MIN_CHUNK) as f64)
+    size >= max || (size >= min && h < (size - min) as f64 / (max - min) as f64)
 }
 
 /// Encoded size of a node, as chunk boundaries count it.
@@ -58,11 +96,16 @@ fn child_size(c: &(String, Id)) -> usize {
 }
 
 /// Cut `items` (label, encoded size) into chunks; returns end indices.
-fn cut<T>(items: &[T], label: impl Fn(&T) -> &str, size: impl Fn(&T) -> usize) -> Vec<usize> {
+fn cut<T>(
+    items: &[T],
+    label: impl Fn(&T) -> &str,
+    size: impl Fn(&T) -> usize,
+    bounds: (usize, usize),
+) -> Vec<usize> {
     let (mut ends, mut acc) = (Vec::new(), 0);
     for (i, item) in items.iter().enumerate() {
         acc += size(item);
-        if ends_chunk(label(item), acc) {
+        if ends_chunk(label(item), acc, bounds) {
             ends.push(i + 1);
             acc = 0;
         }
@@ -98,7 +141,7 @@ impl<S: Store> Repo<S> {
         }
         let mut level: Vec<(String, Id)> = Vec::new();
         let mut start = 0;
-        for end in cut(&nodes, |n| &n.label, node_size) {
+        for end in cut(&nodes, |n| &n.label, node_size, self.graph_chunks.leaf) {
             let chunk = nodes[start..end].to_vec();
             let first = chunk.first().map_or(String::new(), |n| n.label.clone());
             level.push((first, self.put(&Object::Graph(Graph::Nodes(chunk)))?));
@@ -114,7 +157,7 @@ impl<S: Store> Repo<S> {
         while level.len() > 1 {
             height += 1;
             let (mut parents, mut start) = (Vec::new(), 0);
-            for end in cut(&level, |c| &c.0, child_size) {
+            for end in cut(&level, |c| &c.0, child_size, self.graph_chunks.parent) {
                 let children = level[start..end].to_vec();
                 let id = self.put(&Object::Graph(Graph::Children(height, children)))?;
                 parents.push((level[start].0.clone(), id));
@@ -125,7 +168,7 @@ impl<S: Store> Repo<S> {
         Ok(level[0].1)
     }
 
-    fn graph_chunk(&self, id: &Id) -> Result<Graph, Error> {
+    pub(crate) fn graph_chunk(&self, id: &Id) -> Result<Graph, Error> {
         graph_decode(id, &self.graph_encoded(id)?)
     }
 
@@ -150,7 +193,12 @@ impl<S: Store> Repo<S> {
     /// both are walked a level at a time, and a chunk id on both sides'
     /// frontier is dropped from each. Labels are unique in a graph, so a
     /// shared subtree holds the same nodes on both sides and no change.
-    fn leaves_not_shared(&self, a: &Id, b: &Id) -> Result<(Vec<Id>, Vec<Id>), Error> {
+    fn leaves_not_shared(
+        &self,
+        a: &Id,
+        b: &Id,
+        reads: &mut usize,
+    ) -> Result<(Vec<Id>, Vec<Id>), Error> {
         let (mut fa, mut fb) = (vec![*a], vec![*b]);
         let (mut la, mut lb) = (Vec::new(), Vec::new());
         while !fa.is_empty() || !fb.is_empty() {
@@ -178,6 +226,7 @@ impl<S: Store> Repo<S> {
             for (front, leaves) in [(&mut fa, &mut la), (&mut fb, &mut lb)] {
                 let mut next = Vec::new();
                 for id in front.drain(..) {
+                    *reads += 1;
                     match self.graph_chunk(&id)? {
                         Graph::Nodes(_) => leaves.push(id),
                         Graph::Children(_, children) => {
@@ -192,13 +241,14 @@ impl<S: Store> Repo<S> {
     }
 
     /// Ids of the node chunks under `root`, in label order.
-    fn graph_leaves(&self, root: &Id) -> Result<Vec<Id>, Error> {
+    fn graph_leaves(&self, root: &Id, reads: &mut usize) -> Result<Vec<Id>, Error> {
+        *reads += 1;
         match self.graph_chunk(root)? {
             Graph::Nodes(_) => Ok(vec![*root]),
             Graph::Children(_, children) => {
                 let mut out = Vec::new();
                 for (_, id) in children {
-                    out.extend(self.graph_leaves(&id)?);
+                    out.extend(self.graph_leaves(&id, reads)?);
                 }
                 Ok(out)
             }
@@ -484,15 +534,31 @@ impl<S: Store> Repo<S> {
     /// Nodes that differ between two graphs: `(label, before, after)`.
     /// Chunks the two share are skipped without being read.
     pub fn graph_diff(&self, a: &Id, b: &Id) -> Result<Vec<NodeChange>, Error> {
-        let (la, lb) = match self.prune_diff {
-            true => self.leaves_not_shared(a, b)?,
-            false => (self.graph_leaves(a)?, self.graph_leaves(b)?),
+        Ok(self.graph_diff_counted(a, b, self.prune_diff)?.0)
+    }
+
+    /// `graph_diff`, pruning shared subtrees or not as `prune` says, and
+    /// counting the chunks it reads (E446).
+    pub fn graph_diff_counted(
+        &self,
+        a: &Id,
+        b: &Id,
+        prune: bool,
+    ) -> Result<(Vec<NodeChange>, usize), Error> {
+        let mut reads = 0;
+        let (la, lb) = match prune {
+            true => self.leaves_not_shared(a, b, &mut reads)?,
+            false => (
+                self.graph_leaves(a, &mut reads)?,
+                self.graph_leaves(b, &mut reads)?,
+            ),
         };
         let (sa, sb): (HashSet<Id>, HashSet<Id>) =
             (la.iter().copied().collect(), lb.iter().copied().collect());
         let mut side: BTreeMap<String, (Option<Node>, Option<Node>)> = BTreeMap::new();
         for (leaves, other, before) in [(&la, &sb, true), (&lb, &sa, false)] {
             for leaf in leaves.iter().filter(|l| !other.contains(l)) {
+                reads += 1;
                 if let Graph::Nodes(nodes) = self.graph_chunk(leaf)? {
                     for n in nodes {
                         let slot = side.entry(n.label.clone()).or_default();
@@ -505,11 +571,12 @@ impl<S: Store> Repo<S> {
                 }
             }
         }
-        Ok(side
+        let changes = side
             .into_iter()
             .filter(|(_, (x, y))| x != y)
             .map(|(label, (x, y))| (label, x, y))
-            .collect())
+            .collect();
+        Ok((changes, reads))
     }
 }
 
@@ -797,6 +864,10 @@ impl<S: Store> Repo<S> {
         load: impl Fn(&Self, &mut Upper, &Id) -> Result<Vec<T>, Error>,
         make: impl Fn(Vec<T>) -> Result<Graph, Error>,
     ) -> Result<Vec<Run>, Error> {
+        let bounds = match height {
+            0 => self.graph_chunks.leaf,
+            _ => self.graph_chunks.parent,
+        };
         let put = |r: &mut Self, items: Vec<T>| -> Result<(String, Id), Error> {
             let first = items[0].label().to_string();
             Ok((first, r.put(&Object::Graph(make(items)?))?))
@@ -824,7 +895,7 @@ impl<S: Store> Repo<S> {
                 old.push(cur);
                 for item in items {
                     acc += item.size();
-                    let ends = ends_chunk(item.label(), acc);
+                    let ends = ends_chunk(item.label(), acc, bounds);
                     buf.push(item);
                     if ends {
                         new.push(put(self, std::mem::take(&mut buf))?);
@@ -921,7 +992,7 @@ impl<S: Store> Repo<S> {
             };
             for n in nodes.into_iter().filter(|n| !in_range(&n.label, lo, hi)) {
                 acc += node_size(&n);
-                let ends = ends_chunk(&n.label, acc);
+                let ends = ends_chunk(&n.label, acc, self.graph_chunks.leaf);
                 buf.push(n);
                 if ends {
                     emit(self, &mut buf)?;
@@ -938,6 +1009,21 @@ impl<S: Store> Repo<S> {
             return self.put_graph(Vec::new());
         }
         self.put_parents(out, 1)
+    }
+}
+
+impl<S: Store> Repo<S> {
+    /// A node target for `payload` (E447): the bytes themselves
+    /// ([`Target::Inline`]) when there are at most `inline_max` of them,
+    /// else a content of its own. Inline, a payload costs its bytes in the
+    /// leaf chunk, compressed with its neighbours, and no object or id; as a
+    /// content it is kept apart, so an edit to its node leaves it, and an
+    /// edit beside it leaves the chunk's other payloads, where they are.
+    pub fn put_payload(&mut self, payload: &[u8], inline_max: usize) -> Result<Target, Error> {
+        if payload.len() <= inline_max {
+            return Ok(Target::Inline(payload.to_vec()));
+        }
+        Ok(Target::Content(Arg::Whole(self.put_content(payload)?.id)))
     }
 }
 

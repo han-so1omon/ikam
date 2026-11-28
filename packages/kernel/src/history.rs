@@ -84,7 +84,26 @@ impl<S: Store> Repo<S> {
     /// read through a derivation checks its output anyway. Every record is
     /// still hash-checked.
     fn check_object(&self, id: &Id, deep: bool) -> Result<(), Error> {
-        if let Object::Derivation(d) = self.get(id)?
+        let obj = self.get(id)?;
+        // A recorded step's output (E441) is never rebuilt: its bytes, or a
+        // storage plan that rebuilds them exactly, must be here.
+        let kept = |out: &Id| -> Result<(), Error> {
+            match self.store.has(out)
+                || (self.derivations(out)?.iter()).any(|d| crate::func::is_plan(&d.func))
+            {
+                true => Ok(()),
+                false => Err(Error::NotFound(*out)),
+            }
+        };
+        match &obj {
+            // A graph derivation (E452): its graphs must be here; a deep
+            // check recomputes the output in full and compares roots.
+            Object::GraphDerivation(d) => return self.check_graph_derivation(d, deep),
+            Object::Run(r) => return kept(&r.output),
+            Object::Derivation(d) if d.func == crate::func::recorded() => return kept(&d.output),
+            _ => {}
+        }
+        if let Object::Derivation(d) = obj
             && (deep || !self.store.has(&d.output))
         {
             let out = self.eval(&d.func, &d.args, &mut Cx::default())?;
@@ -135,12 +154,15 @@ impl<S: Store> Repo<S> {
                 Ok(Object::Graph(Graph::Children(_, children))) => {
                     stack.extend(children.into_iter().map(|(_, id)| id))
                 }
+                // A ref may name a recorded step (E428, the step cache): its
+                // output is live, and gc keeps its inputs with it.
+                Ok(Object::Run(r)) => files.push(r.output),
                 Ok(Object::Graph(Graph::Nodes(nodes))) => {
                     for n in nodes {
                         match n.target {
                             Target::Content(a) => files.push(a.id()),
                             Target::Object(id) => stack.push(id),
-                            Target::None => {}
+                            Target::None | Target::Inline(_) => {}
                         }
                     }
                 }
@@ -173,13 +195,49 @@ impl<S: Store> Repo<S> {
         Ok((content, records))
     }
 
+    /// E414: point every ref whose name starts with `prefix` at a commit of
+    /// its current tree, with the same message and no parent, so what only
+    /// its earlier commits reach (a database's earlier view chunks, E412)
+    /// is left for `gc`. History before the head is given up; the head's
+    /// tree, and so everything read from it, is the same. A ref that names
+    /// no commit, or a commit with no parent, is left as it is. Returns each
+    /// ref moved, with its commit before and after.
+    pub fn squash_refs(&mut self, prefix: &str) -> Result<Vec<(String, Id, Id)>, Error> {
+        let mut moved = Vec::new();
+        for (name, head) in self.store.refs()? {
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            let Ok(Object::Commit(c)) = self.get(&head) else {
+                continue;
+            };
+            if c.parents.is_empty() {
+                continue;
+            }
+            let squashed = self.put(&Object::Commit(Commit {
+                tree: c.tree,
+                parents: Vec::new(),
+                message: c.message,
+            }))?;
+            self.store.set_ref(&name, Some(head), squashed)?;
+            moved.push((name, head, squashed));
+        }
+        Ok(moved)
+    }
+
     /// Delete every object that no ref needs. Every derivation of live
     /// content is kept along with its inputs, so live content stays
     /// reconstructible and keeps its provenance; claims are kept while both
     /// endpoints are live. Returns the number of objects deleted.
     pub fn gc(&mut self) -> Result<usize, Error> {
         let (mut objects, files) = self.reachable()?;
-        let (content, records) = self.closure(files, |_| true)?;
+        let (mut content, mut records) = self.closure(files, |_| true)?;
+        // Recorded steps (E441) of live content are kept, with their inputs.
+        self.add_runs(&mut content, &mut records, |_| true)?;
+        // Graph derivations (E452) of live graphs, with their inputs.
+        if self.add_graph_derivations(&mut objects, &mut content, &mut records)? {
+            self.add_runs(&mut content, &mut records, |_| true)?;
+        }
         objects.extend(records);
         // Dictionaries, groups and contexts that live stored encodings need:
         // every object their id prefix may name, and what those need in
@@ -246,12 +304,27 @@ impl<S: Store> Repo<S> {
         // ones only another derivation among `ids` can produce.
         let mut derivations = vec![None; ids.len()];
         let mut produces: std::collections::HashMap<Id, Vec<usize>> = Default::default();
+        // A graph derivation (E452) reads its graphs, function and content.
+        let mut graph_reads: Vec<Vec<Id>> = vec![Vec::new(); ids.len()];
         for (i, id) in ids.iter().enumerate() {
-            if object_tag(&self.store.read_head(id, 2)?) == Some(b'D')
-                && let Ok(Object::Derivation(d)) = self.get(id)
-            {
-                produces.entry(d.output).or_default().push(i);
-                derivations[i] = Some(d);
+            match object_tag(&self.store.read_head(id, 2)?) {
+                Some(b'D') => {
+                    if let Ok(Object::Derivation(d)) = self.get(id) {
+                        produces.entry(d.output).or_default().push(i);
+                        derivations[i] = Some(d);
+                    }
+                }
+                Some(b'H') => {
+                    if let Ok(Object::GraphDerivation(d)) = self.get(id) {
+                        graph_reads[i] = d
+                            .args
+                            .iter()
+                            .map(Arg::id)
+                            .chain([d.func, d.output])
+                            .collect();
+                    }
+                }
+                _ => {}
             }
         }
         for (i, id) in ids.iter().enumerate() {
@@ -259,6 +332,7 @@ impl<S: Store> Repo<S> {
             object[i] = object_tag(&head).is_some();
             let read: Vec<Id> = (derivations[i].iter())
                 .flat_map(|d| d.args.iter().map(Arg::id).chain([d.func, d.output]))
+                .chain(graph_reads[i].iter().copied())
                 .collect();
             let mut named: Vec<usize> = (needs(&head).into_iter())
                 .chain(tree_content(&head).as_ref().map(|c| &c.as_bytes()[..]))

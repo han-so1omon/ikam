@@ -31,9 +31,12 @@
 //!
 //! Nothing in the default paths calls this module.
 
+mod fast;
+mod fragments;
 mod table;
 mod text;
 
+pub use fragments::{ArcChange, Change, InlineCodec, Layout, Link, NetDelta};
 pub use table::Table;
 
 use std::collections::BTreeMap;
@@ -127,6 +130,30 @@ pub struct Firing {
     /// The work's output, when the firing was made with `net_fire_output`
     /// (E271).
     pub output: Option<Id>,
+    /// The step that made the output, when the firing was made with
+    /// `net_fire_step` (E441): a derivation for a pure transition, a
+    /// recorded step for a command or an agent.
+    pub step: Option<Id>,
+    /// The version of the net the firing ran under (E422): the id of the
+    /// net's canonical text ([`Net::version_id`]), on a net whose database
+    /// tracks versions ([`net_track_versions`](Repo::net_track_versions)).
+    pub net: Option<Id>,
+}
+
+/// The work a firing runs (E441, `net_fire_step`).
+#[derive(Clone, Debug)]
+pub enum Step<'a> {
+    /// For a `pure` transition: `func(args)`, applied as a derivation.
+    Pure { func: Id, args: Vec<Arg> },
+    /// For a `cmd` or `agent` transition: a recorded step. `output` is the
+    /// work's bytes when it ran outside the kernel; without it the kernel
+    /// runs `func` (a WASM module, floats pinned).
+    Recorded {
+        func: Id,
+        args: Vec<Arg>,
+        output: Option<&'a [u8]>,
+        check: Option<crate::Check>,
+    },
 }
 
 fn valid_name(s: &str) -> bool {
@@ -145,6 +172,14 @@ impl Net {
         self.places.iter().find(|p| p.name == name)
     }
 
+    /// The id this version of the net goes by (E422): the content id of
+    /// its canonical text ([`to_text`](Net::to_text)). Two nets with the
+    /// same places and transitions have the same id, whatever comments or
+    /// spacing a file holding them has.
+    pub fn version_id(&self) -> Id {
+        Id::of_content(self.to_text().as_bytes())
+    }
+
     pub fn transition(&self, name: &str) -> Option<&Transition> {
         self.transitions.iter().find(|t| t.name == name)
     }
@@ -159,10 +194,13 @@ impl Net {
             return Err(invalid("net", &self.name));
         }
         let mut seen = std::collections::BTreeSet::new();
+        // Place names, so an arc's place is found in constant time (E446).
+        let mut places = std::collections::HashSet::new();
         for p in &self.places {
             if !valid_name(&p.name) || !seen.insert(p.name.as_str()) {
                 return Err(invalid("place", &p.name));
             }
+            places.insert(p.name.as_str());
             if p.colored && p.initial > 0 {
                 return Err(invalid("colored place with initial tokens", &p.name));
             }
@@ -175,7 +213,7 @@ impl Net {
                 return Err(invalid("transition with no arcs", &t.name));
             }
             for a in t.inputs.iter().chain(&t.outputs) {
-                if self.place(&a.place).is_none() {
+                if !places.contains(a.place.as_str()) {
                     return Err(invalid("arc to an undefined place", &a.place));
                 }
                 if a.weight == 0 {
@@ -452,15 +490,33 @@ fn encode_record(f: &Firing) -> Vec<u8> {
     // keep E269's bytes.
     if let Some(o) = &f.output {
         s += &format!("{o}\n");
+        // A sixth, the step, only with an output (E441).
+        if let Some(st) = &f.step {
+            s += &format!("{st}\n");
+        }
+    }
+    // Last, and only on a net that tracks versions (E422), so every other
+    // record keeps its bytes: `net <id>`, which no positional line starts
+    // with.
+    if let Some(v) = &f.net {
+        s += &format!("net {v}\n");
     }
     s.into_bytes()
 }
 
 fn decode_record(key: &str, bytes: &[u8]) -> Result<Firing, Error> {
     let s = std::str::from_utf8(bytes).map_err(|_| Error::Decode("net firing"))?;
-    let l: Vec<&str> = s.lines().collect();
+    let mut l: Vec<&str> = s.lines().collect();
     let id = |s: &str| s.parse::<Id>();
-    if l.len() != 4 && l.len() != 5 {
+    let net = match l.last().and_then(|x| x.strip_prefix("net ")) {
+        Some(v) => {
+            let v = id(v)?;
+            l.pop();
+            Some(v)
+        }
+        None => None,
+    };
+    if !(4..=6).contains(&l.len()) {
         return Err(Error::Decode("net firing"));
     }
     Ok(Firing {
@@ -470,6 +526,8 @@ fn decode_record(key: &str, bytes: &[u8]) -> Result<Firing, Error> {
         before: id(l[2])?,
         after: id(l[3])?,
         output: l.get(4).map(|o| id(o)).transpose()?,
+        step: l.get(5).map(|o| id(o)).transpose()?,
+        net,
     })
 }
 
@@ -841,7 +899,7 @@ impl<S: Store> Repo<S> {
         token: Option<&str>,
         key: &str,
     ) -> Result<(Db, Firing), Error> {
-        self.fire_inner(db, net, transition, token, key, None)
+        self.fire_inner(db, net, transition, token, key, None, None, None)
     }
 
     /// Fire as `net_fire`, recording the work's output in the same append
@@ -859,7 +917,7 @@ impl<S: Store> Repo<S> {
         key: &str,
         output: &[u8],
     ) -> Result<(Db, Firing), Error> {
-        self.fire_inner(db, net, transition, token, key, Some(output))
+        self.fire_inner(db, net, transition, token, key, Some(output), None, None)
     }
 
     /// Whether `output` (the work recomputed) matches what the firing under
@@ -876,6 +934,95 @@ impl<S: Store> Repo<S> {
             .map(|(id, _)| id == Id::of_content(output)))
     }
 
+    /// Fire `transition` through an executable step (E441), so a net's work
+    /// and a stored function share one model: a `pure` transition applies
+    /// `func(args)` as a derivation (re-evaluated by fsck and
+    /// [`net_verify_steps`](Repo::net_verify_steps)); a `cmd` or `agent`
+    /// transition records its output as a recorded step (kept, never
+    /// rebuilt; a rerun is a check). A `human` transition runs no step. The
+    /// firing record names the output and the step. A retry with the same
+    /// key and the same step changes nothing.
+    pub fn net_fire_step(
+        &mut self,
+        db: &Db,
+        net: &Net,
+        transition: &str,
+        token: Option<&str>,
+        key: &str,
+        step: Step<'_>,
+    ) -> Result<(Db, Firing), Error> {
+        let t = net
+            .transition(transition)
+            .ok_or_else(|| invalid("transition", transition))?;
+        let (output, record) = match (t.kind, step) {
+            (Kind::Pure, Step::Pure { func, args }) => {
+                let output = self.apply(func, args.clone())?;
+                let d = crate::Derivation { output, func, args };
+                (output, crate::Object::Derivation(d).id())
+            }
+            (
+                Kind::Cmd | Kind::Agent,
+                Step::Recorded {
+                    func,
+                    args,
+                    output,
+                    check,
+                },
+            ) => self.record_step(func, args, output, check, crate::step::Design::Run)?,
+            (kind, _) => {
+                return Err(Error::Exec(format!(
+                    "transition {transition} is {}: no step of that kind",
+                    kind.name()
+                )));
+            }
+        };
+        let bytes = self.read_content(&output)?;
+        self.fire_inner(
+            db,
+            net,
+            transition,
+            token,
+            key,
+            Some(&bytes),
+            Some(record),
+            None,
+        )
+    }
+
+    /// Check every firing made through a step (E441), in log order, by the
+    /// same code that reconstructs files: a pure step is evaluated again
+    /// and must give its output; a recorded step's output must still be
+    /// here as bytes, and a step the kernel can run (a WASM function) is
+    /// rerun and must give the same bits. Returns each firing's key and
+    /// whether it passed.
+    pub fn net_verify_steps(&mut self, db: &Db, net: &str) -> Result<Vec<(String, bool)>, Error> {
+        let mut out = Vec::new();
+        for f in self.net_firings(db, net)? {
+            let (Some(step), Some(output)) = (f.step, f.output) else {
+                continue;
+            };
+            let ok = match self.get(&step)? {
+                crate::Object::Derivation(d) if d.func != crate::func::recorded() => {
+                    let (bytes, _) = self.evaluate(&d.func, &d.args)?;
+                    d.output == output && Id::of_content(&bytes) == output
+                }
+                _ => {
+                    let kept = self.read_content(&output).is_ok();
+                    let runs = self.rerun(&step, None);
+                    kept && match runs {
+                        Ok(r) => r.first == output && r.same,
+                        // Work done outside the kernel: kept is the check.
+                        Err(Error::Exec(_)) => true,
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
+            out.push((f.key, ok));
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn fire_inner(
         &mut self,
         db: &Db,
@@ -884,6 +1031,8 @@ impl<S: Store> Repo<S> {
         token: Option<&str>,
         key: &str,
         output: Option<&[u8]>,
+        step: Option<Id>,
+        at: Option<Id>,
     ) -> Result<(Db, Firing), Error> {
         if !valid_name(key) {
             return Err(invalid("firing key", key));
@@ -895,13 +1044,23 @@ impl<S: Store> Repo<S> {
         }
         let p = prefix(&net.name);
         let rec_key = format!("{p}fire/{key}");
+        // E449: `net_fire_at` names the version it read by its root.
+        let version = match at {
+            Some(root) => Some(root),
+            None => self.tracked_version(db, net)?,
+        };
         if let Some(bytes) = self.db_get(db, &rec_key)? {
             let f = decode_record(key, &bytes)?;
             let same_output = match output {
                 None => true,
                 Some(o) => f.output == Some(Id::of_content(o)),
             };
-            if f.transition != transition || f.token.as_deref() != token || !same_output {
+            if f.transition != transition
+                || f.token.as_deref() != token
+                || !same_output
+                || f.step != step
+                || f.net != version
+            {
                 return Err(Error::IdempotencyConflict(rec_key));
             }
             return Ok((*db, f));
@@ -910,7 +1069,7 @@ impl<S: Store> Repo<S> {
             .transition(transition)
             .ok_or_else(|| invalid("transition", transition))?;
         if let Some(h) = self.hash_state(db, &net.name)? {
-            return self.fire_sum(db, net, t, token, key, output, h);
+            return self.fire_sum(db, net, t, token, key, output, step, version, h);
         }
         let before = self.net_marking(db, &net.name)?;
         let after = net
@@ -928,6 +1087,8 @@ impl<S: Store> Repo<S> {
             before: marking_id(&before),
             after: marking_id(&after),
             output,
+            step,
+            net: version,
         };
         let mut events = Vec::new();
         let places: std::collections::BTreeSet<&String> =
@@ -985,6 +1146,8 @@ impl<S: Store> Repo<S> {
         token: Option<&str>,
         key: &str,
         output: Option<&[u8]>,
+        step: Option<Id>,
+        version: Option<Id>,
         mut acc: Acc,
     ) -> Result<(Db, Firing), Error> {
         let before = acc.digest();
@@ -1055,6 +1218,8 @@ impl<S: Store> Repo<S> {
             before,
             after,
             output,
+            step,
+            net: version,
         };
         let hk = match acc {
             Acc::Sum(_) => format!("{p}hash"),
@@ -1105,6 +1270,222 @@ impl<S: Store> Repo<S> {
         }
     }
 
+    /// Store `net` as a file (E422): its canonical text at `path` in tree
+    /// `root` (None: an empty tree), as any other file is stored, so it is
+    /// versioned by commits, diffed and fragmented as text, and a tree may
+    /// hold any number of nets. Returns the new tree and the net's
+    /// [`version_id`](Net::version_id).
+    pub fn put_net_file(
+        &mut self,
+        root: Option<Id>,
+        path: &str,
+        net: &Net,
+    ) -> Result<(Id, Id), Error> {
+        net.check()?;
+        let id = self.put_content(net.to_text().as_bytes())?.id;
+        let edit = crate::worktree::Edit::Put {
+            path: path.into(),
+            id,
+        };
+        Ok((self.edit_tree(root, &[edit])?, id))
+    }
+
+    /// The net held as a file at `path` in `rev` (a commit or a tree): the
+    /// version that commit holds. The file may be written by hand, comments
+    /// and all; it is parsed with [`Net::parse`].
+    pub fn net_file(&self, rev: &Id, path: &str) -> Result<Net, Error> {
+        let mut tree = crate::snapshot::tree_of(self, rev)?;
+        let parts = crate::worktree::split_path(path)?;
+        let (last, dirs) = parts.split_last().expect("split_path is never empty");
+        let entry = |r: &Self, t: &Id, name: &str, kind: crate::Kind| -> Result<Id, Error> {
+            let crate::Object::Tree(entries) = r.get(t)? else {
+                return Err(Error::WrongKind(*t));
+            };
+            (entries.into_iter())
+                .find(|e| e.name == name && e.kind == kind)
+                .map(|e| e.id)
+                .ok_or_else(|| Error::InvalidName(path.into()))
+        };
+        for d in dirs {
+            tree = entry(self, &tree, d, crate::Kind::Tree)?;
+        }
+        let id = entry(self, &tree, last, crate::Kind::File)?;
+        let bytes = self.read_content(&id)?;
+        Net::parse(std::str::from_utf8(&bytes).map_err(|_| Error::Decode("net text"))?)
+    }
+
+    /// Every net held as a file in `rev` (paths ending `.net`), in path
+    /// order, with the file's content id.
+    pub fn net_files(&self, rev: &Id) -> Result<Vec<(String, Id)>, Error> {
+        let mut out = Vec::new();
+        let mut stack = vec![(String::new(), crate::snapshot::tree_of(self, rev)?)];
+        while let Some((dir, t)) = stack.pop() {
+            let crate::Object::Tree(entries) = self.get(&t)? else {
+                return Err(Error::WrongKind(t));
+            };
+            for e in entries {
+                let path = match dir.is_empty() {
+                    true => e.name.clone(),
+                    false => format!("{dir}/{}", e.name),
+                };
+                match e.kind {
+                    crate::Kind::Tree => stack.push((path, e.id)),
+                    crate::Kind::File if e.name.ends_with(".net") => out.push((path, e.id)),
+                    _ => {}
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// The net whose [`version_id`](Net::version_id) is `id`, read back
+    /// from the store; or, when `id` is no net's text, the net whose
+    /// fragment root it is (E446, [`put_net_fragments`](Repo::put_net_fragments)).
+    pub fn net_version(&self, id: &Id) -> Result<Net, Error> {
+        match self.net_text_version(id) {
+            Ok(net) => Ok(net),
+            Err(e) => match self.get(id) {
+                Ok(crate::Object::Graph(_)) => self.net_fragments(id),
+                _ => Err(e),
+            },
+        }
+    }
+
+    fn net_text_version(&self, id: &Id) -> Result<Net, Error> {
+        let bytes = self.read_content(id)?;
+        let net = Net::parse(std::str::from_utf8(&bytes).map_err(|_| Error::Decode("net text"))?)?;
+        if net.version_id() != *id {
+            return Err(Error::Decode("net version: not a net's canonical text"));
+        }
+        Ok(net)
+    }
+
+    /// Track versions on `net` (E422; off unless called): from here on each
+    /// firing records the version of the net it was fired with (one more
+    /// line on its record), and that version's text is kept, so the net can
+    /// be edited while it runs and every firing still replays against the
+    /// version it ran under ([`net_replay_versions`](Repo::net_replay_versions)).
+    /// Call after `net_init` (or a hashed init) of this same version, before
+    /// the first firing. An edited version fires on the same marking: its
+    /// new places start empty, and initial tokens count only at init.
+    pub fn net_track_versions(&mut self, db: &Db, net: &Net) -> Result<Db, Error> {
+        net.check()?;
+        let id = self.put_content(net.to_text().as_bytes())?.id;
+        self.track_from(db, net, id.to_string())
+    }
+
+    /// [`net_track_versions`](Repo::net_track_versions) with each version
+    /// named by its fragment root (E446): every firing stores `net` as
+    /// fragments laid out as `layout` says (what an earlier version wrote
+    /// is found, not written again) and names the root. Replay reads each
+    /// root back with [`net_version`](Repo::net_version). The tracking key
+    /// holds the first root and the layout, so a firing knows the form.
+    pub fn net_track_fragments(&mut self, db: &Db, net: &Net, layout: Layout) -> Result<Db, Error> {
+        let layout = test_layout(layout);
+        let id = self.put_net_fragments(net, layout)?;
+        self.track_from(db, net, format!("{id} {}", layout.name()))
+    }
+
+    fn track_from(&mut self, db: &Db, net: &Net, value: String) -> Result<Db, Error> {
+        let p = prefix(&net.name);
+        let key = format!("{p}ver");
+        if let Some(v) = self.db_get(db, &key)? {
+            if v == value.as_bytes() {
+                return Ok(*db);
+            }
+            return Err(invalid("net tracks versions from another", &net.name));
+        }
+        match self.db_get(db, &format!("{p}init"))? {
+            Some(m) if m == marking_bytes(&net.initial_marking()) => {}
+            Some(_) => return Err(invalid("net was initialized by another version", &net.name)),
+            None => return Err(invalid("net is not initialized", &net.name)),
+        }
+        if !self
+            .db_prefix(db, &format!("{p}fire/"), 1, false)?
+            .is_empty()
+        {
+            return Err(invalid("net fired before tracking versions", &net.name));
+        }
+        self.db_append(db, &[Event::upsert(&key, value.as_bytes(), &key)])
+    }
+
+    /// The tracking key's first version and, for fragments, layout.
+    fn tracking(&self, db: &Db, net: &str) -> Result<Option<(Id, Option<Layout>)>, Error> {
+        let Some(v) = self.db_get(db, &format!("{}ver", prefix(net)))? else {
+            return Ok(None);
+        };
+        let bad = || Error::Decode("net version");
+        let v = std::str::from_utf8(&v).map_err(|_| bad())?;
+        Ok(Some(match v.split_once(' ') {
+            None => (v.parse()?, None),
+            Some((id, layout)) => (id.parse()?, Some(Layout::parse(layout).ok_or_else(bad)?)),
+        }))
+    }
+
+    /// The version of the net that tracking started from, if it tracks
+    /// versions.
+    pub fn net_first_version(&self, db: &Db, net: &str) -> Result<Option<Id>, Error> {
+        Ok(self.tracking(db, net)?.map(|(id, _)| id))
+    }
+
+    /// On a net that tracks versions, the version `net` is, its text kept
+    /// so replay can read it back; None on any other net.
+    fn tracked_version(&mut self, db: &Db, net: &Net) -> Result<Option<Id>, Error> {
+        match self.tracking(db, &net.name)? {
+            None => Ok(None),
+            Some((_, None)) => Ok(Some(self.put_content(net.to_text().as_bytes())?.id)),
+            Some((_, Some(layout))) => Ok(Some(self.put_net_fragments(net, layout)?)),
+        }
+    }
+
+    /// Recompute the marking of a net that tracks versions from the
+    /// recorded firings alone, each against the version of the net it
+    /// names (read back from the store), checking every record's before
+    /// and after hashes. It must equal `net_marking`, however often the
+    /// net was edited between firings.
+    pub fn net_replay_versions(&self, db: &Db, name: &str) -> Result<Marking, Error> {
+        let first = self
+            .net_first_version(db, name)?
+            .ok_or_else(|| invalid("net does not track versions", name))?;
+        let hash: fn(&Marking) -> Id = match self.hash_state(db, name)? {
+            Some(Acc::Sum(_)) => sum_hash,
+            Some(Acc::Lt(_)) => lt_hash,
+            None => marking_id,
+        };
+        let mut nets: std::collections::HashMap<Id, Net> = Default::default();
+        let mut m = self.net_version(&first)?.initial_marking();
+        for f in self.net_firings(db, name)? {
+            let v = f
+                .net
+                .ok_or(Error::Decode("net replay: firing names no version"))?;
+            if let std::collections::hash_map::Entry::Vacant(e) = nets.entry(v) {
+                let net = self.net_version(&v)?;
+                if net.name != name {
+                    return Err(Error::Decode("net replay: version of another net"));
+                }
+                e.insert(net);
+            }
+            let net = &nets[&v];
+            let t = net
+                .transition(&f.transition)
+                .ok_or_else(|| invalid("recorded transition", &f.transition))?;
+            if hash(&m) != f.before {
+                return Err(Error::Decode("net replay: marking before differs"));
+            }
+            m = net
+                .fire(&m, t, f.token.as_deref())
+                .ok_or(Error::Decode("net replay: recorded firing not enabled"))?;
+            if hash(&m) != f.after {
+                return Err(Error::Decode("net replay: marking after differs"));
+            }
+            if let Some(o) = &f.output {
+                self.read_content(o)?;
+            }
+        }
+        Ok(m)
+    }
+
     /// The firings recorded for `net`, in log order.
     pub fn net_firings(&self, db: &Db, net: &str) -> Result<Vec<Firing>, Error> {
         let p = format!("{}fire/", prefix(net));
@@ -1148,6 +1529,44 @@ impl<S: Store> Repo<S> {
         }
         Ok(m)
     }
+}
+
+/// E451's test-only switch (feature `test-net-options`): the options
+/// `IKAM_NET_OPTIONS` names, set on a new handle. `fast` is
+/// `net_fast_read`, `delta` is `net_delta_write`, `cache=N` is
+/// `graph_cache`, `threads=N` is `read_threads`; `inline` stores what is
+/// asked for as `Layout::Tree` as `Layout::Inline` and `Layout::Flat` as
+/// `Layout::InlineFlat` ([`test_layout`]).
+#[cfg(feature = "test-net-options")]
+pub(crate) fn test_options<S: Store>(mut r: Repo<S>) -> Repo<S> {
+    let Ok(v) = std::env::var("IKAM_NET_OPTIONS") else {
+        return r;
+    };
+    for o in v.split(',') {
+        let num = |s: &str| s.parse::<usize>().unwrap_or(0);
+        match o.split_once('=') {
+            Some(("cache", n)) => r.graph_cache = num(n),
+            Some(("threads", n)) => r.read_threads = num(n),
+            _ if o == "fast" => r.net_fast_read = true,
+            _ if o == "delta" => r.net_delta_write = true,
+            _ => {}
+        }
+    }
+    r
+}
+
+/// The layout a fragment net asked for as `layout` is stored in: itself,
+/// or with the test-only switch's `inline`, its inline twin.
+pub(crate) fn test_layout(layout: Layout) -> Layout {
+    #[cfg(feature = "test-net-options")]
+    if std::env::var("IKAM_NET_OPTIONS").is_ok_and(|v| v.split(',').any(|o| o == "inline")) {
+        return match layout {
+            Layout::Tree => Layout::Inline,
+            Layout::Flat => Layout::InlineFlat,
+            l => l,
+        };
+    }
+    layout
 }
 
 #[cfg(test)]

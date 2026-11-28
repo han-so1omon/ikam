@@ -5,11 +5,15 @@
 //! See docs/plans/2026-10-02-rust-kernel.md for the layer laws.
 
 mod abbrev;
+pub mod answers;
 pub mod backends;
 pub mod bm25;
+mod chunk_delta;
 mod claims;
 mod codec;
 pub mod colblock;
+pub mod rowpack;
+pub mod colstats;
 mod coldpass;
 mod container;
 mod db;
@@ -17,6 +21,8 @@ mod dict;
 pub mod drafts;
 #[cfg(feature = "embed")]
 pub mod embed;
+#[cfg(feature = "embed")]
+pub mod embed_graph;
 pub mod embeds;
 mod exec;
 mod fragment;
@@ -24,6 +30,7 @@ pub mod func;
 pub mod fusion;
 mod grant;
 mod graph;
+mod graph_fast;
 mod group;
 mod history;
 pub mod hnsw;
@@ -33,23 +40,33 @@ mod ingest;
 pub mod integrate;
 pub mod ir;
 pub mod join;
+pub mod joinkeys;
 mod library;
+pub mod lineage;
 mod markup;
 pub mod matcher;
 pub mod merge;
 pub mod net;
 mod object;
 mod pdftext;
+pub mod planes;
+pub mod planner;
 mod range;
 mod repack;
 mod repo;
+pub mod sampler;
 mod search;
+pub mod semantic;
 pub mod share;
 pub mod snapshot;
 pub mod stem;
+pub mod step;
+pub mod stepcache;
 mod store;
 pub mod temperature;
 mod template;
+pub mod tensors;
+pub mod train;
 pub mod vectors;
 pub mod views;
 mod wasm;
@@ -61,10 +78,15 @@ pub use db::{Counts, Db, Event, Op, prefix_end};
 pub use dict::decode_cost;
 pub use fragment::{FragmentIndex, blocks};
 pub use grant::{Denied, FileGrant, FragmentGrant, Grant, Sections, windows_around};
-pub use graph::Keys;
+pub use graph::compute as graph_compute;
+pub use graph::{ChunkSizes, Keys};
+pub use graph_fast::Leaf;
+pub use graph::derive as graph_derive;
+pub use graph::wasm_read as graph_wasm;
 pub use id::Id;
 pub use object::{
-    Arg, Claim, Commit, Derivation, Edge, Graph, Kind, Node, Object, Target, TreeEntry, node_key,
+    Arg, Check, Claim, Commit, Derivation, Edge, Graph, GraphDerivation, Kind, Node, Object, Run,
+    Target, TreeEntry, node_key,
 };
 pub use range::ReadSession;
 pub use repack::Repacked;

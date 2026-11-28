@@ -18,11 +18,14 @@ mod dav;
 mod dbsearch;
 mod dbserve;
 mod dbviews;
+mod explorer;
+mod diskguard;
 mod host;
 mod http;
 mod json;
 mod live;
 mod mcp;
+mod netcmd;
 mod serve;
 mod text;
 mod tokens;
@@ -34,16 +37,16 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ikam_kernel::{Arg, FsStore, Id, Object, Repo, snapshot};
+use ikam_kernel::{Arg, FsStore, Id, Object, Repo, Store, snapshot};
 
 use corpus::{err, lookup};
 
-const USAGE: &str = "usage: ikam [--store DIR] [--short-records] [--slow-codec-max BYTES] [--group-size BYTES] [--needed-index] [--read-memo] <command>
+const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] [--slow-codec-max BYTES] [--group-size BYTES] [--needed-index] [--read-memo] [--screen-trials] [--trial-threads N|all] [--trial-log FILE] <command>
   ingest DIR [-m MSG] [--ref REF]  commit DIR, repack, verify; print what it cost
   ls [REV[:PATH]] [-r]             list a directory of REV (default main)
   grep TEXT [REV]                  files of REV containing TEXT, with lines
   stats [REV]                      objects and bytes the store holds
-  db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--keep-views] [--keep-on-hangup] [PORT]
+  db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--keep-on-hangup] [PORT]
                                    the store's databases over HTTP, for programs
                                    (default port 8740, 127.0.0.1 only; dbserve.rs);
                                    --live turns on the options a live database
@@ -54,10 +57,27 @@ const USAGE: &str = "usage: ikam [--store DIR] [--short-records] [--slow-codec-m
                                    ignores SIGHUP (E374); --skip-unchanged drops
                                    upserts of a key's current value (E376, off);
                                    --hnsw-threads N links --hnsw's first build on
-                                   N threads (E389, off)
+                                   N threads (E389, off); --fold-flush N writes a
+                                   deferred catch-up's view every N events (E392, off); --lean-ledger keeps
+                                   record ids in memory, not derivations (E391, off)
+  db squash [--cold [--group]]     on a stopped pack store: drop each database's
+                                   history before its head and what only that
+                                   reached (earlier view versions), then clean
+                                   the packs; reads stay the same (E414);
+                                   --cold also runs the cold pass (E268); --fold-idle MS folds
+                                   deferred appends once a database has had none
+                                   for MS, so a read after a burst finds them
+                                   folded (E413, off)
+  net NETFILE [--ref REF] fire T TOKEN [OUTFILE] | history | marking | enabled | check
+                                   run any Petri net from a net file on the store,
+                                   one firing a call, history on REF (default
+                                   net/NAME); human transitions are never fired
+                                   (netcmd.rs, E401)
   host --config FILE [PORT]        several separate projects in one process, each
                                    its own store, users and limits, chosen by Host
-                                   name; crossing only through scoped shares (host.rs)
+                                   name; crossing only through scoped shares (host.rs);
+                                   `explorer HOSTNAME` lists them at / with their
+                                   `link` lines and serves each at /p/NAME/ (E440)
   serve [PORT]                     browse, read and search in a local web page
                                    (default port 8737, 127.0.0.1 only)
   REV, ID and PATH arguments take a ref, a hex id or unique prefix, or REV:PATH.
@@ -84,7 +104,7 @@ const USAGE: &str = "usage: ikam [--store DIR] [--short-records] [--slow-codec-m
        [--allow-host NAME]... [--log-requests] [--public]
        [--max-body BYTES] [--max-store BYTES] [--max-conns N] [--gc-every N]
        [--deferred-sync] [--no-object-templates] [--passage-index] [--keep-on-hangup]
-       [--rank-files] [--file-vectors PREFIX]
+       [--rank-files] [--file-vectors PREFIX] [--edit-journal]
                                    run REF (default main) as a live filesystem:
                                    WebDAV at http://127.0.0.1:PORT/dav/ (mount it
                                    in Finder: Go > Connect to Server), a web page
@@ -104,6 +124,11 @@ const USAGE: &str = "usage: ikam [--store DIR] [--short-records] [--slow-codec-m
                                    SIGHUP (the terminal closed) commits pending
                                    edits, logs which signal, then exits;
                                    --keep-on-hangup ignores SIGHUP instead.
+                                   --edit-journal syncs each edit to
+                                   <store>/live-journal before answering it, so
+                                   a kill (-9, power) loses none, and the next
+                                   start commits them (E398; off; not with
+                                   --deferred-sync).
                                    --log-requests prints one line per request
                                    (time, method, path, status, ms, client).
                                    For a copy open to anyone: --max-body refuses
@@ -132,7 +157,7 @@ const USAGE: &str = "usage: ikam [--store DIR] [--short-records] [--slow-codec-m
   write PATH [FILE|-]              store FILE (or stdin) at PATH in REF, commit
   rm PATH | mkdir PATH             remove a file or folder / make a folder in REF
   mv FROM TO | cp FROM TO          rename or copy a file or folder in REF
-  mcp [--passage-index] [--rank-files] [--file-vectors PREFIX]
+  mcp [--passage-index] [--rank-files] [--file-vectors PREFIX] [--skills [PATH]]
                                    the store as tools for an AI agent: a Model
                                    Context Protocol server on stdin/stdout (list,
                                    read, search, write, edit, commit with a
@@ -147,6 +172,9 @@ const USAGE: &str = "usage: ikam [--store DIR] [--short-records] [--slow-codec-m
                                    them; --rank-files builds its index at start
                                    (else on first use); --file-vectors PREFIX
                                    reads PREFIX.paths and PREFIX.f32 (E388, off)
+                                   --skills serves the built-in ikam-store skill
+                                   and, with PATH, each folder under PATH with a
+                                   SKILL.md at REF's head (E407, off)
   search TEXT                      files of REF whose text contains TEXT (also the
                                    text inside docx, xlsx, pdf and tar members)
   ask QUESTION [--llm]             the passages of REF that answer QUESTION best;
@@ -188,6 +216,15 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args.first().map(String::as_str) == Some("net") {
+        return match netcmd::net_cmd(&store_dir, &args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                say!("{msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.first().map(String::as_str) == Some("db") {
         return match db_cmd(&store_dir, &args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
@@ -197,8 +234,53 @@ fn main() -> ExitCode {
             }
         };
     }
-    match run(&store_dir, &mut args) {
+    // E404: off unless asked.
+    let disk_guard = match args.iter().position(|a| a == "--disk-guard") {
+        Some(i) => {
+            args.remove(i);
+            true
+        }
+        None => false,
+    };
+    // Only the commands the guard checks write the store this way; any
+    // other command that fails for a full disk is left as it is.
+    let guarded = disk_guard && args.first().is_some_and(|c| diskguard::guarded(c));
+    let refs = |dir: &str| {
+        use ikam_kernel::Store;
+        FsStore::open(dir).ok().and_then(|s| s.refs().ok())
+    };
+    let refs_before = if guarded { refs(&store_dir) } else { None };
+    match run(&store_dir, &mut args, disk_guard) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(msg) if guarded && diskguard::out_of_space(&msg) => {
+            // The command stopped part way. An ingest can fill the disk in
+            // its repack, after its commit moved the ref, so say which.
+            let moved = match (&refs_before, refs(&store_dir)) {
+                (Some(a), Some(b)) => Some(*a != b),
+                _ => None,
+            };
+            let what = match moved {
+                Some(false) => "nothing was committed and every ref is as it was",
+                Some(true) => {
+                    "a ref moved before it filled: the commit was made, a later step was not"
+                }
+                None => "the refs could not be read to say whether a commit was made",
+            };
+            // Only objects no ref reaches are removed: free them now rather
+            // than leave the disk full.
+            let freed = FsStore::open(&store_dir)
+                .map_err(err)
+                .and_then(|s| Repo::new(s).gc().map_err(err));
+            match freed {
+                Ok(n) => say!(
+                    "{msg}\nthe store's disk filled up; {what}; removed {n} objects no ref reaches (gc)"
+                ),
+                Err(e) => say!(
+                    "{msg}\nthe store's disk filled up; {what}; gc failed too ({e}), run ikam gc once there is room"
+                ),
+            }
+            ExitCode::FAILURE
+        }
         Err(msg) => {
             say!("{msg}");
             ExitCode::FAILURE
@@ -207,8 +289,8 @@ fn main() -> ExitCode {
 }
 
 /// `ikam db serve [--live] [--packs] [--plain-events] [--no-object-templates]
-/// [--concurrent-reads] [--edit-index] [--seed-index-max N] [--plain-writes] [--hnsw] [--hnsw-threads N] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N]
-/// [--views FILE] [--plain-view-writes] [--keep-views]
+/// [--concurrent-reads] [--edit-index] [--seed-index-max N] [--plain-writes] [--hnsw] [--hnsw-threads N] [--lean-ledger] [--bm25-pack BYTES] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N]
+/// [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views]
 /// [--allow-host NAME]...
 /// [--log-requests] [--keep-on-hangup] [PORT]`:
 /// the store's databases over HTTP (`dbserve.rs`), on 127.0.0.1:PORT (default
@@ -243,6 +325,17 @@ fn main() -> ExitCode {
 /// searches them with a graph (E332: about 0.93 of the exact top 10);
 /// `--hnsw-threads N` (E389, off) links the graph's first build on N
 /// threads, a slightly different graph (E332's `with_threads`).
+/// `--fold-flush N` (E392, off; not under `--live`) writes the kv view every
+/// N events of a deferred catch-up, not once at its end, so the catch-up
+/// holds at most N events' changes; the view's root is the same, and the
+/// early writes leave chunks that `gc` removes.
+/// `--lean-ledger` (E391, off; not under `--live`) keeps only the record ids
+/// of each content's derivations in memory and reads the records from the
+/// store when a content is rebuilt, so a long-running server grows less
+/// per row at the cost of a read and decode per rebuild.
+/// `--bm25-pack BYTES` (E408, off) packs a BM25 view's postings into
+/// contents of up to BYTES when it is built (`Repo::bm25_pack`): the same
+/// ranking from far fewer, smaller stored objects.
 /// `--keep-search` (E369, off; on under `--live`) keeps each BM25 view on a ref, so a
 /// restarted server reads it back instead of building it on the first
 /// query (E358: 8.6 s for 64 MB of text); the ref keeps the view's data
@@ -257,7 +350,9 @@ fn main() -> ExitCode {
 /// `--plain-view-writes` (E381, off) stores the views' chunks as they
 /// are, not planned as slices of the chunks they replace: a view request
 /// after a change rewrites its chunks about twice as fast, for a larger
-/// store.
+/// store. `--view-chunk BYTES` (E399, off) cuts the views' graphs into
+/// chunks of at most BYTES (default 32K, none ending before an eighth of
+/// it), so a change rewrites fewer bytes, for more chunks to store and read.
 ///
 /// `--shared-store` (E370, off) is for a store other processes write too
 /// (another server, `ikam mcp`, a script): each handle lists the store
@@ -295,8 +390,11 @@ fn main() -> ExitCode {
 /// loses none (E374).
 fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
     let mut args = args.to_vec();
+    if args.first().map(String::as_str) == Some("squash") {
+        return db_squash(store_dir, &args[1..]);
+    }
     if args.first().map(String::as_str) != Some("serve") {
-        return Err("usage: ikam [--store DIR] db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--keep-views] [--allow-host NAME]... [--log-requests] [--keep-on-hangup] [PORT]".into());
+        return Err("usage: ikam [--store DIR] db squash [--cold [--group]] | db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--allow-host NAME]... [--log-requests] [--keep-on-hangup] [PORT]".into());
     }
     args.remove(0);
     let keep_on_hangup = take_switch(&mut args, "--keep-on-hangup");
@@ -322,14 +420,26 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
         args.retain(|a| a != "--plain-view-writes");
         args.len() != before
     };
+    let view_chunk = match take_flag(&mut args, "--view-chunk") {
+        Some(v) => match parse_bytes(&v) {
+            Some(n) if (1024..=(1 << 20)).contains(&n) => Some(n as usize),
+            _ => return Err("--view-chunk BYTES, 1K to 1M (such as 8K)".into()),
+        },
+        None => None,
+    };
     let views = match take_flag(&mut args, "--views") {
         Some(path) => {
             let text = std::fs::read_to_string(&path).map_err(err)?;
-            Some((dbviews::parse(&text)?, keep_views, plain_views))
+            Some((dbviews::parse(&text)?, keep_views, plain_views, view_chunk))
         }
         None if keep_views => return Err("--keep-views needs --views FILE".into()),
         None if plain_views => return Err("--plain-view-writes needs --views FILE".into()),
+        None if view_chunk.is_some() => return Err("--view-chunk needs --views FILE".into()),
         None => None,
+    };
+    let fold_idle: u64 = match take_flag(&mut args, "--fold-idle") {
+        Some(n) => n.parse().map_err(err)?,
+        None => 0,
     };
     let seed_index_max: Option<usize> = match take_flag(&mut args, "--seed-index-max") {
         Some(n) => Some(n.parse().map_err(err)?),
@@ -339,13 +449,30 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
         Some(n) => Some(n.parse().map_err(err)?),
         None => None,
     };
+    let fold_flush: Option<u64> = match take_flag(&mut args, "--fold-flush") {
+        Some(n) => Some(n.parse().map_err(err)?),
+        None => None,
+    };
     let (packs, log_requests, mut serve_opts) =
         db_flags(&mut args, keep_counts, defer_kv, seed_index_max);
+    if let Some(n) = fold_flush {
+        if serve_opts.defer_kv == 0 {
+            return Err("--fold-flush needs --defer-kv N (or --live)".into());
+        }
+        serve_opts.fold_flush = n;
+    }
+    if fold_idle > 0 && serve_opts.defer_kv == 0 {
+        return Err("--fold-idle folds deferred appends: it needs --defer-kv N or --live".into());
+    }
+    serve_opts.fold_idle = fold_idle;
     if let Some(n) = hnsw_threads {
         if !serve_opts.hnsw {
             return Err("--hnsw-threads needs --hnsw".into());
         }
         serve_opts.hnsw_threads = n.max(1);
+    }
+    if let Some(n) = take_flag(&mut args, "--bm25-pack") {
+        serve_opts.bm25_pack = n.parse().map_err(err)?;
     }
     if serve_opts.seed_index_max > 0 && !serve_opts.edit_index {
         return Err("--seed-index-max needs --edit-index (or --live)".into());
@@ -377,6 +504,11 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
         let store = ikam_kernel::backends::PackStore::open_with(store_dir, opts).map_err(err)?;
         serve_db(store, serve_opts, views, port, allowed, log_requests)
     } else {
+        if is_pack_store(store_dir) {
+            return Err(format!(
+                "{store_dir} is a pack store (made by `db serve --packs` or `--live`): serve it with `--packs` or `--live`"
+            ));
+        }
         let store = FsStore::open(store_dir).map_err(err)?;
         serve_db(store, serve_opts, views, port, allowed, log_requests)
     }
@@ -418,6 +550,7 @@ fn db_flags(
     let seed_index_max = seed_index_max.unwrap_or(if live { LIVE_SEED_INDEX_MAX } else { 0 });
     let shared_store = take("--shared-store");
     let skip_unchanged = take("--skip-unchanged");
+    let lean_ledger = take("--lean-ledger");
     let opts = DbServeOpts {
         concurrent_reads,
         edit_index,
@@ -432,6 +565,10 @@ fn db_flags(
         skip_unchanged,
         seed_index_max,
         hnsw_threads: 1,
+        fold_flush: 0,
+        lean_ledger,
+        bm25_pack: 0,
+        fold_idle: 0,
     };
     (packs, log_requests, opts)
 }
@@ -461,6 +598,15 @@ struct DbServeOpts {
     seed_index_max: usize,
     /// E389: threads linking a graph's first build (1: one at a time).
     hnsw_threads: usize,
+    /// E392: a deferred catch-up writes the kv view every N events (0: once).
+    fold_flush: u64,
+    /// E391: the ledger keeps record ids, not decoded derivations.
+    lean_ledger: bool,
+    /// E408: pack BM25 postings into contents of up to this many bytes
+    /// (0: one content per term).
+    bm25_pack: usize,
+    /// E413: fold deferred appends after this many ms without one (0: off).
+    fold_idle: u64,
 }
 
 /// `db serve` on `store`; with `concurrent_reads` the store is shared, so
@@ -480,14 +626,14 @@ fn search(o: DbServeOpts) -> dbsearch::SearchOpts {
 fn serve_db<S: ikam_kernel::Store + Send + Sync + 'static>(
     store: S,
     o: DbServeOpts,
-    views: Option<(Vec<dbviews::Rule>, bool, bool)>,
+    views: Option<(Vec<dbviews::Rule>, bool, bool, Option<usize>)>,
     port: u16,
     allowed: Vec<String>,
     log_requests: bool,
 ) -> Result<(), String> {
     let views = views
-        .map(|(rules, keep, plain)| {
-            dbviews::Served::new(rules).map(|v| v.keep(keep).plain_writes(plain))
+        .map(|(rules, keep, plain, chunk)| {
+            dbviews::Served::new(rules).map(|v| v.keep(keep).plain_writes(plain).chunk(chunk))
         })
         .transpose()?;
     fn tune<T: ikam_kernel::Store>(mut r: Repo<T>, o: DbServeOpts) -> Repo<T> {
@@ -495,7 +641,10 @@ fn serve_db<S: ikam_kernel::Store + Send + Sync + 'static>(
         r.object_templates = o.object_templates;
         r.plain_hot_writes = o.plain_writes;
         r.seed_index_max = o.seed_index_max;
+        r.bm25_pack = o.bm25_pack;
         r.refresh_ledger = o.shared_store;
+        r.catch_up_flush = o.fold_flush;
+        r.lean_ledger = o.lean_ledger;
         if o.edit_index {
             // E232: plan against what each edit reads (E133's scope and
             // hints), not an index of every stored object built on the
@@ -511,7 +660,7 @@ fn serve_db<S: ikam_kernel::Store + Send + Sync + 'static>(
         dbserve::serve(
             tune(Repo::new(shared), o),
             Some(make),
-            (o.keep_counts, o.defer_kv, o.skip_unchanged),
+            (o.keep_counts, o.defer_kv, o.skip_unchanged, o.fold_idle),
             (search(o), views),
             port,
             allowed,
@@ -521,7 +670,7 @@ fn serve_db<S: ikam_kernel::Store + Send + Sync + 'static>(
         dbserve::serve(
             tune(Repo::new(store), o),
             None,
-            (o.keep_counts, o.defer_kv, o.skip_unchanged),
+            (o.keep_counts, o.defer_kv, o.skip_unchanged, o.fold_idle),
             (search(o), views),
             port,
             allowed,
@@ -561,7 +710,14 @@ fn quiet_on_closed_stdout() {
     }));
 }
 
-fn run(store_dir: &str, args: &mut Vec<String>) -> Result<(), String> {
+fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), String> {
+    if is_pack_store(store_dir) {
+        // E414: opened as a store on disk, a pack store shows no objects,
+        // so `repack`, `gc` or `ls` did nothing and said nothing.
+        return Err(format!(
+            "{store_dir} is a pack store (made by `db serve --packs` or `--live`); this command reads a store on disk. On a pack store: `ikam --store {store_dir} db serve --live` or, stopped, `db squash`"
+        ));
+    }
     let mut repo = Repo::new(FsStore::open(store_dir).map_err(err)?);
     if let Some(i) = args.iter().position(|a| a == "--short-records") {
         args.remove(i);
@@ -574,6 +730,19 @@ fn run(store_dir: &str, args: &mut Vec<String>) -> Result<(), String> {
     if let Some(i) = args.iter().position(|a| a == "--read-memo") {
         args.remove(i);
         repo.read_memo = true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--screen-trials") {
+        args.remove(i);
+        repo.screen_trials = true;
+    }
+    if let Some(n) = take_flag(args, "--trial-threads") {
+        repo.trial_threads = match n.as_str() {
+            "all" => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            n => n.parse().map_err(|_| "--trial-threads N|all".to_string())?,
+        };
+    }
+    if let Some(path) = take_flag(args, "--trial-log") {
+        repo.trial_log = Some(path.into());
     }
     if let Some(n) = take_flag(args, "--slow-codec-max") {
         repo.slow_codec_max = n
@@ -590,6 +759,13 @@ fn run(store_dir: &str, args: &mut Vec<String>) -> Result<(), String> {
     let message = take_flag(args, "-m").unwrap_or_default();
     let refname = take_flag(args, "--ref").unwrap_or_else(|| "main".into());
     let by = take_flag(args, "--by");
+    if disk_guard
+        && let Some(cmd) = args.first()
+        && let Some((need, what)) =
+            diskguard::estimate(cmd, args.get(1).map(String::as_str), Path::new(store_dir))
+    {
+        diskguard::check(Path::new(store_dir), need, &what)?;
+    }
     let arg = |i: usize| args.get(i).cloned().ok_or_else(|| USAGE.to_string());
     match args.first().map(String::as_str) {
         Some("put") => {
@@ -770,11 +946,13 @@ fn run(store_dir: &str, args: &mut Vec<String>) -> Result<(), String> {
             let passage_index = args.iter().any(|a| a == "--passage-index");
             let mut rest = args.to_vec();
             let rank = mcp::RankFlags::take(&mut rest)?;
+            let skills = mcp::take_skills(&mut rest);
             mcp::run(
                 store_dir,
                 &refname,
                 passage_index,
                 &rank,
+                skills,
                 stdin.lock(),
                 std::io::stdout().lock(),
             )?;
@@ -930,6 +1108,10 @@ fn live_cmd(
     let before = args.len();
     args.retain(|a| a != "--deferred-sync");
     let deferred_sync = args.len() != before;
+    let edit_journal = take_switch(&mut args, "--edit-journal");
+    if edit_journal && deferred_sync {
+        return Err("--edit-journal names content by id, so it needs every object synced when it is written: drop --deferred-sync".into());
+    }
     let before = args.len();
     args.retain(|a| a != "--no-object-templates");
     let object_templates = args.len() == before;
@@ -971,6 +1153,15 @@ fn live_cmd(
     l.gc_every = gc_every;
     if let Some(ms) = commit_after {
         l.commit_after = Duration::from_millis(ms);
+    }
+    if edit_journal {
+        let n = l.open_journal()?;
+        if n > 0 {
+            say!(
+                "{} edit journal: {n} edit(s) a stopped process answered were committed",
+                live::stamp()
+            );
+        }
     }
     l.llm = llm;
     if llm && !ask::key_available() {
@@ -1149,6 +1340,112 @@ fn request_line(req: &http::Request) -> String {
     )
 }
 
+/// Whether `dir` holds a pack store (E122): a `packs` folder with a pack
+/// in it. A store on disk (`FsStore`) has none.
+pub(crate) fn is_pack_store(dir: &str) -> bool {
+    std::fs::read_dir(Path::new(dir).join("packs"))
+        .map(|mut d| d.next().is_some())
+        .unwrap_or(false)
+}
+
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => dir_bytes(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// `ikam [--store DIR] db squash [--cold [--group]]` (E414): on a stopped
+/// pack store (`db serve --packs` or `--live`), points every database
+/// (`db/` ref) at a commit of its current tree with no parent, deletes
+/// what only earlier commits reached and cleans the packs. Every append
+/// commits its database with the one before as parent, so a store keeps
+/// every version of every view chunk an append rewrote: a quarter of a
+/// collector's store after three days (E412). Each database reads the
+/// same after (its keys are counted before and after); its history before
+/// the head is given up. `--cold` then runs the incremental cold pass
+/// (E268; `--group` groups small contents): smaller, slower to read. A
+/// store a server holds is locked, and refused.
+fn db_squash(store_dir: &str, args: &[String]) -> Result<(), String> {
+    use ikam_kernel::backends::{PackOptions, PackStore};
+    let mut args = args.to_vec();
+    let cold = take_switch(&mut args, "--cold");
+    let group = take_switch(&mut args, "--group");
+    if !args.is_empty() || (group && !cold) {
+        return Err("usage: ikam [--store DIR] db squash [--cold [--group]]".into());
+    }
+    if !is_pack_store(store_dir) {
+        return Err(format!(
+            "{store_dir} is not a pack store: db squash is for a store `db serve --packs` or `--live` made"
+        ));
+    }
+    let opts = PackOptions {
+        lazy_checkpoint: true,
+        ref_log: false,
+        filters: true,
+    };
+    let store = PackStore::open_with(store_dir, opts).map_err(|e| match e {
+        ikam_kernel::Error::RefConflict(_) => {
+            format!("{store_dir} is in use (a server holds its LOCK): stop it first")
+        }
+        e => e.to_string(),
+    })?;
+    let t = Instant::now();
+    let bytes_before = dir_bytes(Path::new(store_dir));
+    let mut repo = Repo::new(store);
+    let objects_before = repo.store().ids().map_err(err)?.len();
+    let mut counts = Vec::new();
+    for (name, head) in repo.store().refs().map_err(err)? {
+        if name.starts_with("db/") {
+            let db = repo.db_at(&head).map_err(err)?;
+            counts.push((name, repo.db_count(&db, "", None).map_err(err)?));
+        }
+    }
+    let moved = repo.squash_refs("db/").map_err(err)?;
+    let deleted = repo.gc().map_err(err)?;
+    let mut store = repo.into_store();
+    store.sync().map_err(err)?;
+    store.compact().map_err(err)?;
+    if cold {
+        let mut repo = Repo::new(store);
+        repo.repack_incremental_with(ikam_kernel::ColdPassOpts { group })
+            .map_err(err)?;
+        store = repo.into_store();
+        store.sync().map_err(err)?;
+        store.compact().map_err(err)?;
+    }
+    let mut repo = Repo::new(store);
+    for (name, n) in &counts {
+        let head = repo
+            .store()
+            .get_ref(name)
+            .map_err(err)?
+            .ok_or_else(|| format!("{name} is gone"))?;
+        let db = repo.db_at(&head).map_err(err)?;
+        let after = repo.db_count(&db, "", None).map_err(err)?;
+        if after != *n {
+            return Err(format!("{name}: {n} keys before, {after} after"));
+        }
+    }
+    let objects_after = repo.store().ids().map_err(err)?.len();
+    drop(repo);
+    println!(
+        "databases={} squashed={} deleted={deleted} objects={objects_before}->{objects_after} bytes={bytes_before}->{} cold={cold} seconds={:.1}",
+        counts.len(),
+        moved.len(),
+        dir_bytes(Path::new(store_dir)),
+        t.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 /// Take a switch (a flag with no value) out of `args`: whether it was there.
 fn take_switch(args: &mut Vec<String>, flag: &str) -> bool {
     let before = args.len();
@@ -1249,6 +1546,63 @@ mod tests {
     }
 
     #[test]
+    fn db_squash_keeps_reads_and_other_commands_refuse_a_pack_store() {
+        use ikam_kernel::Event;
+        use ikam_kernel::backends::{PackOptions, PackStore};
+        let dir = tempfile::tempdir().unwrap();
+        let s = dir.path().to_str().unwrap().to_string();
+        let opts = PackOptions {
+            lazy_checkpoint: true,
+            ref_log: false,
+            filters: true,
+        };
+        let mut repo = Repo::new(PackStore::open_with(&s, opts).unwrap());
+        let mut db = repo.db_empty().unwrap();
+        for i in 0..20 {
+            let events: Vec<Event> = (0..50)
+                .map(|k| {
+                    Event::upsert(
+                        &format!("t/{k:03}"),
+                        format!("{i}").as_bytes(),
+                        &format!("{i}-{k}"),
+                    )
+                })
+                .collect();
+            db = repo.db_append(&db, &events).unwrap();
+            repo.db_commit("db/t", &db, "append").unwrap();
+        }
+        let before = repo.db_scan(&db).unwrap();
+        drop(repo);
+        assert!(is_pack_store(&s));
+        let refused = run(&s, &mut vec!["gc".to_string()], false).unwrap_err();
+        assert!(refused.contains("is a pack store"), "{refused}");
+        // `db serve` without `--packs` and a project's `Live` refuse it too.
+        let serve = db_cmd(&s, &["serve".to_string()]).unwrap_err();
+        assert!(serve.contains("is a pack store"), "{serve}");
+        let live = live::Live::open(&s, "main").err().unwrap();
+        assert!(live.contains("is a pack store"), "{live}");
+        assert!(!dir.path().join("objects").exists());
+        // A store a server holds is refused.
+        let held = PackStore::open_with(&s, opts).unwrap();
+        assert!(db_squash(&s, &[]).unwrap_err().contains("in use"));
+        drop(held);
+        let bytes = dir_bytes(dir.path());
+        db_squash(&s, &[]).unwrap();
+        assert!(dir_bytes(dir.path()) < bytes);
+        let mut repo = Repo::new(PackStore::open_with(&s, opts).unwrap());
+        let head = repo.store().get_ref("db/t").unwrap().unwrap();
+        let db = repo.db_at(&head).unwrap();
+        assert_eq!(repo.db_scan(&db).unwrap(), before);
+        drop(repo);
+        let usage = db_squash(&s, &["--group".to_string()]).unwrap_err();
+        assert!(usage.starts_with("usage"), "{usage}");
+        let empty = tempfile::tempdir().unwrap();
+        let not = db_squash(empty.path().to_str().unwrap(), &[]).unwrap_err();
+        assert!(not.contains("not a pack store"), "{not}");
+        assert!(!is_pack_store(empty.path().to_str().unwrap()));
+    }
+
+    #[test]
     fn db_live_turns_on_the_live_options() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let all = DbServeOpts {
@@ -1265,6 +1619,10 @@ mod tests {
             skip_unchanged: false,
             seed_index_max: LIVE_SEED_INDEX_MAX,
             hnsw_threads: 1,
+            fold_flush: 0,
+            lean_ledger: false,
+            bm25_pack: 0,
+            fold_idle: 0,
         };
         let mut a = v(&["--live", "8752"]);
         assert_eq!(db_flags(&mut a, 0, None, None), (true, false, all));
@@ -1287,6 +1645,14 @@ mod tests {
             ..all
         };
         assert_eq!(db_flags(&mut a, 3, None, None), (true, true, counted));
+        // E391: --lean-ledger is its own switch, not part of --live.
+        let mut a = v(&["--live", "--lean-ledger"]);
+        let lean = DbServeOpts {
+            lean_ledger: true,
+            ..all
+        };
+        assert_eq!(db_flags(&mut a, 0, None, None), (true, false, lean));
+        assert!(a.is_empty());
         assert!(a.is_empty());
         let mut a = v(&["8740"]);
         let off = DbServeOpts {
@@ -1303,6 +1669,10 @@ mod tests {
             skip_unchanged: false,
             seed_index_max: 0,
             hnsw_threads: 1,
+            fold_flush: 0,
+            lean_ledger: false,
+            bm25_pack: 0,
+            fold_idle: 0,
         };
         assert_eq!(db_flags(&mut a, 0, None, None), (false, false, off));
         // E357: `--plain-writes` is its own option, not part of `--live`.

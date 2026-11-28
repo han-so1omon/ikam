@@ -10,6 +10,9 @@
 //!   graph      = "G" level:u8 count:u32 { node (level 0) | label_len:u32 first_label id[32] (above) }
 //!   node       = label_len:u32 label target nedges:u32 { key[8] label_len:u32 label }
 //!   target     = 0 | 1 arg | 2 id[32]                  (none | content | another object)
+//!              | 3 len:varint bytes                    (inline bytes, E447; compact chunks only)
+//!   graph derivation (E452, an option)
+//!              = "H" output[32] func[32] nargs:u32 { arg | 2 id[32] }   (output and `2` args are graph roots)
 //!
 //! A graph is a prolly tree of `G` chunks (see `graph.rs`): nodes sorted by
 //! label, each with its outgoing edges, which name their target node by
@@ -45,6 +48,11 @@ pub enum Target {
     Content(Arg),
     /// Another object: a tree, graph, commit or derivation record.
     Object(Id),
+    /// Bytes kept in the node itself (E447, opt-in: only a caller that
+    /// builds such a node writes one). A small payload costs its bytes in
+    /// the chunk, compressed with its neighbours, instead of a content of
+    /// its own and a 32-byte id; gc and fsck have nothing to follow.
+    Inline(Vec<u8>),
 }
 
 /// An edge to the node whose label has key `to` (see `node_key`).
@@ -91,19 +99,52 @@ pub struct Commit {
     pub message: String,
 }
 
-/// A selector: all of a content's bytes, or a byte range of them.
+/// A selector: all of a content's bytes, or a byte range of them; or
+/// (E452, an option) a graph root, an object, which only a
+/// [`GraphDerivation`] may take: content records (derivations, runs,
+/// claims, node targets) refuse it, so their encodings are unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Arg {
     Whole(Id),
-    Range { id: Id, start: u64, len: u64 },
+    Range {
+        id: Id,
+        start: u64,
+        len: u64,
+    },
+    /// A graph's root (E452): gc keeps the whole graph through it.
+    Graph(Id),
 }
 
 impl Arg {
     pub fn id(&self) -> Id {
         match self {
-            Arg::Whole(id) | Arg::Range { id, .. } => *id,
+            Arg::Whole(id) | Arg::Range { id, .. } | Arg::Graph(id) => *id,
         }
     }
+
+    /// True for a graph root, false for content.
+    pub fn is_graph(&self) -> bool {
+        matches!(self, Arg::Graph(_))
+    }
+}
+
+/// The error for a graph root where content is needed (E452).
+pub(crate) fn graph_not_content(id: Id) -> Error {
+    Error::Exec(format!("{id}: a graph argument is not content"))
+}
+
+/// E452 (an option): `output = func(args)` where `output` is a graph's root
+/// and args may be graph roots ([`Arg::Graph`]) as well as content. It is
+/// kept outside the content ledger, so a graph root is never taken for
+/// content; it is a memo (the key is `Derivation::key(func, args)`) and a
+/// fact a rebuild checks by recomputing in full and comparing roots. gc
+/// keeps a record while its output graph is live, and with it every graph
+/// and content it names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphDerivation {
+    pub output: Id,
+    pub func: Id,
+    pub args: Vec<Arg>,
 }
 
 /// `output = func(args)`, recorded only after it has been verified.
@@ -123,6 +164,32 @@ impl Derivation {
         put_args(&mut out, args);
         Id::of(&out)
     }
+}
+
+/// A recorded step (E441): `output` was made by `func(args)` and its bytes
+/// are kept. Unlike a [`Derivation`], it is never a way to rebuild the
+/// output: the step may use floats freely, a seed, or work outside the
+/// kernel (a command, an agent), so a rerun is a check that reports same or
+/// different, and the first output stays the one of record. `check`, when
+/// set, names the step that judges a rerun that differs:
+/// `verdict = check.func(first, now, check.args...)`, itself a derivation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    pub output: Id,
+    pub func: Id,
+    pub args: Vec<Arg>,
+    pub check: Option<Check>,
+    /// Name and value pairs stored with the record (E428, the step cache:
+    /// the step's kind and the platform it ran on). Empty for every record
+    /// made outside the cache, which then encodes as E441's did.
+    pub props: Vec<(String, String)>,
+}
+
+/// The step a rerun's output is judged by (see [`Run`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Check {
+    pub func: Id,
+    pub args: Vec<Arg>,
 }
 
 /// An unverified semantic relation between two selections of content:
@@ -149,6 +216,9 @@ pub enum Object {
     Derivation(Derivation),
     Claim(Claim),
     Graph(Graph),
+    Run(Run),
+    /// E452, an option: see [`GraphDerivation`].
+    GraphDerivation(GraphDerivation),
 }
 
 impl Object {
@@ -210,6 +280,34 @@ impl Object {
                 }
             }
             Object::Graph(g) => encode_graph(&mut out, g),
+            Object::GraphDerivation(d) => {
+                out.push(b'H');
+                out.extend_from_slice(d.output.as_bytes());
+                out.extend_from_slice(d.func.as_bytes());
+                put_args(&mut out, &d.args);
+            }
+            Object::Run(r) => {
+                out.push(b'E');
+                out.extend_from_slice(r.output.as_bytes());
+                out.extend_from_slice(r.func.as_bytes());
+                put_args(&mut out, &r.args);
+                match &r.check {
+                    None => out.push(0),
+                    Some(c) => {
+                        out.push(1);
+                        out.extend_from_slice(c.func.as_bytes());
+                        put_args(&mut out, &c.args);
+                    }
+                }
+                // Only when set, so a record without them keeps E441's bytes.
+                if !r.props.is_empty() {
+                    put_u32(&mut out, r.props.len());
+                    for (k, v) in &r.props {
+                        put_str(&mut out, k);
+                        put_str(&mut out, v);
+                    }
+                }
+            }
         }
         out
     }
@@ -241,6 +339,31 @@ impl Object {
                 },
             }),
             b'G' => Object::Graph(decode_graph(&mut r)?),
+            b'H' => Object::GraphDerivation(GraphDerivation {
+                output: r.id()?,
+                func: r.id()?,
+                args: r.many(Reader::arg_or_graph)?,
+            }),
+            b'E' => Object::Run(Run {
+                output: r.id()?,
+                func: r.id()?,
+                args: r.many(Reader::arg)?,
+                check: match r.take(1)?[0] {
+                    0 => None,
+                    1 => Some(Check {
+                        func: r.id()?,
+                        args: r.many(Reader::arg)?,
+                    }),
+                    _ => return Err(Error::Decode("unknown run check tag")),
+                },
+                props: match r.0.is_empty() {
+                    true => Vec::new(),
+                    false => match r.many(|r| Ok((r.string()?, r.string()?)))? {
+                        p if p.is_empty() => return Err(Error::Decode("empty run props")),
+                        p => p,
+                    },
+                },
+            }),
             _ => return Err(Error::Decode("unknown object tag")),
         };
         r.finish()?;
@@ -285,12 +408,38 @@ impl Object {
             Object::Graph(Graph::Nodes(nodes)) => nodes
                 .iter()
                 .filter_map(|n| match &n.target {
-                    Target::None => None,
+                    Target::None | Target::Inline(_) => None,
                     Target::Content(a) => Some((label(&n.label, a), a.id())),
                     Target::Object(id) => Some((n.label.clone(), *id)),
                 })
                 .collect(),
             Object::Graph(Graph::Children(_, children)) => children.clone(),
+            Object::GraphDerivation(d) => {
+                let mut links = vec![
+                    ("output".to_string(), d.output),
+                    ("func".to_string(), d.func),
+                ];
+                for (i, a) in d.args.iter().enumerate() {
+                    links.push((label(&format!("arg{i}"), a), a.id()));
+                }
+                links
+            }
+            Object::Run(r) => {
+                let mut links = vec![
+                    ("output".to_string(), r.output),
+                    ("func".to_string(), r.func),
+                ];
+                for (i, a) in r.args.iter().enumerate() {
+                    links.push((label(&format!("arg{i}"), a), a.id()));
+                }
+                if let Some(c) = &r.check {
+                    links.push(("check".to_string(), c.func));
+                    for (i, a) in c.args.iter().enumerate() {
+                        links.push((label(&format!("check{i}"), a), a.id()));
+                    }
+                }
+                links
+            }
         }
     }
 }
@@ -361,6 +510,11 @@ fn encode_graph(out: &mut Vec<u8>, g: &Graph) {
                     Target::Object(id) => {
                         out.push(2);
                         out.extend_from_slice(id.as_bytes());
+                    }
+                    Target::Inline(bytes) => {
+                        out.push(3);
+                        put_varint(out, bytes.len());
+                        out.extend_from_slice(bytes);
                     }
                 }
                 put_varint(out, n.edges.len());
@@ -442,12 +596,7 @@ fn decode_compact(r: &mut Reader, level: u8) -> Result<Graph, Error> {
         let mut nodes = Vec::with_capacity(n.min(r.0.len()));
         for _ in 0..n {
             let label = r.front(&prev)?;
-            let target = match r.take(1)?[0] {
-                0 => Target::None,
-                1 => Target::Content(r.arg()?),
-                2 => Target::Object(r.id()?),
-                _ => return Err(Error::Decode("unknown graph target")),
-            };
+            let target = r.target()?;
             let m = r.varint()?;
             let mut edges = Vec::with_capacity(m.min(r.0.len()));
             for _ in 0..m {
@@ -516,12 +665,7 @@ pub(crate) fn graph_scan(
         for i in 0..n {
             let ord = r.front_step(&mut prev)?;
             sorted &= i == 0 || ord == Greater;
-            let target = match r.take(1)?[0] {
-                0 => Target::None,
-                1 => Target::Content(r.arg()?),
-                2 => Target::Object(r.id()?),
-                _ => return Err(Error::Decode("unknown graph target")),
-            };
+            let target = r.target()?;
             // Valid UTF-8: `front_step` checked it.
             let name = std::str::from_utf8(&prev).unwrap_or_default();
             let mine = keep(name);
@@ -581,6 +725,7 @@ fn label(name: &str, a: &Arg) -> String {
     match a {
         Arg::Whole(_) => name.to_string(),
         Arg::Range { start, len, .. } => format!("{name}[{start}..{}]", start + len),
+        Arg::Graph(_) => format!("{name} (graph)"),
     }
 }
 
@@ -600,6 +745,10 @@ fn put_arg(out: &mut Vec<u8>, a: &Arg) {
             out.extend_from_slice(id.as_bytes());
             out.extend_from_slice(&start.to_be_bytes());
             out.extend_from_slice(&len.to_be_bytes());
+        }
+        Arg::Graph(id) => {
+            out.push(2);
+            out.extend_from_slice(id.as_bytes());
         }
     }
 }
@@ -655,8 +804,33 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// An argument of a graph derivation (E452): content, or a graph root.
+    fn arg_or_graph(&mut self) -> Result<Arg, Error> {
+        match self.0.first() {
+            Some(2) => {
+                self.take(1)?;
+                Ok(Arg::Graph(self.id()?))
+            }
+            _ => self.arg(),
+        }
+    }
+
     fn varint(&mut self) -> Result<usize, Error> {
         varint(&mut self.0).ok_or(Error::Decode("bad varint"))
+    }
+
+    /// A compact chunk's node target, inline bytes (E447) included.
+    fn target(&mut self) -> Result<Target, Error> {
+        Ok(match self.take(1)?[0] {
+            0 => Target::None,
+            1 => Target::Content(self.arg()?),
+            2 => Target::Object(self.id()?),
+            3 => {
+                let n = self.varint()?;
+                Target::Inline(self.take(n)?.to_vec())
+            }
+            _ => return Err(Error::Decode("unknown graph target")),
+        })
     }
 
     /// A front-coded string (see `put_front`) after `prev`.

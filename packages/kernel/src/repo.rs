@@ -56,6 +56,11 @@ impl std::ops::Deref for LedgerRef<'_> {
 #[derive(Default)]
 pub(crate) struct Ledger {
     pub(crate) by_output: BTreeMap<Id, Vec<Derivation>>,
+    /// E391, a lean ledger (`Repo::lean_ledger`): in place of `by_output`,
+    /// each output's derivation record ids, the records themselves read
+    /// from the store when wanted. Empty otherwise.
+    pub(crate) records: BTreeMap<Id, Vec<Id>>,
+    pub(crate) lean: bool,
     pub(crate) by_key: HashMap<Id, Id>,
     /// Every stored id this ledger has looked at, so `refresh_ledger`
     /// (E298) reads only objects written since (by another process).
@@ -63,12 +68,41 @@ pub(crate) struct Ledger {
 }
 
 impl Ledger {
-    fn insert(&mut self, d: Derivation) {
+    /// Add `d`, whose record is stored as `record`.
+    fn insert(&mut self, d: Derivation, record: Id) {
         self.by_key
             .insert(Derivation::key(&d.func, &d.args), d.output);
+        if self.lean {
+            // Most outputs have one record: start at one slot (not the
+            // four a first push gives) and let later pushes grow as usual.
+            let rs = self
+                .records
+                .entry(d.output)
+                .or_insert_with(|| Vec::with_capacity(1));
+            if !rs.contains(&record) {
+                rs.push(record);
+            }
+            return;
+        }
         let ds = self.by_output.entry(d.output).or_default();
         if !ds.contains(&d) {
             ds.push(d);
+        }
+    }
+
+    /// True if `id` has a recorded derivation.
+    pub(crate) fn has_output(&self, id: &Id) -> bool {
+        match self.lean {
+            true => self.records.contains_key(id),
+            false => self.by_output.contains_key(id),
+        }
+    }
+
+    /// Outputs with a recorded derivation, from `start` on, in id order.
+    pub(crate) fn outputs_from(&self, start: Id) -> Box<dyn Iterator<Item = &Id> + '_> {
+        match self.lean {
+            true => Box::new(self.records.range(start..).map(|(id, _)| id)),
+            false => Box::new(self.by_output.range(start..).map(|(id, _)| id)),
         }
     }
 }
@@ -134,6 +168,12 @@ pub struct Repo<S: Store> {
     /// a subtree remove lists every key below it and drops them one by
     /// one. Either way the view's root is the same.
     pub db_range_drop: bool,
+    /// E392: a deferred catch-up (`db_catch_up`) writes the kv view every
+    /// this many folded events instead of once at the end, so it holds at
+    /// most that many changes. 0 (the default) folds the whole span in one
+    /// edit. The view's root is the same either way; each early write
+    /// leaves chunks that only `gc` removes.
+    pub catch_up_flush: u64,
     /// Split the words of a zip's markup members (docx, xlsx, pptx XML)
     /// from their tags at ingest (E112): one skeleton member and one text
     /// member per zip, so the words compress with the same text in other
@@ -194,11 +234,36 @@ pub struct Repo<S: Store> {
     /// checked against their id are kept, and evaluation work is counted
     /// as before, so the bytes written are the same either way.
     pub read_memo: bool,
+    /// E390: repack tries each costly encoding (blocks, a frame with related
+    /// content as its context) at the fast level first, and builds it at the
+    /// store level only if that estimate, scaled by the content's own fast to
+    /// store ratio, comes within `SCREEN_MARGIN` of the best so far. Off by
+    /// default. On a wiki-shaped corpus nearly every such trial lost, and
+    /// they were most of a repack's time; on, an encoding that would have won
+    /// by less than its estimate's error can be missed, so a store can come
+    /// out slightly larger.
+    pub screen_trials: bool,
+    /// E390: repack runs every content's store-level trials ahead of its
+    /// sequential pass on this many threads (0 or 1: off), keeping only
+    /// their lengths; the pass then builds a frame again only to keep it.
+    /// The same encodings either way, at more cores and the threads' zstd
+    /// state in memory.
+    pub trial_threads: usize,
+    /// E390: repack appends one tab-separated line per trial (its kind, the
+    /// content's sizes and reads, the best cost before it, its fast estimate
+    /// when screened, its size, cost, whether it won and its build time) to
+    /// this file. Off by default; the store is the same either way.
+    pub trial_log: Option<std::path::PathBuf>,
     /// E249: `graph_diff` walks both graphs level by level and skips the
     /// subtrees both share (same id), instead of listing every leaf of
     /// both. The same changes either way; off by default.
     pub prune_diff: bool,
     pub(crate) memo: std::sync::Mutex<Option<Memo>>,
+    /// Graph derivations (E452) by key and by output, built on first use.
+    pub(crate) graph_ledger: std::sync::Mutex<Option<crate::graph::derive::GraphLedger>>,
+    /// How graph computation results label their nodes (E452): by key in
+    /// hex (the default, E450's) or by the input's labels. Off by default.
+    pub graph_result_layout: crate::graph::compute::Layout,
     /// Keep up to this many bytes of contents read, rebuilt ones included,
     /// across reads (E294). 0, the default, keeps none. A content's bytes
     /// never change for its id and are checked against it before they are
@@ -236,6 +301,28 @@ pub struct Repo<S: Store> {
     /// still scanned. Off, every candidate is decoded and scanned, so
     /// results never rest on the index alone.
     pub exact_short_search: bool,
+    /// Pack a BM25 view's postings lists into shared contents of up to
+    /// this many bytes when the view is built (E408): each term's node is
+    /// then a range of a pack, so a table with many rare terms (ids,
+    /// numbers) writes a few thousand contents instead of one per term.
+    /// Off (0) by default, when each list is a content of its own. A list
+    /// as large as the target stays its own content. Searches read a
+    /// whole pack for each term they look up; updates rewrite the terms
+    /// they touch as contents of their own either way. Views built either
+    /// way rank the same.
+    pub bm25_pack: usize,
+    /// Let repack store float content as byte planes (E410, Xet's BG4):
+    /// a content of 4 KiB or more whose 4 byte positions the predictor
+    /// finds distributed differently (`planes::predict`) is also tried as
+    /// a zstd frame of its planes ("V"), kept if cheaper. Off by default.
+    /// Reading accepts "V" at any setting.
+    pub float_planes: bool,
+    /// Cut a safetensors file at its tensors when it is written (E411):
+    /// each tensor (and the header) is a content of its own and the file a
+    /// concatenation of them, so a checkpoint stores only the tensors that
+    /// changed since one already stored. Off by default. Reading needs
+    /// nothing new: the file is a `concat` record.
+    pub tensor_cuts: bool,
     pub(crate) hints: std::sync::Mutex<Option<Hints>>,
     /// Whether a stored tree or graph chunk may be planned as a fill of a
     /// template (E144). On by default. Off, its plans are only slices of
@@ -265,7 +352,59 @@ pub struct Repo<S: Store> {
     /// scope it is ignored: that index is every stored object, read again
     /// in full when built.
     pub seed_index_max: usize,
+    /// E391: keep only each derivation's record id in the ledger, not the
+    /// derivation, and read a record from the store when a read needs it.
+    /// Off by default. A long-running writer's ledger grows with every
+    /// derivation it records (all of their arguments, in memory); lean, it
+    /// holds an id per record, at the price of a store read and a decode
+    /// each time a derived content is rebuilt. The store is the same.
+    /// Takes effect when the ledger is (re)built.
+    pub lean_ledger: bool,
+    /// Store a new tree's or graph chunk's content as a zstd frame against
+    /// the most related stored content ("Q"), when that scores below the
+    /// slice, template and plain plans (E448, `chunk_delta.rs`). Off by
+    /// default, when only repack writes "Q". Reads accept it either way.
+    pub object_contexts: bool,
+    /// Bounds on the chunk sizes of the prolly trees `put_graph` and the
+    /// graph edits cut (E448; E447's `(min, max)` is
+    /// `ChunkSizes::uniform(min, max)`, E451). The default is the fixed
+    /// 4 KiB to 32 KiB. A graph is edited with the bounds it was built with
+    /// (other bounds still give a valid graph, but another root).
+    pub graph_chunks: crate::graph::ChunkSizes,
     pub(crate) writing_object: bool,
+    /// A learned planner (E425): decision trees trained offline on
+    /// `plan_log` records that leave out candidate plans they predict lose
+    /// (grouping proposals, codecs). Off (`None`) by default. Every
+    /// candidate is exact, so a wrong guess costs bytes, never a read.
+    pub planner: Option<Arc<crate::planner::Planner>>,
+    /// Records each choice the learned planner's sites make (features, each
+    /// candidate's outcome and build time), for training it (E425). Off
+    /// (`None`) by default.
+    pub plan_log: Option<Arc<crate::planner::PlanLog>>,
+    /// Keep up to this many decoded graph chunks, and what readers decode
+    /// from them, across reads and versions (E449). 0, the default, keeps
+    /// none. A chunk id names its bytes, so a kept chunk is always right;
+    /// only the `_cached` graph reads, `graph_read` and the fast net read
+    /// use it. Shared with siblings; gc empties it.
+    pub graph_cache: usize,
+    pub(crate) chunk_cache: Arc<std::sync::Mutex<crate::graph_fast::ChunkCache>>,
+    /// Threads the `_par` graph and net reads decode chunks on (E449); 0
+    /// or 1, the default, decodes on the calling thread.
+    pub read_threads: usize,
+    /// Read fragment versions of nets (`net_fragments`, `net_fragment_file`,
+    /// `net_version`) by the fast path of E449: each leaf decoded once, kept
+    /// by `graph_cache`, a strict canonical parse in place of building every
+    /// node again. Off by default.
+    pub net_fast_read: bool,
+    /// Write fragment versions of nets against the last version written
+    /// (E449): only what changed is built and put, and the graph edited in
+    /// place; the same root. Off by default.
+    pub net_delta_write: bool,
+    /// Store the derivation records of graph and tree chunks with short
+    /// ids (E451): `short_records` (E104) for the records a chunk's
+    /// content is derived by, and no others. Off by default; reading
+    /// accepts both forms.
+    pub short_chunk_records: bool,
 }
 
 /// Old chunk contents read during one edit with `replace_hints` on.
@@ -299,7 +438,7 @@ pub(crate) const MEMO_LIMIT: usize = 64 << 20;
 
 impl<S: Store> Repo<S> {
     pub fn new(store: S) -> Repo<S> {
-        Repo {
+        let r = Repo {
             store,
             index: None,
             ledger: Default::default(),
@@ -311,6 +450,7 @@ impl<S: Store> Repo<S> {
             search_sample: Vec::new(),
             short_records: false,
             db_range_drop: false,
+            catch_up_flush: 0,
             markup_layers: false,
             slow_codec_max: usize::MAX,
             group_size: crate::group::GROUP_SIZE,
@@ -320,20 +460,45 @@ impl<S: Store> Repo<S> {
             level: crate::dict::MEASURE_LEVEL,
             deflate_memo: None,
             read_memo: false,
+            screen_trials: false,
+            trial_threads: 0,
+            trial_log: None,
             prune_diff: false,
             memo: Default::default(),
+            graph_ledger: Default::default(),
+            graph_result_layout: Default::default(),
             read_cache: 0,
             refresh_ledger: false,
             cache: Default::default(),
             replace_hints: false,
             exact_short_search: false,
+            bm25_pack: 0,
+            float_planes: false,
+            tensor_cuts: false,
             object_templates: true,
             plain_db_events: false,
             plain_hot_writes: false,
             seed_index_max: 0,
+            lean_ledger: false,
+            object_contexts: false,
+            graph_chunks: Default::default(),
             writing_object: false,
             hints: Default::default(),
-        }
+            planner: None,
+            plan_log: None,
+            graph_cache: 0,
+            chunk_cache: Default::default(),
+            read_threads: 0,
+            net_fast_read: false,
+            net_delta_write: false,
+            short_chunk_records: false,
+        };
+        // E451: a test-only switch (never in a default build) that turns
+        // the fragment-net options on for every handle, to run the whole
+        // suite under them.
+        #[cfg(feature = "test-net-options")]
+        let r = crate::net::test_options(r);
+        r
     }
 
     /// Start noting old chunks read, if `replace_hints` is on, a scope is
@@ -511,6 +676,12 @@ impl<S: Store> Repo<S> {
         &self.store
     }
 
+    /// The store, giving up the handle (E412: a store's own maintenance,
+    /// such as `PackStore::compact`, outside the trait).
+    pub fn into_store(self) -> S {
+        self.store
+    }
+
     pub(crate) fn ledger(&self) -> Result<LedgerRef<'_>, Error> {
         {
             let got = self.ledger.read().unwrap_or_else(|e| e.into_inner());
@@ -518,7 +689,10 @@ impl<S: Store> Repo<S> {
                 return Ok(LedgerRef(got));
             }
         }
-        let mut ledger = Ledger::default();
+        let mut ledger = Ledger {
+            lean: self.lean_ledger,
+            ..Ledger::default()
+        };
         // Records' outputs first: short records resolve their arguments
         // against stored ids and these (E104, `abbrev.rs`).
         let mut records = Vec::new();
@@ -578,7 +752,7 @@ impl<S: Store> Repo<S> {
             if Id::of(&encoded) == id
                 && let Object::Derivation(d) = Object::decode(&encoded)?
             {
-                ledger.insert(d);
+                ledger.insert(d, id);
             }
         }
         if let Some(set) = needed {
@@ -623,8 +797,7 @@ impl<S: Store> Repo<S> {
         }
         let known: std::collections::BTreeSet<Id> = {
             let l = self.ledger()?;
-            l.by_output
-                .keys()
+            l.outputs_from(Id::from_bytes([0; 32]))
                 .copied()
                 .chain(outputs.iter().copied())
                 .collect()
@@ -649,7 +822,7 @@ impl<S: Store> Repo<S> {
             if Id::of(&encoded) == id
                 && let Object::Derivation(d) = Object::decode(&encoded)?
             {
-                found.push(d);
+                found.push((d, id));
             }
         }
         let mut slot = self.ledger.write().unwrap_or_else(|e| e.into_inner());
@@ -658,8 +831,8 @@ impl<S: Store> Repo<S> {
         };
         ledger.seen.extend(new_ids);
         let added = !found.is_empty();
-        for d in found {
-            ledger.insert(d);
+        for (d, id) in found {
+            ledger.insert(d, id);
         }
         Ok(added)
     }
@@ -684,13 +857,27 @@ impl<S: Store> Repo<S> {
         r.read_weight = self.read_weight;
         r.read_cache = self.read_cache;
         r.refresh_ledger = self.refresh_ledger;
+        r.lean_ledger = self.lean_ledger;
         r.cache = self.cache.clone();
+        r.graph_cache = self.graph_cache;
+        r.chunk_cache = self.chunk_cache.clone();
+        r.read_threads = self.read_threads;
+        r.net_fast_read = self.net_fast_read;
+        r.net_delta_write = self.net_delta_write;
+        r.short_chunk_records = self.short_chunk_records;
         r.short_records = self.short_records;
+        r.catch_up_flush = self.catch_up_flush;
         r.markup_layers = self.markup_layers;
         r.object_templates = self.object_templates;
         r.plain_db_events = self.plain_db_events;
         r.plain_hot_writes = self.plain_hot_writes;
+        r.graph_result_layout = self.graph_result_layout;
         r.exact_short_search = self.exact_short_search;
+        r.bm25_pack = self.bm25_pack;
+        r.float_planes = self.float_planes;
+        r.tensor_cuts = self.tensor_cuts;
+        r.object_contexts = self.object_contexts;
+        r.graph_chunks = self.graph_chunks;
         r
     }
 
@@ -713,6 +900,8 @@ impl<S: Store> Repo<S> {
         self.dict = OnceLock::new();
         *self.needed.lock().unwrap() = None;
         *self.cache.lock().unwrap() = Cache::default();
+        *self.chunk_cache.lock().unwrap() = Default::default();
+        *self.graph_ledger.lock().unwrap() = None;
     }
 
     /// Keep the needed set current after storing `encoded` (E129).
@@ -724,21 +913,64 @@ impl<S: Store> Repo<S> {
 
     /// Every recorded derivation of `id`.
     pub fn derivations(&self, id: &Id) -> Result<Vec<Derivation>, Error> {
-        Ok(self
-            .ledger()?
-            .by_output
-            .get(id)
-            .cloned()
-            .unwrap_or_default())
+        let records = {
+            let l = self.ledger()?;
+            if !l.lean {
+                return Ok(l.by_output.get(id).cloned().unwrap_or_default());
+            }
+            l.records.get(id).cloned().unwrap_or_default()
+        };
+        self.read_derivations(&records)
+    }
+
+    /// E391: the derivations stored as `records`, read and decoded; a
+    /// record deleted since (by gc) is left out.
+    fn read_derivations(&self, records: &[Id]) -> Result<Vec<Derivation>, Error> {
+        let mut out = Vec::with_capacity(records.len());
+        for r in records {
+            match self.get(r) {
+                Ok(Object::Derivation(d)) => out.push(d),
+                Ok(_) => return Err(Error::WrongKind(*r)),
+                Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Call `f` with each output and its recorded derivations, in output
+    /// order: from memory, or read record by record from a lean ledger.
+    pub(crate) fn each_derivations(
+        &self,
+        mut f: impl FnMut(&Id, &[Derivation]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let records: Vec<(Id, Vec<Id>)> = {
+            let l = self.ledger()?;
+            if !l.lean {
+                for (output, ds) in &l.by_output {
+                    f(output, ds)?;
+                }
+                return Ok(());
+            }
+            l.records.iter().map(|(o, r)| (*o, r.clone())).collect()
+        };
+        for (output, rs) in records {
+            let ds = self.read_derivations(&rs)?;
+            if !ds.is_empty() {
+                f(&output, &ds)?;
+            }
+        }
+        Ok(())
     }
 
     /// Stored or derivable ids starting with `prefix`, without duplicates.
     pub(crate) fn ids_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Id>, Error> {
         let mut out = self.store.ids_with_prefix(prefix)?;
-        for (id, _) in self
+        for id in self
             .ledger()?
-            .by_output
-            .range(Id::from_bytes(std::array::from_fn(|i| prefix.get(i).copied().unwrap_or(0)))..)
+            .outputs_from(Id::from_bytes(std::array::from_fn(|i| {
+                prefix.get(i).copied().unwrap_or(0)
+            })))
         {
             if !id.as_bytes().starts_with(prefix) {
                 break;
@@ -752,7 +984,7 @@ impl<S: Store> Repo<S> {
 
     /// True if `id` (a content id) is stored as bytes or has a derivation.
     pub fn has_content(&self, id: &Id) -> Result<bool, Error> {
-        Ok(self.store.has(id) || self.ledger()?.by_output.contains_key(id))
+        Ok(self.store.has(id) || self.ledger()?.has_output(id))
     }
 
     /// Write content in a plain encoding, or an object in its canonical
@@ -800,6 +1032,9 @@ impl<S: Store> Repo<S> {
 
     /// Append a (verified) derivation to the ledger. Returns its object id.
     pub(crate) fn record(&mut self, d: Derivation) -> Result<Id, Error> {
+        if let Some(a) = d.args.iter().find(|a| a.is_graph()) {
+            return Err(crate::object::graph_not_content(a.id()));
+        }
         let encoded = Object::Derivation(d.clone()).encode();
         let id = Id::of(&encoded);
         // Added even when another handle on the store wrote the same record
@@ -812,7 +1047,7 @@ impl<S: Store> Repo<S> {
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
         {
-            ledger.insert(d);
+            ledger.insert(d, id);
         }
         Ok(id)
     }
@@ -969,6 +1204,8 @@ impl<S: Store> Repo<S> {
                         .ok_or(Error::Corrupt(id))?
                         .to_vec()
                 }
+                // A content function never reads a graph (E452).
+                Arg::Graph(id) => return Err(crate::object::graph_not_content(id)),
             });
         }
         let module = if func::is_builtin(func) {

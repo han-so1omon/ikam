@@ -24,6 +24,7 @@ use ikam_kernel::bm25::Bm25Mem;
 use ikam_kernel::{Edit, FsStore, Id, Kind, Object, Repo, Store, TreeEntry, snapshot};
 
 use crate::corpus::err;
+use crate::json::{self, Json};
 use crate::text::{self, Doc};
 
 /// Bytes of recently read content kept in memory.
@@ -38,6 +39,56 @@ pub enum Fuse {
 
 /// How deep each list is read before fusing, as `db serve` reads it.
 pub const FUSE_DEPTH: usize = 100;
+
+/// The `k` best of `files` for `query`, best first (E388's ranking, shared
+/// by `Live::rank_files` and E416's ranking through a share): BM25 from
+/// `bm25`; with a query vector and vectors (by content) of `dim` numbers,
+/// fused with the files nearest it, both lists read to `FUSE_DEPTH`.
+#[allow(clippy::too_many_arguments)]
+pub fn rank_in(
+    bm25: &Bm25Mem,
+    files: &BTreeMap<String, Id>,
+    vectors: &HashMap<Id, Vec<f32>>,
+    dim: usize,
+    query: &str,
+    vector: Option<&[f32]>,
+    k: usize,
+    fuse: Fuse,
+) -> Result<Vec<(String, f32)>, String> {
+    let Some(q) = vector.filter(|_| dim > 0) else {
+        return Ok(bm25.search(query, k));
+    };
+    if q.len() != dim {
+        return Err(format!(
+            "the query vector has {} numbers, files {}",
+            q.len(),
+            dim
+        ));
+    }
+    let depth = FUSE_DEPTH.max(k);
+    let keyword = bm25.search(query, depth);
+    let mut near: Vec<(f32, &String)> = files
+        .iter()
+        .filter_map(|(p, id)| Some((ikam_kernel::vectors::dot_lanes(q, vectors.get(id)?), p)))
+        .collect();
+    let by =
+        |a: &(f32, &String), b: &(f32, &String)| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1));
+    if near.len() > depth {
+        near.select_nth_unstable_by(depth - 1, by);
+        near.truncate(depth);
+    }
+    near.sort_by(by);
+    let near: Vec<(String, f32)> = near.into_iter().map(|(s, p)| (p.clone(), s)).collect();
+    let mut fused = match fuse {
+        Fuse::Convex(alpha) => ikam_kernel::fusion::convex(&keyword, &near, alpha),
+        Fuse::Rrf => {
+            let keys = |l: &[(String, f32)]| l.iter().map(|x| x.0.clone()).collect();
+            ikam_kernel::fusion::rrf(&[keys(&keyword), keys(&near)], 60.0)
+        }
+    };
+    fused.truncate(k);
+    Ok(fused)
+}
 
 /// E388: the file ranker `--rank-files` keeps.
 pub struct FileRanker {
@@ -82,6 +133,11 @@ pub struct Live {
     /// `flush(false)` leaves them alone. Cleared by a commit.
     pub hold_until: Option<Instant>,
     trees: HashMap<Id, Arc<Vec<TreeEntry>>>,
+    /// Entries held in `trees`, and (E418, off) how many it may hold
+    /// before it is emptied: every edit makes a new root tree, and each
+    /// version read stays cached otherwise, so memory grows with edits.
+    tree_entries: usize,
+    pub tree_cache_max: Option<usize>,
     sizes: HashMap<Id, u64>,
     sizes_file: Option<std::fs::File>,
     bytes: VecDeque<(Id, Arc<Vec<u8>>)>,
@@ -114,6 +170,11 @@ pub struct Live {
     /// Run `gc` after this many commits (off by default: each gc walks the
     /// whole store while edits wait) (E116).
     pub gc_every: Option<usize>,
+    /// `--edit-journal` (E398, off): each edit is written to
+    /// `<store>/live-journal` and synced before it is answered, and a start
+    /// commits what a killed process left there. Without it an answered
+    /// edit lives only in memory until it commits.
+    journal: Option<std::fs::File>,
     commits_since_gc: usize,
     /// The store's size when last measured, and `repo.bytes_written` then.
     measured: Option<(u64, usize)>,
@@ -155,6 +216,11 @@ impl Live {
     /// `open`, with `deferred_sync`: the store makes edits durable when they
     /// commit (`FsStore::open_deferred`, E227).
     pub fn open_with(store_dir: &str, refname: &str, deferred_sync: bool) -> Result<Live, String> {
+        if crate::is_pack_store(store_dir) {
+            return Err(format!(
+                "{store_dir} is a pack store (made by `db serve --packs` or `--live`); this opens a store on disk"
+            ));
+        }
         let store = if deferred_sync {
             FsStore::open_deferred(store_dir)
         } else {
@@ -192,6 +258,8 @@ impl Live {
             commit_after: Duration::from_millis(1500),
             hold_until: None,
             trees: HashMap::new(),
+            tree_entries: 0,
+            tree_cache_max: None,
             sizes,
             sizes_file,
             bytes: VecDeque::new(),
@@ -205,6 +273,7 @@ impl Live {
             started: SystemTime::now(),
             max_store: None,
             gc_every: None,
+            journal: None,
             commits_since_gc: 0,
             measured: None,
             events: VecDeque::new(),
@@ -256,6 +325,7 @@ impl Live {
     /// being discarded).
     pub fn switch_ref_dropping(&mut self, refname: &str) -> Result<(), String> {
         self.pending.clear();
+        self.journal_clear()?;
         self.hold_until = None;
         let base = self.repo.store().get_ref(refname).map_err(err)?;
         let base_tree = base
@@ -335,6 +405,13 @@ impl Live {
             return Err("not a tree".into());
         };
         let e = Arc::new(entries);
+        if let Some(max) = self.tree_cache_max {
+            if self.tree_entries + e.len() > max {
+                self.trees.clear();
+                self.tree_entries = 0;
+            }
+            self.tree_entries += e.len();
+        }
         self.trees.insert(*tree, e.clone());
         Ok(e)
     }
@@ -452,7 +529,10 @@ impl Live {
         }
         cost.store_ms = t.elapsed().as_secs_f64() * 1e3 - cost.index_ms;
         let t = Instant::now();
-        self.work = self.repo.edit_tree(Some(self.work), &edits).map_err(err)?;
+        // The work tree moves only once the journal holds the edits.
+        let work = self.repo.edit_tree(Some(self.work), &edits).map_err(err)?;
+        self.journal_edits(&edits)?;
+        self.work = work;
         self.pending.extend(edits);
         cost.tree_ms = t.elapsed().as_secs_f64() * 1e3;
         self.last_edit = Instant::now();
@@ -567,40 +647,33 @@ impl Live {
     ) -> Result<Vec<(String, f32)>, String> {
         self.index_files();
         let r = self.ranker.as_ref().expect("ranker");
-        let Some(q) = vector.filter(|_| r.dim > 0) else {
-            return Ok(r.bm25.search(query, k));
-        };
-        if q.len() != r.dim {
-            return Err(format!(
-                "the query vector has {} numbers, files {}",
-                q.len(),
-                r.dim
-            ));
+        rank_in(
+            &r.bm25,
+            &self.files,
+            &r.vectors,
+            r.dim,
+            query,
+            vector,
+            k,
+            fuse,
+        )
+    }
+
+    /// E416: BM25 over just `files` (path, content), from their extracted
+    /// text, for ranking a share's scope as if it were all the store held.
+    pub fn scope_index(&self, files: &BTreeMap<String, Id>) -> Result<Bm25Mem, String> {
+        let mut bm25 = Bm25Mem::new();
+        for (path, id) in files {
+            let doc = match self.extracted.get(id) {
+                Some(d) => d.clone(),
+                None => Arc::new(text::extract(
+                    path,
+                    &self.repo.read_content(id).map_err(err)?,
+                )),
+            };
+            bm25.put(path, &doc_text(&doc));
         }
-        let depth = FUSE_DEPTH.max(k);
-        let keyword = r.bm25.search(query, depth);
-        let mut near: Vec<(f32, &String)> = self
-            .files
-            .iter()
-            .filter_map(|(p, id)| Some((ikam_kernel::vectors::dot_lanes(q, r.vectors.get(id)?), p)))
-            .collect();
-        let by =
-            |a: &(f32, &String), b: &(f32, &String)| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1));
-        if near.len() > depth {
-            near.select_nth_unstable_by(depth - 1, by);
-            near.truncate(depth);
-        }
-        near.sort_by(by);
-        let near: Vec<(String, f32)> = near.into_iter().map(|(s, p)| (p.clone(), s)).collect();
-        let mut fused = match fuse {
-            Fuse::Convex(alpha) => ikam_kernel::fusion::convex(&keyword, &near, alpha),
-            Fuse::Rrf => {
-                let keys = |l: &[(String, f32)]| l.iter().map(|x| x.0.clone()).collect();
-                ikam_kernel::fusion::rrf(&[keys(&keyword), keys(&near)], 60.0)
-            }
-        };
-        fused.truncate(k);
-        Ok(fused)
+        Ok(bm25)
     }
 
     /// The `n` passages of `path` that best answer `query`.
@@ -768,6 +841,103 @@ impl Live {
         }
     }
 
+    /// E398: turn on the edit journal. Edits a killed process answered
+    /// and never committed are committed first, on the ref they were made
+    /// on; returns how many. Needs a store that syncs every object (not
+    /// `--deferred-sync`), since a record names its content by id.
+    pub fn open_journal(&mut self) -> Result<usize, String> {
+        let path = self.store_dir.join(JOURNAL);
+        // Only a missing journal is an empty one: any other read error
+        // stops the start rather than truncating edits it could not read.
+        let (text, existed) = match std::fs::read(&path) {
+            Ok(t) => (t, true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
+            Err(e) => return Err(format!("edit journal {}: {e}", path.display())),
+        };
+        let (refname, base, edits) = parse_journal(&text)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(err)?;
+        if !existed {
+            // A new file's name is durable only once its folder is synced.
+            std::fs::File::open(&self.store_dir)
+                .and_then(|d| d.sync_all())
+                .map_err(err)?;
+        }
+        let n = edits.len();
+        if n > 0 {
+            let home = self.refname.clone();
+            if refname != home {
+                self.switch_ref(&refname)?;
+            }
+            // A commit whose journal was not yet cleared when the process
+            // died: the head already holds these edits.
+            let base_tree = base
+                .map(|c| snapshot::tree_of(&self.repo, &c))
+                .transpose()
+                .map_err(err)?;
+            let done = self.base != base
+                && base_tree
+                    .is_some_and(|bt| self.repo.edit_tree(Some(bt), &edits).ok() == self.base_tree);
+            if !done {
+                self.work = self.repo.edit_tree(self.base_tree, &edits).map_err(err)?;
+                self.pending.extend(edits);
+                self.flush_with(
+                    true,
+                    Some(&format!("live: {n} edit(s) recovered after a restart")),
+                )?;
+            }
+            if refname != home {
+                self.switch_ref(&home)?;
+            }
+            self.log(format!(
+                "edit journal: {n} edit(s) left by a stopped process{}",
+                if done {
+                    ", already committed"
+                } else {
+                    ", committed"
+                }
+            ));
+        }
+        file.set_len(0).map_err(err)?;
+        file.sync_all().map_err(err)?;
+        self.journal = Some(file);
+        Ok(n)
+    }
+
+    /// Append `edits` to the journal and sync, before they are answered.
+    fn journal_edits(&mut self, edits: &[Edit]) -> Result<(), String> {
+        let Some(f) = self.journal.as_mut() else {
+            return Ok(());
+        };
+        let mut out = String::new();
+        if self.pending.is_empty() {
+            out.push_str(&journal_head(&self.refname, self.base));
+        }
+        for e in edits {
+            out.push_str(&journal_line(e));
+        }
+        // A failed append is cut back off, so a later record never follows
+        // a torn one and a restart never replays edits nobody was told of.
+        let len = f.metadata().map_err(err)?.len();
+        if let Err(e) = f.write_all(out.as_bytes()).and_then(|_| f.sync_data()) {
+            let _ = f.set_len(len).and_then(|_| f.sync_data());
+            return Err(format!("edit journal: {e}"));
+        }
+        Ok(())
+    }
+
+    /// Empty the journal: its edits are committed or dropped.
+    fn journal_clear(&mut self) -> Result<(), String> {
+        if let Some(f) = self.journal.as_mut() {
+            f.set_len(0).map_err(err)?;
+            f.sync_data().map_err(err)?;
+        }
+        Ok(())
+    }
+
     pub fn pending(&self) -> usize {
         self.pending.len()
     }
@@ -790,6 +960,7 @@ impl Live {
         self.sync()?;
         if Some(self.work) == self.base_tree {
             self.pending.clear();
+            self.journal_clear()?;
             return Ok(None);
         }
         let n = self.pending.len();
@@ -801,6 +972,7 @@ impl Live {
         self.base = Some(commit);
         self.base_tree = Some(self.work);
         self.pending.clear();
+        self.journal_clear()?;
         self.log(format!(
             "committed {n} change(s) as {}",
             &commit.to_hex()[..12]
@@ -1135,6 +1307,92 @@ fn civil(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// E398: the edit journal's file, in the store's folder.
+pub const JOURNAL: &str = "live-journal";
+
+/// The journal's first line: the ref and the commit its edits apply on.
+fn journal_head(refname: &str, base: Option<Id>) -> String {
+    let base = base.map_or_else(|| "-".to_string(), |b| b.to_hex());
+    format!(
+        "{}\n",
+        Json::Arr(vec![
+            Json::Str("ref".into()),
+            Json::Str(refname.into()),
+            Json::Str(base)
+        ])
+        .encode()
+    )
+}
+
+/// One edit, one line.
+fn journal_line(e: &Edit) -> String {
+    let v = |xs: &[&str]| Json::Arr(xs.iter().map(|x| Json::Str((*x).into())).collect());
+    let line = match e {
+        Edit::Put { path, id } => v(&["put", path, &id.to_hex()]),
+        Edit::PutGraph { path, id } => v(&["graph", path, &id.to_hex()]),
+        Edit::Mkdir { path } => v(&["mkdir", path]),
+        Edit::Remove { path } => v(&["rm", path]),
+        Edit::Rename { from, to } => v(&["mv", from, to]),
+        Edit::Copy { from, to } => v(&["cp", from, to]),
+    };
+    format!("{}\n", line.encode())
+}
+
+/// The ref, base and edits of a journal. A last line cut off by a kill
+/// (no newline, or not whole) was never answered and is left out.
+fn parse_journal(text: &[u8]) -> Result<(String, Option<Id>, Vec<Edit>), String> {
+    let text = String::from_utf8_lossy(text);
+    let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if lines.last().is_some_and(|l| !l.ends_with('\n')) {
+        lines.pop();
+    }
+    let mut refname = String::new();
+    let mut base = None;
+    let mut edits = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let Ok(j) = json::parse(line.trim_end()) else {
+            if i + 1 == lines.len() {
+                break;
+            }
+            return Err(format!("{JOURNAL}: line {} is not a record", i + 1));
+        };
+        let a: Vec<&str> = j.as_arr().iter().filter_map(Json::as_str).collect();
+        let id = |s: &str| {
+            s.parse::<Id>()
+                .map_err(|_| format!("{JOURNAL}: bad id {s}"))
+        };
+        match a.as_slice() {
+            ["ref", r, b] => {
+                refname = (*r).to_string();
+                base = if *b == "-" { None } else { Some(id(b)?) };
+            }
+            ["put", p, c] => edits.push(Edit::Put {
+                path: (*p).into(),
+                id: id(c)?,
+            }),
+            ["graph", p, g] => edits.push(Edit::PutGraph {
+                path: (*p).into(),
+                id: id(g)?,
+            }),
+            ["mkdir", p] => edits.push(Edit::Mkdir { path: (*p).into() }),
+            ["rm", p] => edits.push(Edit::Remove { path: (*p).into() }),
+            ["mv", f, to] => edits.push(Edit::Rename {
+                from: (*f).into(),
+                to: (*to).into(),
+            }),
+            ["cp", f, to] => edits.push(Edit::Copy {
+                from: (*f).into(),
+                to: (*to).into(),
+            }),
+            _ => return Err(format!("{JOURNAL}: line {} is not a record", i + 1)),
+        }
+    }
+    if !edits.is_empty() && refname.is_empty() {
+        return Err(format!("{JOURNAL}: edits without a ref line"));
+    }
+    Ok((refname, base, edits))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1144,6 +1402,94 @@ mod tests {
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_268_800); // 2026-11-10
         assert_eq!(http_date(t), "Tue, 10 Nov 2026 00:00:00 GMT");
         assert_eq!(iso_date(t), "2026-11-10T00:00:00Z");
+    }
+
+    #[test]
+    fn the_edit_journal_keeps_answered_edits_across_a_kill() {
+        // E398: edits answered and never committed (the process "killed":
+        // dropped with no flush) are committed by the next start.
+        let dir = std::env::temp_dir().join(format!("ikam-live-journal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let d = dir.to_str().unwrap();
+        let read = |l: &mut Live, p: &str| -> Option<Vec<u8>> {
+            match l.stat(p).unwrap() {
+                Some((Kind::File, id)) => Some(l.read(&id).unwrap().to_vec()),
+                _ => None,
+            }
+        };
+        {
+            let mut l = Live::open(d, "main").unwrap();
+            assert_eq!(l.open_journal().unwrap(), 0);
+            l.apply(vec![Op::Put("a.txt".into(), b"one".to_vec())])
+                .unwrap();
+            l.flush(true).unwrap().expect("a commit");
+            assert_eq!(std::fs::metadata(dir.join(JOURNAL)).unwrap().len(), 0);
+            l.apply(vec![Op::Mkdir("d".into())]).unwrap();
+            l.apply(vec![Op::Put("d/b.txt".into(), b"two".to_vec())])
+                .unwrap();
+            l.apply(vec![Op::Copy("d/b.txt".into(), "c.txt".into())])
+                .unwrap();
+            l.apply(vec![Op::Rename("a.txt".into(), "e.txt".into())])
+                .unwrap();
+            l.apply(vec![Op::Remove("c.txt".into())]).unwrap();
+            assert_eq!(l.pending(), 5);
+        }
+        let head = |d: &str| {
+            let l = Live::open(d, "main").unwrap();
+            l.head()
+        };
+        let before = head(d);
+        // A record cut off mid-write was never answered: it is left out.
+        let mut j = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join(JOURNAL))
+            .unwrap();
+        j.write_all(b"[\"put\",\"torn.txt\",\"00").unwrap();
+        drop(j);
+        {
+            let mut l = Live::open(d, "main").unwrap();
+            assert_eq!(l.open_journal().unwrap(), 5);
+            assert_ne!(l.head(), before);
+            assert_eq!(l.pending(), 0);
+            assert_eq!(read(&mut l, "e.txt").as_deref(), Some(&b"one"[..]));
+            assert_eq!(read(&mut l, "d/b.txt").as_deref(), Some(&b"two"[..]));
+            assert_eq!(read(&mut l, "a.txt"), None);
+            assert_eq!(read(&mut l, "c.txt"), None);
+            assert_eq!(read(&mut l, "torn.txt"), None);
+            assert!(l.repo.fsck_deep().unwrap().is_empty());
+        }
+        // A commit made whose journal was not cleared (killed in between):
+        // the next start sees the head already holds the edits.
+        let committed = head(d);
+        {
+            let mut l = Live::open(d, "main").unwrap();
+            l.open_journal().unwrap();
+            l.apply(vec![Op::Put("f.txt".into(), b"three".to_vec())])
+                .unwrap();
+            let kept = std::fs::read(dir.join(JOURNAL)).unwrap();
+            l.flush(true).unwrap().expect("a commit");
+            std::fs::write(dir.join(JOURNAL), kept).unwrap();
+        }
+        let after = head(d);
+        assert_ne!(after, committed);
+        {
+            let mut l = Live::open(d, "main").unwrap();
+            assert_eq!(l.open_journal().unwrap(), 1);
+            assert_eq!(l.head(), after, "no second commit");
+            assert_eq!(read(&mut l, "f.txt").as_deref(), Some(&b"three"[..]));
+        }
+        assert_eq!(std::fs::metadata(dir.join(JOURNAL)).unwrap().len(), 0);
+        // A journal that exists but cannot be read stops the start; it is
+        // never taken as empty and truncated.
+        std::fs::remove_file(dir.join(JOURNAL)).unwrap();
+        std::fs::create_dir(dir.join(JOURNAL)).unwrap();
+        {
+            let mut l = Live::open(d, "main").unwrap();
+            let e = l.open_journal().unwrap_err();
+            assert!(e.contains("edit journal"), "{e}");
+        }
+        assert!(dir.join(JOURNAL).is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1219,6 +1565,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let l = Live::open(dir.to_str().unwrap(), "main").unwrap();
         (dir, l)
+    }
+
+    /// E418: with `tree_cache_max`, the tree cache stays under its bound
+    /// through many edits, and every file still reads back; without it,
+    /// every root tree version stays cached.
+    #[test]
+    fn tree_cache_max_bounds_the_cached_trees() {
+        for max in [None, Some(50)] {
+            let (dir, mut l) = store(&format!("trees-{}", max.unwrap_or(0)));
+            l.tree_cache_max = max;
+            for i in 0..40 {
+                let body = format!("file {i}\n").into_bytes();
+                l.apply(vec![Op::Put(format!("d/f{i:02}.md"), body)])
+                    .unwrap();
+            }
+            l.flush(true).unwrap();
+            let cached: usize = l.trees.values().map(|e| e.len()).sum();
+            match max {
+                Some(m) => assert!(cached <= m && l.tree_entries <= m, "{cached}"),
+                None => assert!(cached > 400, "{cached}"),
+            }
+            for i in 0..40 {
+                let Some((Kind::File, id)) = l.stat(&format!("d/f{i:02}.md")).unwrap() else {
+                    panic!("f{i:02} missing")
+                };
+                assert_eq!(*l.read(&id).unwrap(), format!("file {i}\n").into_bytes());
+            }
+            assert_eq!(l.files.len(), 40);
+            drop(l);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// Edits between commits each store a working tree, and a file written

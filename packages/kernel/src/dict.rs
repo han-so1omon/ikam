@@ -72,7 +72,7 @@ type DictRef = [u8; DICT_REF_LEN];
 pub(crate) fn is_plain(encoded: &[u8]) -> bool {
     matches!(
         encoded.first(),
-        Some(b'B' | b'W' | b'Z' | b'Y' | b'X' | b'R' | b'P' | b'K' | b'S' | b'Q' | b'M')
+        Some(b'B' | b'W' | b'Z' | b'Y' | b'X' | b'R' | b'P' | b'K' | b'S' | b'Q' | b'M' | b'V')
     )
 }
 
@@ -100,7 +100,7 @@ fn unchecked_raw(body: &[u8]) -> Option<&[u8]> {
 /// read need not hash it again (E075: reads of these hashed it twice). "W"
 /// checks its CRC (E074); the others check the bytes against the id while
 /// decoding (to pick among dictionaries or bases, or a group member's own
-/// id). Only "B" and "Z" come back unverified.
+/// id). Only "B", "Z" and "V" come back unverified.
 pub(crate) fn self_verified(encoded: &[u8]) -> bool {
     matches!(
         encoded.first(),
@@ -148,7 +148,7 @@ pub(crate) fn contexts(encoded: &[u8]) -> Vec<&[u8]> {
 /// encoded; `None` for content.
 pub(crate) fn object_tag(encoded: &[u8]) -> Option<u8> {
     let tag = encoded.first()?.to_ascii_uppercase();
-    (!is_plain(encoded) && b"TCDLG".contains(&tag)).then_some(tag)
+    (!is_plain(encoded) && b"TCDLGEH".contains(&tag)).then_some(tag)
 }
 
 /// The dictionary reference (an id prefix) a stored encoding needs, if any.
@@ -207,7 +207,10 @@ pub(crate) fn names(prefix: &[u8], id: &Id) -> bool {
 /// fields would only repeat what is known (up to ~10 B per stored object).
 /// `dict` empty means no dictionary.
 pub(crate) fn zstd_frame(bytes: &[u8], dict: &[u8], level: i32) -> Option<Vec<u8>> {
-    if !dict.is_empty() || level != MEASURE_LEVEL {
+    if !dict.is_empty() {
+        return dict_frame(bytes, dict, level);
+    }
+    if level != MEASURE_LEVEL {
         return framer_at(dict, level)?.compress(bytes).ok();
     }
     // E336: what ingest writes reuses one compressor per thread; setting
@@ -223,6 +226,27 @@ thread_local! {
     /// `zstd_frame`'s compressor at `MEASURE_LEVEL` without a dictionary.
     static FRAMER: std::cell::Cell<Option<zstd::bulk::Compressor<'static>>> =
         const { std::cell::Cell::new(None) };
+    /// E390: the last dictionary compressor, by dictionary hash and level.
+    static DICT_FRAMER: std::cell::Cell<Option<DictFramer>> = const { std::cell::Cell::new(None) };
+}
+
+type DictFramer = ([u8; 32], i32, zstd::bulk::Compressor<'static>);
+
+/// `zstd_frame` with a dictionary (E390). Loading a dictionary at level 19
+/// indexes all of it, which cost more than compressing a 4 KiB block: the
+/// last compressor is kept per thread and reused while the same dictionary
+/// comes back (a group's blocks, every content against the store's
+/// dictionary). A compressor keeps a loaded dictionary across frames, so
+/// the frames are the same as from a fresh one.
+fn dict_frame(bytes: &[u8], dict: &[u8], level: i32) -> Option<Vec<u8>> {
+    let key = *blake3::hash(dict).as_bytes();
+    let mut c = match DICT_FRAMER.take() {
+        Some((k, l, c)) if k == key && l == level => c,
+        _ => framer_at(dict, level)?,
+    };
+    let out = c.compress(bytes).ok();
+    DICT_FRAMER.set(Some((key, level, c)));
+    out
 }
 
 /// zstd level for estimates (growing groups, scoring dictionaries, comparing
@@ -385,9 +409,14 @@ fn unzstd_stream(
 /// with `dict`, so a member read decodes only the blocks it overlaps (as in
 /// zstd's seekable format). Stored as "K" dict[4] body.
 pub(crate) fn block_frames(bytes: &[u8], dict: &[u8], block: usize) -> Option<Vec<u8>> {
+    block_frames_at(bytes, dict, block, STORE_LEVEL)
+}
+
+/// `block_frames` at a zstd `level` (E390 estimates at `MEASURE_LEVEL`).
+pub(crate) fn block_frames_at(bytes: &[u8], dict: &[u8], block: usize, level: i32) -> Option<Vec<u8>> {
     let frames: Vec<Vec<u8>> = bytes
         .chunks(block)
-        .map(|c| zstd_frame(c, dict, STORE_LEVEL))
+        .map(|c| zstd_frame(c, dict, level))
         .collect::<Option<_>>()?;
     let mut out = Vec::new();
     put_varint(&mut out, block);
@@ -426,6 +455,9 @@ fn decode_basic(id: &Id, encoded: &[u8]) -> Result<Vec<u8>, Error> {
             Ok(bytes.to_vec())
         }
         Some((b'Z', z)) => unzstd_frame(z, &[]).ok_or(Error::Corrupt(*id)),
+        Some((b'V', z)) => unzstd_frame(z, &[])
+            .map(|p| crate::planes::join(&p))
+            .ok_or(Error::Corrupt(*id)),
         _ => Err(Error::WrongKind(*id)),
     }
 }
@@ -485,27 +517,69 @@ impl<S: Store> Repo<S> {
         if self.cost(&checked, reads) < self.cost(&best, reads) {
             best = checked;
         }
+        let slow = bytes.len() <= self.slow_codec_max;
+        // A learned planner (E425, off by default) may skip a codec it
+        // predicts loses: every encoding is exact, so that costs bytes at
+        // most. Candidates: 0 raw, 1 zstd, then 2 + each of `CODECS`.
+        let features = (self.planner.is_some() || self.plan_log.is_some()).then(|| {
+            crate::planner::codec_features(
+                bytes,
+                reads,
+                self.read_weight,
+                self.dictionary().is_some(),
+                slow,
+            )
+        });
+        let skip = |cand: usize| match (&self.planner, &features) {
+            (Some(planner), Some(f)) => !planner.build("codec", cand, f),
+            _ => false,
+        };
+        let mut outcome = [None; 2 + codec::CODECS.len()];
+        let mut ms = [0.0; 2 + codec::CODECS.len()];
+        let mut chosen = 0;
+        outcome[0] = Some(self.cost(&best, reads));
         // A codec whose decode cost alone is above the best so far is never
         // run (E088): under heavy reads, compressing hot content at the
         // store level was most of a recompress, only to keep it raw.
         let floor = |tag: u8| self.read_weight * codec::read_weight(tag) * reads as f64;
-        if floor(b'Z') < self.cost(&best, reads) {
+        if floor(b'Z') < self.cost(&best, reads) && !skip(1) {
+            let began = std::time::Instant::now();
             let plain = self.encode_plain(bytes);
+            (outcome[1], ms[1]) = (
+                Some(self.cost(&plain, reads)),
+                began.elapsed().as_secs_f64() * 1e3,
+            );
             if self.cost(&plain, reads) < self.cost(&best, reads) {
-                best = plain;
+                (best, chosen) = (plain, 1);
             }
-        }
-        let slow = bytes.len() <= self.slow_codec_max;
-        for (tag, encode, _) in codec::CODECS.iter().filter(|c| c.2 && slow) {
-            if floor(*tag) >= self.cost(&best, reads) {
-                continue;
-            }
-            if let Some(c) = encode(bytes) {
-                let c = [&[*tag][..], &c].concat();
-                if self.cost(&c, reads) < self.cost(&best, reads) {
-                    best = c;
+            // E410: float content as byte planes, where the predictor
+            // picks it.
+            if self.float_planes
+                && crate::planes::predict(bytes)
+                && let Some(z) = zstd_frame(&crate::planes::split(bytes), &[], self.level)
+            {
+                let v = [&b"V"[..], &z].concat();
+                if self.cost(&v, reads) < self.cost(&best, reads) {
+                    best = v;
                 }
             }
+        }
+        for (j, (tag, encode, on)) in codec::CODECS.iter().enumerate() {
+            if !(*on && slow) || floor(*tag) >= self.cost(&best, reads) || skip(2 + j) {
+                continue;
+            }
+            let began = std::time::Instant::now();
+            if let Some(c) = encode(bytes) {
+                let c = [&[*tag][..], &c].concat();
+                outcome[2 + j] = Some(self.cost(&c, reads));
+                if self.cost(&c, reads) < self.cost(&best, reads) {
+                    (best, chosen) = (c, 2 + j);
+                }
+            }
+            ms[2 + j] = began.elapsed().as_secs_f64() * 1e3;
+        }
+        if let (Some(log), Some(f)) = (&self.plan_log, &features) {
+            log.record("codec", f, &outcome, &ms, Some(chosen));
         }
         best
     }
@@ -535,7 +609,7 @@ impl<S: Store> Repo<S> {
         };
         let short = match tag {
             b'T' => self.abbreviate(rest).ok().flatten(),
-            b'D' if self.short_records => {
+            b'D' if self.short_records || (self.short_chunk_records && self.writing_object) => {
                 crate::abbrev::abbreviate_derivation(rest, &|p| self.ids_with_prefix(p))
                     .ok()
                     .flatten()
@@ -680,6 +754,13 @@ impl<S: Store> Repo<S> {
                 bytes[..limit.min(bytes.len())].to_vec()
             }),
             Some((b'Z', z)) => unzstd_prefix(z, &[], limit),
+            // The planes hold every value's first byte before any second
+            // byte, so a prefix needs the whole frame.
+            Some((b'V', z)) => unzstd_frame(z, &[]).map(|p| {
+                let mut b = crate::planes::join(&p);
+                b.truncate(limit);
+                b
+            }),
             Some((b'X', x)) => codec::unxz_prefix(x, limit),
             Some((b'R', r)) => codec::unbrotli_prefix(r, limit),
             Some((b'P', p)) => codec::unppmd_prefix(p, limit),
@@ -827,6 +908,22 @@ impl<S: Store> Repo<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reused_dictionary_compressor_writes_the_same_frames() {
+        let dict: Vec<u8> = (0..40_000u32).flat_map(|i| (i * 2654435761 % 977).to_le_bytes()).collect();
+        let text: Vec<u8> = (0..70_000u32).flat_map(|i| (i % 613 + i / 5000).to_le_bytes()).collect();
+        for level in [MEASURE_LEVEL, STORE_LEVEL] {
+            for chunk in text.chunks(4096) {
+                let fresh = framer_at(&dict, level).unwrap().compress(chunk).unwrap();
+                assert_eq!(zstd_frame(chunk, &dict, level).unwrap(), fresh);
+                assert_eq!(unzstd_frame(&fresh, &dict).unwrap(), chunk);
+            }
+            let other = &dict[..20_000];
+            let fresh = framer_at(other, level).unwrap().compress(&text).unwrap();
+            assert_eq!(zstd_frame(&text, other, level).unwrap(), fresh);
+        }
+    }
 
     /// E336: frames from the kept compressor are byte for byte the frames
     /// of a new one, in any order of sizes, and decode back.
