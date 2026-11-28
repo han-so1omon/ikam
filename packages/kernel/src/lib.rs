@@ -21,6 +21,8 @@ mod dict;
 pub mod drafts;
 #[cfg(feature = "embed")]
 pub mod embed;
+#[cfg(feature = "embed")]
+pub mod embed_graph;
 pub mod embeds;
 mod exec;
 mod fragment;
