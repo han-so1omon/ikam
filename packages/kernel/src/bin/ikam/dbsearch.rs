@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex};
 
 use ikam_kernel::bm25::Bm25Live;
 use ikam_kernel::hnsw::HnswIndex;
+use ikam_kernel::rotq::RotqIndex;
 use ikam_kernel::{Db, Error, Repo, Store, fusion, vectors};
 
 use crate::http::{Request, Response};
@@ -55,6 +56,12 @@ const HNSW_EF: usize = 80;
 /// E389: rows read at a time while a vector index is first built.
 const BUILD_PAGE: usize = 4096;
 
+/// E462: codes of more than one bit score every row by their top plane
+/// first, then this many by the whole code, or ten for each row rescored
+/// if that is more (spread-out rows, with no shared direction, need the
+/// wider stage).
+const CODES_PREFILTER: usize = 1000;
+
 /// How vector rows are searched.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VectorIndex {
@@ -64,6 +71,12 @@ pub enum VectorIndex {
     /// E332's graph (option): about 0.93 of the exact top 10, scoring a
     /// few thousand rows a query whatever the table's size.
     Hnsw,
+    /// E462 (option): every row kept only as a rotated code of `bits` bits
+    /// a dimension (`rotq`), coded about the mean of the first page of
+    /// rows (and above one bit, scored by the top plane first); the best
+    /// `rescore` rows by code are read back from the database and scored
+    /// exactly. No f32 vector is held.
+    Codes { bits: u32, rescore: usize },
 }
 
 /// Vectors of the rows under one prefix.
@@ -74,6 +87,12 @@ enum Vecs {
         pos: HashMap<String, usize>,
     },
     Hnsw(Box<HnswIndex>),
+    Codes {
+        index: Option<Box<RotqIndex>>,
+        bits: u32,
+        rescore: usize,
+        threads: usize,
+    },
 }
 
 /// One kept vector index and the database it is at.
@@ -142,6 +161,12 @@ impl Vecs {
                     .with_lanes(true)
                     .with_threads(threads.max(1)),
             )),
+            VectorIndex::Codes { bits, rescore } => Vecs::Codes {
+                index: None,
+                bits,
+                rescore,
+                threads: threads.max(1),
+            },
         }
     }
 
@@ -150,6 +175,29 @@ impl Vecs {
     fn extend(&mut self, rows: Vec<(String, Vec<f32>)>, dim: usize) {
         match self {
             Vecs::Hnsw(h) => h.extend(rows),
+            Vecs::Codes {
+                index,
+                bits,
+                threads,
+                rescore,
+            } => {
+                // The first page's mean is the centre every code is
+                // taken about; it stays as built, like IVF centroids.
+                let ix = index.get_or_insert_with(|| {
+                    let mut c = vec![0f32; dim];
+                    for (_, v) in &rows {
+                        c.iter_mut().zip(v).for_each(|(a, b)| *a += b);
+                    }
+                    let n = rows.len().max(1) as f32;
+                    c.iter_mut().for_each(|a| *a /= n);
+                    Box::new(
+                        RotqIndex::new(dim, *bits)
+                            .with_center(c)
+                            .with_prefilter(CODES_PREFILTER.max(10 * *rescore)),
+                    )
+                });
+                ix.extend(rows, *threads);
+            }
             _ => {
                 for (k, v) in rows {
                     self.set(k, &v, dim);
@@ -174,6 +222,11 @@ impl Vecs {
             Vecs::Hnsw(h) => {
                 h.remove(key);
             }
+            Vecs::Codes { index, .. } => {
+                if let Some(ix) = index {
+                    ix.remove(key);
+                }
+            }
         }
     }
 
@@ -186,6 +239,10 @@ impl Vecs {
                 flat.extend_from_slice(v);
             }
             Vecs::Hnsw(h) => h.insert(key, v),
+            Vecs::Codes {
+                index: Some(ix), ..
+            } => ix.set(key, v),
+            Vecs::Codes { .. } => self.extend(vec![(key, v.to_vec())], dim),
         }
     }
 
@@ -210,6 +267,8 @@ impl Vecs {
                 s.into_iter().map(|(x, i)| (keys[i].clone(), x)).collect()
             }
             Vecs::Hnsw(h) => h.search(q, k, HNSW_EF.max(k)),
+            // Rescored from the database by `vector_top`.
+            Vecs::Codes { .. } => Vec::new(),
         }
     }
 }
@@ -402,6 +461,29 @@ impl Kept {
             ));
         }
         let dim = kept.dim;
+        if let Vecs::Codes { index, rescore, .. } = &kept.vecs {
+            let Some(ix) = index else {
+                return Ok(Vec::new());
+            };
+            // The rows to rescore are read in one call, so an append
+            // batch that holds several of them is read once.
+            let mut failed = None;
+            let got = ix.search_batch(q, k, (*rescore).max(k), |keys| {
+                match r.db_get_many(db, &keys.into_iter().collect()) {
+                    Ok(rows) => (rows.into_iter())
+                        .filter_map(|(key, v)| f32s(&v).map(|v| (key, v)))
+                        .collect(),
+                    Err(e) => {
+                        failed = Some(e);
+                        Vec::new()
+                    }
+                }
+            });
+            return match failed {
+                Some(e) => Err(fail(e)),
+                None => Ok(got),
+            };
+        }
         Ok(kept.vecs.top(q, k, dim))
     }
 }

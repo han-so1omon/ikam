@@ -1658,7 +1658,14 @@ pub(crate) mod tests {
     fn search_ranks_follows_appends_and_fuses() {
         use crate::dbsearch::VectorIndex;
         for shared in [false, true] {
-            for index in [VectorIndex::Exact, VectorIndex::Hnsw] {
+            for index in [
+                VectorIndex::Exact,
+                VectorIndex::Hnsw,
+                VectorIndex::Codes {
+                    bits: 2,
+                    rescore: 100,
+                },
+            ] {
                 // E368: with folds left for reads, a search folds first.
                 for defer in [0, 100] {
                     searched(shared, index, defer);
@@ -1692,6 +1699,21 @@ pub(crate) mod tests {
             (VectorIndex::Exact, 1),
             (VectorIndex::Hnsw, 1),
             (VectorIndex::Hnsw, 4),
+            // E462: 8-bit codes, the best 400 rescored from the database.
+            (
+                VectorIndex::Codes {
+                    bits: 8,
+                    rescore: 400,
+                },
+                1,
+            ),
+            (
+                VectorIndex::Codes {
+                    bits: 8,
+                    rescore: 400,
+                },
+                4,
+            ),
         ] {
             let st = Server::new(Repo::new(MemStore::default()), None)
                 .vector_index(index)
@@ -1710,13 +1732,13 @@ pub(crate) mod tests {
                     keys.contains(&format!("v/{q:05}")),
                     "{index:?} {threads} {q} {keys:?}"
                 );
-                if index == VectorIndex::Exact {
+                if index != VectorIndex::Hnsw {
                     assert_eq!(keys.len(), 3);
                 }
             }
             // The key one byte past a page's last is read (a scan finds it;
             // a graph need not reach a row orthogonal to all the others).
-            if index == VectorIndex::Exact {
+            if index != VectorIndex::Hnsw {
                 let r = handle(&st, &req("POST", "/db/s/vsearch?prefix=v/&k=1", &up, &[]));
                 assert_eq!(keys_of(&r), ["v/04095\u{1}"]);
             }

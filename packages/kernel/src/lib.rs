@@ -52,6 +52,7 @@ pub mod planner;
 mod range;
 mod repack;
 mod repo;
+pub mod rotq;
 pub mod sampler;
 mod search;
 pub mod semantic;
