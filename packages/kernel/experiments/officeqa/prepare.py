@@ -119,6 +119,7 @@ def gold(row):
 def main():
     csv_path, json_dir, out_dir = sys.argv[1:4]
     embed = sys.argv[5].split(",") if sys.argv[4:5] == ["--embed"] else []
+    embed = [ALIASES.get(m, m) for m in embed]
     os.makedirs(out_dir, exist_ok=True)
     rows = list(csv.DictReader(open(csv_path, encoding="utf-8")))
     golds = [gold(r) for r in rows]
@@ -164,6 +165,7 @@ def main():
 
 
 MODELS = {"wordllama-l2": "l2_supercat", "wordllama-l3": "l3_supercat"}
+ALIASES = {"wordllama": "wordllama-l2"}  # the first Mac block's spelling
 
 
 def write_vectors(model, out_dir, rows):
