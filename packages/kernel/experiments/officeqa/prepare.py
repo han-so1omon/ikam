@@ -4,7 +4,7 @@ dataset's question CSV and parsed JSONs into the files officeqa_bench.py
 reads. The dataset is gated on Hugging Face (databricks/officeqa-pro-v2,
 CC-BY-SA 4.0); nothing from it is committed.
 
-    python3 -I prepare.py CSV JSON_DIR OUT_DIR [--embed wordllama]
+    python3 -I prepare.py CSV JSON_DIR OUT_DIR [--embed MODEL[,MODEL]]
 
 CSV is officeqa_pro_v2.csv; JSON_DIR holds parsed_corpus/jsons/*.json (the
 whole corpus, or only the documents the questions cite: the printed `docs`
@@ -15,10 +15,13 @@ says which). Writes to OUT_DIR:
 - queries.tsv: `uid<TAB>gold pages<TAB>gold docs<TAB>question`, the gold
   pages (`stem/page`, comma separated) from `source_docs` (corpus_file and
   pdf_page_number), the gold documents from `source_files` and `source_docs`.
-- with --embed wordllama (needs the `wordllama` and `numpy` packages):
-  vectors/py-wordllama/ with pages.f32 and queries.f32, unit vectors in the
-  order of pages.tsv and queries.tsv (WordLlama's default l2_supercat, 256
-  dimensions, as E358), and vectors.json.
+- with --embed (needs the `wordllama` and `numpy` packages), for each model:
+  vectors/py-wordllama-l2/ (WordLlama's default l2_supercat, as E358) or
+  vectors/py-wordllama-l3/ (l3_supercat, the model ikam's own WordLlama
+  loads), with pages.f32 and queries.f32, unit vectors at 256 dimensions in
+  the order of pages.tsv and queries.tsv, and vectors.json. WordLlama
+  tokenizes without special tokens or truncation, means the token vectors
+  and divides by the norm; l3's weights come from Hugging Face at run time.
 
 Pages are numbered as the PDF's (1 first). The parse gives each element a
 `page_id`; whether it counts from 0 or 1 is checked, not assumed: the base
@@ -115,7 +118,7 @@ def gold(row):
 
 def main():
     csv_path, json_dir, out_dir = sys.argv[1:4]
-    embed = sys.argv[5] if sys.argv[4:5] == ["--embed"] else None
+    embed = sys.argv[5].split(",") if sys.argv[4:5] == ["--embed"] else []
     os.makedirs(out_dir, exist_ok=True)
     rows = list(csv.DictReader(open(csv_path, encoding="utf-8")))
     golds = [gold(r) for r in rows]
@@ -156,17 +159,20 @@ def main():
                       "gold_pages": total, "gold_pages_in_parse": found,
                       "gold_docs_missing": len(missing), "page_base": base,
                       "year_hits_by_base": hits}))
-    if embed:
-        write_vectors(embed, out_dir, keys, rows)
+    for model in embed:
+        write_vectors(model, out_dir, rows)
 
 
-def write_vectors(model, out_dir, keys, rows):
+MODELS = {"wordllama-l2": "l2_supercat", "wordllama-l3": "l3_supercat"}
+
+
+def write_vectors(model, out_dir, rows):
     import numpy as np
-    if model != "wordllama":
-        raise SystemExit("--embed takes wordllama")
+    if model not in MODELS:
+        raise SystemExit("--embed takes " + ", ".join(MODELS))
     from wordllama import WordLlama
-    wl = WordLlama.load()  # l2_supercat, 256 dimensions (as E358)
-    out_vec = os.path.join(out_dir, "vectors", "py-wordllama")
+    wl = WordLlama.load(config=MODELS[model], dim=256)
+    out_vec = os.path.join(out_dir, "vectors", "py-" + model)
     os.makedirs(out_vec, exist_ok=True)
     texts = [line.rstrip("\n").split("\t", 1)[1].replace(RS, "\n") for line in
              open(os.path.join(out_dir, "pages.tsv"), encoding="utf-8")]
@@ -176,8 +182,9 @@ def write_vectors(model, out_dir, keys, rows):
         v /= np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-12)
         v.astype("<f4").tofile(os.path.join(out_vec, name + ".f32"))
         dim = v.shape[1]
-    json.dump({"model": "wordllama l2_supercat", "dim": dim},
+    json.dump({"model": "wordllama " + MODELS[model] + " (Python)", "dim": dim},
               open(os.path.join(out_vec, "vectors.json"), "w"))
+    print(json.dumps({"vectors": "py-" + model, "dim": dim}))
 
 
 if __name__ == "__main__":
