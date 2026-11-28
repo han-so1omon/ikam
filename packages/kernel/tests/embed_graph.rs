@@ -326,6 +326,133 @@ fn ids_change_with_any_node_and_specs_round_trip_through_a_store() {
     assert_ne!(b1, bert(bdir.path(), 512).unwrap().id());
 }
 
+/// The graph id chain of a spec, as `embed_graph` documents it: from
+/// BLAKE3 of the root, each stage hashes the id before it, its kind and its
+/// parameters.
+fn chain_of(spec: &[Node]) -> String {
+    const ROOT: &[u8] = b"ikam-embed-graph/1\0";
+    let mut nodes: Vec<&Node> = spec.iter().collect();
+    nodes.sort_by(|a, b| a.label.cmp(&b.label));
+    let mut id = blake3::hash(ROOT).to_hex().to_string();
+    for n in nodes {
+        let kind = n.label.split_once(' ').unwrap().1;
+        let Target::Inline(params) = &n.target else {
+            panic!("inline parameters")
+        };
+        let mut h = blake3::Hasher::new();
+        h.update(ROOT).update(id.as_bytes());
+        for part in [kind.as_bytes(), params] {
+            h.update(&(part.len() as u64).to_le_bytes()).update(part);
+        }
+        id = h.finalize().to_hex().to_string();
+    }
+    id
+}
+
+/// `spec` with stage `i`'s parameter `key` set to `value` (None: removed).
+fn with_param(spec: &[Node], i: usize, key: &str, value: Option<&str>) -> Vec<Node> {
+    let mut out = spec.to_vec();
+    let Target::Inline(p) = &spec[i].target else {
+        panic!("inline parameters")
+    };
+    let mut kv: BTreeMap<String, String> = std::str::from_utf8(p)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+    match value {
+        Some(v) => kv.insert(key.into(), v.into()),
+        None => kv.remove(key),
+    };
+    let text: Vec<String> = kv.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    out[i].target = Target::Inline(text.join("\n").into_bytes());
+    out
+}
+
+/// The owner's rule (E464 follow-up): the graph that is exactly E387's BERT
+/// stores its vectors under E387's `Embedder::id`, computed as E387 does;
+/// any other graph keeps its chain id, which is never an E387 id.
+#[test]
+fn the_bert_graph_has_e387s_id_and_no_other_graph_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    tiny_bert(path);
+    // 512 and 100 are capped at the model's 64 positions, as E387 caps them.
+    let lengths = [512, 100, 64, 16, 8];
+    let e387: Vec<String> = (lengths.iter())
+        .map(|&m| Embedder::open(path, None, m).unwrap().id)
+        .collect();
+    for (&m, want) in lengths.iter().zip(&e387) {
+        let g = bert(path, m).unwrap();
+        assert_eq!(g.id(), want, "max_tokens {m}");
+        assert_eq!(g.prefix_id(g.stages().len()), want);
+        // Not the chain: the chain's last id is replaced, its prefixes kept.
+        let spec = bert_spec(path, m).unwrap();
+        assert_ne!(chain_of(&spec), *want);
+        assert_eq!(g.prefix_id(4), chain_of(&spec[..4]));
+    }
+    assert_eq!(TextEmbedder::open(path, None).unwrap().id(), e387[0]);
+    // Read back from a store, the spec is the same embedder with the same id.
+    let spec = bert_spec(path, 512).unwrap();
+    let mut repo = Repo::new(MemStore::default());
+    let root = repo.put_graph(spec.clone()).unwrap();
+    let back = EmbedGraph::from_spec(&repo.graph_nodes(&root).unwrap(), path).unwrap();
+    assert_eq!(back.id(), e387[0]);
+
+    // Any changed stage or parameter: a chain id, not E387's.
+    std::fs::copy(path.join("tokenizer.json"), path.join("words.json")).unwrap();
+    std::fs::copy(path.join("config.json"), path.join("model.json")).unwrap();
+    let mut variants = vec![
+        ("pool by mean", with_param(&spec, 3, "by", Some("mean"))),
+        (
+            "no special tokens",
+            with_param(&spec, 0, "special", Some("0")),
+        ),
+        (
+            "max_tokens past the positions",
+            with_param(&spec, 0, "max_tokens", Some("100")),
+        ),
+        (
+            "another tokenizer file name",
+            with_param(&spec, 0, "file", Some("words.json")),
+        ),
+        (
+            "another config file name",
+            with_param(&spec, 2, "config", Some("model.json")),
+        ),
+        (
+            "another norm eps",
+            with_param(&spec, 1, "eps", Some("1e-11")),
+        ),
+        ("no token types", with_param(&spec, 1, "type", None)),
+        ("no l2", spec[..4].to_vec()),
+    ];
+    let mut truncated = spec[..4].to_vec();
+    truncated.push(Node {
+        label: "04 truncate".into(),
+        target: Target::Inline(Truncate(16).params().into_bytes()),
+        edges: Vec::new(),
+    });
+    let mut l2 = spec[4].clone();
+    l2.label = "05 l2".into();
+    truncated.push(l2);
+    variants.push(("a truncation", truncated));
+    let mut seen = std::collections::BTreeSet::new();
+    for (what, v) in &variants {
+        let g = EmbedGraph::from_spec(v, path).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(g.id(), chain_of(v), "{what}");
+        assert!(!e387.iter().any(|e| e == g.id()), "{what}");
+        assert!(seen.insert(g.id().to_string()), "{what}");
+    }
+    // Another folder's E387 id is its own (other weights).
+    let other = tempfile::tempdir().unwrap();
+    tiny_bert(other.path());
+    let o = bert(other.path(), 512).unwrap();
+    assert_eq!(o.id(), Embedder::open(other.path(), None, 512).unwrap().id);
+    assert_ne!(o.id(), e387[0]);
+}
+
 fn corpus(repo: &mut Repo<MemStore>, docs: &BTreeMap<String, String>) -> Id {
     let mut nodes = Vec::new();
     for (label, text) in docs {
