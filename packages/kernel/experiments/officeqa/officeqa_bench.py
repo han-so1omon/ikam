@@ -20,9 +20,10 @@ query, as an agent would first send it. Rankings of the top 100 pages:
   (`search&vectors=`, convex at 0.5 and 0.7, and RRF); then the same store
   is served again with `--hnsw` (E332's graph) for `vectors NAME hnsw` and
   `fused NAME alpha=0.7 hnsw`.
-With two sets of one dimension (one model embedded by two programs), each
-page's two vectors are compared first: mean, minimum and 1st-percentile
-cosine, and the share at 0.999 or above.
+Two sets of one model (the same `parity` group in vectors.json: one model
+embedded by two programs) are compared first, page by page and question by
+question: mean, minimum and 1st-percentile cosine, and the share at 0.999
+or above.
 Scores per question: page recall@k (share of its gold pages in the top k),
 page hit@k (any gold page), doc recall@k and all-docs@k over the documents
 in the order their first page ranks, MRR of the first gold page, and page
@@ -206,37 +207,43 @@ def du(p):
 
 
 def vector_sets(n_pages, n_queries):
-    """{name: (dim, page vectors, query vectors)} from DATA/vectors/NAME/."""
+    """{name: (dim, page vectors, query vectors, parity group)} from DATA/vectors/NAME/."""
     root, sets = os.path.join(DATA, "vectors"), {}
     for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
         d = os.path.join(root, name)
-        dim = json.load(open(os.path.join(d, "vectors.json")))["dim"]
+        meta = json.load(open(os.path.join(d, "vectors.json")))
+        dim = meta["dim"]
 
         def rows(f, n):
             raw = open(os.path.join(d, f), "rb").read()
             if len(raw) != n * dim * 4:
                 raise SystemExit(f"{name}/{f}: {len(raw)} bytes, not {n} x {dim} f32")
             return [raw[i * dim * 4:(i + 1) * dim * 4] for i in range(n)]
-        sets[name] = (dim, rows("pages.f32", n_pages), rows("queries.f32", n_queries))
+        sets[name] = (dim, rows("pages.f32", n_pages), rows("queries.f32", n_queries),
+                      meta.get("parity", f"dim{dim}"))
     return sets
 
 
 def parity(sets):
-    """For each pair of sets of one dimension: how close the same page's vectors are."""
+    """For each pair of sets of one model (one parity group): how close the
+    same page's vectors are, and the same question's."""
     names = list(sets)
     for a in range(len(names)):
         for b in range(a + 1, len(names)):
-            (da, pa, _), (db, pb, _) = sets[names[a]], sets[names[b]]
-            if da != db:
+            (da, pa, qa, ga), (db, pb, qb, gb) = sets[names[a]], sets[names[b]]
+            if da != db or ga != gb:
                 continue
-            cos = []
-            for x, y in zip(pa, pb):
-                u, v = array.array("f", x), array.array("f", y)
-                cos.append(sum(p * q for p, q in zip(u, v)))
-            cos.sort()
-            out(parity=[names[a], names[b]], pages=len(cos), mean_cos=round(sum(cos) / len(cos), 6),
-                min_cos=round(cos[0], 6), p01_cos=round(cos[len(cos) // 100], 6),
-                share_ge_0_999=round(sum(c >= 0.999 for c in cos) / len(cos), 4))
+            res = {}
+            for what, xs, ys in (("pages", pa, pb), ("queries", qa, qb)):
+                cos = []
+                for x, y in zip(xs, ys):
+                    u, v = array.array("f", x), array.array("f", y)
+                    cos.append(sum(p * q for p, q in zip(u, v)))
+                cos.sort()
+                res[what] = {"n": len(cos), "mean_cos": round(sum(cos) / len(cos), 6),
+                             "min_cos": round(cos[0], 6), "p01_cos": round(cos[len(cos) // 100], 6),
+                             "share_ge_0_999": round(sum(c >= 0.999 for c in cos) / len(cos), 4)}
+            out(parity=[names[a], names[b]], group=ga, **res)
 
 
 def main():
@@ -253,7 +260,7 @@ def main():
     sets = vector_sets(len(keys), len(queries))
     out(pages=len(keys), docs=len({k.rsplit("/", 1)[0] for k in keys}), queries=len(queries),
         text_mb=round(sum(len(t.encode()) for t in texts) / 1e6, 1), flags=FLAGS,
-        vector_sets={n: d for n, (d, _, _) in sets.items()})
+        vector_sets={n: d for n, (d, *_) in sets.items()})
     parity(sets)
 
     shutil.rmtree(WORK, ignore_errors=True)
@@ -266,7 +273,7 @@ def main():
         ev = []
         for i in range(s, min(s + BATCH, len(keys))):
             ev.append(upsert("p/" + keys[i], texts[i].encode(), f"p{i}"))
-            for name, (_, pv, _) in sets.items():
+            for name, (_, pv, *_) in sets.items():
                 ev.append(upsert(f"v/{name}/" + keys[i], pv[i], f"v{name}{i}"))
         srv.req("POST", "/db/q/append", b"".join(ev), "application/x-ikam-events")
     out(step="load", s=round(time.perf_counter() - t, 1), store_mb=round(du(store) / 1e6, 1),
@@ -280,7 +287,7 @@ def main():
 
     def vector_arms(tag, fuses):
         arms = {}
-        for name, (_, _, qv) in sets.items():
+        for name, (_, _, qv, _) in sets.items():
             pre = f"v/{name}/"
             arms[f"vectors {name}{tag}"] = (lambda pre, qv: lambda i, q: hits(srv.req(
                 "POST", f"/db/q/vsearch?prefix={pre}&k={DEPTH}", qv[i]), pre))(pre, qv)
@@ -291,7 +298,7 @@ def main():
 
     def first_vector_queries(step):
         res = {}
-        for name, (_, _, qv) in sets.items():
+        for name, (_, _, qv, _) in sets.items():
             t = time.perf_counter()
             srv.req("POST", f"/db/q/vsearch?prefix=v/{name}/&k=10", qv[0])
             res[name] = round(time.perf_counter() - t, 2)

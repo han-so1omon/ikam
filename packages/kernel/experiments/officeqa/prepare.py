@@ -21,7 +21,10 @@ says which). Writes to OUT_DIR:
   loads), with pages.f32 and queries.f32, unit vectors at 256 dimensions in
   the order of pages.tsv and queries.tsv, and vectors.json. WordLlama
   tokenizes without special tokens or truncation, means the token vectors
-  and divides by the norm; l3's weights come from Hugging Face at run time.
+  and divides by the norm; l3's weights come from Hugging Face at run time,
+  into WORDLLAMA_CACHE when it is set (as weights/ and tokenizers/), else
+  WordLlama's own cache. Two vector sets of one model carry one `parity`
+  group, so officeqa_bench.py compares them page by page.
 
 Pages are numbered as the PDF's (1 first). The parse gives each element a
 `page_id`; whether it counts from 0 or 1 is checked, not assumed: the base
@@ -170,21 +173,29 @@ ALIASES = {"wordllama": "wordllama-l2"}  # the first Mac block's spelling
 
 def write_vectors(model, out_dir, rows):
     import numpy as np
+    from pathlib import Path
     if model not in MODELS:
         raise SystemExit("--embed takes " + ", ".join(MODELS))
     from wordllama import WordLlama
-    wl = WordLlama.load(config=MODELS[model], dim=256)
+    cache = os.environ.get("WORDLLAMA_CACHE")
+    wl = WordLlama.load(config=MODELS[model], dim=256, cache_dir=Path(cache) if cache else None)
     out_vec = os.path.join(out_dir, "vectors", "py-" + model)
     os.makedirs(out_vec, exist_ok=True)
     texts = [line.rstrip("\n").split("\t", 1)[1].replace(RS, "\n") for line in
              open(os.path.join(out_dir, "pages.tsv"), encoding="utf-8")]
     dim = 0
     for name, items in (("pages", texts), ("queries", [r["question"] for r in rows])):
-        v = np.asarray(wl.embed(items, norm=False), dtype=np.float32)
+        # Shortest first, so a batch pads to little; a text's vector does
+        # not depend on its batch (the mean is over its own tokens).
+        order = sorted(range(len(items)), key=lambda i: len(items[i]))
+        e = np.asarray(wl.embed([items[i] for i in order], norm=False), dtype=np.float32)
+        v = np.empty_like(e)
+        v[order] = e
         v /= np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-12)
         v.astype("<f4").tofile(os.path.join(out_vec, name + ".f32"))
         dim = v.shape[1]
-    json.dump({"model": "wordllama " + MODELS[model] + " (Python)", "dim": dim},
+    json.dump({"model": "wordllama " + MODELS[model] + " (Python)", "dim": dim,
+               "parity": f"{model}-{dim}"},
               open(os.path.join(out_vec, "vectors.json"), "w"))
     print(json.dumps({"vectors": "py-" + model, "dim": dim}))
 
