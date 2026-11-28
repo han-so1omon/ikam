@@ -21,6 +21,10 @@
 //!   ([`eval::Arith`]); `memo::check_bounded` reports each bound as same,
 //!   within or outside, and [`bounds::predict`] predicts the bound from
 //!   rounding. A graph without them is checked exactly, as before.
+//! - [`incr`] (E457, opt-in): graph passes that keep every output's bits
+//!   (dead nodes, common subexpressions, constant folding) and incremental
+//!   evaluation that re-runs only what a changed input reaches and an
+//!   asked-for output needs, for the interpreter, plans and the solvers.
 //!
 //! See docs/plans/2026-11-26-math-engine.md.
 
@@ -28,6 +32,7 @@ pub mod dynamics;
 pub mod bounds;
 pub mod eval;
 pub mod grad;
+pub mod incr;
 pub mod ir;
 pub mod memo;
 pub mod path;

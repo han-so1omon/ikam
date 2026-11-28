@@ -18,8 +18,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::eval::{Env, eval};
+use crate::eval::{Arith, Env, eval};
 use crate::grad::{grad, hvp};
+use crate::incr::{Incremental, Passes, optimize};
 use crate::ir::{Graph, V};
 use crate::solve::{Minimizer, Options, Report};
 use crate::{Error, Tensor};
@@ -379,6 +380,10 @@ pub struct Continuation {
     pub var: String,
     pub load: String,
     shape: Vec<usize>,
+    /// E457, off by default: build `K` with an incremental evaluator, so
+    /// its `n` columns at one point run the second graph's nodes that read
+    /// `v` and its other nodes once.
+    incremental: bool,
 }
 
 impl Continuation {
@@ -401,6 +406,28 @@ impl Continuation {
             var: var.into(),
             load: load.into(),
             shape,
+            incremental: false,
+        })
+    }
+
+    /// The same continuation with `K` built incrementally (E457, opt-in):
+    /// the same points with the same bits.
+    pub fn incremental(mut self) -> Continuation {
+        self.incremental = true;
+        self
+    }
+
+    /// The same continuation with both graphs optimized (E457, opt-in:
+    /// `incr::optimize` with all passes): the same points with the same
+    /// bits.
+    pub fn optimized(&self) -> Result<Continuation, Error> {
+        Ok(Continuation {
+            gradient: optimize(&self.gradient, Passes::ALL)?.0,
+            second: optimize(&self.second, Passes::ALL)?.0,
+            var: self.var.clone(),
+            load: self.load.clone(),
+            shape: self.shape.clone(),
+            incremental: self.incremental,
         })
     }
 
@@ -429,12 +456,17 @@ impl Continuation {
         let vl = format!("v:{}", self.load);
         let mut k = vec![0.0; n * n];
         let mut e = vec![0.0; n];
+        let mut inc = self.incremental.then(|| Incremental::new(&self.second));
+        let mut second = |env: &Env| match inc.as_mut() {
+            Some(i) => i.eval_with(env, Arith::Pinned),
+            None => eval(&self.second, env),
+        };
         env.insert(vl.clone(), Tensor::scalar(0.0));
         for j in 0..n {
             e.fill(0.0);
             e[j] = 1.0;
             env.insert(vx.clone(), Tensor { shape: self.shape.clone(), data: e.clone() });
-            let col = eval(&self.second, &env)?.remove(0).data;
+            let col = second(&env)?.remove(0).data;
             *evals += 1;
             for i in 0..n {
                 k[i * n + j] = col[i];
@@ -450,7 +482,7 @@ impl Continuation {
         }
         env.insert(vx, Tensor::zeros(&self.shape));
         env.insert(vl, Tensor::scalar(1.0));
-        let q = eval(&self.second, &env)?.remove(0).data;
+        let q = second(&env)?.remove(0).data;
         *evals += 1;
         Ok((k, q))
     }

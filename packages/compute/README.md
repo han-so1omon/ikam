@@ -16,9 +16,18 @@ arithmetic; `memo::check_bounded` reports each bound as same, within or
 outside, and `bounds::predict` predicts bounds from rounding. A graph
 without them is checked exactly, as before.
 
+Optional incremental evaluation (E457): `incr::optimize` prunes, merges and
+folds a graph with the same output bits; `incr::Incremental` and
+`Plan::incremental` re-run only the nodes that depend on an input that
+changed and that the asked-for outputs need; `Minimizer::optimized`,
+`Options::{incremental, fused}`, `Minimizer::plan_with(.., PlanMode)` and
+`Continuation::{incremental, optimized}` use them in the solvers, with the
+same steps and bits.
+
 ```
 cargo test
 cargo run --release --example engine_numbers
 cargo run --release --example e439_paths
 cargo run --release --example float_bounds
+cargo run --release --example e457_incremental
 ```
