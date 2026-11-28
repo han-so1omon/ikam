@@ -62,9 +62,10 @@ impl Plan {
         })
     }
 
-    /// Track which inputs change (E457, opt-in): `set` then compares the
-    /// new values with the old bits and marks the input changed only when
-    /// they differ, and `run_for` and `run_changed` run only the nodes that
+    /// Track which inputs change (E457; opt-in here, and what
+    /// `PlanMode::{Staged, Fused}` use): `set` then compares the new values
+    /// with the old bits and marks the input changed only when they differ,
+    /// and `run_for` and `run_changed` run only the nodes that
     /// depend on a changed input (or were never run) and that the asked-for
     /// outputs need. Their outputs have the bits `run` gives: a node not
     /// run holds its value for the same arguments.

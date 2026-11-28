@@ -380,7 +380,7 @@ pub struct Continuation {
     pub var: String,
     pub load: String,
     shape: Vec<usize>,
-    /// E457, off by default: build `K` with an incremental evaluator, so
+    /// E457, on by default: build `K` with an incremental evaluator, so
     /// its `n` columns at one point run the second graph's nodes that read
     /// `v` and its other nodes once.
     incremental: bool,
@@ -388,8 +388,21 @@ pub struct Continuation {
 
 impl Continuation {
     /// `energy` returns a scalar at `of`; `var` is varied, `load` is a
-    /// scalar input.
+    /// scalar input. Optimized and incremental (the default since E457):
+    /// the same points with the same bits as `plain`.
     pub fn new(
+        energy: &Graph,
+        of: V,
+        var: &str,
+        load: &str,
+        shapes: &BTreeMap<String, Vec<usize>>,
+    ) -> Result<Continuation, Error> {
+        Ok(Continuation::plain(energy, of, var, load, shapes)?.optimized()?.incremental())
+    }
+
+    /// The graphs as `grad` and `hvp` build them, evaluated whole (the
+    /// continuation before E457, and the comparison baseline).
+    pub fn plain(
         energy: &Graph,
         of: V,
         var: &str,
@@ -410,16 +423,16 @@ impl Continuation {
         })
     }
 
-    /// The same continuation with `K` built incrementally (E457, opt-in):
-    /// the same points with the same bits.
+    /// The same continuation with `K` built incrementally (E457; `new`
+    /// sets it): the same points with the same bits.
     pub fn incremental(mut self) -> Continuation {
         self.incremental = true;
         self
     }
 
-    /// The same continuation with both graphs optimized (E457, opt-in:
-    /// `incr::optimize` with all passes): the same points with the same
-    /// bits.
+    /// The same continuation with both graphs optimized (E457:
+    /// `incr::optimize` with all passes; `new` applies them): the same
+    /// points with the same bits.
     pub fn optimized(&self) -> Result<Continuation, Error> {
         Ok(Continuation {
             gradient: optimize(&self.gradient, Passes::ALL)?.0,

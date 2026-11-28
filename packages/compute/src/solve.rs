@@ -24,24 +24,26 @@ pub struct Options {
     /// Return the iterate after `max_iter` steps instead of an error: a
     /// step budget, as in a control tick that warm-starts from the last.
     pub budget: bool,
-    /// E457, off by default: keep each graph's values between evaluations
-    /// and re-run only the nodes that depend on an input that changed
+    /// E457: keep each graph's values between evaluations and re-run only
+    /// the nodes that depend on an input that changed
     /// (`incr::Incremental`), so a CG step runs the Hessian-vector graph's
     /// part that reads `v` and not its forward and first backward passes.
-    /// The same steps and bits.
+    /// The same steps and bits. Off by default, where `fused` (which implies
+    /// it) is on.
     pub incremental: bool,
-    /// E457, off by default (implies `incremental`): one graph for the
+    /// E457, on by default (implies `incremental`): one graph for the
     /// energy, the gradient and the Hessian-vector product
     /// (`Minimizer::fused`), evaluated incrementally for the outputs asked,
     /// so the gradient at an accepted trial point reuses the trial's
     /// forward pass and every CG step its backward pass. The same steps and
-    /// bits.
+    /// bits. `Options { fused: false, ..Options::default() }` evaluates
+    /// every graph whole, as before E457 (the comparison baseline).
     pub fused: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { tol: 1e-10, max_iter: 100, max_cg: 1000, budget: false, incremental: false, fused: false }
+        Options { tol: 1e-10, max_iter: 100, max_cg: 1000, budget: false, incremental: false, fused: true }
     }
 }
 
@@ -148,7 +150,18 @@ fn grad_norm(f: f64, g: &[f64]) -> Result<f64, Error> {
 
 impl Minimizer {
     /// `energy` returns a scalar at node `of`; `var` is the input varied.
+    /// The graphs are optimized (`optimized`; the default since E457):
+    /// pinned solves take the same steps with the same bits as with
+    /// `plain`'s. Folded constants are computed with the pinned kernels, so
+    /// a comparison of `Arith::Host` against pinned arithmetic (E442)
+    /// should use `plain`.
     pub fn new(energy: &Graph, of: V, var: &str, shapes: &BTreeMap<String, Vec<usize>>) -> Result<Minimizer, Error> {
+        Ok(Minimizer::plain(energy, of, var, shapes)?.optimized()?.0)
+    }
+
+    /// The derived graphs as `grad` and `hvp` build them, without the
+    /// passes (the minimizer before E457, and the comparison baseline).
+    pub fn plain(energy: &Graph, of: V, var: &str, shapes: &BTreeMap<String, Vec<usize>>) -> Result<Minimizer, Error> {
         let mut e = energy.clone();
         e.outputs = vec![of];
         let gradient = grad(energy, shapes, of, &[var])?;
@@ -167,10 +180,11 @@ impl Minimizer {
         Ok(Minimizer { gradient, hessian_vec, energy: e, var: var.to_string(), fused })
     }
 
-    /// The same minimizer with every graph optimized (E457, opt-in:
-    /// `incr::optimize` with all passes): dead adjoints removed, equal
-    /// subexpressions merged, constant subgraphs folded with the pinned
-    /// kernels. Pinned solves take the same steps with the same bits.
+    /// The same minimizer with every graph optimized (E457:
+    /// `incr::optimize` with all passes; what `new` returns): dead adjoints
+    /// removed, equal subexpressions merged, constant subgraphs folded with
+    /// the pinned kernels. Pinned solves take the same steps with the same
+    /// bits.
     pub fn optimized(&self) -> Result<(Minimizer, [PassStats; 4]), Error> {
         let (energy, s0) = optimize(&self.energy, Passes::ALL)?;
         let (gradient, s1) = optimize(&self.gradient, Passes::ALL)?;
@@ -303,11 +317,11 @@ fn axpy_with(x: &[f64], a: f64, y: &[f64], arith: Arith) -> Vec<f64> {
 /// energy, gradient and Hessian-vector graphs are lowered once, every work
 /// vector is allocated once, and a solve allocates nothing. It takes the
 /// same steps as `Minimizer::minimize` with the same bits.
-/// How a `PlannedMinimizer` runs its programs (E457; `Full` is E432's).
+/// How a `PlannedMinimizer` runs its programs (E457; `Full` is E432's,
+/// `Fused` the default).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlanMode {
-    /// Every node of a program on every run.
-    #[default]
+    /// Every node of a program on every run (the comparison baseline).
     Full,
     /// Three incremental programs (`Plan::incremental`): a CG step runs
     /// the Hessian-vector program's nodes that read `v`.
@@ -315,6 +329,7 @@ pub enum PlanMode {
     /// One incremental program of `Minimizer::fused`, run for the outputs
     /// asked: the energy at a trial point, then the gradient there, share
     /// the forward pass, and CG steps share the backward pass.
+    #[default]
     Fused,
 }
 
@@ -340,8 +355,9 @@ const STAGED_OUTS: [&[usize]; 3] = [&[0], &[0, 1], &[0]];
 const FUSED_OUTS: [&[usize]; 3] = [&[0], &[0, 1], &[2]];
 
 impl Minimizer {
+    /// `plan_with` in the default mode, `PlanMode::Fused`.
     pub fn plan(&self, shapes: &BTreeMap<String, Vec<usize>>) -> Result<PlannedMinimizer, Error> {
-        self.plan_with(shapes, PlanMode::Full)
+        self.plan_with(shapes, PlanMode::default())
     }
 
     /// `plan` with another way of running the programs (E457): the same

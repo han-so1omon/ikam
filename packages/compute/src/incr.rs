@@ -1,4 +1,5 @@
-//! Incremental and pruned evaluation (E457, opt-in).
+//! Incremental and pruned evaluation (E457; the Newton-CG and
+//! continuation default, opt-in for `eval` and plans).
 //!
 //! - [`depends`]: which inputs each node reads, through any path, as a bit
 //!   per input name (the 64th bit stands for every name past the 63rd, so
