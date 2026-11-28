@@ -323,6 +323,12 @@ pub struct Repo<S: Store> {
     /// changed since one already stored. Off by default. Reading needs
     /// nothing new: the file is a `concat` record.
     pub tensor_cuts: bool,
+    /// Let repack store float content as its XOR with a stored earlier
+    /// version of itself, cut into byte planes ("F", E463): for content
+    /// the planes predictor picks, against the stored float content of the
+    /// same length whose values' high bytes agree most. Kept only if
+    /// cheaper. Off by default. Reading accepts "F" at any setting.
+    pub float_deltas: bool,
     pub(crate) hints: std::sync::Mutex<Option<Hints>>,
     /// Whether a stored tree or graph chunk may be planned as a fill of a
     /// template (E144). On by default. Off, its plans are only slices of
@@ -475,6 +481,7 @@ impl<S: Store> Repo<S> {
             bm25_pack: 0,
             float_planes: false,
             tensor_cuts: false,
+            float_deltas: false,
             object_templates: true,
             plain_db_events: false,
             plain_hot_writes: false,
@@ -876,6 +883,7 @@ impl<S: Store> Repo<S> {
         r.bm25_pack = self.bm25_pack;
         r.float_planes = self.float_planes;
         r.tensor_cuts = self.tensor_cuts;
+        r.float_deltas = self.float_deltas;
         r.object_contexts = self.object_contexts;
         r.graph_chunks = self.graph_chunks;
         r

@@ -9,6 +9,10 @@
 //!   | "Q" ref[32] zstd_with(ref's bytes)   (related content as the frame's
 //!     context, only from repack; the ref is never "Q", "M" or "S", so
 //!     decoding never chains beyond one step)
+//!   | "F" ref[32] width[1] zstd(planes_width(bytes XOR ref's bytes))
+//!     (E463, float content as the XOR with an earlier version of itself,
+//!     cut into byte planes of `width` bytes; only from repack with
+//!     `Repo::float_deltas`; refs as for "Q")
 //!   | "M" ref[32] ref[32] zstd_with(both refs' bytes, in order)   (two
 //!     complementary contexts, E084: one shaped like the content, one
 //!     holding its words in another format; refs as for "Q")
@@ -73,7 +77,7 @@ pub(crate) fn is_plain(encoded: &[u8]) -> bool {
     matches!(
         encoded.first(),
         Some(b'B' | b'W' | b'Z' | b'Y' | b'X' | b'R' | b'P' | b'K' | b'S' | b'Q' | b'M' | b'V')
-    )
+    ) || encoded.first() == Some(&b'F')
 }
 
 /// `bytes` stored as is with a CRC-32: "W" crc32_le[4] bytes (E074). A read
@@ -104,7 +108,7 @@ fn unchecked_raw(body: &[u8]) -> Option<&[u8]> {
 pub(crate) fn self_verified(encoded: &[u8]) -> bool {
     matches!(
         encoded.first(),
-        Some(b'W' | b'Y' | b'X' | b'R' | b'P' | b'Q' | b'M' | b'K' | b'S')
+        Some(b'W' | b'Y' | b'X' | b'R' | b'P' | b'Q' | b'M' | b'K' | b'S' | b'F')
     )
 }
 
@@ -117,7 +121,7 @@ pub(crate) fn needs(encoded: &[u8]) -> Vec<&[u8]> {
             .get(..crate::group::GROUP_REF_LEN)
             .into_iter()
             .collect(),
-        [b'Q' | b'M', ..] => contexts(encoded),
+        [b'Q' | b'M' | b'F', ..] => contexts(encoded),
         _ => dict_of(encoded)
             .map(|_| {
                 let at = if matches!(encoded[0], b'Y' | b'K') {
@@ -132,10 +136,10 @@ pub(crate) fn needs(encoded: &[u8]) -> Vec<&[u8]> {
     }
 }
 
-/// The context ids of a "Q" (one) or "M" (two) encoding.
+/// The context ids of a "Q" or "F" (one) or "M" (two) encoding.
 pub(crate) fn contexts(encoded: &[u8]) -> Vec<&[u8]> {
     let n = match encoded.first() {
-        Some(b'Q') => 1,
+        Some(b'Q' | b'F') => 1,
         Some(b'M') => 2,
         _ => 0,
     };
@@ -720,7 +724,7 @@ impl<S: Store> Repo<S> {
     /// `self_verified` names; callers check the others ("B", "Z").
     pub(crate) fn decode_plain(&self, id: &Id, encoded: &[u8]) -> Result<Vec<u8>, Error> {
         match encoded.first() {
-            Some(b'Y' | b'X' | b'R' | b'P' | b'Q' | b'M') => {
+            Some(b'Y' | b'X' | b'R' | b'P' | b'Q' | b'M' | b'F') => {
                 self.decode_prefix(id, encoded, usize::MAX, &|b| Id::of_content(b) == *id)
             }
             Some(b'K') => {
@@ -777,17 +781,33 @@ impl<S: Store> Repo<S> {
                 }
                 unzstd_prefix(frame, &context, limit)
             }
+            // E463: the XOR planes need the whole frame, as "V".
+            Some((b'F', rest)) => {
+                let (base, rest) = rest.split_at_checked(32).ok_or(Error::Corrupt(*id))?;
+                let (&w, frame) = rest.split_first().ok_or(Error::Corrupt(*id))?;
+                if !crate::planes::DELTA_WIDTHS.contains(&w) {
+                    return Err(Error::Corrupt(*id));
+                }
+                let base = self.related_base(&Id::from_bytes(
+                    base.try_into().map_err(|_| Error::Corrupt(*id))?,
+                ))?;
+                unzstd_frame(frame, &[]).map(|p| {
+                    let mut b = crate::planes::xor(&crate::planes::join_w(&p, w as usize), &base);
+                    b.truncate(limit);
+                    b
+                })
+            }
             _ => return Err(Error::WrongKind(*id)),
         };
         out.filter(|b| check(b)).ok_or(Error::Corrupt(*id))
     }
 
-    /// The bytes of `base`, a context of a "Q" or "M" encoding: stored in
-    /// any plain encoding but "Q", "M" or "S" (one step, no chains), and
+    /// The bytes of `base`, a context of a "Q", "M" or "F" encoding: stored
+    /// in any plain encoding but "Q", "M", "F" or "S" (one step, no chains), and
     /// verified.
     pub(crate) fn related_base(&self, base: &Id) -> Result<Vec<u8>, Error> {
         let stored = self.store.read(base)?;
-        if matches!(stored.first(), Some(b'Q' | b'M' | b'S')) {
+        if matches!(stored.first(), Some(b'Q' | b'M' | b'S' | b'F')) {
             return Err(Error::Corrupt(*base));
         }
         let bytes = self.decode_plain(base, &stored)?;
