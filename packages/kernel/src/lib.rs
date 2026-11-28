@@ -56,6 +56,7 @@ pub mod sampler;
 mod search;
 pub mod semantic;
 pub mod share;
+pub mod sketch;
 pub mod snapshot;
 pub mod stem;
 pub mod step;
