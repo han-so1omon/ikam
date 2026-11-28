@@ -5,8 +5,10 @@ are answered from, against a plain retriever on the same questions?
     python3 -I officeqa_bench.py IKAM_BIN WORK_DIR DATA_DIR [FLAGS...]
 
 DATA_DIR comes from prepare.py. Every page is stored as a row `p/STEM/PAGE`
-in `db serve` (FLAGS, default `--live`), in 2,000-row batches; with
-pages.f32 present, its vector as `v/STEM/PAGE`. Each question's text is the
+in `db serve` (FLAGS, default `--live`), in 2,000-row batches, and its vector
+from each set under DATA_DIR/vectors/NAME/ (pages.f32, queries.f32,
+vectors.json: unit f32 vectors in pages.tsv's and queries.tsv's order) as
+`v/NAME/STEM/PAGE`. Each question's text is the
 query, as an agent would first send it. Rankings of the top 100 pages:
 - grep-words: pages by how many distinct query terms they hold, ties in key
   order (what a file-search agent's grep per word gives);
@@ -14,8 +16,13 @@ query, as an agent would first send it. Rankings of the top 100 pages:
   same idf, terms as `\\w+` lowercased: a baseline outside ikam;
 - ikam-bm25: `GET search` (the kernel's BM25: K1 0.9, B 0.4, alphanumeric
   terms);
-- with vectors: ikam-vectors (`vsearch`) and ikam-fused (`search&vectors=`,
-  convex at 0.5 and 0.7, and RRF).
+- per vector set: `vectors NAME` (`vsearch`, exact) and `fused NAME`
+  (`search&vectors=`, convex at 0.5 and 0.7, and RRF); then the same store
+  is served again with `--hnsw` (E332's graph) for `vectors NAME hnsw` and
+  `fused NAME alpha=0.7 hnsw`.
+With two sets of one dimension (one model embedded by two programs), each
+page's two vectors are compared first: mean, minimum and 1st-percentile
+cosine, and the share at 0.999 or above.
 Scores per question: page recall@k (share of its gold pages in the top k),
 page hit@k (any gold page), doc recall@k and all-docs@k over the documents
 in the order their first page ranks, MRR of the first gold page, and page
@@ -198,6 +205,40 @@ def du(p):
     return sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(p) for f in fs)
 
 
+def vector_sets(n_pages, n_queries):
+    """{name: (dim, page vectors, query vectors)} from DATA/vectors/NAME/."""
+    root, sets = os.path.join(DATA, "vectors"), {}
+    for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        d = os.path.join(root, name)
+        dim = json.load(open(os.path.join(d, "vectors.json")))["dim"]
+
+        def rows(f, n):
+            raw = open(os.path.join(d, f), "rb").read()
+            if len(raw) != n * dim * 4:
+                raise SystemExit(f"{name}/{f}: {len(raw)} bytes, not {n} x {dim} f32")
+            return [raw[i * dim * 4:(i + 1) * dim * 4] for i in range(n)]
+        sets[name] = (dim, rows("pages.f32", n_pages), rows("queries.f32", n_queries))
+    return sets
+
+
+def parity(sets):
+    """For each pair of sets of one dimension: how close the same page's vectors are."""
+    names = list(sets)
+    for a in range(len(names)):
+        for b in range(a + 1, len(names)):
+            (da, pa, _), (db, pb, _) = sets[names[a]], sets[names[b]]
+            if da != db:
+                continue
+            cos = []
+            for x, y in zip(pa, pb):
+                u, v = array.array("f", x), array.array("f", y)
+                cos.append(sum(p * q for p, q in zip(u, v)))
+            cos.sort()
+            out(parity=[names[a], names[b]], pages=len(cos), mean_cos=round(sum(cos) / len(cos), 6),
+                min_cos=round(cos[0], 6), p01_cos=round(cos[len(cos) // 100], 6),
+                share_ge_0_999=round(sum(c >= 0.999 for c in cos) / len(cos), 4))
+
+
 def main():
     keys, texts = [], []
     for line in open(os.path.join(DATA, "pages.tsv"), encoding="utf-8"):
@@ -209,16 +250,11 @@ def main():
         uid, pages, docs, text = line.rstrip("\n").split("\t", 3)
         queries.append({"uid": uid, "pages": set(filter(None, pages.split(","))),
                         "docs": set(filter(None, docs.split(","))), "text": text})
-    vecs = None
-    if os.path.exists(os.path.join(DATA, "pages.f32")):
-        dim = json.load(open(os.path.join(DATA, "vectors.json")))["dim"]
-        raw = open(os.path.join(DATA, "pages.f32"), "rb").read()
-        vecs = [raw[i * dim * 4:(i + 1) * dim * 4] for i in range(len(keys))]
-        qraw = open(os.path.join(DATA, "queries.f32"), "rb").read()
-        qvecs = [qraw[i * dim * 4:(i + 1) * dim * 4] for i in range(len(queries))]
+    sets = vector_sets(len(keys), len(queries))
     out(pages=len(keys), docs=len({k.rsplit("/", 1)[0] for k in keys}), queries=len(queries),
         text_mb=round(sum(len(t.encode()) for t in texts) / 1e6, 1), flags=FLAGS,
-        vectors=vecs is not None)
+        vector_sets={n: d for n, (d, _, _) in sets.items()})
+    parity(sets)
 
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(WORK)
@@ -230,8 +266,8 @@ def main():
         ev = []
         for i in range(s, min(s + BATCH, len(keys))):
             ev.append(upsert("p/" + keys[i], texts[i].encode(), f"p{i}"))
-            if vecs:
-                ev.append(upsert("v/" + keys[i], vecs[i], f"v{i}"))
+            for name, (_, pv, _) in sets.items():
+                ev.append(upsert(f"v/{name}/" + keys[i], pv[i], f"v{name}{i}"))
         srv.req("POST", "/db/q/append", b"".join(ev), "application/x-ikam-events")
     out(step="load", s=round(time.perf_counter() - t, 1), store_mb=round(du(store) / 1e6, 1),
         rss_mb=srv.rss_mb())
@@ -242,11 +278,32 @@ def main():
     def hits(body, pre):
         return [h["key"][len(pre):] for h in json.loads(body)]
 
+    def vector_arms(tag, fuses):
+        arms = {}
+        for name, (_, _, qv) in sets.items():
+            pre = f"v/{name}/"
+            arms[f"vectors {name}{tag}"] = (lambda pre, qv: lambda i, q: hits(srv.req(
+                "POST", f"/db/q/vsearch?prefix={pre}&k={DEPTH}", qv[i]), pre))(pre, qv)
+            for f in fuses:
+                arms[f"fused {name} {f}{tag}"] = (lambda pre, qv, f: lambda i, q: hits(srv.req(
+                    "POST", search(q["text"]) + f"&vectors={pre}&" + f, qv[i]), "p/"))(pre, qv, f)
+        return arms
+
+    def first_vector_queries(step):
+        res = {}
+        for name, (_, _, qv) in sets.items():
+            t = time.perf_counter()
+            srv.req("POST", f"/db/q/vsearch?prefix=v/{name}/&k=10", qv[0])
+            res[name] = round(time.perf_counter() - t, 2)
+        out(step=step, build_s=res, rss_mb=srv.rss_mb())
+
     before = du(store)
     t = time.perf_counter()
     srv.req("GET", search(queries[0]["text"]))
     out(step="first-query", bm25_build_s=round(time.perf_counter() - t, 2),
         view_written_mb=round((du(store) - before) / 1e6, 1), rss_mb=srv.rss_mb())
+    if sets:
+        first_vector_queries("first-vector-query")
 
     t = time.perf_counter()
     plain = PlainBm25(texts)
@@ -256,17 +313,13 @@ def main():
         "plain-bm25": lambda i, q: [keys[d] for d in plain.top(q["text"], DEPTH)],
         "grep-words": lambda i, q: [keys[d] for d in plain.coordination(q["text"], DEPTH)],
         "ikam-bm25": lambda i, q: hits(srv.req("GET", search(q["text"])), "p/"),
+        **vector_arms("", ("alpha=0.5", "alpha=0.7", "fuse=rrf")),
     }
-    if vecs:
-        rankings["ikam-vectors"] = lambda i, q: hits(srv.req(
-            "POST", f"/db/q/vsearch?prefix=v/&k={DEPTH}", qvecs[i]), "v/")
-        for fuse in ("alpha=0.5", "alpha=0.7", "fuse=rrf"):
-            rankings["ikam-fused " + fuse] = (lambda f: lambda i, q: hits(srv.req(
-                "POST", search(q["text"]) + "&vectors=v/&" + f, qvecs[i]), "p/"))(fuse)
-
     runs = {}
-    with open(os.path.join(WORK, "perq.jsonl"), "w") as perq:
-        for name, fn in rankings.items():
+    perq = open(os.path.join(WORK, "perq.jsonl"), "w")
+
+    def run(arms):
+        for name, fn in arms.items():
             runs[name], secs = [], []
             for i, q in enumerate(queries):
                 t = time.perf_counter()
@@ -277,6 +330,17 @@ def main():
             base = runs["plain-bm25"] if name != "plain-bm25" else None
             out(ranking=name, latency_ms={"p50": pct(secs, 0.5), "p95": pct(secs, 0.95)},
                 **summary(runs[name], base))
+
+    run(rankings)
+    if sets:
+        # The same store served with E332's graph in place of the exact scan.
+        srv.stop()
+        srv = Server(store, FLAGS + ["--hnsw"])
+        srv.start()
+        srv.req("GET", search(queries[0]["text"]))
+        first_vector_queries("first-vector-query hnsw")
+        run(vector_arms(" hnsw", ("alpha=0.7",)))
+    perq.close()
     out(step="end", store_mb=round(du(store) / 1e6, 1), rss_mb=srv.rss_mb())
     srv.stop()
 
