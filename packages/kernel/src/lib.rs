@@ -46,6 +46,7 @@ mod repo;
 mod search;
 pub mod share;
 pub mod snapshot;
+pub mod spec;
 pub mod stem;
 mod store;
 pub mod temperature;
@@ -91,6 +92,8 @@ pub enum Error {
     IdempotencyConflict(String),
     #[error("ref {0} moved or is locked; retry")]
     RefConflict(String),
+    #[error("spec: {0}")]
+    Spec(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
