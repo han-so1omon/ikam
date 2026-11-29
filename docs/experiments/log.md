@@ -10668,13 +10668,55 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `cargo run --release --example bm25_prune -- readmes DIR`; `SERVED=0 cargo run --release --example bm25_prune -- zipf 1000000`; `cargo test --release --test bm25_prune`.
 
 ### E531 bm25-blocks (postings as bitpacked blocks of row numbers, read group by group)
-- Branch / parent: exp/531-bm25-blocks / E530
+- Branch / parent: exp/531-bm25-blocks / exp/530-pruning-spec (E530 with its search-spec key)
 - Question: `Bm25View` keeps a term's postings as one content of `{ key tf dl }` records, and a query reads each list whole (a content is read whole to check its id). How much smaller, and how much cheaper to read, are lists stored as blocks of row numbers?
 - Hypothesis: blocks of 128 bitpacked row-number deltas and tf, with row lengths in a column (E252's fast fields) and a skip entry per block (last row, bit widths, E530's frontier), are several times smaller than records. Grouped into contents of a set size, a pruned query reads only the groups it needs. E251 found that turning numbers back into keys dominated word-index queries; a ranked query needs only k keys, so that cost should not carry over [inf]. (Source: search-systems.md sources 2 and 6; exp/259's note, hypothesis 1, E251: 2.5x smaller.)
-- Change (planned): `search.postings.layout: records | blocks` (default records), `search.postings.block` (128) and `search.postings.group_bytes`; a row-number map kept by the view, with removed rows marked until the fold (as `Bm25Live` merges).
-- Result: not yet run.
-- Verdict: planned.
-- Measure: index bytes, store reads and bytes a query with the counting store (E124), cold and warm p50 and p99, update cost per changed row against E329's, same top k as records.
+- Change: `src/bm25/blocks.rs`, `Layout { Records, Blocks(Blocks { block, group_bytes, keys }) }` on `Bm25Spec::layout`, default `Records` (today's view, unchanged). A blocks view numbers its rows in key order. A term's node names a header: its df, E530's frontier and a skip entry per block (its first and last row, three bit widths, largest tf, smallest length, and where it is stored). A block holds `block` postings: the row gaps, tf less one and the row's length, each bitpacked at the block's own width. Blocks are cut into groups of about `group_bytes`, each a content read by id only when a query needs a posting in it; a list that fits one group stays inline after its header. The row map keeps the keys front-coded, `keys` to a content, so k rows returned read at most k of those contents. Ranking by row number ranks by key, so rows, scores and ties are the records view's. A blocks list is an E530 `List` with a `seek` that finds its block from the skip entries, so `maxscore` and `block-max` run over it unchanged and `block-max` takes its bounds from the header. Live view (`Bm25Live`): the delta stays records, and the base rows edited or removed since the fold are kept as one sorted list of row numbers in the delta. A query takes a term's df as the header's less the marked rows in its list (only blocks whose span holds a marked row are decoded) plus the delta list's length. A first try kept a count node per term in the delta: at 11k READMEs each round of 110 edits wrote thousands of nodes and cost 6 times records' update, so the count moved to query time. A fold builds the blocks base afresh (`bm25_view_update_spec` on a blocks view builds). Spec keys: `search.postings.layout: records | blocks` (default records), `search.postings.block` (128; 1 to 65,536), `search.postings.group_bytes` (65,536; 64 to 16,777,216) and `search.postings.row_keys` (512; 1 to 65,536). A blocks spec keeps a view of its own (the layout and its sizes are part of the view's name); records keeps today's names, and a lock kept before E531 reads as records. `db serve` with `spec=` builds, keeps and serves it as it does any spec's view.
+- Tests: `tests/bm25_blocks.rs`: 2,000 rows with tied scores, three block layouts (128 postings, 64 KiB groups, 512 keys; 16, 64 B, 7; 5, 300 B, 1) with packs on and off, four (k1, b) pairs, 31 queries, k from 1 to 5,000 and each pruning: the records view's keys and score bits; a live view through 7 rounds of edits, removals and new keys among the base's, folded at least twice, the same at every round; a spec with the letter-digit split and max_df 0.5; a records view refused as blocks. In the binary, `searchspec` (the keys, bad values refused, a view of its own, an old lock read as records) and `dbserve` (a blocks spec served byte for byte as the records spec, before and after edits, and after a restart and gc).
+- Result (a 4-core cloud Xeon; the served live view; uncached p50 ms, p99 in brackets; every query of every run the same to the bit as records). Size and build, with 64 KiB groups:
+
+  | Rows | Records | Blocks | Build s (records, blocks) |
+  |---|---|---|---|
+  | 11,000 PyPI READMEs (E530's sample) | 25.2 MB | 19.0 MB (-25%) | 6.0, 5.7 |
+  | 100k synthetic rows (E530's `zipf`) | 52.5 MB | 29.0 MB (-45%) | 8.8, 6.5 |
+
+  Queries, 11,000 READMEs (E530's 1,100 summaries and their first two terms):
+
+  | Queries | k | none: records | none: blocks | maxscore: records | maxscore: blocks |
+  |---|---|---|---|---|---|
+  | 2 terms | 10 | 0.84 (2.34) | 0.55 (0.93) | 0.41 (1.30) | 0.58 (1.37) |
+  | 2 terms | 100 | 0.80 (2.32) | 0.65 (1.02) | 0.49 (1.41) | 0.80 (1.54) |
+  | summary | 10 | 3.14 (7.77) | 1.69 (4.19) | 1.87 (6.22) | 1.49 (4.58) |
+  | summary | 100 | 2.99 (7.47) | 1.60 (3.68) | 2.07 (7.12) | 2.07 (6.84) |
+
+  100k synthetic rows (300 queries a length):
+
+  | Queries | k | none: records | none: blocks | maxscore: records | maxscore: blocks |
+  |---|---|---|---|---|---|
+  | 2 words | 10 | 0.86 (20.8) | 0.70 (2.86) | 0.48 (6.45) | 0.59 (5.42) |
+  | 2 words | 100 | 0.80 (21.9) | 1.31 (3.55) | 0.52 (7.05) | 1.34 (7.72) |
+  | 4 words | 10 | 4.16 (23.2) | 1.19 (3.66) | 1.44 (7.80) | 1.08 (3.53) |
+  | 4 words | 100 | 4.08 (22.5) | 1.75 (4.22) | 1.71 (8.71) | 2.23 (9.11) |
+  | 8 words | 10 | 13.7 (28.3) | 2.72 (5.25) | 4.59 (11.0) | 2.03 (4.11) |
+  | 8 words | 100 | 13.4 (28.8) | 3.23 (5.80) | 5.10 (12.4) | 3.92 (9.28) |
+
+  Store reads a query (the counting store, E124): records 19 to 50, blocks with 64 KiB groups 37 to 136; KB read 48 to 397 against 52 to 223 (8% more on two READMEs terms, 44% fewer on eight words at 100k). Groups of 4, 16 and 64 KiB were within 10% of each other on every query; 64 KiB read the fewest contents (37 to 82 a query at the READMEs against 41 to 103 at 4 KiB), so it is the default.
+
+  Updates: at the READMEs 11 rounds of 110 edited rows, folded past 1,000 marked rows; at 100k rows 7 rounds of 1,000, folded past 5,000:
+
+  | Rows | Update ms (records, blocks) | Fold s (records, blocks) | ms a row edited | MB stored by the rounds |
+  |---|---|---|---|---|
+  | 11,000 READMEs | 293, 344 | 101, 7.9 | 86.2, 9.3 | 26.7, 27.0 |
+  | 100k rows | 875, 1,036 | 309, 7.4 | 45.0, 1.9 | 56.1, 42.5 |
+
+  On the view with the most rows marked, the round before the fold, k=10: READMEs summaries 5.14 (13.0) to 2.32 (5.75) ms with none and 4.00 (12.6) to 2.10 (6.16) with maxscore; 100k rows, 8 words 18.2 (36.7) to 4.74 (9.62) and 8.99 (20.4) to 3.07 (5.69), 2 words with maxscore 1.46 (11.0) to 0.96 (7.00). The 100k run, eight views in one process, peaked at 1.5 GB.
+
+  Block-max on blocks (64 KiB groups, a run of its own): no gain. It read the same contents as maxscore for every query, so it skipped no group, and was as fast or up to 39% slower (100k rows, 4 words, k=10: 1.04 against 1.45 ms; READMEs summaries within 2%). In key order a block's bounds stay close to its term's, as in E530.
+- Trade-off: a blocks list is a header and its groups, so a query makes 2 to 3 times as many store reads. Where maxscore skips most of a short list, records' one content is faster: two terms at the READMEs, k=10, 0.41 against 0.58 ms; two words at 100k, k=100, 0.52 against 1.34. Two words at k=100 with no pruning is slower at p50 (0.80 to 1.31 ms) though p99 falls from 21.9 to 3.55. Updates cost 9 to 18% more (the marked rows are kept and read back). Folds are 13 to 42 times faster, because a blocks fold builds afresh where a records fold edits the change into the base list by list. Hypothesis: smaller confirmed, but by 25 to 45%, not several times (E251's 2.5x was lists without tf and lengths); fewer bytes read and long queries faster confirmed (2 to 5 times at p50, 2 to 6 at p99); short pruned queries refuted (records with maxscore stays faster).
+- Verdict: **kept as an option** (off by default): `search.postings.layout: blocks` for long queries (agents' questions, benchmarks' summaries) and views that are edited often; records with `maxscore` stays the pick for one- and two-word queries.
+- Found, not changed: a records live view's fold edits the change into the base (`bm25_view_update_spec`, as before E531) and took 101 s at the READMEs and 309 s at 100k rows, against 6.0 and 8.8 s to build the view afresh.
+- Not measured: an Apple silicon run; OfficeQA's pages (E500, on the Mac); the served view at 1M rows; a store on disk, where reading only the groups a query needs should matter more (ranged reads, store-backends S9); rows reordered so similar rows share blocks (H9), where block-max may skip; unpacking with SIMD.
+- Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `cargo run --release --example bm25_blocks -- readmes DIR` and `cargo run --release --example bm25_blocks -- zipf 100000` (`BLOCK_GROUPS`, `PRUNINGS`, `UPDATES=0` and `QUERIES=0` as its comment says); `cargo test --release --test bm25_blocks`.
 
 ### E532 vector-clusters (a cluster index kept balanced as rows change, read list by list)
 - Branch / parent: exp/532-vector-clusters / main

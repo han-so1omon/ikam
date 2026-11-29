@@ -30,12 +30,15 @@
 //!
 //! Opt-in: nothing in the kernel builds or reads it unless a caller asks.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::group::{put_varint, varint};
 use crate::{Db, Error, Id, Repo, Store};
 
+mod blocks;
 mod prune;
+pub use blocks::{Blocks, Layout};
 pub use prune::{BLOCK, Counts, Pruning};
 
 pub const K1: f32 = 0.9;
@@ -140,6 +143,10 @@ pub struct Bm25Spec {
     /// bits either way, `None` scoring every posting. Query time only, so
     /// it is not part of the view.
     pub pruning: Pruning,
+    /// How a view keeps its postings (E531): `Records` (as before) or
+    /// `Blocks`, the same rows and score bits either way. It changes what
+    /// a view holds, so a view is built and searched with the same one.
+    pub layout: Layout,
 }
 
 /// Where a term is split (E501).
@@ -161,6 +168,7 @@ impl Default for Bm25Spec {
             max_df: None,
             context: BTreeMap::new(),
             pruning: Pruning::None,
+            layout: Layout::Records,
         }
     }
 }
@@ -508,7 +516,9 @@ impl Bm25 {
                 .collect();
             let mut counts = Counts::default();
             let order = |a: u32, b: u32| self.rows[a as usize].cmp(&self.rows[b as usize]);
-            if let Some(top) = prune::top_k(&terms, &w, k, self.pruning, order, &mut counts) {
+            if let Some(top) =
+                prune::top_k(&terms, &w, k, self.pruning, order, |_| false, &mut counts)
+            {
                 let top = top
                     .into_iter()
                     .map(|(r, s)| (self.rows[r as usize].clone(), s))
@@ -640,6 +650,14 @@ pub struct Bm25Live {
 
 const US: char = '\u{1f}';
 const STATS: &str = "s";
+/// E531's nodes, in a view whose postings are blocks: its layout, the
+/// row map's head, its first keys, and (in a live view's delta) the
+/// marked base rows.
+const LAYOUT: &str = "l";
+const ROWS: &str = "r";
+const FIRSTS: &str = "rf";
+const MARKED: &str = "m";
+const BLOCKS_V1: &[u8] = b"b1";
 
 type Postings = BTreeMap<String, (usize, usize)>;
 
@@ -681,6 +699,62 @@ fn row_terms(spec: &Bm25Spec, key: &str, value: &[u8]) -> (BTreeMap<String, usiz
 
 fn term_label(t: &str) -> String {
     format!("t{US}{t}")
+}
+
+/// A query term as a blocks search keeps it: its base header, its delta
+/// list and its idf over the whole.
+type Kept<'h, 'd, 'a> = (
+    Option<&'h blocks::Header>,
+    Option<&'d [(&'a str, usize, usize)]>,
+    f32,
+);
+
+/// A query term's delta list and its idf.
+type DeltaTerm<'d, 'a> = (&'d [(&'a str, usize, usize)], f32);
+
+/// Every base posting of `kept` scored into `score`, leaving out marked
+/// rows, in the query's term order (as `bm25_score` adds); the rows
+/// touched.
+fn sum_blocks(
+    kept: &[Kept],
+    w: &prune::Weights,
+    load: &dyn Fn(&Id) -> Option<Vec<u8>>,
+    failed: &Cell<bool>,
+    marked: &dyn Fn(u32) -> bool,
+    rows: usize,
+    score: &mut impl Sums,
+) -> Vec<u32> {
+    let mut hit = Vec::new();
+    for &(h, _, idf) in kept {
+        let Some(h) = h else { continue };
+        blocks::BlockList::new(h, load, failed).for_each(|row, tf, dl| {
+            if row as usize >= rows {
+                failed.set(true);
+                return;
+            }
+            if marked(row) {
+                return;
+            }
+            let s = score.slot(row);
+            // Every term adds more than 0 (idf > 0, tf >= 1).
+            if *s == 0.0 {
+                hit.push(row);
+            }
+            *s += prune::score(idf, tf, dl, w);
+        });
+    }
+    hit
+}
+
+/// The `k` best of `hit` by `score`, best first, ties by row (key order).
+fn best_rows(mut hit: Vec<u32>, k: usize, score: impl Fn(u32) -> f32) -> Vec<(u32, f32)> {
+    let order = |a: &u32, b: &u32| score(*b).total_cmp(&score(*a)).then(a.cmp(b));
+    if hit.len() > k && k > 0 {
+        hit.select_nth_unstable_by(k - 1, order);
+    }
+    hit.truncate(k);
+    hit.sort_by(order);
+    hit.into_iter().map(|r| (r, score(r))).collect()
 }
 
 /// What a `kv` diff does to postings: per term, keys dropped and keys set
@@ -875,6 +949,11 @@ impl<S: Store> Repo<S> {
         prefix: &str,
         spec: &Bm25Spec,
     ) -> Result<Bm25View, Error> {
+        // Blocks number rows in key order, so a change renumbers them: the
+        // view is built again (E531).
+        if matches!(spec.layout, Layout::Blocks(_)) {
+            return self.bm25_view_build_spec(new, prefix, spec);
+        }
         let c = self.bm25_change(old, new, prefix, spec)?;
         let (rows, total) = self.bm25_stats(&v.root)?;
         let stats = self.bm25_stats_node(
@@ -934,6 +1013,9 @@ impl<S: Store> Repo<S> {
         spec: &Bm25Spec,
     ) -> Result<Bm25View, Error> {
         let rows = self.node_values(self.graph_prefix(&db.kv, prefix)?)?;
+        if let Layout::Blocks(b) = spec.layout {
+            return self.bm25_blocks_build(rows, stats, spec, &b);
+        }
         let mut post: HashMap<String, Vec<u8>> = HashMap::new();
         let mut row_terms: Vec<String> = Vec::new();
         let (n, mut total) = (rows.len(), 0);
@@ -974,6 +1056,351 @@ impl<S: Store> Repo<S> {
         Ok(Bm25View {
             root: self.put_graph_with(nodes, crate::Keys::Any)?,
         })
+    }
+
+    /// `bm25_view_build_observed` for the blocks layout (E531): rows are
+    /// numbered in key order, each term's postings `(row, tf, dl)` become
+    /// a header and its groups, and the row map, the layout and the stats
+    /// are put beside them. Headers are packed as lists are (E408).
+    fn bm25_blocks_build(
+        &mut self,
+        mut rows: Vec<(String, Vec<u8>)>,
+        mut stats: Option<&mut crate::colstats::TableStats>,
+        spec: &Bm25Spec,
+        b: &Blocks,
+    ) -> Result<Bm25View, Error> {
+        if !rows.windows(2).all(|w| w[0].0 < w[1].0) {
+            rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        let mut post: HashMap<String, Vec<(u32, u32, u32)>> = HashMap::new();
+        let mut terms: Vec<String> = Vec::new();
+        let mut total = 0;
+        for (row, (key, value)) in rows.iter().enumerate() {
+            if let Some(s) = stats.as_deref_mut() {
+                s.observe_at(key, value);
+            }
+            terms.clear();
+            spec.row_terms_into(key, value, &mut terms);
+            let len = terms.len();
+            total += len;
+            terms.sort_unstable();
+            let mut i = 0;
+            while i < len {
+                let mut j = i + 1;
+                while j < len && terms[j] == terms[i] {
+                    j += 1;
+                }
+                let t = std::mem::take(&mut terms[i]);
+                post.entry(t)
+                    .or_default()
+                    .push((row as u32, (j - i) as u32, len as u32));
+                i = j;
+            }
+        }
+        let mut nodes = Vec::with_capacity(post.len() + 4);
+        let mut heads: HashMap<String, Vec<u8>> = HashMap::with_capacity(post.len());
+        for (t, p) in post {
+            let e = blocks::encode_term(&p, b);
+            for (i, g) in e.groups.iter().enumerate() {
+                nodes.push(self.bm25_node(format!("g{US}{t}{US}{i}"), g)?);
+            }
+            heads.insert(t, e.header);
+        }
+        if self.bm25_pack == 0 {
+            for (t, h) in heads {
+                nodes.push(self.bm25_node(term_label(&t), &h)?);
+            }
+        } else {
+            self.bm25_packed(heads, &mut nodes)?;
+        }
+        let keys: Vec<&str> = rows.iter().map(|(k, _)| k.as_str()).collect();
+        let map = blocks::encode_rows(&keys, b.keys);
+        nodes.push(self.bm25_node(ROWS.to_string(), &map.head)?);
+        nodes.push(self.bm25_node(FIRSTS.to_string(), &map.firsts)?);
+        for (i, g) in map.groups.iter().enumerate() {
+            nodes.push(self.bm25_node(format!("r{US}{i}"), g)?);
+        }
+        nodes.push(self.bm25_node(LAYOUT.to_string(), BLOCKS_V1)?);
+        nodes.push(self.bm25_stats_node(rows.len(), total)?);
+        Ok(Bm25View {
+            root: self.put_graph_with(nodes, crate::Keys::Any)?,
+        })
+    }
+
+    /// The rows of a blocks base (E531) that hold `keys`, by key; keys
+    /// not in the base are left out.
+    fn bm25_base_rows(&self, base: &Id, keys: &[&String]) -> Result<HashMap<String, u32>, Error> {
+        let bad = || Error::Decode("bm25 row map");
+        let labels = BTreeSet::from([ROWS.to_string(), FIRSTS.to_string()]);
+        let (mut head, mut firsts) = (None, None);
+        for (label, b) in self.node_values(self.graph_nodes_in(base, &labels)?)? {
+            if label == ROWS {
+                head = blocks::decode_head(&b);
+            } else {
+                firsts = blocks::decode_firsts(&b);
+            }
+        }
+        let ((_, per), firsts) = (head.ok_or_else(bad)?, firsts.ok_or_else(bad)?);
+        let mut want: BTreeMap<usize, Vec<&String>> = BTreeMap::new();
+        for k in keys {
+            if let Some(g) = blocks::group_of(&firsts, k) {
+                want.entry(g).or_default().push(k);
+            }
+        }
+        let labels = want.keys().map(|g| format!("r{US}{g}")).collect();
+        let mut out = HashMap::new();
+        for (label, b) in self.node_values(self.graph_nodes_in(base, &labels)?)? {
+            let g: usize = label[2..].parse().map_err(|_| bad())?;
+            for k in want.get(&g).into_iter().flatten() {
+                if let Some(i) = blocks::index_of(&b, k) {
+                    out.insert(k.to_string(), (g * per + i) as u32);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// In a live view over a blocks base (E531), what `c` adds to the
+    /// delta beyond its lists and row marks: the base rows it changes join
+    /// `m`, the sorted base row numbers a search leaves out of the base
+    /// (and counts out of each term's df).
+    fn bm25_blocks_marks(
+        &mut self,
+        v: &Bm25Live,
+        c: &Change,
+        extra: &mut BTreeMap<String, Option<crate::Node>>,
+    ) -> Result<(), Error> {
+        let bad = || Error::Decode("bm25 blocks delta");
+        let keys: Vec<&String> = c.rows.iter().collect();
+        let rows = self.bm25_base_rows(&v.base.root, &keys)?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let labels = BTreeSet::from([MARKED.to_string()]);
+        let mut marked = Vec::new();
+        for (_, b) in self.node_values(self.graph_nodes_in(&v.delta, &labels)?)? {
+            marked = blocks::decode_marked(&b).ok_or_else(bad)?;
+        }
+        let before = marked.len();
+        marked.extend(rows.values());
+        marked.sort_unstable();
+        marked.dedup();
+        if marked.len() == before {
+            return Ok(());
+        }
+        let node = self.bm25_node(MARKED.to_string(), &blocks::encode_marked(&marked))?;
+        extra.insert(MARKED.to_string(), Some(node));
+        Ok(())
+    }
+
+    /// A search of a view whose base keeps blocks (E531), with a live
+    /// view's delta if it has one: the base and the delta are ranked
+    /// apart (a row is in one or the other) and their best merged, so the
+    /// rows and score bits are those of the records layout. Each term's df
+    /// is the base's, less its postings of marked rows, plus the delta's.
+    fn bm25_blocks_search(
+        &self,
+        base: &Id,
+        delta: Option<&Id>,
+        query: &str,
+        k: usize,
+        spec: &Bm25Spec,
+    ) -> Result<(Vec<(String, f32)>, Counts), Error> {
+        let bad = || Error::Decode("bm25 blocks");
+        let (rows, total) = self.bm25_stats(delta.unwrap_or(base))?;
+        let (n, avg) = (rows as f32, total as f32 / rows.max(1) as f32);
+        let q = spec.query_terms(query);
+        let mut labels: BTreeSet<String> = q.iter().map(|t| term_label(t)).collect();
+        labels.insert(ROWS.to_string());
+        labels.insert(LAYOUT.to_string());
+        let mut heads: BTreeMap<String, blocks::Header> = BTreeMap::new();
+        let (mut layout, mut head) = (None, None);
+        for (label, b) in self.node_values(self.graph_nodes_in(base, &labels)?)? {
+            match label.as_str() {
+                LAYOUT => layout = Some(b),
+                ROWS => head = blocks::decode_head(&b),
+                _ => {
+                    let h = blocks::Header::decode(&b).ok_or_else(bad)?;
+                    heads.insert(label[2..].to_string(), h);
+                }
+            }
+        }
+        if layout.as_deref() != Some(BLOCKS_V1) {
+            return Err(Error::Decode("bm25 view not kept as blocks"));
+        }
+        let (base_rows, per) = head.ok_or_else(bad)?;
+        let mut lists: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut marked: Vec<u32> = Vec::new();
+        if let Some(d) = delta {
+            let mut labels: BTreeSet<String> = q.iter().map(|t| term_label(t)).collect();
+            labels.insert(MARKED.to_string());
+            for (label, b) in self.node_values(self.graph_nodes_in(d, &labels)?)? {
+                if label == MARKED {
+                    marked = blocks::decode_marked(&b).ok_or_else(bad)?;
+                } else {
+                    lists.insert(label[2..].to_string(), b);
+                }
+            }
+        }
+        let mut delta_lists: BTreeMap<&str, Vec<(&str, usize, usize)>> = BTreeMap::new();
+        for (t, b) in &lists {
+            delta_lists.insert(t, postings_in(b).ok_or_else(bad)?);
+        }
+        let failed = Cell::new(false);
+        // Each group read once a query, though counting marked rows and
+        // scoring may both want it.
+        let groups: RefCell<HashMap<Id, Option<Vec<u8>>>> = RefCell::new(HashMap::new());
+        let load = |id: &Id| {
+            if let Some(b) = groups.borrow().get(id) {
+                return b.clone();
+            }
+            let b = self.read_content(id).ok();
+            groups.borrow_mut().insert(*id, b.clone());
+            b
+        };
+        let mut kept: Vec<Kept> = Vec::new();
+        for t in &q {
+            let h = heads.get(t);
+            let d = delta_lists.get(t.as_str()).map(Vec::as_slice);
+            // A term's postings of marked rows are not counted in its df.
+            let gone = match h {
+                Some(h) if !marked.is_empty() => {
+                    blocks::BlockList::new(h, &load, &failed).count_in(&marked)
+                }
+                _ => 0,
+            };
+            let df =
+                h.map_or(0, |h| h.df).checked_sub(gone).ok_or_else(bad)? + d.map_or(0, <[_]>::len);
+            if df > 0 && spec.df_ok(df, n) {
+                kept.push((h, d, idf(n, df)));
+            }
+        }
+        let w = prune::Weights {
+            k1: spec.k1,
+            b: spec.b,
+            avg: avg.max(1.0),
+        };
+        let is_marked = |r: u32| marked.binary_search(&r).is_ok();
+        let mut counts = Counts::default();
+        let mut found = None;
+        if spec.pruning != Pruning::None && w.monotone() {
+            let base_terms: Vec<prune::Term<blocks::BlockList>> = kept
+                .iter()
+                .filter_map(|&(h, _, idf)| {
+                    h.map(|h| prune::Term {
+                        list: blocks::BlockList::new(h, &load, &failed),
+                        meta: &h.meta,
+                        idf,
+                    })
+                })
+                .collect();
+            let with_delta: Vec<DeltaTerm> = kept
+                .iter()
+                .filter_map(|&(_, d, idf)| d.map(|d| (d, idf)))
+                .collect();
+            let metas: Vec<prune::Meta> = with_delta
+                .iter()
+                .map(|(d, _)| prune::Meta::of(&KeyList(d)))
+                .collect();
+            let delta_terms: Vec<prune::Term<KeyList>> = with_delta
+                .iter()
+                .zip(&metas)
+                .map(|(&(d, idf), meta)| prune::Term {
+                    list: KeyList(d),
+                    meta,
+                    idf,
+                })
+                .collect();
+            let by_row = |a: u32, b: u32| a.cmp(&b);
+            let b = prune::top_k(
+                &base_terms,
+                &w,
+                k,
+                spec.pruning,
+                by_row,
+                is_marked,
+                &mut counts,
+            );
+            let by_key = |a: &str, b: &str| a.cmp(b);
+            let d = prune::top_k(
+                &delta_terms,
+                &w,
+                k,
+                spec.pruning,
+                by_key,
+                |_| false,
+                &mut counts,
+            );
+            if let (Some(b), Some(d)) = (b, d) {
+                let d: Vec<(String, f32)> =
+                    d.into_iter().map(|(k, s)| (k.to_string(), s)).collect();
+                found = Some((b, d));
+            }
+        }
+        let (base_top, delta_top) = match found {
+            Some(f) => f,
+            None => {
+                let touched: usize = kept.iter().filter_map(|k| k.0.map(|h| h.df)).sum();
+                let in_delta: usize = kept.iter().filter_map(|k| k.1.map(<[_]>::len)).sum();
+                counts = Counts {
+                    postings: touched + in_delta,
+                    scored: touched + in_delta,
+                    ..Counts::default()
+                };
+                // Dense sums when the query touches enough rows (E338).
+                let b = if touched * 16 >= base_rows {
+                    let mut s = vec![0f32; base_rows];
+                    let hit = sum_blocks(&kept, &w, &load, &failed, &is_marked, base_rows, &mut s);
+                    best_rows(hit, k, |r| s[r as usize])
+                } else {
+                    let mut s: HashMap<u32, f32> = HashMap::new();
+                    let hit = sum_blocks(&kept, &w, &load, &failed, &is_marked, base_rows, &mut s);
+                    best_rows(hit, k, |r| s[&r])
+                };
+                let mut score: HashMap<&str, f32> = HashMap::new();
+                for &(_, d, idf) in &kept {
+                    for &(key, tf, dl) in d.into_iter().flatten() {
+                        *score.entry(key).or_default() +=
+                            prune::score(idf, tf as u32, dl as u32, &w);
+                    }
+                }
+                (b, ranked(score, k))
+            }
+        };
+        if failed.get() {
+            return Err(Error::Decode("bm25 blocks: a group could not be read"));
+        }
+        let groups: BTreeSet<String> = base_top
+            .iter()
+            .map(|&(r, _)| format!("r{US}{}", r as usize / per))
+            .collect();
+        // Each row map content once, read only as far as its last row here.
+        let mut wanted: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &(r, _) in &base_top {
+            let r = r as usize;
+            wanted.entry(r / per).or_default().push(r % per);
+        }
+        wanted.values_mut().for_each(|at| at.sort_unstable());
+        let mut names: HashMap<usize, Vec<String>> = HashMap::new();
+        for (label, b) in self.node_values(self.graph_nodes_in(base, &groups)?)? {
+            let g = label[2..].parse().map_err(|_| bad())?;
+            let at = wanted.get(&g).ok_or_else(bad)?;
+            let found = blocks::keys_at(&b, at).filter(|f| f.len() == at.len());
+            names.insert(g, found.ok_or_else(bad)?);
+        }
+        let mut all = Vec::with_capacity(base_top.len() + delta_top.len());
+        for (r, s) in base_top {
+            let (g, i) = (r as usize / per, r as usize % per);
+            let key = wanted
+                .get(&g)
+                .and_then(|at| at.binary_search(&i).ok())
+                .and_then(|j| names.get(&g)?.get(j));
+            all.push((key.ok_or_else(bad)?.clone(), s));
+        }
+        all.extend(delta_top);
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        all.truncate(k);
+        Ok((all, counts))
     }
 
     /// Term nodes for `post` with the lists packed (E408): in term order,
@@ -1045,6 +1472,9 @@ impl<S: Store> Repo<S> {
         k: usize,
         spec: &Bm25Spec,
     ) -> Result<Vec<(String, f32)>, Error> {
+        if matches!(spec.layout, Layout::Blocks(_)) {
+            return Ok(self.bm25_blocks_search(&v.root, None, query, k, spec)?.0);
+        }
         let (rows, total) = self.bm25_stats(&v.root)?;
         let (n, avg) = (rows as f32, total as f32 / rows.max(1) as f32);
         let q = spec.query_terms(query);
@@ -1126,6 +1556,9 @@ impl<S: Store> Repo<S> {
                 edges: Vec::new(),
             };
             extra.insert(label, Some(node));
+        }
+        if matches!(spec.layout, Layout::Blocks(_)) {
+            self.bm25_blocks_marks(v, &c, &mut extra)?;
         }
         extra.insert(STATS.to_string(), Some(self.bm25_stats_node(rows, total)?));
         let delta = self.bm25_apply(&v.delta, &c, extra)?;
@@ -1240,9 +1673,38 @@ impl<S: Store> Repo<S> {
         k: usize,
         spec: &Bm25Spec,
     ) -> Result<Vec<(String, f32)>, Error> {
-        if spec.pruning != Pruning::None {
-            return Ok(self.bm25_live_pruned(v, query, k, spec)?.0);
+        Ok(self.bm25_live_search_counted(v, query, k, spec)?.0)
+    }
+
+    /// `bm25_live_search_spec`, and what it scored and skipped when it
+    /// prunes or keeps blocks (E530, E531; none counted otherwise).
+    pub fn bm25_live_search_counted(
+        &self,
+        v: &Bm25Live,
+        query: &str,
+        k: usize,
+        spec: &Bm25Spec,
+    ) -> Result<(Vec<(String, f32)>, Counts), Error> {
+        if matches!(spec.layout, Layout::Blocks(_)) {
+            return self.bm25_blocks_search(&v.base.root, Some(&v.delta), query, k, spec);
         }
+        if spec.pruning != Pruning::None {
+            return self.bm25_live_pruned(v, query, k, spec);
+        }
+        Ok((
+            self.bm25_live_records(v, query, k, spec)?,
+            Counts::default(),
+        ))
+    }
+
+    /// `bm25_live_search_spec` over a records base, every posting scored.
+    fn bm25_live_records(
+        &self,
+        v: &Bm25Live,
+        query: &str,
+        k: usize,
+        spec: &Bm25Spec,
+    ) -> Result<Vec<(String, f32)>, Error> {
         let (rows, total) = self.bm25_stats(&v.delta)?;
         let (n, avg) = (rows as f32, total as f32 / rows.max(1) as f32);
         let q = spec.query_terms(query);
@@ -1357,7 +1819,7 @@ impl<S: Store> Repo<S> {
         };
         let mut counts = Counts::default();
         let order = |a: &str, b: &str| a.cmp(b);
-        let top = match prune::top_k(&terms, &w, k, spec.pruning, order, &mut counts) {
+        let top = match prune::top_k(&terms, &w, k, spec.pruning, order, |_| false, &mut counts) {
             Some(top) => top,
             // Weights no bound holds for: every posting, as without pruning.
             None => {
@@ -1365,7 +1827,7 @@ impl<S: Store> Repo<S> {
                     pruning: Pruning::None,
                     ..spec.clone()
                 };
-                return Ok((self.bm25_live_search_spec(v, query, k, &plain)?, counts));
+                return Ok((self.bm25_live_records(v, query, k, &plain)?, counts));
             }
         };
         let top = top

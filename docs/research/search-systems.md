@@ -77,12 +77,12 @@ Each would be a search-spec field (E501), off by default with today's results bi
 **H1. Exact pruning for BM25 (sources 1, 2, 5, 6).** Measured in **E530**.
 - Change: `Pruning { None, MaxScore, BlockMax }` on the loaded index and the served view, and `search.bm25.pruning: none | maxscore | block-max` in a search spec. Per term and per block of 128 postings, bounds from (max tf, min row length), so they hold for any k1 above 0 and b in [0, 1]. Document at a time over today's lists, sorted by key. `block-max` is block-max MaxScore, not block-max WAND.
 - Result: every result the same, keys and score bits. MaxScore at 1M rows and k=10 is 6 to 9 times faster (3.2 to 0.5 ms for two words, 8.5 to 1.2 ms for eight); on the served view at 11k READMEs 1.3 to 1.9 times faster. On a small loaded index at k=100 it is slower than the dense sum. Block-max skipped almost nothing on rows in key order.
-- Status: kept as an option, off by default. Block-max waits on H2 and H9.
+- Status: kept as an option, off by default. Block-max waits on H9 (on H2's blocks it skipped no group, E531).
 
-**H2. Blocked, bitpacked postings (sources 2, 6; exp/259 note, hypothesis 1).** Planned as **E531**, after E530.
-- Change: `search.postings.layout: records | blocks`. Blocks of 128 row-number deltas and tf with a skip entry each (last row, bit widths, the H1 frontier), grouped into contents of a set size so a pruned query reads only the groups it needs.
-- E251 found that turning numbers back into keys dominated word-index queries. A ranked query needs only k keys [inf], so that cost should not carry over.
-- Status: open.
+**H2. Blocked, bitpacked postings (sources 2, 6; exp/259 note, hypothesis 1).** Measured in **E531**.
+- Change: `search.postings.layout: records | blocks`, with `search.postings.block`, `group_bytes` and `row_keys`. Blocks of 128 row gaps, tf and row lengths, bitpacked, behind a header with a skip entry each and the H1 frontier; blocks grouped into contents of about 64 KiB, read only when a query needs one; keys front-coded so a query turns only its k rows back into keys. A live view marks edited base rows and a fold builds afresh.
+- Result: every result the same, keys and score bits. 25 to 45% smaller, not several times. Long queries on the served view 2 to 5 times faster at p50 (100k rows, eight words, k=10: 13.7 to 2.7 ms) and their p99 far lower; two-word queries with MaxScore faster on records. Updates 9 to 18% slower, folds 13 to 42 times faster.
+- Status: kept as an option, off by default. Block-max skipped no group on blocks either; it waits on H9.
 
 **H3. A cluster index kept balanced by SPFresh's split, merge and reassign (sources 1, 2).** Planned as **E532**.
 - Change: `search.vectors.index: exact | ivf | hnsw | clusters`. Lists of a set size as contents, boundary rows in two lists, centroids in memory, lists read when probed.
