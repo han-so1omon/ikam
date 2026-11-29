@@ -35,6 +35,9 @@ use std::collections::{BTreeMap, HashMap};
 use crate::group::{put_varint, varint};
 use crate::{Db, Error, Id, Repo, Store};
 
+mod prune;
+pub use prune::{BLOCK, Counts, Pruning};
+
 pub const K1: f32 = 0.9;
 pub const B: f32 = 0.4;
 
@@ -48,6 +51,10 @@ pub struct Bm25 {
     analyzer: Analyzer,
     /// `(k1, b)` for scoring; `(K1, B)` unless `with_weights` set others.
     weights: (f32, f32),
+    /// How `search` finds its best rows (E530); `None` unless
+    /// `with_pruning` set another, with each term's bounds in `bounds`.
+    pruning: Pruning,
+    bounds: HashMap<String, prune::Meta>,
 }
 
 /// How a row's text and a query become terms (E344).
@@ -360,7 +367,52 @@ fn decode(mut b: &[u8]) -> Option<Bm25> {
         postings,
         analyzer,
         weights: (K1, B),
+        pruning: Pruning::None,
+        bounds: HashMap::new(),
     })
+}
+
+/// A loaded index's postings list, as pruning reads it.
+struct RowList<'a> {
+    list: &'a [(u32, u32)],
+    lens: &'a [u32],
+}
+
+impl prune::List for RowList<'_> {
+    type Key = u32;
+    fn len(&self) -> usize {
+        self.list.len()
+    }
+    fn key(&self, i: usize) -> u32 {
+        self.list[i].0
+    }
+    fn tf_dl(&self, i: usize) -> (u32, u32) {
+        let (row, tf) = self.list[i];
+        (tf, self.lens[row as usize])
+    }
+}
+
+/// A view's postings list `(key, tf, dl)`, as pruning reads it.
+struct KeyList<'a, 'b>(&'b [(&'a str, usize, usize)]);
+
+impl<'a> prune::List for KeyList<'a, '_> {
+    type Key = &'a str;
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn key(&self, i: usize) -> &'a str {
+        self.0[i].0
+    }
+    fn tf_dl(&self, i: usize) -> (u32, u32) {
+        let (_, tf, dl) = self.0[i];
+        (tf as u32, dl as u32)
+    }
+}
+
+/// BM25's idf of a term in `df` of `n` rows (Lucene's).
+fn idf(n: f32, df: usize) -> f32 {
+    let df = df as f32;
+    (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
 }
 
 impl Bm25 {
@@ -379,24 +431,107 @@ impl Bm25 {
         self.weights
     }
 
+    /// The same index finding its best rows by `pruning` (E530, off by
+    /// default): the same rows and scores, to the bit, from fewer
+    /// postings. Its bounds are made here, once, from each term's `(tf,
+    /// dl)`, so they hold for any `with_weights` (with `k1 > 0` and `b` in
+    /// `[0, 1]`; others score every posting).
+    pub fn with_pruning(mut self, pruning: Pruning) -> Self {
+        if pruning != Pruning::None && self.bounds.is_empty() {
+            self.bounds = self
+                .postings
+                .iter()
+                .map(|(t, list)| {
+                    let rows = RowList {
+                        list,
+                        lens: &self.lens,
+                    };
+                    (t.clone(), prune::Meta::of(&rows))
+                })
+                .collect();
+        }
+        self.pruning = pruning;
+        self
+    }
+
+    /// How this index finds its best rows.
+    pub fn pruning(&self) -> Pruning {
+        self.pruning
+    }
+
+    /// Bytes the pruning bounds take in memory (none unless pruning).
+    pub fn bounds_bytes(&self) -> usize {
+        self.bounds.values().map(prune::Meta::bytes).sum()
+    }
+
     /// The `k` best rows for `query`, best first, ties by key.
     pub fn search(&self, query: &str, k: usize) -> Vec<(String, f32)> {
+        self.search_counted(query, k).0
+    }
+
+    /// `search`, and what it scored and skipped (E530's measures).
+    pub fn search_counted(&self, query: &str, k: usize) -> (Vec<(String, f32)>, Counts) {
         let n = self.rows.len() as f32;
         let mut seen = std::collections::HashSet::new();
+        let mut named = Vec::new();
         let lists: Vec<&Vec<(u32, u32)>> = terms_with(query, self.analyzer)
-            .filter_map(|t| self.postings.get(&t).filter(|_| seen.insert(t.clone())))
+            .filter_map(|t| {
+                let list = self.postings.get(&t).filter(|_| seen.insert(t.clone()))?;
+                named.push(t);
+                Some(list)
+            })
             .collect();
+        let touched: usize = lists.iter().map(|l| l.len()).sum();
+        if self.pruning != Pruning::None {
+            let (k1, b) = self.weights;
+            let w = prune::Weights {
+                k1,
+                b,
+                avg: self.avg.max(1.0),
+            };
+            let terms: Vec<prune::Term<RowList>> = lists
+                .iter()
+                .zip(&named)
+                .map(|(list, t)| prune::Term {
+                    list: RowList {
+                        list,
+                        lens: &self.lens,
+                    },
+                    meta: &self.bounds[t],
+                    idf: idf(n, list.len()),
+                })
+                .collect();
+            let mut counts = Counts::default();
+            let order = |a: u32, b: u32| self.rows[a as usize].cmp(&self.rows[b as usize]);
+            if let Some(top) = prune::top_k(&terms, &w, k, self.pruning, order, &mut counts) {
+                let top = top
+                    .into_iter()
+                    .map(|(r, s)| (self.rows[r as usize].clone(), s))
+                    .collect();
+                return (top, counts);
+            }
+        }
+        let counts = Counts {
+            postings: touched,
+            scored: touched,
+            ..Counts::default()
+        };
+        (self.search_all(&lists, n, k), counts)
+    }
+
+    /// Every posting of `lists` scored, and the best `k` rows.
+    fn search_all(&self, lists: &[&Vec<(u32, u32)>], n: f32, k: usize) -> Vec<(String, f32)> {
         // E338: sums in a dense array when the query touches enough rows,
         // else in a map; in the same order either way (so the same floats),
         // and only the best `k` rows' keys copied.
         let touched: usize = lists.iter().map(|l| l.len()).sum();
         if touched * 16 >= self.rows.len() {
             let mut score = vec![0f32; self.rows.len()];
-            let hit = self.sum(&lists, n, &mut score);
+            let hit = self.sum(lists, n, &mut score);
             self.best(hit, k, |r| score[r as usize])
         } else {
             let mut score: HashMap<u32, f32> = HashMap::new();
-            let hit = self.sum(&lists, n, &mut score);
+            let hit = self.sum(lists, n, &mut score);
             self.best(hit, k, |r| score[&r])
         }
     }
@@ -1130,6 +1265,82 @@ impl<S: Store> Repo<S> {
         }
         Ok(ranked(score, k))
     }
+
+    /// `bm25_live_search` finding its best rows by `pruning` (E530, off
+    /// by default): the same rows and scores, to the bit, and what it
+    /// scored and skipped. A view keeps no bounds yet, so they are made
+    /// from the query's lists as they are read.
+    pub fn bm25_live_search_with(
+        &self,
+        v: &Bm25Live,
+        query: &str,
+        k: usize,
+        pruning: Pruning,
+    ) -> Result<(Vec<(String, f32)>, Counts), Error> {
+        if pruning == Pruning::None {
+            return Ok((self.bm25_live_search(v, query, k)?, Counts::default()));
+        }
+        let (rows, total) = self.bm25_stats(&v.delta)?;
+        let (n, avg) = (rows as f32, total as f32 / rows.max(1) as f32);
+        let q: std::collections::BTreeSet<String> = terms(query).collect();
+        let base = self.bm25_encoded(&v.base.root, q.iter())?;
+        let delta = self.bm25_encoded(&v.delta, q.iter())?;
+        let marked: std::collections::HashSet<String> = if base.is_empty() {
+            Default::default()
+        } else {
+            self.graph_prefix(&v.delta, &format!("k{US}"))?
+                .into_iter()
+                .map(|n| n.label[2..].to_string())
+                .collect()
+        };
+        let bad = || Error::Decode("bm25 postings");
+        let mut lists = Vec::new();
+        for t in &q {
+            let mut p = match base.get(t) {
+                Some(b) => postings_in(b).ok_or_else(bad)?,
+                None => Vec::new(),
+            };
+            p.retain(|x| !marked.contains(x.0));
+            if let Some(d) = delta.get(t) {
+                // Both in key order, and no key in both (marked above).
+                let d = postings_in(d).ok_or_else(bad)?;
+                let mut all = Vec::with_capacity(p.len() + d.len());
+                let (mut a, mut b) = (p.into_iter().peekable(), d.into_iter().peekable());
+                while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+                    all.push(if x.0 < y.0 { a.next() } else { b.next() }.unwrap());
+                }
+                all.extend(a);
+                all.extend(b);
+                p = all;
+            }
+            if !p.is_empty() {
+                lists.push(p);
+            }
+        }
+        let metas: Vec<prune::Meta> = lists.iter().map(|p| prune::Meta::of(&KeyList(p))).collect();
+        let terms: Vec<prune::Term<KeyList>> = lists
+            .iter()
+            .zip(&metas)
+            .map(|(p, meta)| prune::Term {
+                list: KeyList(p),
+                meta,
+                idf: idf(n, p.len()),
+            })
+            .collect();
+        let w = prune::Weights {
+            k1: K1,
+            b: B,
+            avg: avg.max(1.0),
+        };
+        let mut counts = Counts::default();
+        let top = prune::top_k(&terms, &w, k, pruning, |a, b| a.cmp(b), &mut counts)
+            .ok_or(Error::Decode("bm25 weights"))?;
+        let top = top
+            .into_iter()
+            .map(|(key, s)| (key.to_string(), s))
+            .collect();
+        Ok((top, counts))
+    }
 }
 
 /// E388: BM25 over keyed texts held in memory and kept up by `put` and
@@ -1333,6 +1544,8 @@ mod tests {
             postings,
             analyzer: Analyzer::Plain,
             weights: (K1, B),
+            pruning: Pruning::None,
+            bounds: HashMap::new(),
         };
         let n = bm.rows.len() as f32;
         for query in ["t1", "t2 t3 t2", "t0 t5 t9 t13 t19"] {

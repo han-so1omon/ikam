@@ -74,10 +74,10 @@ What do Kosha, turbopuffer, OpenSearch and similar engines do that ikam's search
 
 Each would be a search-spec field (E501), off by default with today's results bit for bit, so it is set per build or per query and not coded into the kernel.
 
-**H1. Exact pruning for BM25 (sources 1, 2, 5, 6).** Planned as **E530**.
-- Change: `search.bm25.pruning: none | maxscore | block-max-wand`. Per block, the Pareto frontier of (max tf, min row length), so the bound holds for any k1 and b. Lists are already sorted by key, so document-at-a-time traversal works on today's layout.
-- Expected: no gain at 11k rows; several times fewer postings scored at 1M rows and on long queries, with the same top k.
-- Status: open.
+**H1. Exact pruning for BM25 (sources 1, 2, 5, 6).** Measured in **E530**.
+- Change: `Pruning { None, MaxScore, BlockMax }` on the loaded index and the served view, and `search.bm25.pruning: none | maxscore | block-max` in a search spec. Per term and per block of 128 postings, bounds from (max tf, min row length), so they hold for any k1 above 0 and b in [0, 1]. Document at a time over today's lists, sorted by key. `block-max` is block-max MaxScore, not block-max WAND.
+- Result: every result the same, keys and score bits. MaxScore at 1M rows and k=10 is 6 to 9 times faster (3.2 to 0.5 ms for two words, 8.5 to 1.2 ms for eight); on the served view at 11k READMEs 1.3 to 1.9 times faster. On a small loaded index at k=100 it is slower than the dense sum. Block-max skipped almost nothing on rows in key order.
+- Status: kept as an option, off by default. Block-max waits on H2 and H9.
 
 **H2. Blocked, bitpacked postings (sources 2, 6; exp/259 note, hypothesis 1).** Planned as **E531**, after E530.
 - Change: `search.postings.layout: records | blocks`. Blocks of 128 row-number deltas and tf with a skip entry each (last row, bit widths, the H1 frontier), grouped into contents of a set size so a pruned query reads only the groups it needs.
