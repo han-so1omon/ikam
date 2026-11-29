@@ -16,6 +16,8 @@ query, as an agent would first send it. Rankings of the top 100 pages:
   same idf, terms as `\\w+` lowercased: a baseline outside ikam;
 - ikam-bm25: `GET search` (the kernel's BM25: K1 0.9, B 0.4, alphanumeric
   terms);
+- plain-bm25 k1=0.9 b=0.4: this script's BM25 with the kernel's weights, to
+  tell how much of a gap between the two is the weights;
 - per vector set: `vectors NAME` (`vsearch`, exact) and `fused NAME`
   (`search&vectors=`, convex at 0.5 and 0.7, and RRF); then the same store
   is served again with `--hnsw` (E332's graph) for `vectors NAME hnsw` and
@@ -141,7 +143,8 @@ class PlainBm25:
     def terms(self, q):
         return list(dict.fromkeys(re.findall(r"\w+", q.lower())))
 
-    def top(self, q, k):
+    def top(self, q, k, weights=None):
+        k1, b = weights or (self.k1, self.b)
         score = collections.defaultdict(float)
         for term in self.terms(q):
             if term not in self.post:
@@ -149,8 +152,8 @@ class PlainBm25:
             docs, tfs = self.post[term]
             idf = math.log(1 + (self.n - len(docs) + 0.5) / (len(docs) + 0.5))
             for d, tf in zip(docs, tfs):
-                norm = self.k1 * (1 - self.b + self.b * self.lens[d] / self.avg)
-                score[d] += idf * tf * (self.k1 + 1) / (tf + norm)
+                norm = k1 * (1 - b + b * self.lens[d] / self.avg)
+                score[d] += idf * tf * (k1 + 1) / (tf + norm)
         return sorted(score, key=lambda d: (-score[d], d))[:k]
 
     def coordination(self, q, k):
@@ -320,6 +323,8 @@ def main():
         "plain-bm25": lambda i, q: [keys[d] for d in plain.top(q["text"], DEPTH)],
         "grep-words": lambda i, q: [keys[d] for d in plain.coordination(q["text"], DEPTH)],
         "ikam-bm25": lambda i, q: hits(srv.req("GET", search(q["text"])), "p/"),
+        "plain-bm25 k1=0.9 b=0.4": lambda i, q: [
+            keys[d] for d in plain.top(q["text"], DEPTH, (0.9, 0.4))],
         **vector_arms("", ("alpha=0.5", "alpha=0.7", "fuse=rrf")),
     }
     runs = {}
