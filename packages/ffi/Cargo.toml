@@ -1,0 +1,27 @@
+# E467: a C ABI over the kernel, so other languages can read and write ikam
+# versions with file and array operations. A separate crate: the kernel
+# stays Rust-only and unchanged, and nothing builds this unless asked
+# (`cargo build --release` here gives target/release/libikam_ffi.so,
+# .dylib on macOS). Header: include/ikam.h. Python: python/ikam_ffi.py.
+[package]
+name = "ikam-ffi"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ikam-kernel = { path = "../kernel" }
+serde_json = "1.0.154"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+# The kernel's dependencies (wasmi, zlib, zstd) are slow unoptimized.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.wasmi]
+debug-assertions = false
