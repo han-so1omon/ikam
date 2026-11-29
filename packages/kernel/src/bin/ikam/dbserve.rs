@@ -1397,6 +1397,107 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_blocks_spec_serves_the_records_answer() {
+        // E531: a spec whose postings are blocks answers as the same spec
+        // kept as records, scores and all, through updates, a restart and
+        // gc; its view is kept on a ref of its own.
+        let dir = std::env::temp_dir().join(format!("ikam-e531-serve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let weights = "apiVersion: ikam/v1\nkind: Build\nspec:\n  search.bm25.k1: 1.2\n  search.bm25.b: 0.75\n";
+        std::fs::write(dir.join("records.yaml"), weights).unwrap();
+        std::fs::write(
+            dir.join("blocks.yaml"),
+            format!(
+                "{weights}  search.postings:\n    layout: blocks\n    block: 4\n\
+                 \x20   group_bytes: 64\n    row_keys: 3\n"
+            ),
+        )
+        .unwrap();
+        let store = ikam_kernel::SharedStore::new(MemStore::default());
+        let mut specs = Vec::new();
+        for name in ["records", "blocks"] {
+            let src = crate::searchspec::read(&format!(
+                "{name}={}",
+                dir.join(format!("{name}.yaml")).display()
+            ))
+            .unwrap();
+            specs.push(crate::searchspec::put(&mut Repo::new(store.clone()), &src).unwrap());
+        }
+        assert!(specs[0].view.is_none() && specs[1].view.is_some());
+        let server = |keep: bool| {
+            let st = Server::new(Repo::new(store.clone()), None).keep_search(keep);
+            for l in &specs {
+                st.search.add_spec(l.clone());
+            }
+            st
+        };
+        let ct = [("content-type", EVENTS)];
+        let append = |st: &Server<_>, ev: &[Event]| {
+            let r = handle(st, &req("POST", "/db/s/append", &encode_events(ev), &ct));
+            assert_eq!(r.status, 200);
+        };
+        let words = ["json", "sound", "maps", "files", "rust", "blocks"];
+        let rows: Vec<Event> = (0..150)
+            .map(|i| {
+                let text: Vec<&str> = (0..1 + i % 7).map(|j| words[(i * 7 + j * j) % 6]).collect();
+                Event::upsert(
+                    &format!("t/{i:03}"),
+                    text.join(" ").as_bytes(),
+                    &format!("{i}"),
+                )
+            })
+            .collect();
+        let queries = [
+            "json",
+            "json sound",
+            "maps rust blocks",
+            "files&k=100",
+            "nothing",
+        ];
+        let bodies = |st: &Server<_>, spec: &str| -> Vec<Vec<u8>> {
+            queries
+                .iter()
+                .map(|q| {
+                    let path = format!("/db/s/search?q={q}&prefix=t/&spec={spec}");
+                    let r = handle(st, &req("GET", &path, b"", &[]));
+                    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+                    r.body
+                })
+                .collect()
+        };
+        let st = server(true);
+        append(&st, &rows);
+        let first = bodies(&st, "records");
+        assert!(first.iter().filter(|b| b.len() > 20).count() >= 4);
+        assert_eq!(bodies(&st, "blocks"), first);
+        // Edits, removals and new keys, served by the same server.
+        append(
+            &st,
+            &[
+                Event::upsert("t/001", b"json sound sound sound", "a"),
+                Event::remove("t/004", false, "b"),
+                Event::upsert("t/2000", b"maps json", "c"),
+            ],
+        );
+        let after = bodies(&st, "records");
+        assert_ne!(after, first);
+        assert_eq!(bodies(&st, "blocks"), after);
+        drop(st);
+        let blocks_ref = crate::dbsearch::bm25_spec_ref("s", "t/", Some(&specs[1]));
+        assert_ne!(blocks_ref, crate::dbsearch::bm25_ref("s", "t/"));
+        assert!(store.get_ref(&blocks_ref).unwrap().is_some());
+        // Changes while no server kept the views, then gc and a restart.
+        append(&server(false), &[Event::remove("t/010", false, "d")]);
+        assert!(Repo::new(store.clone()).gc().unwrap() > 0);
+        let st = server(true);
+        let kept = bodies(&st, "blocks");
+        assert_eq!(kept, bodies(&server(false), "records"));
+        assert_ne!(kept, after);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn kept_search_views_outlive_a_restart() {
         // E369: with `keep_search` a restarted server reads the BM25 view
         // back (writing nothing when the rows have not changed) and

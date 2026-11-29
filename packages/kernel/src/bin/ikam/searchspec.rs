@@ -63,7 +63,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ikam_kernel::bm25::{Analyzer, Bm25Spec, Pruning, Split};
+use ikam_kernel::bm25::{Analyzer, Blocks, Bm25Spec, Layout, Pruning, Split};
 use ikam_kernel::spec::{self, Key, Loc, Local, RefKind, Spec, SpecKind, Ty, Value};
 use ikam_kernel::{Id, Object, Repo, Store};
 
@@ -90,6 +90,34 @@ pub const SEARCH_KEYS: &[Key] = &[
         default: "none",
         doc: "how a query finds its best rows: none scores every posting, maxscore and block-max skip those that cannot reach the top k (the same rows and scores)",
         since: "E530",
+    },
+    Key {
+        name: "search.postings.layout",
+        ty: Ty::Word(&["records", "blocks"]),
+        default: "records",
+        doc: "how the index keeps each term's postings: records (a record a row) or blocks (bitpacked, read a group at a time; the same rows and scores)",
+        since: "E531",
+    },
+    Key {
+        name: "search.postings.block",
+        ty: Ty::Int,
+        default: "128",
+        doc: "with blocks, postings a block (1 to 65536)",
+        since: "E531",
+    },
+    Key {
+        name: "search.postings.group_bytes",
+        ty: Ty::Int,
+        default: "65536",
+        doc: "with blocks, about how many bytes of blocks one stored group holds (64 to 16777216)",
+        since: "E531",
+    },
+    Key {
+        name: "search.postings.row_keys",
+        ty: Ty::Int,
+        default: "512",
+        doc: "with blocks, row keys a stored part of the row map holds (1 to 65536)",
+        since: "E531",
     },
     Key {
         name: "search.terms.stem",
@@ -276,6 +304,22 @@ fn build<S: Store>(
     let pruning = word("search.bm25.pruning")?;
     s.pruning =
         Pruning::from_name(&pruning).ok_or("search.bm25.pruning is none, maxscore or block-max")?;
+    let int = |k: &str, lo: f64, hi: f64| -> Result<usize, String> {
+        let n = num(k)?;
+        if n.fract() != 0.0 || !(lo..=hi).contains(&n) {
+            return Err(format!("{k} is a whole number, {lo} to {hi}"));
+        }
+        Ok(n as usize)
+    };
+    s.layout = match word("search.postings.layout")?.as_str() {
+        "records" => Layout::Records,
+        "blocks" => Layout::Blocks(Blocks {
+            block: int("search.postings.block", 1.0, 65536.0)?,
+            group_bytes: int("search.postings.group_bytes", 64.0, 16777216.0)?,
+            keys: int("search.postings.row_keys", 1.0, 65536.0)?,
+        }),
+        _ => return Err("search.postings.layout is records or blocks".into()),
+    };
     let stem = word("search.terms.stem")?;
     s.stem = Analyzer::named(&stem).ok_or("search.terms.stem is plain, plural or porter")?;
     let Value::List(rules) = get("search.terms.split")? else {
@@ -321,16 +365,34 @@ fn build<S: Store>(
             e.push_str(t);
         }
     }
-    let view = view_of(&stem, &split, s.keep_whole, context.map(|(id, _)| id));
+    let view = view_of(
+        &stem,
+        &split,
+        s.keep_whole,
+        context.map(|(id, _)| id),
+        s.layout,
+    );
     Ok((s, view))
 }
 
-/// The index the terms keys and context give: none when rows become terms
-/// as in the plain view.
-fn view_of(stem: &str, split: &[String], keep_whole: bool, context: Option<Id>) -> Option<String> {
+/// The index the terms keys, context and postings layout give: none when
+/// rows become terms as in the plain view, kept as records. A records
+/// layout adds nothing to the hash, so views kept before E531 keep their
+/// names.
+fn view_of(
+    stem: &str,
+    split: &[String],
+    keep_whole: bool,
+    context: Option<Id>,
+    layout: Layout,
+) -> Option<String> {
     let stem = Some(stem).filter(|s| *s != "plain");
     let whole = keep_whole && !split.is_empty();
-    if stem.is_none() && split.is_empty() && context.is_none() {
+    let blocks = match layout {
+        Layout::Records => None,
+        Layout::Blocks(b) => Some(b),
+    };
+    if stem.is_none() && split.is_empty() && context.is_none() && blocks.is_none() {
         return None;
     }
     let mut h = blake3::Hasher::new();
@@ -344,6 +406,15 @@ fn view_of(stem: &str, split: &[String], keep_whole: bool, context: Option<Id>) 
     h.update(if whole { b"w\0" } else { b"-\0" });
     if let Some(c) = context {
         h.update(c.to_hex().as_bytes());
+    }
+    if let Some(b) = blocks {
+        h.update(
+            format!(
+                "\0postings\0blocks\0{}\0{}\0{}",
+                b.block, b.group_bytes, b.keys
+            )
+            .as_bytes(),
+        );
     }
     Some(h.finalize().to_hex().to_string())
 }
@@ -569,6 +640,19 @@ mod tests {
             ),
             ("search.terms.stem: snowball", "snowball is not one of"),
             ("search.bm25.pruning: wand", "wand is not one of"),
+            ("search.postings.layout: columns", "columns is not one of"),
+            (
+                "search.postings.layout: blocks\nsearch.postings.block: 0",
+                "search.postings.block is a whole number, 1 to 65536",
+            ),
+            (
+                "search.postings.layout: blocks\nsearch.postings.group_bytes: 10",
+                "search.postings.group_bytes is a whole number, 64 to 16777216",
+            ),
+            (
+                "search.postings.layout: blocks\nsearch.postings.row_keys: 70000",
+                "search.postings.row_keys is a whole number",
+            ),
             ("search.query.max_df: 0", "max_df"),
             ("search.query.drop: file:local:missing.txt", "missing.txt"),
             (
@@ -694,6 +778,88 @@ mod tests {
         repo.commit(&spec_ref("kept"), tree, "kept").unwrap();
         let back = load(&repo, "kept").unwrap().unwrap();
         assert_eq!((back.spec.k1, back.spec.pruning), (1.2, Pruning::None));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// E531: the postings layout is part of the view: blocks keep a view
+    /// of their own (one for each block size), records add nothing to a
+    /// view's name, and a lock kept before the keys reads as records.
+    #[test]
+    fn a_blocks_spec_keeps_a_view_of_its_own() {
+        let d = temp("blocks");
+        let mut repo = Repo::new(MemStore::default());
+        let mut put_body =
+            |name: &str, body: &str| put_text(&mut repo, &d, name, &build_yaml(body)).unwrap();
+        let plain = put_body("plain", "search.bm25.k1: 1.2");
+        assert_eq!(plain.spec.layout, Layout::Records);
+        assert!(plain.view.is_none());
+        let blocks = put_body(
+            "blocks",
+            "search.bm25.k1: 1.2\nsearch.postings.layout: blocks",
+        );
+        assert_eq!(blocks.spec.layout, Layout::Blocks(Blocks::default()));
+        assert!(blocks.view.is_some());
+        let small = put_body(
+            "small",
+            "search.postings:\n  layout: blocks\n  block: 32\n  group_bytes: 4096\n  row_keys: 64",
+        );
+        assert_eq!(
+            small.spec.layout,
+            Layout::Blocks(Blocks {
+                block: 32,
+                group_bytes: 4096,
+                keys: 64,
+            })
+        );
+        assert!(small.view.is_some() && small.view != blocks.view);
+        // Block sizes with records change nothing.
+        let records = put_body(
+            "records",
+            "search.postings.layout: records\nsearch.postings.block: 32",
+        );
+        assert_eq!(records.spec.layout, Layout::Records);
+        assert!(records.view.is_none());
+        // Terms keep their view name with records; blocks give another.
+        let split = put_body("split", "search.terms.split: [letter-digit]");
+        let split_records = put_body(
+            "split-records",
+            "search.terms.split: [letter-digit]\nsearch.postings.layout: records",
+        );
+        let split_blocks = put_body(
+            "split-blocks",
+            "search.terms.split: [letter-digit]\nsearch.postings.layout: blocks",
+        );
+        assert!(split.view.is_some());
+        assert_eq!(split_records.view, split.view);
+        assert!(split_blocks.view.is_some() && split_blocks.view != split.view);
+        assert_ne!(split_blocks.view, blocks.view);
+        for l in [&blocks, &small, &split_blocks] {
+            let back = load(&repo, &l.name).unwrap().unwrap();
+            assert_eq!((&back.spec, &back.view), (&l.spec, &l.view));
+        }
+        // A lock with every key but the postings keys, as one kept before
+        // E531: records, the same view.
+        let text = String::from_utf8(repo.read_content(&split.id).unwrap()).unwrap();
+        let old: String = text
+            .lines()
+            .filter(|l| !l.contains("search.postings."))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_ne!(old, text);
+        let id = repo.put_content(old.as_bytes()).unwrap().id;
+        let tree = repo
+            .put(
+                &Object::tree(vec![ikam_kernel::TreeEntry {
+                    name: "lock".into(),
+                    kind: ikam_kernel::Kind::File,
+                    id,
+                }])
+                .unwrap(),
+            )
+            .unwrap();
+        repo.commit(&spec_ref("kept"), tree, "kept").unwrap();
+        let back = load(&repo, "kept").unwrap().unwrap();
+        assert_eq!((&back.spec, &back.view), (&split.spec, &split.view));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

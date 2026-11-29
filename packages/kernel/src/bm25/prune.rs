@@ -84,14 +84,31 @@ pub(crate) trait List {
     fn key(&self, i: usize) -> Self::Key;
     /// `(tf, dl)` of the `i`-th posting.
     fn tf_dl(&self, i: usize) -> (u32, u32);
+    /// The first index from `lo` whose key is at least `target` (a list
+    /// that keeps skip data may find it without reading what it passes).
+    fn seek(&self, lo: usize, target: Self::Key) -> usize {
+        gallop(self, lo, target)
+    }
 }
 
 /// The bounds kept for one list: the Pareto frontier of its `(tf, dl)`
-/// and each block's largest `tf` and smallest `dl`.
-#[derive(Clone, Debug, Default)]
+/// and each block's largest `tf` and smallest `dl`, blocks of `block`
+/// postings.
+#[derive(Clone, Debug)]
 pub(crate) struct Meta {
     frontier: Vec<(u32, u32)>,
     blocks: Vec<(u32, u32)>,
+    block: usize,
+}
+
+impl Default for Meta {
+    fn default() -> Self {
+        Meta {
+            frontier: Vec::new(),
+            blocks: Vec::new(),
+            block: BLOCK,
+        }
+    }
 }
 
 impl Meta {
@@ -100,16 +117,46 @@ impl Meta {
         (self.frontier.len() + self.blocks.len()) * 8
     }
 
+    /// Bounds kept with a list (E531): its frontier and its blocks' (largest
+    /// `tf`, smallest `dl`), blocks of `block` postings.
+    pub(crate) fn from_parts(
+        frontier: Vec<(u32, u32)>,
+        blocks: Vec<(u32, u32)>,
+        block: usize,
+    ) -> Meta {
+        Meta {
+            frontier,
+            blocks,
+            block: block.max(1),
+        }
+    }
+
+    /// Its frontier: the largest `tf` for each smallest `dl`.
+    pub(crate) fn frontier(&self) -> &[(u32, u32)] {
+        &self.frontier
+    }
+
+    /// Each block's largest `tf` and smallest `dl`.
+    pub(crate) fn block_bounds(&self) -> &[(u32, u32)] {
+        &self.blocks
+    }
+
     pub(crate) fn of(list: &impl List) -> Meta {
+        Self::of_blocks(list, BLOCK)
+    }
+
+    /// `of` with blocks of `block` postings.
+    pub(crate) fn of_blocks(list: &impl List, block: usize) -> Meta {
+        let block = block.max(1);
         let n = list.len();
-        let mut blocks = Vec::with_capacity(n.div_ceil(BLOCK));
+        let mut blocks = Vec::with_capacity(n.div_ceil(block));
         // The smallest dl for each tf (tf below `small` in a table).
         let small = 64usize;
         let mut low = vec![u32::MAX; small];
         let mut high: std::collections::BTreeMap<u32, u32> = Default::default();
-        for start in (0..n).step_by(BLOCK) {
+        for start in (0..n).step_by(block) {
             let (mut tf_max, mut dl_min) = (0u32, u32::MAX);
-            for i in start..(start + BLOCK).min(n) {
+            for i in start..(start + block).min(n) {
                 let (tf, dl) = list.tf_dl(i);
                 tf_max = tf_max.max(tf);
                 dl_min = dl_min.min(dl);
@@ -136,7 +183,11 @@ impl Meta {
                 best = dl;
             }
         }
-        Meta { frontier, blocks }
+        Meta {
+            frontier,
+            blocks,
+            block,
+        }
     }
 }
 
@@ -172,8 +223,8 @@ pub(crate) struct Term<'a, L> {
     pub idf: f32,
 }
 
-/// The first index from `lo` whose key is at least `target`.
-fn seek<L: List>(l: &L, mut lo: usize, target: L::Key) -> usize {
+/// The first index from `lo` whose key is at least `target`, by galloping.
+pub(crate) fn gallop<L: List + ?Sized>(l: &L, mut lo: usize, target: L::Key) -> usize {
     let n = l.len();
     if lo >= n || l.key(lo) >= target {
         return lo;
@@ -198,13 +249,15 @@ fn seek<L: List>(l: &L, mut lo: usize, target: L::Key) -> usize {
 }
 
 /// The `k` best keys of `terms` (summed in their order), best first, ties
-/// by `cmp`; `None` if the weights do not allow bounds.
+/// by `cmp`, leaving out keys `skip` names (rows removed since the lists
+/// were kept, E531); `None` if the weights do not allow bounds.
 pub(crate) fn top_k<L: List>(
     terms: &[Term<L>],
     w: &Weights,
     k: usize,
     mode: Pruning,
     cmp: impl Fn(L::Key, L::Key) -> Ordering,
+    skip: impl Fn(L::Key) -> bool,
     counts: &mut Counts,
 ) -> Option<Vec<(L::Key, f32)>> {
     if mode == Pruning::None || !w.monotone() {
@@ -243,7 +296,7 @@ pub(crate) fn top_k<L: List>(
     // Per term: the block its cursor is in, and that block's bound.
     let mut blk = vec![(usize::MAX, 0.0f64); m];
     let block_bound = |j: usize, pos: usize, blk: &mut [(usize, f64)]| -> f64 {
-        let bi = pos / BLOCK;
+        let bi = pos / terms[j].meta.block;
         if blk[j].0 != bi {
             blk[j] = (bi, corner(&terms[j], terms[j].meta.blocks[bi]));
         }
@@ -271,7 +324,8 @@ pub(crate) fn top_k<L: List>(
                 let l = &terms[j].list;
                 if pos[j] < l.len() {
                     sum += block_bound(j, pos[j], &mut blk);
-                    let last = l.key(((pos[j] / BLOCK + 1) * BLOCK).min(l.len()) - 1);
+                    let size = terms[j].meta.block;
+                    let last = l.key(((pos[j] / size + 1) * size).min(l.len()) - 1);
                     end = Some(end.map_or(last, |e| e.min(last)));
                 }
             }
@@ -279,7 +333,7 @@ pub(crate) fn top_k<L: List>(
                 let end = end.unwrap();
                 for &j in &ord[ess..] {
                     let l = &terms[j].list;
-                    let at = seek(l, pos[j], end);
+                    let at = l.seek(pos[j], end);
                     pos[j] = if at < l.len() && l.key(at) == end {
                         at + 1
                     } else {
@@ -289,6 +343,15 @@ pub(crate) fn top_k<L: List>(
                 counts.skips += 1;
                 continue;
             }
+        }
+        // A removed row: past it in every essential list, unscored.
+        if skip(d) {
+            for &j in &ord[ess..] {
+                if pos[j] < terms[j].list.len() && terms[j].list.key(pos[j]) == d {
+                    pos[j] += 1;
+                }
+            }
+            continue;
         }
         // Can d reach the cut from the terms that hold it?
         let mut sum = prefix[ess];
@@ -331,7 +394,7 @@ pub(crate) fn top_k<L: List>(
             }
             let j = ord[i];
             let t = &terms[j];
-            pos[j] = seek(&t.list, pos[j], d);
+            pos[j] = t.list.seek(pos[j], d);
             if pos[j] < t.list.len() && t.list.key(pos[j]) == d {
                 let (tf, dl) = t.list.tf_dl(pos[j]);
                 let s = score(t.idf, tf, dl, w);
