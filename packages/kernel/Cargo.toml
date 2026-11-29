@@ -94,6 +94,10 @@ name = "e464_graph_embedders"
 required-features = ["embed"]
 
 [[example]]
+name = "e466_graph_tables"
+required-features = ["embed"]
+
+[[example]]
 name = "stores"
 required-features = ["stores"]
 test = true

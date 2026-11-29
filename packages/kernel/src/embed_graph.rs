@@ -59,7 +59,8 @@ use tokenizers::{PaddingParams, Tokenizer, TruncationParams};
 
 use crate::embed::{BGE_QUERY_PREFIX, EmbedError};
 pub use crate::sum_order::SumOrder;
-use crate::{Edge, Node, Target, node_key};
+use crate::embed_table::Rows;
+use crate::{Edge, Id, Node, Target, node_key};
 
 /// What the id chain starts from.
 const ID_ROOT: &[u8] = b"ikam-embed-graph/1\0";
@@ -127,6 +128,11 @@ pub trait Stage: Send + Sync {
     #[cfg(feature = "lower")]
     fn lower(&self, _seg: &mut crate::lower::embed::Segment) -> bool {
         false
+    }
+    /// Stored objects its parameters name (E466: a table's root), linked
+    /// from the spec so gc keeps them while the spec is kept.
+    fn links(&self) -> Vec<Id> {
+        Vec::new()
     }
 }
 
@@ -246,10 +252,23 @@ impl Stage for Tokenize {
     }
 }
 
+/// What gives a stored table's rows (E466), from its root and its `cols`.
+pub type Tables<'a> = dyn FnMut(&Id, Option<usize>) -> Result<Table, EmbedError> + 'a;
+
+/// Where a `lookup` stage's rows come from.
+pub enum Table {
+    /// The whole table in memory (a weight file's, or a stored table read
+    /// in full: E466).
+    Tensor(Tensor),
+    /// Rows read on demand (E466: a stored table's pieces).
+    Rows(Box<dyn Rows>),
+}
+
 /// `lookup`: a row of a table for each token; with BERT's extras, plus a
 /// position row and a token-type row, then a layer norm.
 pub struct Lookup {
-    word: Embedding,
+    word: Table,
+    links: Vec<Id>,
     position: Option<Embedding>,
     types: Option<Embedding>,
     norm: Option<LayerNorm>,
@@ -261,9 +280,18 @@ pub struct Lookup {
 impl Lookup {
     /// A plain table, `[rows, dims]`.
     pub fn table(table: Tensor, params: String) -> Result<Self, EmbedError> {
-        let (rows, dims) = table.dims2()?;
+        Self::from_table(Table::Tensor(table), params, Vec::new())
+    }
+
+    /// A plain table from either source; `links`: what its parameters name.
+    pub fn from_table(table: Table, params: String, links: Vec<Id>) -> Result<Self, EmbedError> {
+        let (rows, dims) = match &table {
+            Table::Tensor(t) => t.dims2()?,
+            Table::Rows(r) => (r.rows(), r.cols()),
+        };
         Ok(Lookup {
-            word: Embedding::new(table, dims),
+            word: table,
+            links,
             position: None,
             types: None,
             norm: None,
@@ -273,9 +301,12 @@ impl Lookup {
         })
     }
 
-    /// The table, for direct implementations.
-    pub fn word_table(&self) -> &Tensor {
-        self.word.embeddings()
+    /// The table when it is in memory, for direct implementations.
+    pub fn word_table(&self) -> Option<&Tensor> {
+        match &self.word {
+            Table::Tensor(t) => Some(t),
+            Table::Rows(_) => None,
+        }
     }
 }
 
@@ -292,6 +323,9 @@ impl Stage for Lookup {
     fn width(&self, _: Option<usize>) -> Result<Option<usize>, EmbedError> {
         Ok(Some(self.dims))
     }
+    fn links(&self) -> Vec<Id> {
+        self.links.clone()
+    }
     fn run(&self, v: Value) -> Result<Value, EmbedError> {
         let Value::Tokens(t) = v else {
             return Err(wrong("lookup", &v));
@@ -301,7 +335,14 @@ impl Stage for Lookup {
             return Err(bad(format!("lookup: token {max} of {} rows", self.rows)));
         }
         // As candle's BertEmbeddings: word + type, + position, norm.
-        let mut x = self.word.forward(&t.ids)?;
+        let mut x = match &self.word {
+            Table::Tensor(table) => Embedding::new(table.clone(), self.dims).forward(&t.ids)?,
+            Table::Rows(r) => {
+                let (n, len) = t.ids.dims2()?;
+                let ids: Vec<u32> = t.ids.flatten_all()?.to_vec1()?;
+                Tensor::from_vec(r.gather(&ids)?, (n, len, self.dims), &Device::Cpu)?
+            }
+        };
         if let Some(ty) = &self.types {
             x = (&x + ty.forward(&t.types)?)?;
         }
@@ -751,6 +792,7 @@ impl EmbedGraph {
                 target: Target::Inline(s.params().into_bytes()),
                 edges,
             });
+            out.extend(link_nodes(&label(i, s.as_ref()), &s.links()));
         }
         out
     }
@@ -852,9 +894,32 @@ impl EmbedGraph {
     /// Build the kernel's kinds from a spec, reading the files it names
     /// from `dir` and checking each against its BLAKE3.
     pub fn from_spec(nodes: &[Node], dir: &Path) -> Result<Self, EmbedError> {
+        Self::from_spec_with(nodes, dir, &mut |_, _| {
+            Err(bad("lookup: a stored table needs a store"))
+        })
+    }
+
+    /// `from_spec`, with `tables` giving the rows of a stored table (E466:
+    /// a `lookup` with `table=<root>`, and `cols` if given), such as
+    /// [`crate::Repo::table_resolver`] (read whole) or a
+    /// [`crate::embed_table::GraphRows`] (read on demand).
+    pub fn from_spec_with(
+        nodes: &[Node],
+        dir: &Path,
+        tables: &mut Tables<'_>,
+    ) -> Result<Self, EmbedError> {
         let mut files = Files::new(dir);
         let mut nodes: Vec<&Node> = nodes.iter().collect();
         nodes.sort_by(|a, b| a.label.cmp(&b.label));
+        // A stage's links (E466) are nodes of their own, kept for gc.
+        let linked: Vec<Id> = nodes
+            .iter()
+            .filter_map(|n| match n.target {
+                Target::Object(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        nodes.retain(|n| !matches!(n.target, Target::Object(_)));
         let mut stages: Vec<Box<dyn Stage>> = Vec::new();
         for n in nodes {
             let kind = n.label.split_once(' ').map(|x| x.1).unwrap_or_default();
@@ -880,6 +945,18 @@ impl EmbedGraph {
                         &bytes,
                         num("max_tokens")?,
                         num("special")? != 0,
+                    )?)
+                }
+                "lookup" if p.contains_key("table") => {
+                    let root = hex_id(&get("table")?)?;
+                    if !linked.contains(&root) {
+                        return Err(bad("lookup: its table is not linked from the spec"));
+                    }
+                    let cols = p.get("cols").map(|_| num("cols")).transpose()?;
+                    Box::new(Lookup::from_table(
+                        tables(&root, cols)?,
+                        table_params(&root, cols),
+                        vec![root],
                     )?)
                 }
                 "lookup" => Box::new(files.lookup(&p, text.clone())?),
@@ -1278,6 +1355,79 @@ fn safetensors_names(path: &Path) -> Result<Vec<String>, EmbedError> {
         .unwrap_or_default();
     names.sort();
     Ok(names)
+}
+
+/// E466: a stage's links, as nodes `NN kind.table` pointing at each.
+fn link_nodes(stage: &str, links: &[Id]) -> Vec<Node> {
+    links
+        .iter()
+        .enumerate()
+        .map(|(j, id)| Node {
+            label: match j {
+                0 => format!("{stage}.table"),
+                j => format!("{stage}.table{j}"),
+            },
+            target: Target::Object(*id),
+            edges: Vec::new(),
+        })
+        .collect()
+}
+
+/// A `lookup` over a stored table's first `cols` columns (all with None).
+fn table_params(root: &Id, cols: Option<usize>) -> String {
+    let mut kv = vec![("table", root.to_hex())];
+    kv.extend(cols.map(|c| ("cols", c.to_string())));
+    params_text(&kv)
+}
+
+fn hex_id(s: &str) -> Result<Id, EmbedError> {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return Err(bad(format!("not an id: {s:?}")));
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in b.chunks(2).enumerate() {
+        let h = std::str::from_utf8(pair).ok();
+        out[i] = h
+            .and_then(|h| u8::from_str_radix(h, 16).ok())
+            .ok_or_else(|| bad(format!("not an id: {s:?}")))?;
+    }
+    Ok(Id::from_bytes(out))
+}
+
+/// E466: the spec of a WordLlama embedder over a table stored in ikam
+/// (`root`, from [`crate::Repo::put_table`]) and `dir`'s `tokenizer.json`.
+/// With `narrow` and a width, the lookup reads only the table's first
+/// `dims` columns (mean pooling is per column, so the vectors are the
+/// truncated ones) and there is no `truncate` node; otherwise it is the
+/// file path's graph with the table in place of the file.
+pub fn wordllama_table_spec(
+    dir: &Path,
+    root: &Id,
+    o: &WordLlamaOptions,
+    narrow: bool,
+) -> Result<Vec<Node>, EmbedError> {
+    let cols = o.dims.filter(|_| narrow);
+    let mut stages: Vec<(String, String)> = vec![
+        (
+            "tokenize".into(),
+            params_text(&[
+                ("file", "tokenizer.json".into()),
+                ("blake3", hash_file(dir, "tokenizer.json")?),
+                ("max_tokens", o.max_tokens.to_string()),
+                ("special", (o.special as u8).to_string()),
+            ]),
+        ),
+        ("lookup".into(), table_params(root, cols)),
+        ("pool".into(), Pool(Pooling::Mean).params()),
+    ];
+    if let (Some(d), None) = (o.dims, cols) {
+        stages.push(("truncate".into(), Truncate(d).params()));
+    }
+    stages.push(("l2".into(), String::new()));
+    let mut nodes = spec_nodes(&stages);
+    nodes.extend(link_nodes("01 lookup", &[*root]));
+    Ok(nodes)
 }
 
 fn spec_nodes(stages: &[(String, String)]) -> Vec<Node> {
