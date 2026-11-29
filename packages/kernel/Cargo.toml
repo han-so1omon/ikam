@@ -98,6 +98,10 @@ name = "e466_graph_tables"
 required-features = ["embed"]
 
 [[example]]
+name = "e500_officeqa_embed"
+required-features = ["embed"]
+
+[[example]]
 name = "stores"
 required-features = ["stores"]
 test = true
