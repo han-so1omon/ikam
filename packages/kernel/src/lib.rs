@@ -64,6 +64,7 @@ pub mod semantic;
 pub mod share;
 pub mod sketch;
 pub mod snapshot;
+pub mod spec;
 pub mod stem;
 pub mod step;
 pub mod stepcache;
@@ -120,6 +121,8 @@ pub enum Error {
     IdempotencyConflict(String),
     #[error("ref {0} moved or is locked; retry")]
     RefConflict(String),
+    #[error("spec: {0}")]
+    Spec(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

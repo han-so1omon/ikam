@@ -1,0 +1,707 @@
+# Build-spec inventory (E510): compiled-in choices on main 437aef6 and open PRs 80-149 (97 skipped). class: PARAM a value, METHOD a choice among implementations, DATA an input that should be a reference, OPS run configuration (not a build spec), KEEP stays in code (formats, gates, identity), NONE. The spec_entry column is each reviewer's sketch; the format itself is docs/plans/2026-11-29-build-specs.md.
+where	file_line	name	class	chooses	default	spec_entry	exp	notes
+main	packages/kernel/src/bm25.rs:38	K1	PARAM	BM25 term-frequency saturation k1 (index, views, Bm25Mem)	0.9 (Anserini)	search.bm25.k1: 0.9	E324	
+main	packages/kernel/src/bm25.rs:39	B	PARAM	BM25 length normalization b	0.4 (Anserini)	search.bm25.b: 0.4	E324	
+main	packages/kernel/src/bm25.rs:183	Bm25::with_weights	PARAM	existing run-time override of (k1,b), query time only, loaded Bm25 index only	(K1,B); E349 measured (1.2,0.9) better on known-item queries, worse on topics	search.bm25: {k1: 1.2, b: 0.9} (per query profile)	E349	
+main	packages/kernel/src/bm25.rs:390	bm25_score (Bm25View/Bm25Live)	PARAM	views score with compiled K1/B; with_weights does not reach them	K1/B fixed	same search.bm25.k1/b keys must apply to views too	E329	
+main	packages/kernel/src/bm25.rs:909	Bm25Mem::search	PARAM	in-memory BM25 scores with compiled K1/B and plain terms	K1/B, Plain	same search.bm25.* and search.analyzer keys	E388	
+main	packages/kernel/src/bm25.rs:55	Analyzer enum	METHOD	how text and query become terms: Plain / Plural (S-stemmer) / Porter	Plain	search.analyzer: porter | plural | plain | ref:<wasm analyzer id>; alternatives nameable now, could be WASM artifact (func.rs already runs WASM by content id)	E344	
+main	packages/kernel/src/bm25.rs:94	terms()	METHOD	tokenizer: split on !char::is_alphanumeric, Unicode to_lowercase, no min length, no stopwords	unicode-alnum + lowercase	search.tokenizer: {split: unicode-alnum, case: lower} or ref:<tokenizer artifact>	E324	
+main	packages/kernel/src/bm25.rs:8	(no stop words)	DATA	stopword list: none exists anywhere in the kernel	none	search.stopwords: ref:stopwords-en (index must record the list id, like the analyzer byte)	E324	
+main	packages/kernel/src/bm25.rs:266	bm25_build -> Analyzer::Plain; views call terms() only	METHOD	views/live/mem cannot stem at all (only bm25_build_with can)	Plain	search.analyzer applies to bm25_view_*, bm25_live_*, Bm25Mem	E344	
+main	packages/kernel/src/bm25.rs:104	index header 0x00 0x01 <analyzer byte>	KEEP	stored index records its analyzer as one byte (0/1/2); existing params-as-data	plain index has no header	keep byte for builtins; a data/WASM analyzer needs header to carry an artifact id	E344	
+main	packages/kernel/src/bm25.rs:204	touched * 16 >= rows	PARAM	dense array vs hash map for score sums (same floats either way)	16	search.bm25.dense_ratio: 16 (perf only)	E338	
+main	packages/kernel/src/bm25.rs:670	bm25_live_save merge_rows file	PARAM	delta-fold threshold; already stored as a File entry in a commit tree (existing params-as-data in ikam)	caller supplied	search.bm25.live.merge_rows: 1000	E369	
+main	packages/kernel/src/bm25.rs:312	US / STATS labels	KEEP	view graph label format (t US term, s)	U+001F, "s"	-	E329	
+main	packages/kernel/src/stem.rs:12	plain()	PARAM	which words are stemmed: ASCII lowercase, len > 2	min_len 3, ascii only	search.stem: {min_len: 3, ascii_only: true} (changes stored terms: record in index)	E344	
+main	packages/kernel/src/stem.rs:17	plural() rules	DATA	Harman S-stemmer suffix rules (ies/es/s with eies/aies/aes/ees/oes/us/ss exceptions) inline	compiled rules	search.stemmer: ref:sstem-rules (rule-table artifact) or WASM stemmer	E344	
+main	packages/kernel/src/stem.rs:112	STEP2 / STEP3 / STEP4 (+ inline steps 1a/1b/1c/5 at 161-215, vowel set in cons() at 35)	DATA	Porter 1980 English suffix tables and conditions	compiled Porter rules	search.stemmer: porter{rules: ref:porter-1980}; other languages via Snowball-style rule artifacts or WASM	E344	
+main	packages/kernel/src/search.rs:32	SEARCH_REF meta/search-index	KEEP	ref naming the substring index (existing index-as-content)	meta/search-index	-	E058	
+main	packages/kernel/src/search.rs:100	CHUNKS 0xc1 / CHUNK_TRIGRAMS 0xc2	KEEP	index kind tag in stored index	-	-	E089 E094	
+main	packages/kernel/src/search.rs:105	SEAM_CTX	KEEP	seam context bytes; decode_index reads it (line 665), so it is format	31	could become search.chunk_index.seam_ctx only if index header records it	E094	
+main	packages/kernel/src/search.rs:108	MIN_CHUNK	KEEP	chunk index lower bound; query correctness relies on patterns <= MIN_CHUNK (line 351)	256	record in index header before making it a spec entry	E089	
+main	packages/kernel/src/search.rs:109	MAX_CHUNK / CHUNK_MASK	PARAM	substring chunk index CDC max size and ~1 KiB average (build only, boundaries stored)	8192, mask 2^10-1	search.chunk_index: {avg: 1KiB, max: 8KiB}	E089	
+main	packages/kernel/src/search.rs:116	SCAN_UNITS	PARAM	cost model: decode units per byte memmem-scanned	2	planner.cost.scan_units: 2 (part of a measured cost-model artifact)	E089	
+main	packages/kernel/src/search.rs:119	INLINE_SHARE	PARAM	inline a content's chunks in the index when it owns < 1/4 of them	4	search.chunk_index.inline_share: 4	E089	
+main	packages/kernel/src/search.rs:121	CHUNK_MARGIN	PARAM	fudge factor: chunk index must beat others by 25% (works around mispriced units)	0.75	search.index_choice.chunk_margin: 0.75	E089 E094	
+main	packages/kernel/src/search.rs:182	options [trigram, chunks, chunk+trigrams]	METHOD	index families plan_search_index weighs by measured workload cost	all three tried	search.index.candidates: [trigram, chunks, chunk-trigrams]	E065 E089 E094	
+main	packages/kernel/src/search.rs:268	trigram n = 3	KEEP	n-gram size; [u8;3] is the stored posting key	3	-	E058	
+main	packages/kernel/src/repo.rs:122	search_rate / search_sample	DATA	search workload description that decides whether an index is stored	0.0 / empty (never builds)	workload.search: {rate: 0.5, sample: ref:<sample-queries artifact>}	E065	
+main	packages/kernel/src/repo.rs:238	exact_short_search	METHOD	answer 1-3 byte patterns from trigram postings without scanning	false	search.exact_short: true	E149	
+main	packages/kernel/src/fusion.rs:18	DEFAULT_ALPHA	PARAM	keyword weight in convex fusion (MiniLM-class)	0.5	search.fusion: convex{alpha: 0.5}	E312 E259	
+main	packages/kernel/src/fusion.rs:22	STRONG_VECTORS_ALPHA	PARAM	keyword weight for bge-small-class embedders; really a property of the embedding model	0.4	search.fusion.alpha: 0.4 keyed by embed model id (doc says 0.6-0.7 for WordLlama)	E312	
+main	packages/kernel/src/fusion.rs:25	hybrid()	METHOD	default fusion rule = convex with DEFAULT_ALPHA	convex	search.fusion: convex | rrf	E312	
+main	packages/kernel/src/fusion.rs:47	rrf(lists, k)	PARAM	RRF constant (caller arg, no default constant)	caller supplied	search.fusion: rrf{k: 60}	E312	
+main	packages/kernel/src/fusion.rs:60	normalized()	METHOD	score normalization before fusion: min-max	min-max	search.fusion.normalize: minmax | zscore | rank	E312	
+main	packages/kernel/src/embed.rs:26	BGE_QUERY_PREFIX	DATA	query instruction string specific to bge models, always prepended by embed_query	"Represent this sentence for searching relevant passages: "	embed.query_prefix: "..." (belongs with the model artifact, not the kernel)	E387	
+main	packages/kernel/src/embed.rs:62	Embedder::open(dir, pinned, max_tokens)	DATA	model weights, tokenizer.json, config.json read from a folder with BLAKE3 pin; existing data-referenced method	caller folder, no default	embed.model: ref:<blake3 of safetensors> (store model files as ikam content), embed.max_tokens: 512	E387	
+main	packages/kernel/src/embed.rs:77	id tag "ikam-embed/1 cls-l2"	KEEP	embedder id hashes weights+tokenizer+config+max_tokens+pooling; good template for spec ids	-	spec id = hash(spec text + referenced artifact ids)	E387	
+main	packages/kernel/src/embed.rs:119	CLS pooling + L2 normalise	METHOD	pooling of last hidden state	cls + l2	embed.pooling: cls | mean; embed.normalize: l2 (id tag must include it)	E387	
+main	packages/kernel/src/embed.rs:56	BertModel only	METHOD	model architecture family	BERT (bge-small class)	embed.arch: bert	E387	
+main	packages/kernel/src/embed.rs:70	Device::Cpu / DType::F32	METHOD	device and dtype	cpu, f32	embed.device: cpu (keep fixed for reproducible vectors)	E387	
+main	packages/kernel/src/lib.rs:18	cargo feature embed	METHOD	embedder compiled in or not	off	keep as build feature; the model itself is spec data	E387	
+main	packages/kernel/src/embeds.rs:33	fragments()	METHOD	embedding fragmenter: a row's lines (split on \n, empty dropped)	lines	embed.fragmenter: lines | paragraphs | window{tokens: 256, overlap: 32} | ref:<wasm chunker>	E255	
+main	packages/kernel/src/embeds.rs:115	label row US {i:04}	KEEP	fragment label format (sorts wrongly past 9999 fragments in one row)	4 digits	-	E255	
+main	packages/kernel/src/vectors.rs:69	quantize (x127 int8)	KEEP	IVF/HNSW code format: scalar int8	int8 x127	other quantizers (f16, PQ) only with a stored tag: vectors.codes: int8	E253	
+main	packages/kernel/src/vectors.rs:64	dot	METHOD	similarity = dot product on unit vectors	dot	vectors.metric: dot (cosine via unit vectors)	E253	
+main	packages/kernel/src/vectors.rs:166	Assign {lanes, threads}	METHOD	centroid assignment scoring; lanes can move edge rows; recorded in Ivf.assign	lanes false, threads 1	vectors.ivf.assign: {lanes: true, threads: 8}	E343	
+main	packages/kernel/src/vectors.rs:224	kmeans(sample, k, iters)	METHOD	spherical k-means, seeds = first k sample vectors	caller k/iters, first-k seeding	vectors.ivf.train: {nlist: 1024, iters: 10, seed: first-k | kmeans++}	E253	
+main	packages/kernel/src/vectors.rs:362	ivf_search(k, nprobe, rescore)	PARAM	IVF probe and rescore depth (caller args)	caller supplied	vectors.ivf: {nprobe: 8, rescore: 100}	E253 E325	
+main	packages/kernel/src/vectors.rs:252	list label {c:06}	KEEP	IVF list label format	6 digits	-	E253	
+main	packages/kernel/src/vectors.rs:82	16-lane sums / AVX2 dispatch	KEEP	vectorised dot; bit-identical to scalar lanes body, perf only	16 lanes	-	E327 E339	
+main	packages/kernel/src/hnsw.rs:131	HnswIndex::new(dim, m, ef_build)	PARAM	HNSW links per level and build beam (caller args; doc says 16/100 usual)	caller supplied (16, 100)	vectors.hnsw: {m: 16, ef_build: 100}	E332	
+main	packages/kernel/src/hnsw.rs:701	hnsw_load ef_build = 100	PARAM	loaded index always extends with ef_build 100; build value not stored in links	100 hard-coded	store ef_build in the links header, or vectors.hnsw.ef_build applies on load	E332	
+main	packages/kernel/src/hnsw.rs:578	search(q, k, ef)	PARAM	query beam (caller arg)	caller supplied	vectors.hnsw.ef_search: 64	E332	
+main	packages/kernel/src/hnsw.rs:325	max_links level 0 = 2m	PARAM	bottom-level degree	2*m	vectors.hnsw.m0: 32	E332	
+main	packages/kernel/src/hnsw.rs:123	level_of	PARAM	level distribution: geometric ratio 1/m via splitmix of row position, capped at 16	mL = 1/ln m, cap 16	vectors.hnsw: {ml: 1/ln(m), max_level: 16}	E332	
+main	packages/kernel/src/hnsw.rs:303	select (heuristic, keep pruned)	METHOD	neighbour selection: Malkov-Yashunin algorithm 4 with pruned fill	heuristic	vectors.hnsw.select: heuristic | simple	E332	
+main	packages/kernel/src/hnsw.rs:83	BATCH	PARAM	rows linked per batch with threads > 1 (changes the graph)	1024	vectors.hnsw.batch: 1024	E389	
+main	packages/kernel/src/hnsw.rs:151	with_lanes / with_threads / with_codes	METHOD	existing builder options: lane scoring, build threads, int8 codes	all off	vectors.hnsw: {lanes: true, threads: 8, codes: int8}	E327 E334 E389	
+main	packages/kernel/src/hnsw.rs:527	prefetch ahead 4 / 8	PARAM	memory prefetch distance (perf only, same scores)	4 codes, 8 f32	vectors.hnsw.prefetch: 8	E340	
+main	packages/kernel/src/repo.rs:27	DEFAULT_READ_WEIGHT	PARAM	planner objective: score = bytes + read_weight x decode work	0.001	planner.read_weight: 0.001	-	
+main	packages/kernel/src/repo.rs:113	read_weight (pub field)	PARAM	existing run-time field for the same weight	DEFAULT_READ_WEIGHT	planner.read_weight	-	
+main	packages/kernel/src/repo.rs:23	STACK_GUARD	KEEP	recursion bound for malformed stores (safety, not policy)	256	-	-	
+main	packages/kernel/src/repo.rs:118	proposed_order	DATA	external content order for grouping (embedding model or LLM proposal)	empty	group.proposed_order: ref:<order artifact> (list of ids as ikam content)	-	
+main	packages/kernel/src/repo.rs:130	short_records	METHOD	derivation records with 8-byte id prefixes; reads accept both	false	records.short_ids: true	E104	
+main	packages/kernel/src/repo.rs:136	db_range_drop	METHOD	range remove by chunk vs per key (same root)	false	db.range_drop: chunks	E240	
+main	packages/kernel/src/repo.rs:141	markup_layers	METHOD	split zip XML members into skeleton + text at ingest	false	ingest.zip.markup_layers: true	E112	
+main	packages/kernel/src/repo.rs:149	slow_codec_max	PARAM	size above which brotli is not tried	usize::MAX (off)	codec.slow_max_bytes: 8MiB	E109	
+main	packages/kernel/src/repo.rs:156	group_size	PARAM	largest small-content group (bounds member read cost)	64 KiB (group::GROUP_SIZE)	group.size: 16KiB	E151 E133	
+main	packages/kernel/src/repo.rs:165	needed_index	METHOD	keep needed-id set in memory (assumes single writer)	false	writer.needed_index: true (operational, per process)	E129 E262	
+main	packages/kernel/src/repo.rs:180	seed_scope	DATA	which stored contents new writes look for repeats in	None (whole store)	ingest.seed_scope: [ref:refs/heads/main, ...]	E131 E133	
+main	packages/kernel/src/repo.rs:196	read_memo (+ MEMO_LIMIT repo.rs:298)	METHOD	keep contents read during one edit	false, limit 64 MiB	edit.read_memo: {on: true, limit: 64MiB}	E138	
+main	packages/kernel/src/repo.rs:200	prune_diff	METHOD	graph_diff skips shared subtrees	false	graph.diff: pruned	E249	
+main	packages/kernel/src/repo.rs:212	read_cache	PARAM	bytes of contents kept across reads	0	read.cache_bytes: 256MiB	E294	
+main	packages/kernel/src/repo.rs:223	refresh_ledger	METHOD	re-read derivation records on a miss	false	ledger.refresh_on_miss: true	E298	
+main	packages/kernel/src/repo.rs:230	replace_hints	METHOD	add old chunks an edit reads to the seed index	false	ingest.replace_hints: true	E141	
+main	packages/kernel/src/repo.rs:244	object_templates	METHOD	trees/graph chunks may be planned as template fills	true	ingest.object_templates: true	E144	
+main	packages/kernel/src/repo.rs:250	plain_db_events	METHOD	store db events without slice/template search	false	db.events: plain	E229	
+main	packages/kernel/src/repo.rs:258	plain_hot_writes	METHOD	store every new content plain, leave sharing to cold pass	false	ingest.mode: plain-hot | searched	E261 E268	
+main	packages/kernel/src/repo.rs:267	seed_index_max	PARAM	seed index entries before it is dropped (with a scope)	0 (unbounded)	ingest.seed_index_max: 1000000	E383	
+main	packages/kernel/src/repo.rs:672	Repo::sibling copies a subset of options	PARAM	does not copy group_size, slow_codec_max, db_range_drop, prune_diff, read_memo, replace_hints, seed_index_max, search_rate/sample, proposed_order, seed_scope	-	one RepoSpec value (cloned whole) removes this drift	E232	
+main	packages/kernel/src/ingest.rs:26	MAX_UNPACK_DEPTH	PARAM	nested container expansion bound (safety)	4	ingest.unpack_depth: 4	-	
+main	packages/kernel/src/ingest.rs:28	NEIGHBORS	PARAM	similar stored contents tried for templates	3	ingest.template.neighbors: 3	-	
+main	packages/kernel/src/ingest.rs:94	candidate generators (hints, container, slice, template)	METHOD	which planners propose candidates at ingest	all four	ingest.planners: [hints, container, slice, template, ref:<wasm proposer>] (proposals already verified via put_derivation)	E092	
+main	packages/kernel/src/ingest.rs:99	slice/template gate read_weight*len < plain.len	KEEP	pruning rule derived from the objective (a plan cannot win)	-	follows planner.read_weight	E092	
+main	packages/kernel/src/matcher.rs:19	SEED	PARAM	seed window length (matcher, group seeds, repeat dictionary)	32	matcher.seed: 32	-	
+main	packages/kernel/src/matcher.rs:21	ANCHOR_SHIFT	PARAM	anchor density (top 6 gear bits zero: ~1/64)	58	matcher.anchor_rate: 1/64	-	
+main	packages/kernel/src/matcher.rs:26	MIN_MATCH	PARAM	shortest match kept as a slice	32 (= SEED)	matcher.min_match: 32	E347	
+main	packages/kernel/src/matcher.rs:28	MAX_CANDIDATES	PARAM	candidates kept per seed	4	matcher.max_candidates: 4	-	
+main	packages/kernel/src/matcher.rs:39	GEAR table (splitmix64 seed)	KEEP	gear hash for anchors and search CDC; fixed so anchors are stable across builds	splitmix64 from 0x9e3779b97f4a7c15	-	-	
+main	packages/kernel/src/template.rs:34	HOLE_COST	KEEP	cost of a hole = two u32 headers in the template encoding	8	-	-	
+main	packages/kernel/src/template.rs:39	ALIGN_WORK	PARAM	alignment work budget (count, deterministic)	256 KiB	template.align_work: 262144	-	
+main	packages/kernel/src/template.rs:42	GAP_DIFF	PARAM	largest gap between anchors that is diffed	1024	template.gap_diff: 1024	-	
+main	packages/kernel/src/template.rs:44	SEED_POSITIONS	PARAM	positions remembered per seed	8	template.seed_positions: 8	-	
+main	packages/kernel/src/template.rs:96	Algorithm::Myers	METHOD	diff algorithm inside gaps	Myers	template.diff: myers | patience	-	
+main	packages/kernel/src/group.rs:20	GROUP_REF_LEN	KEEP	group id prefix bytes in each S entry (format)	8	-	-	
+main	packages/kernel/src/group.rs:24	GROUP_SIZE	PARAM	default largest group	64 KiB	group.size: 64KiB	E151	
+main	packages/kernel/src/group.rs:176	SHORTLIST	PARAM	candidates measured per step when growing a group by compressed cost	8	group.shortlist: 8	-	
+main	packages/kernel/src/group.rs:278	proposals [byte-order, seed-similar, seed+measured, byte+measured, proposed]	METHOD	grouping proposers; best saving wins	all five	group.proposers: [byte-order, seeds, seeds-measured, byte-measured, proposed]	-	
+main	packages/kernel/src/dict.rs:52	DICT_REF meta/zstd-dict	KEEP	ref naming the shared dictionary; the dictionary is already ordinary ikam content (existing params-as-data)	trained by repack	dict = ref:<dictionary content id> to supply one instead of training	-	
+main	packages/kernel/src/dict.rs:58	DICT_REF_LEN	KEEP	dictionary id prefix bytes per encoding (format)	4	-	-	
+main	packages/kernel/src/dict.rs:65	HEAD_LEN	PARAM	bytes read to classify an object (projection read size)	256	store.head_len: 256 (perf only; static assert bounds it)	E135	
+main	packages/kernel/src/dict.rs:230	MEASURE_LEVEL	PARAM	zstd level for estimates and ingest writes	3	zstd.measure_level: 3	-	
+main	packages/kernel/src/dict.rs:233	STORE_LEVEL	PARAM	zstd level repack keeps	19	zstd.store_level: 19	-	
+main	packages/kernel/src/dict.rs:280	DECODE_UNITS / RAW_UNITS / CHECKED_UNITS	PARAM	cost model: relative decode cost of zstd, raw-hashed (1/8), CRC-checked (1/64)	64 / 8 / 1	planner.cost: ref:<measured cost-model artifact> {raw: 0.125, checked: 0.0156}	E069 E074	
+main	packages/kernel/src/dict.rs:241	framer CParameters (magicless, no checksum, no dict id)	KEEP	zstd frame format used by stored encodings	-	-	-	
+main	packages/kernel/src/dict.rs:480	encode_cheapest candidate set	METHOD	plain encodings tried at repack: B, W, Z/Y, active CODECS	all	follows codec.candidates	E069 E074 E088	
+main	packages/kernel/src/codec.rs:17	XZ_READ / BROTLI_READ / PPMD_READ	PARAM	cost model: decode time vs zstd, machine-measured by codec_decode_speeds	13 / 4 / 70	planner.cost.codec: {xz: 13, brotli: 4, ppmd: 70} (a measured data artifact per machine)	E034	
+main	packages/kernel/src/codec.rs:31	CODECS active flags	METHOD	which extra codecs recompress tries: the exact on/off-in-git pattern the owner described	xz off, brotli on, ppmd off	codec.candidates: [zstd, brotli] (cold profile: + xz, ppmd)	E038	
+main	packages/kernel/src/codec.rs:51	XZ_PRESET	PARAM	xz encoder preset (encode only)	9 extreme	codec.xz.preset: 9e	-	
+main	packages/kernel/src/codec.rs:79	brotli quality / lgwin clamp	PARAM	brotli encoder settings (encode only)	11, lgwin 10-24	codec.brotli: {quality: 11}	-	
+main	packages/kernel/src/codec.rs:95	PPMD_ORDER	KEEP	PPMd model order; decoder uses the constant, frame does not record it	8	could be codec.ppmd.order only if frame header records it (mem already is)	E032	
+main	packages/kernel/src/codec.rs:101	ppmd mem 16x, 2^20-2^24	PARAM	PPMd model size (recorded in frame)	16x input, 1-16 MiB	codec.ppmd.mem_factor: 16	-	
+main	packages/kernel/src/codec.rs:65	xz decoder memlimit 1<<27	KEEP	decoder safety limit	128 MiB	-	-	
+main	packages/kernel/src/container.rs:44	LEVELS	PARAM	deflate levels tried and their order (level recorded per member)	6,4,5,1,2,3,7,8,9,0 then memLevel 9	container.deflate.try_levels: [...]	E083	
+main	packages/kernel/src/container.rs:47	MEM9	KEEP	manifest encoding of memLevel 9 levels	10	-	E083	
+main	packages/kernel/src/container.rs:49	MAX_MEMBER	PARAM	zip-bomb guard on inflated member size	1 GiB	container.max_member: 1GiB	-	
+main	packages/kernel/src/container.rs:71	MEMO_MIN	PARAM	members deflated once per repack above this size	1 MiB	container.memo_min: 1MiB (perf)	E109	
+main	packages/kernel/src/container.rs:219	MIN_TEXT / MIN_TEXT_SHARE	PARAM	least text for a markup member to be split	64 B, 1/16	ingest.zip.markup_layers: {min_text: 64, min_share: 1/16}	E112	
+main	packages/kernel/src/container.rs:314	MIN_ZLIB	PARAM	smallest inflated zlib stream expanded	64	container.zlib.min: 64	E080	
+main	packages/kernel/src/container.rs:446	MAX_LAYERS	KEEP	bounds PDF text layers and u8 font counts in manifest	1<<20	-	E102	
+main	packages/kernel/src/ingest.rs:223	container recognizers zip -> zlib/gzip -> pdf text layers	METHOD	which container planners run	zip (layered if markup_layers), else zlib/gzip with PDF text	ingest.containers: [zip, zlib, gzip, pdf-text] (new ones as WASM pack functions)	E080 E102 E106	
+main	packages/kernel/src/markup.rs:24	split rule	METHOD	text run = bytes before '<' holding no newline (encode only; build inverts)	xml text runs	markup.split: xml-runs; RUN marker byte 0 stays KEEP	E112	
+main	packages/kernel/src/pdftext.rs:34	ESC / MAX_FONTS / CMap longest-match	KEEP	PDF text-layer skeleton format and decoding rule	0x01 / 127	-	E102	
+main	packages/kernel/src/colblock.rs:24	LEVEL	PARAM	zstd level per column	19	colblock.zstd_level: 19	E241	
+main	packages/kernel/src/colblock.rs:26	DICT_MAX	KEEP	dictionary column size; index stored as u8	255	-	E241	
+main	packages/kernel/src/colblock.rs:112	values >= 4 * distinct	PARAM	when a column becomes a dictionary column	4	colblock.dict_ratio: 4	E241	
+main	packages/kernel/src/colblock.rs:85	column kinds INT/DECIMAL/DICT/RAW	KEEP	stored column kind tags (encoder picks by value shape)	-	-	E241	
+main	packages/kernel/src/repack.rs:35	STAR_CANDIDATES	PARAM	seed neighbours per template star centre	64	repack.template.star_candidates: 64	-	
+main	packages/kernel/src/repack.rs:53	DICT_SHORTLIST	PARAM	dictionaries re-planned in full per repack	1	repack.dict.shortlist: 1	E087	
+main	packages/kernel/src/repack.rs:175	read_weight >= 2.0 -> no induction	PARAM	threshold above which template induction is not tried	2.0	repack.induce: auto{max_read_weight: 2.0} | on | off	E090 E092	
+main	packages/kernel/src/repack.rs:974	samples.len() >= 8	PARAM	fewest samples to train a dictionary	8	repack.dict.min_samples: 8	-	
+main	packages/kernel/src/repack.rs:980	dictionary sizes	PARAM	candidate dictionary sizes: total/100, /30, /10 clamped 4 KiB..110 KiB	3 sizes	repack.dict.sizes: {shares: [0.01, 0.033, 0.1], min: 4KiB, max: 110KiB}	E087 E109	
+main	packages/kernel/src/repack.rs:981	constructions [COVER, raw pieces, repeat pieces]	METHOD	dictionary construction methods	all three	repack.dict.methods: [cover, raw, repeat] or dict.train_on: ref:<corpus artifact> or dict = ref:<dictionary>	E087	
+main	packages/kernel/src/repack.rs:1023	PIECE (raw/repeat dictionaries)	PARAM	dictionary piece size	1024	repack.dict.piece: 1024	-	
+main	packages/kernel/src/repack.rs:1098	RELATED_MIN	PARAM	smallest content given a related-content context (Q/M)	2048	repack.related.min: 2048	E057	
+main	packages/kernel/src/repack.rs:1156	shingles (16-byte FNV-1a, 1 in 16)	PARAM	resemblance shingles for Q/M context choice	16 B, 1/16	repack.related.shingle: {len: 16, rate: 1/16}	E057 E084	
+main	packages/kernel/src/repack.rs:1169	BLOCKS	PARAM	block sizes a group may be stored in (K)	4 KiB, 16 KiB	repack.group.blocks: [4KiB, 16KiB]	-	
+main	packages/kernel/src/repack.rs:671	threads = available_parallelism	PARAM	recompress worker count (result independent)	all cores	repack.threads: auto	E107	
+main	packages/kernel/src/repack.rs:1095	REPACKED_REF	KEEP	ref holding last repack fingerprint	meta/repacked	-	E067	
+main	packages/kernel/src/coldpass.rs:40	ColdPassOpts {group}	METHOD	existing opts struct: group new small contents in the cold pass	false	coldpass.group: true	E268	
+main	packages/kernel/src/coldpass.rs:36	COLD_PASS_REF meta/cold-pass	KEEP	pass marker stored as content (existing state-as-data)	-	-	E268	
+main	packages/kernel/src/temperature.rs:37	TemperatureOpts {hot_commits, cold_read_weight}	PARAM	existing opts struct: hot window and cold read weight	caller supplied	temperature = {hot_commits: 10, cold_read_weight: 1e-5}	E263	
+main	packages/kernel/src/temperature.rs:34	COOLED_REF meta/cooled	KEEP	cooled set stored as content	-	-	E263	
+main	packages/kernel/src/graph.rs:25	MIN_CHUNK / MAX_CHUNK (prolly tree)	KEEP	graph chunk boundaries; same graph -> same root, rebuild == update laws depend on it	4096 / 32768	- (a per-graph setting would break root equality across builds)	-	
+main	packages/kernel/src/fragment.rs:26	MAX_BLOCK + paragraph rule	METHOD	fragment blocks: blank-line paragraphs, cut at a line past 16 KiB	16 KiB	fragment.blocks: paragraphs{max: 16KiB} | ref:<wasm splitter>	E155	
+main	packages/kernel/src/views.rs:35	VALUE_BLOB	PARAM	most value bytes per view content	64 KiB	views.value_blob: 64KiB	E361	
+main	packages/kernel/src/views.rs:43	Mode {OnRead, Stored, Incremental}	METHOD	existing per-view materialization (declarative, dbt-like)	caller chooses	views.<name>.mode: incremental	E242	
+main	packages/kernel/src/views.rs:50	ViewOp Map/GroupSum (+MapWith/GroupSumWith closures)	METHOD	view rules are Rust fns or closures; CLI already parses rules from text (bin/ikam/dbviews.rs)	caller fns	views.<name>.rule: ref:<wasm map fn> (rules as ikam artifacts)	E242 E361	
+main	packages/kernel/src/integrate.rs:38	Policy {min_events, max_lag}	PARAM	existing integrator fold policy	1, None	integrate = {min_events: 1, max_lag: 10000}	E262	
+main	packages/kernel/src/join.rs:60	JoinOpts {read_once, recompute_above, plain_writes, memo}	METHOD	existing join maintenance options	all off	joins = {read_once: true, recompute_above: 0.3, plain_writes: true}	E245	
+main	packages/kernel/src/join.rs:36	Arrangement.key / Join.combine fn pointers	METHOD	join key and combine rules are compiled fns	caller fns	joins.<name>.key: ref:<wasm fn>	E243	
+main	packages/kernel/src/db.rs:42	MAGIC / SEQ_DIGITS	KEEP	event encoding and log label width	ikam-db-event/1, 20	-	-	
+main	packages/kernel/src/db.rs:89	Counts.depth	PARAM	kept-count prefix depth; already stored as data (counts.depth file in db tree)	off	db.counts.depth: 2	E233	
+main	packages/kernel/src/merge.rs:1	merge policy	METHOD	conflicts refuse; ancestor = first found by alternating BFS	refuse	merge.conflicts: refuse (keep: no silent resolution)	E265	
+main	packages/kernel/src/wasm.rs:30	FUEL	KEEP	fuel budget is part of a function's semantics (no output past it)	2^30	-	E024	
+main	packages/kernel/src/wasm.rs:34	FUEL_PER_WORK	PARAM	cost model: wasmi fuel per unit of decode work	1000	planner.cost.fuel_per_work: 1000	-	
+main	packages/kernel/src/wasm.rs:35	MAX_MEMORY	KEEP	memory bound is part of function semantics	256 MiB	-	-	
+main	packages/kernel/src/func.rs:48	BUILTINS order	KEEP	stored short records index builtins by position: append only	6 builtins	-	-	
+main	packages/kernel/src/func.rs:106	non-builtin func id = WASM module content	KEEP	existing mechanism: any method can be a content-addressed WASM artifact	-	the target form for METHOD entries (analyzer, fragmenter, view rule, proposer)	-	
+main	packages/kernel/src/library.rs:16	LIBRARY_REF meta/functions	KEEP	function library graph rebuilt after repack	-	-	-	
+main	packages/kernel/src/ir.rs:41	ir::Options (columns, numbers, siblings, rows, prose, nearest, predict, group, step, route, tune, literal, sort, transpose, sample, bases, raw_keyframe)	METHOD	IR encoding choices; partly recorded in the pack's flags byte (ir.rs:1521)	all off / 0	ir = {columns, numbers, predict, step, route, tune, sample: 65536, nearest: 4}	E192-E225	
+main	packages/kernel/src/ir.rs:199	lex() by extension	METHOD	lexer: csv, json/jsonl/ndjson, else text (numbers + markdown rows)	extension table	ir.lexers: {csv: csv, json: json, jsonl: json, * = text} (DATA table)	E192	
+main	packages/kernel/src/ir.rs:433	number formats DOLLAR / COMMAS / PERCENT	KEEP	render must invert parse exactly	$ , %	-	E192	
+main	packages/kernel/src/ir.rs:599	PREDICTORS	KEEP	decoder replays the same predictors	4	-	E200	
+main	packages/kernel/src/ir.rs:1060	ROUTE_PRESET	PARAM	xz preset that judges route/tune choices	6	ir.judge: xz{preset: 6}	E208	
+main	packages/kernel/src/ir.rs:1229	RUNS	PARAM	sample runs of neighbouring small files	4	ir.sample_runs: 4	E219	
+main	packages/kernel/src/ir.rs:1288	cells * 10 < bytes	PARAM	prose threshold (cells under a tenth of bytes)	0.1	ir.prose_cell_share: 0.1	E198	
+main	packages/kernel/src/ir.rs:1675	SORT_MIN_ROWS / SORT_SAMPLE	PARAM	CSV sort: fewest rows, rows judged	64 / 4000	ir.sort: {min_rows: 64, sample: 4000}	E211	
+main	packages/kernel/src/ir.rs:2042	RAW_LIMIT	KEEP	unframed raw part safety bound	4 GiB	-	-	
+main	packages/kernel/src/ir/schema.rs:160	miss <= base / 2	PARAM	a dependency must explain at least half the column's changes (min_rows, min_strength are args)	0.5	ir.schema: {min_rows, min_strength, min_explained: 0.5}	E202	
+main	packages/kernel/src/Cargo.toml:45	features store-fjall/lmdb/redb/rocksdb/sqlite	METHOD	store backend compiled in (E122 bake-off)	none (FsStore/PackStore)	store.backend: pack{filters: true} naming only compiled-in backends	E122	
+main	packages/kernel/src/backends.rs:76	KV_FLUSH_BYTES	PARAM	KvStore pending bytes before commit	64 MiB	store.kv.flush: 64MiB	-	
+main	packages/kernel/src/backends.rs:409	MAP_SIZE	PARAM	LMDB map size	1 TiB	store.lmdb.map_size: 1TiB	E122	
+main	packages/kernel/src/backends.rs:819	PACK_SEAL_BYTES / PACK_CKPT_BYTES	PARAM	pack seal size and checkpoint interval	512 MiB / 64 MiB	store.pack: {seal: 512MiB, checkpoint: 64MiB}	-	
+main	packages/kernel/src/backends.rs:946	PackOptions {lazy_checkpoint, ref_log, filters}	METHOD	existing pack-store options; ref_log is a format addition (sticky once used)	all off	store.pack: {lazy_checkpoint: true, ref_log: true, filters: true}	E171 E172 E175	
+main	packages/kernel/src/backends.rs:973	FLT_K / 10 bits per id	KEEP	Bloom probes not recorded in .flt header (m is)	7 / 10	bits_per_id could be PARAM; k only if header records it	E175	
+main	packages/kernel/src/backends.rs:254	sqlite Sync {Full, Normal}; rocks blobs; fjall separate	METHOD	existing backend open() args	caller supplied	store.sqlite.sync: full	E122	
+main	packages/kernel/src/backends.rs:823	RECORD_HEAD / IDX_* / FLT_MAGIC / SNAP_MAGIC / TOMBSTONE	KEEP	pack and index file layouts	-	-	-	
+main	packages/kernel/src/backends.rs:1186	RECENT / CHUNK / BLOCK	PARAM	prefix index merge batch 4096, compaction chunk 2^16, copy block 1 MiB (perf internals)	4096 / 65536 / 1 MiB	leave in code unless measured	-	
+main	packages/kernel/src/grant.rs:149	diff deadline 50 ms	PARAM	wall-clock deadline for line diff in fragment grant checks (machine-speed dependent, nondeterministic)	50 ms	grant.diff_budget: <work count> (prefer a count, as template.rs does)	-	
+main	packages/kernel/src/claims.rs:144	conditional_gain (zstd level 3, raw dict)	METHOD	how a claim's gain_bits is measured; the value is stored in Claim objects	zstd-3 conditional bits	keep; a new measure would need a measure id stored with the claim	-	
+main	packages/kernel/src/abbrev.rs:34	ABBREV / SHORT_ID / MAX_TRIES	KEEP	abbreviated id length (format) and ambiguity bound	8 / 2 / 4096	-	E104	
+main	packages/kernel/src/id.rs:21	CONTIGUOUS + BLAKE3("B"++bytes)	KEEP	content identity hash; copy threshold is perf only	256 KiB	-	E071	
+main	packages/kernel/src/object.rs:330	COMPACT / share.rs:43 TAG / grant.rs:274 FRAGMENT_GRANT_TAG / drafts.rs:27 DRAFTS / net.rs:46 ANON	KEEP	object encodings, MAC domain tags, ref prefixes	-	-	-	
+main	packages/kernel/src/net.rs:322	LT_LANES	KEEP	marking hash definition (stored in firing records)	1024	-	E269	
+main	packages/kernel/src/net.rs:50	Kind {pure, cmd, agent, human}	KEEP	who may fire a transition (safety semantics)	-	-	E269	
+main	packages/kernel/src/net/text.rs:1	Net::parse text form	KEEP	existing hand-written spec format, stored as a graph object with a version	-	model for a build-spec text format	E270	
+main	packages/kernel/src/bin/ikam/main.rs:158	--store DIR	OPS	store directory every command opens	.ikam	run.store: ".ikam" (run config, not build spec)		
+main	packages/kernel/src/bin/ikam/main.rs:566	--short-records	METHOD	Repo::short_records: derivation records with short ids. Parsed only in run(): ignored by db serve and host (dispatched earlier) and lost for live/mcp/write/search/ask (repo dropped, Live::open makes a new Repo)	off	store.records: "short"	E104	
+main	packages/kernel/src/bin/ikam/main.rs:570	--needed-index	METHOD	Repo::needed_index (plan without reading every object). Only global flag carried into live (main.rs:783); not into mcp or db serve	off	store.needed_index: true	E129	
+main	packages/kernel/src/bin/ikam/main.rs:574	--read-memo	METHOD	Repo::read_memo (memo of graph chunks/trees across an edit). Same parse-scope gap as --short-records	off	store.read_memo: true	E138	
+main	packages/kernel/src/bin/ikam/main.rs:578	--slow-codec-max BYTES	PARAM	Repo::slow_codec_max: largest content tried with slow codecs (brotli/ppmd/xz)	usize::MAX (off)	store.slow_codec_max: "1M"	E109	
+main	packages/kernel/src/bin/ikam/main.rs:583	--group-size BYTES	PARAM	Repo::group_size: largest group repack packs small contents into	65536 (group.rs:24 GROUP_SIZE)	repack.group_size: "64K"	E151	
+main	packages/kernel/src/bin/ikam/main.rs:590	-m MSG	OPS	commit message	"" (ingest uses DIR)	run.message (per invocation)		
+main	packages/kernel/src/bin/ikam/main.rs:591	--ref REF	OPS	target ref for commit/ingest/live/mcp/write	main	run.ref: "main"		
+main	packages/kernel/src/bin/ikam/main.rs:592	--by ID	OPS	claim author id	none	per-call argument		
+main	packages/kernel/src/bin/ikam/main.rs:1168	ingest pipeline	METHOD	ingest = snapshot, commit, repack, fsck_deep, byte-compare every file; fixed order, no way to skip or reorder steps	all steps	build.steps: ["snapshot","commit","repack","fsck","verify"]		
+main	packages/kernel/src/bin/ikam/main.rs:715	relate K	PARAM	how many related contents to list	5	query.relate.k: 5		
+main	packages/kernel/src/bin/ikam/main.rs:763	serve PORT	OPS	port of the read-only web page	8737	run.serve.port		
+main	packages/kernel/src/bin/ikam/main.rs:857	ask: passages	PARAM	passages retrieved for a question (CLI ask; same 8 at ui.rs:304 and ui.rs:497)	8	ask.passages: 8		
+main	packages/kernel/src/bin/ikam/main.rs:302	db serve --keep-on-hangup	OPS	ignore SIGHUP	off	run.keep_on_hangup	E374	
+main	packages/kernel/src/bin/ikam/main.rs:304	db serve --allow-host NAME	OPS	extra Host names answered (DNS-rebinding guard stays)	none	run.allow_hosts: [..]		
+main	packages/kernel/src/bin/ikam/main.rs:307	--keep-counts N	PARAM	keep key counts per prefix up to N segments (count/span read one node)	0 (off)	db.keep_counts: 3	E233	
+main	packages/kernel/src/bin/ikam/main.rs:311	--defer-kv N	PARAM	fold appends into the kv view once N events wait	0; 20000 under --live (main.rs:440 LIVE_DEFER_KV)	db.defer_kv: 20000	E368 E371 E372	
+main	packages/kernel/src/bin/ikam/main.rs:317	--keep-views	METHOD	keep --views on refs views/NAME across restarts	off	db.views.keep: true	E380	
+main	packages/kernel/src/bin/ikam/main.rs:322	--plain-view-writes	METHOD	view chunks stored as-is, not planned as slices	off	db.views.plan: "plain"	E381	
+main	packages/kernel/src/bin/ikam/main.rs:325	--views FILE	DATA	group/index rules for every database; already a file (dbviews.rs line format) read from disk, not from the store	none	db.views: @views/orders.views (artifact in ikam)	E361	
+main	packages/kernel/src/bin/ikam/main.rs:334	--seed-index-max N	PARAM	drop the seed index past N entries (needs --edit-index)	0; 250000 under --live (main.rs:443)	db.seed_index_max: 250000	E383 E385	
+main	packages/kernel/src/bin/ikam/main.rs:338	--hnsw-threads N	PARAM	threads linking an HNSW graph's first build (needs --hnsw)	1	search.vectors.hnsw.threads: 4	E389	
+main	packages/kernel/src/bin/ikam/main.rs:406	--live	METHOD	hard-coded preset bundle: packs+plain-events+no-object-templates+concurrent-reads+edit-index+keep-search+defer-kv 20000+seed-index-max 250000. A named profile living in code	off	profile = @profiles/live (a stored spec that others extend)	E356 E372 E385	
+main	packages/kernel/src/bin/ikam/main.rs:407	--packs	METHOD	store backend: PackStore vs FsStore (PackOptions lazy_checkpoint/ref_log/filters fixed at main.rs:372)	FsStore	store.backend: "pack" ; store.pack: {lazy_checkpoint=true, ref_log=false, filters=true}	E122	
+main	packages/kernel/src/bin/ikam/main.rs:408	--log-requests	OPS	one log line per request	off	run.log_requests		
+main	packages/kernel/src/bin/ikam/main.rs:409	--plain-events	METHOD	Repo::plain_db_events: row events stored without plan search	off (on under --live)	db.events.plan: "plain"	E229	
+main	packages/kernel/src/bin/ikam/main.rs:410	--no-object-templates	METHOD	Repo::object_templates off: plans only as slices	templates on (off under --live)	plan.object_templates: false	E144 E227 E228 E229	
+main	packages/kernel/src/bin/ikam/main.rs:411	--concurrent-reads	METHOD	reads get their own Repo on a SharedStore	off (on under --live)	db.reads: "concurrent"	E232	
+main	packages/kernel/src/bin/ikam/main.rs:412	--edit-index	METHOD	plan writes against chunks read (seed_scope=[] + replace_hints) instead of a whole-store index	off (on under --live)	plan.seed: "edit" (vs "store")	E232 E133 E141	
+main	packages/kernel/src/bin/ikam/main.rs:413	--plain-writes	METHOD	Repo::plain_hot_writes: rewritten view chunks compressed as-is	off	db.hot_writes.plan: "plain"	E357 E261	
+main	packages/kernel/src/bin/ikam/main.rs:414	--hnsw	METHOD	vector index: exact scan vs HNSW graph (dbsearch.rs VectorIndex enum)	Exact	search.vectors.index: "hnsw"	E332 E358	
+main	packages/kernel/src/bin/ikam/main.rs:415	--keep-search / --no-keep-search	METHOD	keep BM25 views on refs search/NAME/... across restarts	off (on under --live)	search.bm25.keep: true	E369	
+main	packages/kernel/src/bin/ikam/main.rs:419	--shared-store	OPS	multi-writer mode: refresh_ledger + commit-over-head; refused with packs	off	run.shared_store (deployment fact, not build choice)	E370 E298	
+main	packages/kernel/src/bin/ikam/main.rs:420	--skip-unchanged	METHOD	drop upserts that rewrite a key's current value	off	db.skip_unchanged: true	E376	
+main	packages/kernel/src/bin/ikam/main.rs:358	db serve PORT	OPS	listen port (127.0.0.1 only)	8740	run.port: 8740		
+main	packages/kernel/src/bin/ikam/main.rs:364	stop watcher poll	OPS	how often the stop flag is checked	250 ms	keep in code	E374	
+main	packages/kernel/src/bin/ikam/main.rs:412	db_flags/DbServeOpts	METHOD	NOTE: flags are hand-mapped to DbServeOpts (main.rs:446) then to Repo fields in serve_db::tune (main.rs:493); no shared options struct with live/mcp/host		one typed BuildSpec -> Repo/Server setters		
+main	packages/kernel/src/bin/ikam/dbsearch.rs:45	MAX_K	OPS	most rows one search may return	1000	run.limits.max_k	E358	
+main	packages/kernel/src/bin/ikam/dbsearch.rs:48	FUSE_DEPTH	PARAM	rows taken from each list before fusing (duplicated live.rs:40)	100	search.fuse.depth: 100	E358	
+main	packages/kernel/src/bin/ikam/dbsearch.rs:51	HNSW_M	PARAM	HNSW graph degree	16	search.vectors.hnsw.m: 16	E332	
+main	packages/kernel/src/bin/ikam/dbsearch.rs:52	HNSW_EF_BUILD	PARAM	HNSW build beam	100	search.vectors.hnsw.ef_build: 100	E332	
+main	packages/kernel/src/bin/ikam/dbsearch.rs:53	HNSW_EF	PARAM	HNSW search beam (max with k)	80	search.vectors.hnsw.ef: 80	E332	
+main	packages/kernel/src/bin/ikam/dbsearch.rs:56	BUILD_PAGE	PARAM	rows read per page during first vector-index build	4096	search.vectors.build_page: 4096	E389	
+main	packages/kernel/src/bin/ikam/dbsearch.rs:220	search k default	PARAM	default k for search/vsearch requests	10	search.k: 10	E358	
+main	packages/kernel/src/bin/ikam/dbsearch.rs:490	fuse=convex|rrf	METHOD	fusion method per request (request param overrides)	convex	search.fuse.method: "convex"	E312 E326	
+main	packages/kernel/src/bin/ikam/dbsearch.rs:493	rrf k	PARAM	reciprocal-rank-fusion constant (duplicated live.rs:598)	60.0	search.fuse.rrf_k: 60	E326	
+main	packages/kernel/src/bin/ikam/dbsearch.rs:497	alpha default	PARAM	convex weight on keyword list (fusion.rs:18 DEFAULT_ALPHA; fusion.rs:22 STRONG_VECTORS_ALPHA 0.4 unused by CLI)	0.5	search.fuse.alpha: 0.5	E312 E326	
+main	packages/kernel/src/bm25.rs:38	BM25 K1/B (Bm25Live, Bm25Mem)	PARAM	BM25 weights used by db serve search and --rank-files; library has with_weights() but no flag reaches it	k1 0.9, b 0.4	search.bm25: {k1=0.9, b=0.4}	E324 E344	
+main	packages/kernel/src/bm25.rs:58	BM25 Analyzer	METHOD	tokenizer/stemmer Plain|Plural|Porter exists in library (bm25_build_with); CLI views never stem	Plain	search.bm25.analyzer: "porter"	E344	
+main	packages/kernel/src/bin/ikam/dbserve.rs:595	scan limit default	OPS	scan/view rows when limit= absent	usize::MAX (no limit)	run.limits.scan_default		
+main	packages/kernel/src/bin/ikam/dbserve.rs:870	IKAM_READ_AUTH	KEEP	read-only password line from env (secret)	unset	never in a spec; secret store/env only		
+main	packages/kernel/src/bin/ikam/dbserve.rs:923	http::Limits::default()	OPS	db serve has no --max-body/--max-conns; idle 120 s fixed	no body/conn limit, idle 120 s	run.limits: {max_body, max_conns, idle}		
+main	packages/kernel/src/bin/ikam/main.rs:884	live --watch DIR[:PREFIX]	DATA	input folders mirrored into the tree	none	inputs = [{dir="~/notes", into="notes"}] (ingested as artifacts)	E110	
+main	packages/kernel/src/bin/ikam/main.rs:896	live --commit-after MS	OPS	quiet time before edits commit (history granularity)	1500 ms (live.rs:192)	run.commit_after: "1500ms"	E110	
+main	packages/kernel/src/bin/ikam/main.rs:903	live --allow-host NAME	OPS	extra Host names	none	run.allow_hosts		
+main	packages/kernel/src/bin/ikam/main.rs:909	live --log-requests	OPS	request log	off	run.log_requests		
+main	packages/kernel/src/bin/ikam/main.rs:910	live --keep-on-hangup	OPS	ignore SIGHUP	off	run.keep_on_hangup	E374	
+main	packages/kernel/src/bin/ikam/main.rs:916	live --max-body BYTES	OPS	upload limit (413)	none; 25M with --public (main.rs:1118)	run.limits.max_body: "25M"		
+main	packages/kernel/src/bin/ikam/main.rs:917	live --max-store BYTES	OPS	store size cap (507)	none; 1G with --public (main.rs:1119)	run.limits.max_store: "1G"		
+main	packages/kernel/src/bin/ikam/main.rs:918	live --max-conns N	OPS	concurrent connections (503)	none; 32 with --public (main.rs:1120)	run.limits.max_conns: 32		
+main	packages/kernel/src/bin/ikam/main.rs:924	live --gc-every N	OPS	gc after every N commits	off	run.maintenance.gc_every: 100	E116	
+main	packages/kernel/src/bin/ikam/main.rs:931	live --deferred-sync	OPS	durability: one sync per commit (FsStore::open_deferred)	off (sync per object)	run.durability: "per-commit"	E227	
+main	packages/kernel/src/bin/ikam/main.rs:934	live --no-object-templates	METHOD	same as db serve's; separately parsed	templates on	plan.object_templates: false	E227 E228	
+main	packages/kernel/src/bin/ikam/main.rs:937	live/mcp --passage-index	METHOD	questions from a kept word index vs a scan (same answers, more memory)	off (scan)	ask.index: "postings"	E378	
+main	packages/kernel/src/bin/ikam/main.rs:941	live --public	OPS	guests may read; needs IKAM_AUTH; sets limits and 30 s idle	off	run.public: true (its write/admin refusal rules are KEEP)		
+main	packages/kernel/src/bin/ikam/main.rs:944	live --llm / ask --llm	METHOD	answer questions with Claude from retrieved passages, else sources only	off	ask.answerer: "claude" | "sources"		
+main	packages/kernel/src/bin/ikam/main.rs:961	public idle timeout	OPS	idle connection timeout under --public	30 s (else 120 s)	run.limits.idle		
+main	packages/kernel/src/bin/ikam/main.rs:966	live PORT	OPS	listen port	8737	run.port		
+main	packages/kernel/src/bin/ikam/main.rs:990	live flush loop	OPS	commit check period	250 ms	keep in code		
+main	packages/kernel/src/bin/ikam/main.rs:1018	watch poll	OPS	--watch rescan interval	500 ms	run.watch_every: "500ms"		
+main	packages/kernel/src/bin/ikam/auth.rs:53	IKAM_AUTH	KEEP	user:salt:hash password line from env	unset	never in a spec		
+main	packages/kernel/src/bin/ikam/auth.rs:86	password hash	KEEP	BLAKE3 over 16-byte urandom salt; constant-time compare		keep in code		
+main	packages/kernel/src/bin/ikam/mcp.rs:52	--rank-files	METHOD	build the whole-file BM25 ranker at start vs on first use	off (lazy)	rank.files.build: "eager"	E388	
+main	packages/kernel/src/bin/ikam/mcp.rs:54	--file-vectors PREFIX	DATA	reads PREFIX.paths + PREFIX.f32 from disk (vectors computed elsewhere)	none	rank.files.vectors: @vectors/files (paths + f32 artifact pair)	E388	
+main	packages/kernel/src/bin/ikam/mcp.rs:30	MAX_TEXT	OPS	cap on one tool result	64 KiB	run.mcp.max_text	E359	
+main	packages/kernel/src/bin/ikam/mcp.rs:32	VERSIONS	KEEP	MCP protocol versions answered	2024-11-05..2025-11-25	keep in code		
+main	packages/kernel/src/bin/ikam/mcp.rs:127	HOLD	OPS	how long agent edits wait for their own commit	600 s	run.mcp.hold: "10m"	E360	
+main	packages/kernel/src/bin/ikam/mcp.rs:193	mcp search limit	PARAM	files per search call	50	tools.search.limit: 50	E359	
+main	packages/kernel/src/bin/ikam/mcp.rs:194	mcp passages k	PARAM	passages per question	8	tools.passages.k: 8	E359	
+main	packages/kernel/src/bin/ikam/mcp.rs:232	mcp history limit	PARAM	commits per history call	20	tools.history.limit: 20	E359	
+main	packages/kernel/src/bin/ikam/mcp.rs:421	mcp rank k	PARAM	files per rank call (clamp 1..1000)	10	tools.rank.k: 10	E388	
+main	packages/kernel/src/bin/ikam/mcp.rs:422	mcp rank passages	PARAM	best passages shown per ranked file (max 20)	2	tools.rank.passages: 2	E388	
+main	packages/kernel/src/bin/ikam/mcp.rs:438	mcp rank fuse/alpha	METHOD	convex (DEFAULT_ALPHA) or rrf; request may override	convex 0.5	rank.fuse: {method="convex", alpha=0.5}	E388	
+main	packages/kernel/src/bin/ikam/live.rs:30	BYTE_CACHE	OPS	bytes of recently read content held	256 MiB	run.cache.bytes: "256M"		
+main	packages/kernel/src/bin/ikam/live.rs:40	FUSE_DEPTH (live)	PARAM	duplicate of dbsearch.rs:48	100	rank.fuse.depth: 100 (one source with search.fuse.depth)	E388	
+main	packages/kernel/src/bin/ikam/live.rs:123	JUNK_OVERHEAD	OPS	bytes charged per desktop metadata file for --max-store	256	keep in code		
+main	packages/kernel/src/bin/ikam/live.rs:192	commit_after default	OPS	default quiet time before commit	1500 ms	run.commit_after	E110	
+main	packages/kernel/src/bin/ikam/live.rs:498	Bm25Mem::new() for rank-files	PARAM	rank-files BM25 uses library K1/B; no override	0.9 / 0.4	rank.files.bm25: {k1, b, analyzer}	E388	
+main	packages/kernel/src/bin/ikam/live.rs:598	rrf 60 (rank-files)	PARAM	duplicate RRF constant	60.0	rank.fuse.rrf_k: 60	E388	
+main	packages/kernel/src/bin/ikam/live.rs:1061	is_junk list	DATA	desktop/editor metadata names never stored (.DS_Store, ._*, .swp...)	10 patterns	ingest.ignore: @lists/desktop-junk.txt		
+main	packages/kernel/src/bin/ikam/text.rs:21	MAX_MEMBER	PARAM	archive members above this are not indexed	8 MiB	text.max_member: "8M"	E110	
+main	packages/kernel/src/bin/ikam/text.rs:23	PASSAGE_LINES	PARAM	lines per passage for questions	12	ask.passage_lines: 12	E110 E378	
+main	packages/kernel/src/bin/ikam/text.rs:226	MAX_LINES (search)	PARAM	lines shown per hit (also corpus.rs:91)	5	search.text.max_lines: 5		
+main	packages/kernel/src/bin/ikam/text.rs:277	snippet window	PARAM	chars before/after match in a hit line	70 back, 160 total	search.text.snippet: {before=70, len=160}		
+main	packages/kernel/src/bin/ikam/text.rs:291	STOP words	DATA	57 English stop words compiled in (incl. task words: list, show, file, files)	built-in list	ask.stopwords: @lists/stopwords-en.txt	E110	
+main	packages/kernel/src/bin/ikam/text.rs:303	term min length	PARAM	query terms shorter than this dropped	2	ask.min_term_len: 2		
+main	packages/kernel/src/bin/ikam/text.rs:314	prefix term match	METHOD	a term matches any word starting with it (no stemming)	prefix	ask.match: "prefix" | "exact" | analyzer		
+main	packages/kernel/src/bin/ikam/text.rs:369	passage BM25 k1 (no b)	PARAM	passage scoring: k1 1.2, no length normalization; differs from kernel BM25 (0.9/0.4)	k1 1.2, b 0	ask.bm25: {k1=1.2, b=0}		
+main	packages/kernel/src/bin/ikam/text.rs:386	path boost	PARAM	score x (1 + 0.2 x terms found in the path)	0.2	ask.path_boost: 0.2		
+main	packages/kernel/src/bin/ikam/text.rs:411	passage text cap	PARAM	passage text cut at this many bytes	2000	ask.passage_max_bytes: 2000		
+main	packages/kernel/src/bin/ikam/ask.rs:14	MODEL	METHOD	Claude model that writes answers	claude-opus-5-5	ask.model: "claude-opus-5-5"		
+main	packages/kernel/src/bin/ikam/ask.rs:18	ANTHROPIC_BASE_URL	OPS	API host override	https://api.anthropic.com	run.anthropic.base_url (env)		
+main	packages/kernel/src/bin/ikam/ask.rs:23	ANTHROPIC_API_KEY	KEEP	API key from env, written to a 0600 header file	unset	never in a spec		
+main	packages/kernel/src/bin/ikam/ask.rs:46	system prompt	DATA	answer-from-sources instructions compiled in	built-in text	ask.prompt: @templates/ask-system.txt		
+main	packages/kernel/src/bin/ikam/ask.rs:51	max_tokens / effort / fallbacks	PARAM	generation settings	16000 / medium / default	ask.max_tokens: 16000 ; ask.effort: "medium"		
+main	packages/kernel/src/bin/ikam/ask.rs:81	anthropic-version / beta headers	KEEP	API protocol pins	2026-10-21 / server-side-fallback-2026-07-01	keep in code		
+main	packages/kernel/src/bin/ikam/ask.rs:87	curl --max-time	OPS	request timeout	300 s	run.anthropic.timeout		
+main	packages/kernel/src/bin/ikam/host.rs:102	host --config FILE	OPS	already a config file: line format (port, project, host, user, token, rate, max-store, max-body, heavy-jobs, heavy-wait; # comments)	required	run config; could itself be an ikam artifact	E313 E314 E362 E363	
+main	packages/kernel/src/bin/ikam/host.rs:103	host port	OPS	listen port	8750	port 8750	E313	
+main	packages/kernel/src/bin/ikam/host.rs:105	heavy-wait	OPS	how long a queued maintenance job waits before 503	60 s	heavy-wait 60	E362	
+main	packages/kernel/src/bin/ikam/host.rs:369	host project build options	METHOD	a project line takes only store and ref: no passage-index, rank-files, object-templates, commit-after, deferred-sync, gc-every, llm, needed-index. Every project runs ikam live's defaults	live defaults	project NAME STORE [REF] spec=@specs/NAME (the gap a build spec fills)	E313	
+main	packages/kernel/src/bin/ikam/host.rs:887	host http limits	OPS	per-project body limit only; no max-conns/idle settings	idle 120 s	run.limits		
+main	packages/kernel/src/bin/ikam/tokens.rs:36	rate N/s|m|h	KEEP	rate syntax and token-bucket semantics		keep format; values are OPS in host config	E363	
+main	packages/kernel/src/bin/ikam/serve.rs:149	PREVIEW	OPS	bytes of a file shown in the page (also ui.rs:17)	256 KiB	run.ui.preview		
+main	packages/kernel/src/bin/ikam/serve.rs:271	STYLE / ui.rs EXTRA, SCRIPT	DATA	page CSS/JS compiled in	built-in	ui.theme: @templates/ui.css (low priority)		
+main	packages/kernel/src/bin/ikam/http.rs:15	MAX_LINE / MAX_HEADERS	KEEP	request header safety limits	16 KiB / 100	keep in code (safety floor)		
+main	packages/kernel/src/bin/ikam/http.rs:40	idle default	OPS	idle connection timeout	120 s	run.limits.idle		
+main	packages/kernel/src/repo.rs:27	DEFAULT_READ_WEIGHT / Repo::read_weight	PARAM	planner exchange rate (stored bytes per decoded byte); no CLI flag, bench sets it from prices	0.001	plan.read_weight: 0.001 (or derived: plan.workload: @workloads/archive)	E069 E099	
+main	packages/kernel/src/repo.rs:122	Repo::search_rate / search_sample	PARAM	search workload given to the planner; no CLI flag	0 / none	plan.workload.search_rate: 100 ; plan.workload.sample: @queries/sample.txt	E065	
+main	packages/kernel/src/repo.rs:141	Repo::markup_layers	METHOD	split markup into skeleton + text layers at ingest; bench-only flag, not in CLI	off	ingest.markup_layers: true	E112	
+main	packages/kernel/src/repo.rs:136	Repo::db_range_drop	METHOD	range removal a chunk at a time; no flag	off	db.range_drop: "chunked"	E240	
+main	packages/kernel/src/repo.rs:200	Repo::prune_diff	METHOD	graph_diff skips equal subtrees; no flag	off	diff.prune: true	E249	
+main	packages/kernel/src/repo.rs:212	Repo::read_cache	OPS	content bytes cached across reads; no flag	0	run.cache.read_cache	E294	
+main	packages/kernel/src/repo.rs:238	Repo::exact_short_search	METHOD	answer short queries from postings alone; no flag	off	search.exact_short: true	E149	
+main	packages/kernel/src/dict.rs:230	MEASURE_LEVEL / STORE_LEVEL	PARAM	zstd levels for measuring plans / storing	3 / 19	codec.zstd: {measure=3, store=19}	E322	
+main	packages/kernel/src/repack.rs:35	STAR_CANDIDATES / DICT_SHORTLIST	PARAM	repack search breadth	64 / 1	repack.star_candidates: 64 ; repack.dict_shortlist: 1	E322	
+main	packages/kernel/src/template.rs:42	GAP_DIFF	PARAM	template gap diff threshold	1024	plan.gap_diff: 1024	E322	
+main	packages/kernel/src/matcher.rs:26	MIN_MATCH (= SEED 32) / MAX_CANDIDATES	PARAM	repeat matcher sizes. pilot-runs patch text expects 'MIN_MATCH: usize = 96' and would now fail its assert	32 / 4	match.min: 32 ; match.candidates: 4	E322	
+main	packages/kernel/src/group.rs:176	SHORTLIST	PARAM	group candidate shortlist	8	repack.group_shortlist: 8	E322	
+main	packages/kernel/src/ingest.rs:28	NEIGHBORS	PARAM	neighbours considered at ingest	3	ingest.neighbors: 3	E322	
+main	packages/kernel/src/search.rs:108	MIN_CHUNK / MAX_CHUNK (search)	PARAM	search index chunking	256 / 8192	search.index.chunk: {min=256, max=8192}	E322	
+main	packages/kernel/src/graph.rs:25	MIN_CHUNK / MAX_CHUNK (graph)	PARAM	graph chunking	4096 / 32768	graph.chunk: {min=4096, max=32768}	E322	
+main	docs/experiments/README.md:9	contract: no flags/env	METHOD	experiments vary committed code, never flags; tunables edited on a branch		replace with: fixed command + a committed spec file the run reads (spec diff = experiment diff)	E001+	
+main	docs/experiments/README.md:37	contract: tunables live in code	METHOD	names DEFAULT_READ_WEIGHT, GAP_DIFF, STAR_CANDIDATES, dict sizing, MEASURE/STORE_LEVEL		spec keys under plan./repack./codec.		
+main	packages/kernel/examples/bench.rs:1707	bench --json	OPS	output format (the fixed command uses it)	table	run.format: "json"		
+main	packages/kernel/examples/bench.rs:1708	bench --short-records	METHOD	a flag the contract forbids but the bench reads	off	store.records: "short"	E104	
+main	packages/kernel/examples/bench.rs:1709	bench --markup-layers	METHOD	same: a contract-forbidden flag	off	ingest.markup_layers: true	E112	
+main	packages/kernel/examples/bench.rs:1712	bench --dump-generated DIR	OPS	write the generated corpus and exit (not scoring)		separate tool command		
+main	packages/kernel/examples/bench.rs:1720	bench corpus names	DATA	positional args select corpora	all	bench.corpora: [..]		
+main	packages/kernel/examples/bench.rs:1726	corpora list	DATA	11 corpora as (name, builder fn, graph?) compiled in	md pdf office invoices synthetic-history repo-history repo-graph generated structured transcripts multiformat	bench.corpora: @bench/corpora (each a manifest: source, filter, snapshotting)	E009 E012 E021 E040 E055 E081	
+main	packages/kernel/examples/bench.rs:112	PINNED	DATA	pinned commits and their depth for history corpora	5850f9a:9, e4137ab:38	corpus.repo-history.source: {git="5850f9a", depth=9}		
+main	packages/kernel/examples/bench.rs:116	FROM_HISTORY	DATA	which corpora read which pinned commit	4 rows	part of corpus manifests		
+main	packages/kernel/examples/bench.rs:67	fixtures(exts) filters	DATA	extension lists per fixture corpus; _image_tools excluded	md / pdf / xlsx,docx,pptx	corpus.office.include: ["*.xlsx","*.docx","*.pptx"]		
+main	packages/kernel/examples/bench.rs:86	synthetic_history	PARAM	20 revisions, edit line (i*37)%n, new section every 5th	20 / 37 / 5	corpus.synthetic-history: {revisions=20, stride=37, section_every=5}		
+main	packages/kernel/examples/bench.rs:348	transcripts snapshot cadence	PARAM	snapshot every 75 steps; 40-line ranges; take(30)	75 / 40 / 30	corpus.transcripts: {snapshot_every=75, range_lines=40}	E055	
+main	packages/kernel/examples/bench.rs:1178	generated corpus sizes	PARAM	4000 metric minutes, 6000 log lines, 320x240 mandelbrot, 20000 primes, seed 0x2545f4914f6cdd1d		corpus.generated: {minutes=4000, log_lines=6000, image=[320,240], primes=20000, seed=..}	E021	
+main	packages/kernel/examples/bench.rs:1251	invoices generator	PARAM	20 fields x 30 rows, hash-mixed values mod 100000		corpus.invoices: {..}		
+main	packages/kernel/examples/bench.rs:525	propose_quotes threshold	PARAM	only targets >= 64 KiB get quote proposals	65536	proposers.quote.min_target: "64K"	E056	
+main	packages/kernel/examples/bench.rs:678	proposals.txt	DATA	already data: priced program proposals read from functions/proposals.txt	file	proposers.programs: @functions/proposals.txt	E056	
+main	packages/kernel/examples/bench.rs:694	proposer zstd level	PARAM	zstd level the program proposer prices with	3	proposers.programs.price_level: 3		
+main	packages/kernel/examples/bench.rs:1155	proposed_order (semantic/order.txt)	DATA	already data: semantic grouping order read from a file	file	proposers.order: @semantic/order.txt	E019	
+main	packages/kernel/examples/bench.rs:790	SEARCH_RATE	PARAM	searches per read pass in the score	100.0	workload.heavy.search_rate: 100	E050 E062	
+main	packages/kernel/examples/bench.rs:795	SCORED_QUERIES / SAMPLE_QUERIES seeds	PARAM	query seeds (scored vs sample given to the kernel)	0x12345678 / 0x9e3779b9	bench.seeds: {scored=.., sample=..}	E065	
+main	packages/kernel/examples/bench.rs:811	scored query count	PARAM	grep-like queries scored; min word len >3	100	bench.queries: 100	E062	
+main	packages/kernel/examples/bench.rs:1776	sample query count	PARAM	queries given to the kernel as search_sample	20	plan.workload.sample_size: 20	E065	
+main	packages/kernel/examples/bench.rs:776	range read window	PARAM	4 KiB range read from the middle of each file	4096	bench.range_bytes: 4096	E028	
+main	packages/kernel/examples/bench.rs:925	measure() repeat rule	PARAM	repeat until 300 ms, at most 1000 runs, fastest kept	300 ms / 1000	bench.timing: {min_ms=300, max_runs=1000, pick="fastest"}	E098	
+main	packages/kernel/examples/bench.rs:1065	STORAGE_USD_PER_GB_MONTH	PARAM	storage list price	0.023	prices.storage_gb_month: 0.023	E064	
+main	packages/kernel/examples/bench.rs:1068	PIPELINE_RUNS	PARAM	fresh stores per corpus, fastest kept	3	bench.pipeline_runs: 3	E098	
+main	packages/kernel/examples/bench.rs:1069	CPU_USD_PER_HOUR	PARAM	vCPU list price	0.04	prices.cpu_hour: 0.04	E064	
+main	packages/kernel/examples/bench.rs:1070	RAM_USD_PER_GB_HOUR	PARAM	memory list price	0.005	prices.ram_gb_hour: 0.005	E064	
+main	packages/kernel/examples/bench.rs:1075	DECODE_SECONDS_PER_BYTE	PARAM	CPU per decoded byte for the exchange rate	1e-9	prices.decode_s_per_byte: 1e-9	E069	
+main	packages/kernel/examples/bench.rs:1081	READ_WEIGHT	PARAM	derived planner read_weight (~49) from MONTHLY and prices	formula	plan.read_weight: derive(workload.heavy, prices)	E069	
+main	packages/kernel/examples/bench.rs:1091	MONTHLY	DATA	heavy workload table: ingest 1, repack 1, repack_again 29, read 1000, range 1000, search 100000, fsck 30	7 rows	workload.heavy: @workloads/heavy.tsv	E064 E067	
+main	packages/kernel/examples/bench.rs:1383	ARCHIVE_READS	PARAM	read passes/month in the archive workload (swept by editing, per README)	2.0	workload.archive.reads: 2	E099	
+main	packages/kernel/examples/bench.rs:1388	ARCHIVE_READ_WEIGHT	PARAM	derived north read_weight (~0.00097)	formula	plan.read_weight: derive(workload.archive, prices)	E099	
+main	packages/kernel/examples/bench.rs:1394	NORTH_TOLERANCE	PARAM	margin before a north change counts as worse (also pilot-runs/analyze.py:22 TOL_N)	0.005	gates.north_tolerance: 0.005	E099	
+main	packages/kernel/examples/bench.rs:1013	baseline dictionary sizing	PARAM	dictionary = total/10 clamped 4096..112640; zstd 3 (also bench.rs:1371)		baseline.dict: {fraction=0.1, min=4096, max=112640, level=3}		
+main	packages/kernel/examples/bench.rs:1361	baseline zstd level	PARAM	per-file baseline level	3	baseline.level: 3		
+main	packages/kernel/examples/bench.rs:1622	role report level	PARAM	member alone-size for roles report	zstd 19	report.roles.level: 19	E101	
+main	packages/kernel/examples/bench.rs:1402	north corpora	DATA	north/cases, north/multiformat, north/tables builders	3	bench.north: @bench/north-corpora	E099 E100	
+main	packages/kernel/examples/bench.rs:1794	gates	KEEP	byte-exact reads, search == scan, fsck clean abort the run		keep in code (gates are not tunable)		
+main	packages/kernel/experiments/pilot-runs/drive.py:21	V variants (source patches)	METHOD	sweeps tunables by string-replacing 'const X = ...' in src/ and git checkout to restore; 20 variants; fragile (min-match patch no longer matches matcher.rs:26)		one spec file per variant: base spec + {codec.zstd.store=15} etc.	E322	
+main	packages/kernel/experiments/pilot-runs/drive.py:18	CORPORA	DATA	corpora run in pilots (history corpora left out)	10	bench.corpora subset	E322	
+main	packages/kernel/experiments/pilot-runs/analyze.py:22	TOL_N / TCS	PARAM	north tolerance 0.005, cost tolerances 0.02 and spread+0.0005		gates.* in the same spec	E322	
+main	packages/kernel/experiments/ab/ab_bench.py:40	BATCH / WORDS	PARAM	rows per batch, vocabulary size	2000 / 5000	workload.db: {batch=2000, words=5000}	E377	
+main	packages/kernel/experiments/goal-scorecard/db_first_write.py:28	BASE / SETS	METHOD	flag sets compared (defaults, base, base+write-options, live, live+plain-writes)	5 sets	variants = [@profiles/live, ...]	E354	
+main	packages/kernel/experiments/goal-scorecard/db_first_write.py:170	rows / batch defaults	PARAM		100000 / 2000	workload.db.rows	E354	
+main	packages/kernel/experiments/kept-search/restart_bench.py:31	ROWS/BATCH/WORDS/Q	PARAM	rows, batch, vocabulary, fixed query	11000 / 2000 / 950 / w17 w402 w2210 k=10	workload + queries artifact	E369	
+main	packages/kernel/experiments/served-views/served_views.py:27	VIEWS	DATA	views rules inline as a string (same format as --views FILE)	4 rules	db.views: @views/orders.views	E361 E379	
+main	packages/kernel/experiments/served-views/served_views.py:32	STATUSES / ROWS	DATA	order statuses; 200000 rows		workload.orders: {...}	E379	
+main	packages/kernel/experiments/passage-index/ask_bench.py:15	QUESTIONS	DATA	20 benchmark questions inline	20	queries = @queries/ask-20.txt	E378	
+main	packages/kernel/experiments/ranked-files/rank_bench.py:34	DIM / QUESTIONS / nq	PARAM	vector dim 256, inline questions, 300 queries		queries artifact + rank.files.dim	E388	
+main	packages/kernel/experiments/server-search/search_bench.py:37	FLAGS / dim / queries.tsv	DATA	flags default --live; reads queries.tsv and f32 files (already data)	--live, 256	search spec + @data/queries.tsv	E358	
+main	packages/kernel/experiments/vectors-1m/vec_1m.py:139	nq / checks / modes	PARAM	200 queries; check sizes and modes from argv		variants list	E389	
+main	packages/kernel/experiments/shared-store/two_servers.py:29	BATCHES / FLAGS	PARAM	40 batches	40	workload	E370	
+main	packages/kernel/experiments/real-text/lsa.py:6	K / oversample	PARAM	LSA rank 256, +20 oversampling, randomized SVD	256 / 20	embed.lsa: {k=256, oversample=20}		
+main	packages/kernel/experiments/host-service/heavy_jobs.py:99	WORDS / files	DATA	vocabulary; 3000 files		workload artifact	E362	
+main	packages/kernel/experiments/vector-modes/src/main.rs:358	d / n sizes / seed	PARAM	dimension 256 (argv), n 4096 and 100000, Lcg(327)		experiment-local	E327	
+main	packages/kernel/experiments/vector-modes/src/main.rs:192	MLIR_PASSES	METHOD	lowering pipeline compiled in	11 passes	experiment-local; MLIR_BIN env OPS	E327	
+main	packages/kernel/experiments/net-jit/src/main.rs:345	LOOP net text	DATA	a net in text form inline (Net::parse format)		@nets/loop.net	E282 E288	
+main	packages/kernel/experiments/net-jit/src/main.rs:360	HUB	PARAM	places with more readers than this rechecked by a loop	16	net.hub: 16	E289	
+main	packages/kernel/semantic/embed.py:27	MODEL / REVISION / ONNX_SHA256	METHOD	embedding model, pinned revision and hash	all-MiniLM-L6-v2	proposers.order.embedder: {model, revision, sha256} (weights an artifact)	E019	
+main	packages/kernel/semantic/embed.py:30	MAX_TOKENS / batch	PARAM	truncation 256 tokens, batch 32, mean pooling + L2 norm	256 / 32	proposers.order.embedder.max_tokens: 256	E019	
+main	packages/kernel/semantic/embed.py:91	chain()	METHOD	ordering = greedy nearest-neighbour cosine chain from item 0	greedy	proposers.order.method: "greedy-cosine-chain"	E019	
+main	packages/kernel/semantic/order.txt:1	order.txt	DATA	already data; header records model and method	file	artifact referenced by spec	E019	
+main	packages/kernel/functions/proposals.txt:1	proposals.txt	DATA	already data: function, arg, output id, bytes, decode work	file	artifact referenced by spec	E056	
+main	packages/kernel/functions/write_programs.py:39	MODEL / PRICE	METHOD	program-writer model and its token prices	claude-opus-5-5; $4 / $20 per Mtok	proposers.programs.writer: {model, price}		
+main	packages/kernel/functions/write_programs.py:216	--attempts / --budget-usd	PARAM	LLM attempts per file; spend cap	3 / 3.0	already flags (offline tool)		
+main	packages/kernel/functions/write_programs.py:59	SYSTEM / EXAMPLE	DATA	prompt template inline		@templates/program-writer.txt		
+main	packages/kernel/functions/compile.py:16	SCRATCH / DATA_BASE	KEEP	WASM memory layout of compiled programs	32 MiB / 1024	keep in code (format)		
+main	packages/kernel/functions/README.md:3	interp.wasm / quote.wasm	KEEP	content id names the function in every derivation; rebuild only on purpose		keep (format/identity)	E056	
+main	packages/kernel/realworld/fetch.py:28	DOCUMENTS / SERIES / LARGE	DATA	pinned PyPI packages, versions, kinds and extension filters compiled in	7 + 2 + 1 entries	corpora = @corpora/realworld.tsv		
+main	packages/kernel/realworld/live_bench.py:356	--port/--steps/--seed/--skip	PARAM	already flags	8790 / 400 / 1 / pandas-sdists	workload.live: {steps=400, seed=1}		
+main	packages/kernel/realworld/live_bench.py:40	TEXT extensions	DATA	which extensions count as text for edits	10	@lists/text-ext.txt		
+main	packages/kernel/realworld/selftest.py:147	--history	PARAM	commits checked	200	flag		
+main	packages/kernel/experiments/officeqa	officeqa (BM25 1.2/0.75)	PARAM	NOT on main: no officeqa directory or 'officeqa' string anywhere in the checkout (HEAD 437aef6)	absent			
+PR 80	packages/kernel/experiments/self-loop/loop.json:3	loop.json steps.{candidates,parents,novelty,rank}	METHOD	which step module proposes candidates, picks parents, filters repeats, ranks	catalog / archive / exact+hints / policy	loop.steps: {candidates: catalog, parents: archive, novelty: exact+hints, rank: policy}	E401	ALREADY CONFIG (JSON file in git, read from disk); names resolve to .py modules via importlib, so each method is still repo code
+PR 80	packages/kernel/experiments/self-loop/loop.json:9	loop.json replan	METHOD	re-plan a round only when the findings graph has news	news	loop.replan: news	E401	ALREADY CONFIG
+PR 80	packages/kernel/experiments/self-loop/loop.json:10	loop.json budget_hours	PARAM	test-hours a round may spend	1.0	loop.budget_hours: 1.0	E401	ALREADY CONFIG
+PR 80	packages/kernel/experiments/self-loop/loop.json:11	loop.json seed	PARAM	RNG seed for a round	401	loop.seed: 401	E401	ALREADY CONFIG
+PR 80	packages/kernel/experiments/self-loop/loop.json:12	loop.json novelty.threshold	PARAM	similarity above which a candidate counts as a repeat (embed mode)	0.95	loop.novelty.threshold: 0.95	E401	ALREADY CONFIG
+PR 80	packages/kernel/experiments/self-loop/loop.json:12	loop.json novelty.model / embed_cmd	DATA	embedding model (bge-small) and command for the embed novelty mode	null (not run: weights not downloadable)	loop.novelty.model: artifact:<model id>	E401	ALREADY CONFIG but points at weights outside ikam; should reference a stored model artifact
+PR 80	packages/kernel/experiments/self-loop/loop.json:2	loop.json ref	OPS	ref holding the loop's net history	loop/self	loop.ref: loop/self	E401	ALREADY CONFIG
+PR 80	packages/kernel/experiments/self-loop/catalog.tsv:4	catalog.tsv (16 kernel constants)	DATA	the compiled-in constants a candidate may change and the values to try: MEASURE_LEVEL 3, STORE_LEVEL 19, STAR_CANDIDATES 64, GAP_DIFF 1024, DICT_SHORTLIST 1, SEED 32, MAX_CANDIDATES 4, GROUP_SIZE 64K, group SHORTLIST 8, NEIGHBORS 3, search MAX_CHUNK 8192, graph MIN/MAX_CHUNK 4096/32768, RELATED_MIN 2048, HOLE_COST 8, SEED_POSITIONS 8	values in src/*.rs	repack.measure_level: 3; repack.store_level: 19; repack.star_candidates: 64; template.gap_diff: 1024; ...	E400	KEY FINDING: the loop tunes the system by one-line source diffs on branches exp/400-cand-* and a cargo build per candidate (~130 s); as run-time spec keys a candidate would be a spec, not a branch
+PR 80	packages/kernel/experiments/self-loop/seed.tsv:5	seed.tsv	DATA	22 earlier one-constant results transcribed from the log (E322/E347/E348)	-	loop.seed_history: artifact:<findings ref>	E400	already moved into ikam as ref loop/findings from E401 on
+PR 80	packages/kernel/experiments/self-loop/self.net:1	self.net	DATA	the loop's Petri net (places, transitions, kinds incl. human merge)	-	loop.net: net:self.net@<version id>	E401	ALREADY CONFIG (net text file), but `ikam net NETFILE` reads it from a disk path, not from the store; PR 118 adds nets in the tree
+PR 80	packages/kernel/experiments/self-loop/fixed.py:16	COST / NORTH corpus lists	DATA	which corpora score a candidate (7 cost, 3 north; 4 history corpora left out)	md,pdf,office,invoices,synthetic-history,generated,multiformat / north/*	score.corpora.cost: [...]; score.corpora.north: [...]	E400	protected on purpose (guard); could be a separate hashed scoring spec the loop cannot write
+PR 80	packages/kernel/experiments/self-loop/fixed.py:21	TOL_N / TOL_C / BUDGET_SHARE	PARAM	keep-rule tolerances and share of pool time a policy is judged on	0.005 / 0.02 / 0.5	score.tol_north: 0.005; score.tol_cost: 0.02; score.budget_share: 0.5	E400	protected on purpose
+PR 80	packages/kernel/experiments/self-loop/fixed.py:25	PROTECTED / BRANCH / POLICY_KEYS / STEP_KINDS	KEEP	guards: hashed files, writable branch pattern, policy shape, allowed step kinds	-	-	E400	safety guards must stay code (or a sealed spec the loop cannot edit)
+PR 80	packages/kernel/experiments/self-loop/policy.py:69	improve(n=64) / adopt margin 0.01 / radius x1.25	PARAM	meta step: variants tried, margin to adopt, search-radius growth	64 / 0.01 / 1.25	loop.meta: {variants: 64, adopt_margin: 0.01, widen: 1.25}	E400	hard-coded in the step code, not in loop.json
+PR 80	packages/kernel/experiments/self-loop/steps/parents.py:20	parent weight sigmoid(-dn/TOL_N)/(1+children)	METHOD	how parents are drawn from the archive (DGM-style)	sigmoid/children	loop.parents.weight: sigmoid_dn_over_children	E401	
+PR 80	packages/kernel/experiments/self-loop/findings.py:~120	used-up hint (>=20 measured, no keep)	PARAM	when a constant is marked used up	20	loop.hints.used_up_after: 20	E401	
+PR 80	packages/kernel/src/bin/ikam/netcmd.rs:36	ikam net --ref	OPS	ref a net's history is kept on	net/<name>	net.ref: net/<name>	E401	new subcommand that runs any net file: the generic 'run this configuration' entry point
+PR 82	packages/kernel/src/bin/ikam/main.rs:578; src/repo.rs:205	--screen-trials / Repo::screen_trials	METHOD	estimate each level-19 block/context trial at level 3 and skip it unless within margin	off	repack.trials.screen: true	E390	in the repack fingerprint; can lose a little size (+0.004% at 20 MB)
+PR 82	packages/kernel/src/repack.rs:1385	SCREEN_MARGIN	PARAM	how close the fast estimate must come to the best cost to build the trial	0.05	repack.trials.screen_margin: 0.05	E390	
+PR 82	packages/kernel/src/bin/ikam/main.rs:582; src/repo.rs:211	--trial-threads N|all / Repo::trial_threads	OPS	run store-level trials ahead on N threads (same bytes)	0 (off)	repack.trial_threads: all	E390	pure resource knob; same stored bytes
+PR 82	packages/kernel/src/bin/ikam/main.rs:588; src/repo.rs:216	--trial-log FILE / Repo::trial_log	OPS	append one TSV line per repack trial to a file	none	repack.trial_log: ref:logs/trials (or a path)	E390	diagnostic output; could be written as an ikam artifact so a spec run keeps its own evidence
+PR 82	packages/kernel/src/dict.rs:230; src/matcher.rs:96	DICT_FRAMER reuse; matcher arena index	KEEP	fixes on by default: reuse dictionary compressor per thread; seed candidates in one arena	on	-	E390	same bytes; implementation detail, no choice
+PR 83	packages/kernel/src/bin/ikam/main.rs:347; src/repo.rs:142	--fold-flush N / Repo::catch_up_flush	PARAM	write the kv view every N folded events during a deferred catch-up (memory vs store growth)	0 (once at end)	db.serve.fold_flush: 100000	E392	needs --defer-kv; deliberately not part of the --live preset
+PR 83	packages/kernel/src/db.rs:320	CATCH_UP_PAGE	PARAM	log events read per page while catching the kv view up	1024	db.catch_up.page: 1024	E392	
+PR 84	packages/kernel/src/bin/ikam/main.rs:426; src/repo.rs:309	--lean-ledger / Repo::lean_ledger	METHOD	ledger keeps record ids instead of decoded derivations (resident 1,026 -> 293 MB)	off; not in --live	db.serve.ledger: lean	E391	E415 (PR 103) measures it again on a collector; candidate for the --live profile
+PR 85	packages/kernel/experiments/search-off-lock/off_lock.py:~20	off_lock.py BATCH / query	DATA	workload: 2,000-row batches, fixed search query	-	workload.batch: 2000; workload.query: ...	E394	--build-off-lock was branch-only and discarded; no option in the diff
+PR 86	packages/kernel/experiments/mixed-load/mixed_load.py:209	mixed_load.py argv (rows, mix, option sets)	DATA	workload shape and option sets compared, passed as argv strings	-	workload = artifact:<workload spec>	E393	E395/E396 not built
+PR 89	packages/kernel/experiments/agent-workload/agent_workload.py:~30	agent_workload.py WORDS, sessions, seeds	DATA	synthetic agent sessions (200, seeds 397/398) and vocabulary	-	workload = artifact:<workload spec>	E397	measurement only
+PR 100	packages/kernel/experiments/collector/collector_load.py:~30	collector_load.py TICK / jobs / items / days	DATA	collector workload: 8 jobs x 250 items every 900 s for 3 days	-	workload.collector: {jobs: 8, items: 250, tick_s: 900, days: 3}	E412	also adds Repo::into_store (API, KEEP)
+PR 103	docs/experiments/log.md	(log only)	KEEP	measures --lean-ledger, --plain-writes and catch-up fold on the collector	-	-	E415	no code; shows these options are a per-workload profile choice
+PR 87	packages/kernel/src/bin/ikam/mcp.rs:724	MODERN_VERSIONS	KEEP	MCP per-request protocol versions answered	[2026-07-28]	-	E406	protocol support; always on, no switch
+PR 87	packages/kernel/src/bin/ikam/mcp.rs:732	LIST_TTL_MS	OPS	how long a client may cache server/discover and tools/list	3,600,000	mcp.list_ttl_ms: 3600000	E406	
+PR 87	packages/kernel/src/bin/ikam/mcp.rs:734	INSTRUCTIONS	DATA	server instructions text sent to agents	compiled-in string	mcp.instructions: artifact:<text id>	E406	prompt text compiled into the binary
+PR 88	packages/kernel/src/bin/ikam/mcp.rs:41,910	--skills [PATH]	METHOD	serve MCP skills: built-in only, or also skill folders under PATH at the ref head	off	mcp.skills: {builtin: true, path: skills/}	E407	store skills are already read from ikam at the ref head (versioned) - good pattern
+PR 88	packages/kernel/src/bin/ikam/mcp.rs:905	BUILTIN_SKILL_MD (include_bytes skills/ikam-store/SKILL.md)	DATA	the built-in how-to skill compiled into the binary	compiled-in	mcp.skills.builtin: artifact:<skill tree id>	E407	a document compiled in; could ship as a stored skill folder
+PR 88	packages/kernel/src/bin/ikam/mcp.rs:770	SKILL_INSTRUCTIONS	DATA	instructions text used when --skills is on	compiled-in	mcp.instructions.with_skills: artifact:<text id>	E407	
+PR 88	packages/kernel/src/bin/ikam/mcp.rs:899	SKILLS_PAGE	OPS	skills per skills/list page	50	mcp.skills.page: 50	E407	
+PR 88	packages/kernel/src/bin/ikam/mcp.rs:901	SKILL_MAX_FILES / SKILL_MAX_BYTES	KEEP	the MCP skills extension's per-skill limits	512 / 16 MiB	-	E407	protocol limits, refuse above
+PR 90	packages/kernel/src/bin/ikam/main.rs:938	--edit-journal	OPS	sync every answered live edit to <store>/live-journal before answering; replay at start	off	live.durability: journal	E398	durability mode; refused with --deferred-sync
+PR 90	packages/kernel/src/bin/ikam/live.rs:1249	JOURNAL file name	KEEP	journal path in the store folder	live-journal	-	E398	
+PR 91	packages/kernel/src/bin/ikam/main.rs:327	--view-chunk BYTES	PARAM	chunk target for served views' graphs (1K..1M)	off (4K..32K)	db.serve.views.chunk: 4096	E399	needs --views FILE; bounds become part of the views' rules (kept views rebuilt when they differ)
+PR 91	packages/kernel/src/repo.rs:264; src/graph.rs:42	Repo::graph_cut (was MIN_CHUNK/MAX_CHUNK)	PARAM	graph chunk bounds for every graph write	(4096, 32768)	graph.cut: [4096, 32768]	E399	GOOD PATTERN: compile-time constants turned into a run-time field
+PR 91	packages/kernel/src/bin/ikam/dbviews.rs:304	view chunk min = max/8	PARAM	lower chunk bound as a fraction of --view-chunk	1/8	db.serve.views.chunk_min: max/8	E399	hidden ratio
+PR 92	packages/kernel/src/rowpack.rs:226	rowpack Context::train (trained per-table context)	DATA	shapes, per-slot dictionaries, digit widths, templates learned from a sample	not wired into the store	table.<t>.row_codec: rowpack:artifact:<context id>	E402	Context::to_bytes exists: a natural stored artifact a table spec could reference
+PR 92	packages/kernel/src/rowpack.rs:35,231	SHAPES_MAX / min count 2	PARAM	most shapes a context holds; values/shapes kept only if seen twice	4096 / 2	rowpack.train: {max_shapes: 4096, min_count: 2}	E402	
+PR 92	packages/kernel/src/rowpack.rs:29-43	MAGIC, DICT_MAX/TEMPLATES_MAX 255, slot tags	KEEP	context format: one-byte indexes, 2-bit tags	-	-	E402	format
+PR 92	packages/kernel/examples/rowpack.rs:31	bench zstd level / dict sizes	PARAM	comparison baseline settings	level 3; three dict sizes	bench.rowpack.zstd_level: 3	E402	harness
+PR 93	packages/kernel/src/bm25.rs:553	bm25_view_build_with_stats / put_table_stats	METHOD	gather column statistics in the BM25 view build pass and keep them as derived content	off unless called (API)	db.views.bm25.stats: true	E403	library API only, no CLI
+PR 93	packages/kernel/src/colstats.rs:18	HLL precision P	PARAM	2^P HyperLogLog registers	12	stats.hll_precision: 12	E403	stats are stored as derived JSON: params must travel with the artifact
+PR 93	packages/kernel/src/colstats.rs:20	CATEGORIES_MAX	PARAM	most distinct values a column's value counts follow	256	stats.categories_max: 256	E403	
+PR 93	packages/kernel/src/colstats.rs:22	t-digest DELTA	PARAM	t-digest compression (buffer 20*DELTA)	100	stats.tdigest_delta: 100	E403	
+PR 94	packages/kernel/src/bin/ikam/main.rs:202	--disk-guard	OPS	refuse ingest/commit/repack when free space is short of an estimate; gc after a full disk	off	store.disk_guard: true	E404	
+PR 94	packages/kernel/src/bin/ikam/diskguard.rs:20	slack(): need/10 clamped 1..64 MiB	OPS	room kept free beyond the estimate	10%, 1-64 MiB	store.disk_guard.slack: {share: 0.1, min: 1MiB, max: 64MiB}	E404	
+PR 94	packages/kernel/src/bin/ikam/diskguard.rs:~106	estimate(): ingest 2x input + store, commit 1x, repack 1x store	PARAM	per-command write estimates	2 / 1 / 1	store.disk_guard.estimate: {ingest: 2.0, commit: 1.0, repack: 1.0}	E404	
+PR 94	packages/kernel/src/bin/ikam/diskguard.rs:85,139	block size fallback 4096; guarded = ingest|commit|repack	OPS	per-file minimum and which commands are checked	4096; 3 commands	store.disk_guard.commands: [ingest, commit, repack]	E404	
+PR 95	packages/kernel/src/colstats.rs:451; examples/bm25_build.rs:80	TableStats::with_zones(zone_rows)	PARAM	min/max/nulls per zone of N rows in the stats pass	off; 4096 in the example	stats.zones.rows: 4096	E405	API only
+PR 96	packages/kernel/src/bin/ikam/main.rs:353; src/repo.rs:248	--bm25-pack BYTES / Repo::bm25_pack	METHOD	BM25 postings as one content per term vs packed into shared contents as ranges (15k vs 214k objects)	0 (one content per term)	db.views.bm25.postings: packed; db.views.bm25.pack_bytes: 4096	E408	method choice with a size parameter
+PR 98	packages/kernel/src/repo.rs:244	Repo::float_planes	METHOD	let repack try zstd of 4 byte planes for float content	off (no CLI flag)	repack.codecs.planes: true	E410	in repack fingerprint; the PR found repack's re-plan copies Repo fields by hand and had missed this one
+PR 98	packages/kernel/src/planes.rs:42	MIN_LEN	PARAM	smallest content ever split into planes	4096	repack.planes.min_len: 4096	E410	
+PR 98	packages/kernel/src/planes.rs:50	THRESHOLD	PARAM	popcount-KL divergence above which planes are tried	0.005	repack.planes.kl_threshold: 0.005	E410	predictor also samples at most 16,384 values (hidden)
+PR 98	packages/kernel/src/dict.rs:506	encoding tag "V"	KEEP	new plain encoding: zstd frame of byte planes	-	-	E410	FORMAT: readers accept V whatever the setting; adding it is a format decision
+PR 99	packages/kernel/src/repo.rs:244	Repo::tensor_cuts	METHOD	cut safetensors files at tensors when written (concat record)	off (no CLI flag)	ingest.cut.safetensors: by_tensor	E411	measured: no byte gain, 'not worth turning on' - candidate to drop rather than configure
+PR 99	packages/kernel/src/tensors.rs:14	MIN_FILE	PARAM	smallest file cut	64 KiB	ingest.cut.safetensors.min_file: 65536	E411	
+PR 99	packages/kernel/src/tensors.rs:18	MAX_TENSORS	OPS	most tensors a file may name and still be cut	4096	ingest.cut.safetensors.max_tensors: 4096	E411	
+PR 101	packages/kernel/src/bin/ikam/main.rs:1208	db squash [--cold [--group]]	OPS	maintenance command: drop history to head, gc, compact; then cold pass (grouped)	-	ops.squash: {cold: true, group: false}	E414	a command, not a mode; gives up history
+PR 101	packages/kernel/src/bin/ikam/main.rs:582	CLI refuses a pack store	KEEP	correctness: commands that read an FsStore now refuse a pack store	-	-	E414	
+PR 102	packages/kernel/src/bin/ikam/main.rs:337	--fold-idle MS	PARAM	fold a database's deferred appends after MS of no appends	off	db.serve.fold_idle_ms: 1000	E413	needs --defer-kv/--live
+PR 102	packages/kernel/src/bin/ikam/dbserve.rs:951	idle checker period clamp(MS,10,1000)/4, min 5 ms	OPS	how often the idle fold checker wakes	derived	db.serve.fold_idle_poll_ms: auto	E413	hidden constant
+PR 104	packages/compute/Cargo.toml:1	ikam-compute crate (opt-in)	KEEP	separate crate depending on the kernel, not a cargo feature	not built by default	-	E430	packaging; libm pinned =0.2.16 for bit-identical math (KEEP)
+PR 104	packages/compute/src/solve.rs:30	solve::Options {tol, max_iter, max_cg, budget}	PARAM	Newton-CG stopping rules	1e-10 / 100 / 1000 / false	compute.solve: {tol: 1e-10, max_iter: 100, max_cg: 1000, budget: false}	E430	already a run-time struct, but only set from caller code
+PR 104	packages/compute/src/solve.rs:95,229	Armijo c=1e-4, halving 0.5, step floor 1e-12	PARAM	line search	1e-4 / 0.5 / 1e-12	compute.solve.line_search: {c1: 1e-4, shrink: 0.5, min_step: 1e-12}	E430	hidden; E439 found the Armijo slack misses cancellation rounding
+PR 104	packages/compute/src/solve.rs:~115,347	CG forcing min(0.5, sqrt|g|); adjoint CG rel residual 1e-12	PARAM	inner solve accuracy	-	compute.solve.cg: {forcing: sqrt_capped_0.5, adjoint_rtol: 1e-12}	E430	hidden
+PR 104	packages/compute/src/memo.rs:22 (eval_stored vs eval_graph_stored)	stored evaluation per node vs whole graph	METHOD	memo granularity (2,332 us/node vs 82 us/graph first, 4 us reuse)	chosen by API call	compute.eval.record: whole_graph	E431	MEMO_PREFIX 'memo/' is layout (KEEP)
+PR 104	packages/compute/src/tensor.rs:18; src/pinned.rs:17	tensor MAGIC ikT1; CANONICAL_NAN	KEEP	tensor content format; canonical NaN bits	-	-	E430	format/determinism
+PR 104	packages/compute/examples/engine_numbers.rs:18	elastica / rod model in Rust	DATA	model definition (n, length, EI, M, P) built in code	-	model = artifact:<op graph id>; params = artifact:<table>	E430	op graphs are already graph objects; the model could be a stored graph plus a parameter file
+PR 105	packages/kernel/src/bin/ikam/host.rs:183	host config: explorer HOSTNAME / title / about / link NAME GROUP URL LABEL	OPS	which host names serve the explorer and what each project shows	none	host.explorer: [localhost]; host.project.<n>.title/about/links	E440	ALREADY CONFIG (host config file on disk)
+PR 105	packages/kernel/src/bin/ikam/explorer.rs:13	explorer page HTML/CSS	DATA	page template compiled into the binary	compiled-in	host.explorer.template: artifact:<template id>	E440	
+PR 105	packages/kernel/scripts/explorer-demo.sh:1	explorer-demo.sh (one demo store per use case; PORT, EXPLORER, PAGES 3000, ENWIK, LINKS)	DATA	a build recipe: which demo projects to build, from which corpora, with which links	env vars	demo spec: projects = [{name, corpus: artifact:..., links: [...]}]	E440	KEY FINDING: this script is a 'build this with these parameters' spec in bash; corpora/use cases fit the templates/corpora store idea
+PR 106	packages/kernel/src/semantic.rs:66	SPLIT keys (datasets, relationships, metrics, ontology, concept_mappings)	DATA	which top-level YAML keys become one fragment per item (Ossie schema)	Ossie	semantic.cut.split_keys: [...]	E419	schema profile compiled in; another YAML schema needs code
+PR 106	packages/kernel/src/semantic.rs:74	NAME_KEYS (name, concept, vendor_name)	DATA	keys that name an item	Ossie	semantic.cut.name_keys: [...]	E419	
+PR 106	packages/kernel/src/semantic.rs:768,799	certify_net() / merge_net()	DATA	the certify (review->certified, human) and merge-in (offered->authorized->merged) workflows built as Net structs in Rust	compiled-in	semantic.certify.net: net:certify.net@<ver>; semantic.merge.net: net:merge-in.net@<ver>	E419	should be .net files in the tree (PR 118 format)
+PR 106	packages/kernel/src/semantic.rs:57-63,702	DEFS_DIR semantic, _order, _links, MERGE_REF merge-in, APPROVAL_TAG	KEEP	tree layout and seal tag	-	-	E419	layout/format
+PR 107	packages/compute/src/path.rs:331	PathOptions {ds, ds_min, ds_max, psi, tol, max_iter, target_iter, max_steps, max_jump}	PARAM	arc-length continuation step control	0.05/1e-8/1.0/1.0/1e-10/12/4/1000/1.5	compute.path: {ds: 0.05, ds_min: 1e-8, ds_max: 1.0, psi: 1.0, tol: 1e-10, max_iter: 12, target_iter: 4, max_steps: 1000, max_jump: 1.5}	E439	already a struct with Default
+PR 107	packages/compute/src/dynamics.rs:15	Scheme {ExplicitEuler, SymplecticEuler, VelocityVerlet}	METHOD	time-stepping integrator	caller picks	compute.dynamics.scheme: velocity_verlet	E439	
+PR 107	packages/compute/src/path.rs (minimize_constrained)	prescribed values by null-space Newton-CG	METHOD	constraint handling method	only method	compute.constraints: null_space	E439	single method today
+PR 107	packages/compute/examples/e439_paths.rs:27,121,375	rod/truss/pendulum constants (LEN, SA, SB, A, H0, EA)	DATA	test models in code	-	models = artifact:<cases>	E439	harness
+PR 108	packages/kernel/src/bin/ikam/host.rs:198	host config: share-rank NAME	METHOD	let a project's folder shares answer ranked/vector search with scope-only BM25 statistics	off	host.project.<n>.share_rank: true	E416	ALREADY CONFIG (host config line)
+PR 108	packages/kernel/src/bin/ikam/host.rs:202	host config: file-vectors NAME PREFIX	DATA	vectors for a project's files, read from a store prefix	none	host.project.<n>.file_vectors: <prefix>	E416	ALREADY CONFIG and references data in ikam - good pattern
+PR 108	packages/kernel/src/bin/ikam/host.rs:829	fuse=rrf|convex, alpha (per request)	METHOD	fusion of BM25 and vector scores	convex, fusion::DEFAULT_ALPHA	search.fuse: convex; search.alpha: <DEFAULT_ALPHA>	E416	already run-time per request; the default is compiled in
+PR 108	packages/kernel/src/bin/ikam/host.rs:283	RANKED_SCOPES	OPS	scope indexes kept per project	8	host.share_rank.cache_scopes: 8	E416	
+PR 109	packages/kernel/src/merge.rs:59	MergeOptions { lines }	METHOD	merge a file changed on both sides line by line vs conflict	off; host: lines=1 per request	merge.files: by_lines	E417	per-request already on host merge/accept
+PR 109	packages/kernel/src/merge.rs:424	Algorithm::Myers	METHOD	line diff algorithm behind the merge	Myers (similar crate)	merge.lines.diff: myers	E417	hard-coded; similar also offers Patience/Lcs
+PR 109	packages/kernel/src/merge.rs (clash rules)	adjacent edits do not clash; same-place inserts clash	METHOD	conflict policy (differs from git merge-file)	-	merge.lines.adjacent: merge	E417	policy choice: 1,436 adjacent cases merge that git refuses
+PR 109	packages/kernel/src/merge.rs	NUL byte => binary => Conflict::Path	KEEP	binary detection for line merge	-	-	E417	
+PR 110	packages/kernel/src/bin/ikam/host.rs:149	host config: skip-busy-commits	OPS	commit round skips a project whose lock is held	off	host.commit.skip_busy: true	E418	ALREADY CONFIG
+PR 110	packages/kernel/src/bin/ikam/host.rs:156; live.rs:89	host config: tree-cache ENTRIES / Live::tree_cache_max	OPS	bound a project's tree cache	off (unbounded)	host.project.tree_cache: 200000	E418	ALREADY CONFIG
+PR 110	packages/kernel/src/bin/ikam/live.rs:351	tree cache eviction = clear all	METHOD	what happens at the bound	clear	host.project.tree_cache.evict: clear	E418	hidden; LRU not tried
+PR 110	packages/kernel/src/bin/ikam/host.rs:150	host config: heavy-nice N	OPS	nice value of maintenance threads (Linux, 1-19)	off	host.heavy.nice: 10	E418	ALREADY CONFIG
+PR 110	packages/kernel/src/bin/ikam/host.rs (main:858)	commit round period 250 ms	OPS	timed commit round interval	250 ms	host.commit.round_ms: 250	E418	existing hidden constant the PR's doc relies on
+PR 111	packages/kernel/src/answers.rs:41	Query {Get, Sum, CountEq}	METHOD	the closed set of deterministic queries an answer can pin	3 kinds	answers.query: func:<stored function id>	E421	queries compiled in; a stored WASM function would make them data
+PR 111	packages/kernel/src/answers.rs:35	MAGIC ikam-answer/1	KEEP	answer record format	-	-	E421	AnswerKind pure/recorded is already per record
+PR 112	packages/kernel/src/joinkeys.rs:41	UNIQUE_SHARE	PARAM	distinct/rows share for a parent to count as unique	0.95	joinkeys.unique_share: 0.95	E420	
+PR 112	packages/kernel/src/joinkeys.rs:43	DISTINCT_SLACK	PARAM	slack on distinct-estimate comparison	1.05	joinkeys.distinct_slack: 1.05	E420	
+PR 112	packages/kernel/src/joinkeys.rs:182	word prefix >= 3 letters; marker needs >= 2 tables	PARAM	name matching heuristics	3 / 2	joinkeys.names: {min_prefix: 3, marker_min_tables: 2}	E420	markers are learned from the tables (no fixed list) - good
+PR 112	packages/kernel/src/joinkeys.rs (propose)	propose(min_score, embedder)	DATA	name-score threshold and optional name embedder (E387 weights)	caller; no embedder	joinkeys.min_score: <x>; joinkeys.embedder: artifact:<model id>	E420	model weights should be a stored artifact
+PR 112	packages/kernel/experiments/join-keys/tpcds_gen.py:1	TPC-DS-shaped generator	DATA	test corpus generator (187k/300k rows)	-	corpus = artifact:<generated tables>	E420	
+PR 113	packages/kernel/src/bin/ikam/dbserve.rs:483	binary=base64 (db serve, per request)	KEEP	answer non-UTF-8 values as {"base64":...} instead of 415	off	-	E434	API format choice already per request
+PR 113	packages/kernel/src/bin/ikam/host.rs:681	host records answer base64 by default	KEEP	format change on the host records route (was lossy)	on	-	E434	FORMAT CHANGE: needs a decision, not config
+PR 114	packages/kernel/src/share.rs:64	Scope::Records { content }	METHOD	a records share also carries the content its records name	off	share.scope: records-content:START..END	E437	already data (sealed in the share by its issuer); scope kind byte 5 is a FORMAT addition (KEEP)
+PR 115	packages/kernel/src/worktree.rs:32	Edit::PutGraph { path, id }	KEEP	new edit kind	-	-	E438	API capability, no choice
+PR 116	packages/compute/src/ir.rs (Op::Within)	Op::Within { ulp, abs, rel, local }	KEEP	nondeterminism bound stored as a node in the op graph	absent	-	E442	GOOD PATTERN: the parameter is data inside the versioned graph; encoding within:<...> is a format addition
+PR 116	packages/compute/src/eval.rs:21	Arith { Pinned, Host }	METHOD	pinned vs host float arithmetic	Pinned	compute.eval.arith: pinned	E442	
+PR 116	packages/compute/src/bounds.rs (fill_from_prediction factor)	prediction factor	PARAM	multiplier from predicted error to stored abs bound	caller	compute.bounds.factor: <x>	E442	U and TINY consts are KEEP
+PR 117	packages/kernel/src/step.rs:39	Design { Run, Wrapped }	KEEP	how a recorded step's record is stored (Run object tag E vs wrapped derivation)	both kept; E441 recommends Run	-	E441	FORMAT DECISION: pick one and delete the other; not a config
+PR 117	packages/kernel/src/func.rs:73	BUILTINS += wasm-float, within-f64, recorded	KEEP	builtin function table (append-only order)	-	-	E441	format
+PR 117	packages/kernel/src/wasm.rs:47; src/step.rs	step kind pure / pinned-float / recorded; Floats::Pinned	METHOD	what a stored step may do with floats	pure	step.kind: pinned-float	E441	already chosen per record by whoever records the step - good pattern
+PR 117	packages/kernel/src/net.rs:138	net_fire_step Step	METHOD	fire net transitions through derivation/recorded steps	API	net.fire: through_steps	E441	
+PR 118	packages/kernel/src/net.rs:1258	put_net_file / net_file / net_files	KEEP	nets as canonical text at a path in a commit's tree; version id = content id	-	net = net:<path>@<version id>	E422	ALREADY CONFIG-IN-IKAM: the format a build spec can reference
+PR 118	packages/kernel/src/net.rs:1341	net_track_versions	METHOD	each firing names the net version it ran under	off; per net via db key net/<name>/ver	net.track_versions: true	E422	switched on by data, not compiled; firing record gains 'net <id>' line (format)
+PR 119	packages/kernel/experiments/vector-modes/src/matrix.rs:181,667	LEVELS / CLANG mode tables	DATA	execution modes compared (x86-64 levels, clang -march sets, Cranelift, wasmi)	23 modes	modes = artifact:<mode matrix>	E423	harness; the matrix is a spec
+PR 119	packages/kernel/experiments/vector-modes/src/matrix.rs:1037,750	SIZES; MLIR_BIN env	OPS	vector sizes; path to mlir-opt	[64,1024,16384]; unset	bench.sizes: [...]	E423	harness
+PR 120	packages/kernel/src/repo.rs:273; examples/bench.rs:1747	Repo::planner / bench --planner FILE	METHOD	learned decision trees skip grouping proposals and codecs predicted to lose	None (off); no ikam CLI flag	repack.planner: artifact:<model id>	E425	model text is hashed into the repack fingerprint
+PR 120	packages/kernel/experiments/learned-planner/model.txt:1	model.txt	DATA	trained trees, 'site candidate node feature threshold left right value'	committed to git	repack.planner.model: artifact:<model id>	E425	KEY FINDING: a trained model kept in git; should be an ikam artifact with its training spec
+PR 120	packages/kernel/experiments/learned-planner/plan_log.jsonl:1	plan_log.jsonl	DATA	~2,400 planner records used for training	committed to git	planner.train.records: artifact:<log id>	E425	training corpus in git
+PR 120	packages/kernel/src/repo.rs:277; examples/bench.rs:1753	Repo::plan_log / bench --plan-log FILE	OPS	record each planner choice for training	None	repack.plan_log: ref:logs/planner	E425	
+PR 120	packages/kernel/src/planner.rs:33	BUILD_AT	PARAM	predicted win chance below which a candidate is not built	0.5	repack.planner.build_at: 0.5	E425	
+PR 120	packages/kernel/experiments/learned-planner/train.py:42,51,173	TRAIN corpora, RATE 1.0, DEPTH 3, min_samples_leaf 2	PARAM	training recipe	-	planner.train: {corpora: [...], rate: 1.0, depth: 3, min_leaf: 2}	E425	
+PR 120	packages/kernel/src/group.rs:176; src/planner.rs (group_features, codec_features)	PROPOSALS 5; feature sets	KEEP	candidate indices and features the model is keyed by	-	-	E425	a model is tied to these; changing them invalidates models
+PR 121	docs/experiments/log.md	(docs only: week scorecard)	NONE	no code; scorecard records goal G5 'trade-offs as options: every new behaviour this week is off by default'	-	-	E445	context for the pattern; no option added
+PR 122	packages/kernel/src/sampler.rs:194	sampler::Spec {seed,fanout,hops,batch,index,targets}	PARAM	neighborhood sampling parameters per batch	caller (example: seed 7, fanout 10, hops 2, batch 256)	sample = {seed=7, fanout=10, hops=2, batch=256, targets=files}	E427	ALREADY SPEC-LIKE: canonical text 'ikam-sample/1 seed=.. fanout=.. hops=.. batch=.. index=.. targets=..' stored as content and named by the sample/1 derivation
+PR 122	packages/kernel/src/sampler.rs:185	sampler::Targets {All, Files}	METHOD	which nodes a batch's roots are drawn from	per Spec	sample.targets: files	E427	in Spec text
+PR 122	packages/kernel/src/sampler.rs:239	Spec::parse hops<=8, fanout>0, batch>0	KEEP	validation bounds on a spec	hops max 8	-	E427	correctness/limits; keep in code
+PR 122	packages/kernel/src/sampler.rs:346	seeded Feistel root order + Floyd fanout choice (uniform only)	METHOD	sampling algorithm; weighted / most-recent sampling not offered	uniform	sample.method: uniform	E427	log Not done: weighted and recent sampling; would be a named method in a spec
+PR 122	packages/kernel/src/sampler.rs:52	View node features (kind, file type, length)	METHOD	feature set a view carries is compiled in	kind,file type,length	sample.view.features: [kind, filetype, len]	E427	feature set is code; a spec could name it if more are added
+PR 122	packages/kernel/src/sampler.rs:525	Sampler::stream(specs, capacity)	OPS	producer channel capacity (batches in flight)	caller (1 or 8 measured)	runtime.sample.stream_capacity: 8	E427	memory knob, not part of results
+PR 122	packages/kernel/src/sampler.rs:34	VIEW_MAGIC / BATCH_MAGIC / PIN_MAGIC	KEEP	encodings of view, batch, pin contents	/1	-	E427	format
+PR 122	packages/kernel/src/func.rs:89	BUILTINS appended sample/1, fragment-view/1	KEEP	builtin list is append-only (short records store positions)	-	-	E427	format
+PR 122	packages/kernel/examples/e427_sampler.rs:100	SEED, FANOUT, HOPS, BATCH, BENCH_EPOCHS, SYNTHETIC_FILES, SYNTHETIC_BATCHES	PARAM	experiment run parameters compiled into the example	7, 10, 2, 256, 50, 200000, 2000	run.e427: {seed=7, fanout=10, hops=2, batch=256, epochs=8}	E427	candidates for a run spec stored beside results
+PR 122	packages/kernel/examples/e427_sampler.rs:110	ARCHIVE_READ_WEIGHT	PARAM	planner read weight used for the repack	0.00097	store.read_weight: 0.00097	E427	same cost-model number recurs in E460 as a formula
+PR 122	packages/kernel/examples/e427_sampler.rs:84	NET_V1 (net text 'trainer' as a const)	DATA	the workflow net (pick human, view cmd, train cmd) is a string in the example	net trainer 1	net = artifact('nets/trainer.net')	E427	net text form already exists (E422); the net is stored at nets/trainer.net once run, but its source is compiled in
+PR 122	packages/kernel/experiments/sampler-trainer/src/main.rs:206	trainer config frame (classes, hidden, fanout, lr)	PARAM	hyperparameters read from a config content passed as the Run's first input	caller text	train.model: {kind=mlp2, hidden=.., lr=..}	E427	ALREADY SPEC-LIKE: config is a content input of the recorded Run, so it is versioned and in lineage
+PR 122	packages/kernel/experiments/sampler-trainer/src/main.rs:239	AdamW ParamsAdamW::default() except lr	PARAM	betas, eps, weight decay compiled in	candle defaults	train.optimizer: adamw{lr=.., beta1=0.9, beta2=0.999, wd=0.01}	E427	not in the config content, so not in lineage
+PR 122	packages/kernel/experiments/sampler-trainer/src/main.rs:114	two-layer MLP, input dim 2+2*(classes+3), init scale 1/sqrt(cols)	METHOD	model architecture compiled into the trainer	mlp2	train.model.kind: mlp2	E427	program content hashes the source, so a change is a new program id
+PR 122	packages/kernel/experiments/sampler-trainer/src/main.rs:221	RAYON_NUM_THREADS default 1	OPS	trainer threads	1	runtime.trainer.threads: 1	E427	bit-identical at 1-4 threads here
+PR 122	packages/kernel/examples/e427_sampler.rs:182	program content 'ikam-program/1' (Cargo.toml, Cargo.lock, src/*, binary blake3)	KEEP	how an outside program is named as a content	-	-	E427	EXISTING MECHANISM: a program as a content of its sources; log says toolchain version should be added
+PR 123	packages/kernel/src/stepcache.rs:48	StepKey {func,args,kind,platform}	OPS	platform tag a cached step is filed under (steps/<group>/<platform>)	caller tag	steps.cache.platform: x86-64-v3	E428	platform is deployment data; belongs in run config
+PR 123	packages/kernel/src/stepcache.rs:29	StepKind {Recorded, Float}	METHOD	who runs a step on a miss (caller closure or kernel WASM floats)	per call	steps.kind: recorded	E428	
+PR 123	packages/kernel/src/stepcache.rs:25	STEP_CACHE_REFS 'steps/'	KEEP	ref namespace for cache entries	steps/	-	E428	layout
+PR 123	packages/kernel/src/object.rs:144	Run.props (name,value) pairs	KEEP	record props encoded only when set	empty	-	E428	EXISTING MECHANISM: a Run can carry name=value props; a natural carrier for the parameters a step ran with
+PR 123	packages/kernel/experiments/step-cache/src/main.rs:56	train-gd CONFIG text 'iters=400 lr=0.05' (jitter=clock)	PARAM	iterations, learning rate of the outside command	iters 400, lr 0.05	steps.train_gd: {iters=400, lr=0.05}	E428	ALREADY SPEC-LIKE: config passed as a content input
+PR 123	docs/experiments/log.md (E428 method)	builds x86-64-plain / x86-64-v3 / x86-64-v3 --cfg fused	OPS	target CPU and FMA build of the same source	-	build.target_cpu: x86-64-v3; build.cfg: [fused]	E428	compile flags decide float bits; platform key
+PR 124	packages/kernel/src/stepcache.rs:117	StepKey::with_properties	OPS	exact-match platform properties in the cache key	none	steps.cache.properties: {os=linux, cpu=x86-64-v3}	E443	
+PR 124	packages/kernel/src/stepcache.rs:125	StepKey::with_timeout_ms	PARAM	timeout keyed into the group hash (caller enforces)	none	steps.cache.timeout_ms: 60000	E443	
+PR 124	packages/kernel/src/stepcache.rs:131	StepKey::with_salt	PARAM	salt to invalidate a function's cached results	none	steps.cache.salt: "2026-11-29"	E443	log Not done: a store-level record of which salt is current; a spec stored in ikam would be that record
+PR 124	packages/kernel/src/stepcache.rs:137	StepKey::not_cached	METHOD	never look up / file a step (still recorded, cache=no)	cached	steps.cache: off	E443	
+PR 124	packages/kernel/src/stepcache.rs (step_cached_by)	ran_by prop	OPS	what ran the step (stored, not in key)	none	runtime.runner: <name>	E443	
+PR 125	packages/kernel/src/train.rs:45	TrainRule {prefix, horizon, every}	PARAM	rows, label horizon, observation stride of a training table	caller	train.rule: {prefix="t/", horizon=5, every=1}	E426	ALREADY SPEC-LIKE: encoded as content 'ikam-train-rule/1' and stored in the pin's tree
+PR 125	packages/kernel/src/train.rs:96	features value, changes, age (fixed three)	METHOD	feature columns compiled into the builtin train-table/1	value,changes,age	train.features: [value, changes, age]	E426	adding a feature means a new builtin; a spec list would need a builtin per feature or a WASM step
+PR 125	packages/kernel/src/train.rs:80	label = value differs within horizon; value = decimal or byte length	METHOD	label and value encoding rule	-	train.label: changed_within(horizon)	E426	
+PR 125	packages/kernel/src/train.rs:36	RULE/HISTORY/TABLE magics, 25-byte rows	KEEP	encodings	/1	-	E426	format
+PR 125	packages/kernel/src/func.rs:54	BUILTINS appended train-table/1	KEEP	append-only builtin list	-	-	E426	format
+PR 126	packages/kernel/src/lineage.rs:40	lineage::Unit {Row, Prefix(n), Table}	METHOD	unit of rebuild for training tables	caller	train.unit: prefix{n=5}	E429	written in the units manifest
+PR 126	packages/kernel/src/lineage.rs:36	units manifest 'ikam-train-units/1' (rule, unit, each unit's slice and table)	KEEP	manifest naming the table's units	-	-	E429	EXISTING MECHANISM: the manifest records the rule and the unit choice as content
+PR 126	packages/kernel/src/sampler.rs:65	sampler::Order {Ids, Paths}	METHOD	node numbering of a view; Paths gives view/2 and batch/2 encodings	Ids	sample.view.order: paths	E429	format variant: Paths changes stored bytes (needs a decision before default)
+PR 126	packages/kernel/src/lineage.rs:349	train_table_units(.., force)	OPS	re-evaluate every unit	false	-	E429	run flag, not a spec entry
+PR 126	packages/kernel/src/lineage.rs:232	BatchIndex (projection kept by caller)	OPS	where the node-to-batch index lives	caller	-	E429	
+PR 127	packages/kernel/src/lineage.rs:54	Unit::Pattern(glob) ('glob P' in manifest)	PARAM	unit of rebuild by a key pattern	none	train.unit: glob("*/?????")	E444	verdict: middle units (10-1000 keys) fastest after a change, so the right value is data dependent
+PR 127	packages/kernel/src/lineage.rs:54	glob grammar (* and ? not matching '/')	KEEP	pattern language	-	-	E444	
+PR 128	packages/kernel/src/net/fragments.rs:42	net::Layout {Flat, Tree}	METHOD	stored form of a net version as fragments	text file (E422)	net.layout: tree	E446	owner choice raised: whether the fragment form becomes the stored form of a net
+PR 128	packages/kernel/src/net.rs:1404	tracking key '<root> <layout>'	KEEP	layout recorded with each tracked net	-	-	E446	EXISTING MECHANISM: the layout choice is stored per net in the tracking key
+PR 128	packages/kernel/src/net/fragments.rs:67	labels net / place / transition / next	KEEP	node and edge labels of a net graph	-	-	E446	format
+PR 128	packages/kernel/src/net/fragments.rs (net_delta_with)	net_delta_with(a, b, prune=false)	METHOD	walk shared chunks or list every leaf	prune	-	E446	verification switch
+PR 129	packages/kernel/src/repo.rs:206	Repo::graph_chunk (min,max)	PARAM	graph chunk size bounds	(4096, 32768)	graph.chunks: {min=4096, max=32768}	E447	superseded by graph_chunks in E451 (#134); bounds change roots, so they must be recorded with a graph
+PR 129	packages/kernel/src/graph.rs:982	put_payload(bytes, inline_max)	PARAM	inline a node's bytes when <= inline_max	caller (examples 120)	graph.inline_max: 120	E447	
+PR 129	packages/kernel/src/object.rs:53	Target::Inline (tag 3, compact chunks only)	KEEP	node target that is the bytes themselves	not written unless asked	-	E447	FORMAT CHANGE needing a decision (later used by E464 specs and E466 meta)
+PR 129	packages/kernel/src/net/fragments/inline.rs:39	InlineCodec {Lines, LinesNext, Compact}	METHOD	payload codec of inline net nodes (Compact used by Layout::Inline)	Compact	net.inline.codec: compact	E447	Lines/LinesNext exist for measurement; readers accept all
+PR 129	packages/kernel/src/net/fragments.rs:54	Layout::Inline, Layout::InlineFlat	METHOD	inline nodes in a chunked tree or one chunk	-	net.layout: inline | inline_flat	E447	owner choice (a): Inline with default chunks or InlineFlat
+PR 129	packages/kernel/src/net/fragments/inline.rs:49	COMPACT_HEAD '@'	KEEP	compact head marker	-	-	E447	format
+PR 130	packages/kernel/src/repo.rs:274	Repo::graph_cache	OPS	decoded chunks kept (FIFO), shared with siblings	0 (off)	runtime.graph_cache: 4096	E449	memory knob; never changes results
+PR 130	packages/kernel/src/repo.rs:278	Repo::read_threads	OPS	threads for _par graph and net reads	0	runtime.read_threads: 4	E449	
+PR 130	packages/kernel/src/repo.rs:283	Repo::net_fast_read	METHOD	strict canonical fast parse for fragment nets	false	net.read: fast	E449	same nets; candidate to become the only path
+PR 130	packages/kernel/src/repo.rs:287	Repo::net_delta_write	METHOD	write a net version as edits against the last written	false	net.write: delta	E449	same roots
+PR 130	packages/kernel/src/graph_fast.rs:50	cache eviction FIFO; kinds graph / payloads / net-leaf	METHOD	eviction policy compiled in	FIFO	runtime.graph_cache.policy: fifo	E449	
+PR 130	packages/kernel/src/net/fast.rs:52	Fx hash constant	KEEP	hash for in-memory maps	-	-	E449	
+PR 131	packages/kernel/src/repo.rs:272	Repo::object_contexts	METHOD	store tree/graph chunks as 'Q' zstd frames against a related content at write	false	store.write.chunk_frames: on	E448	reads accept either way
+PR 131	packages/kernel/src/repo.rs:275	Repo::graph_chunks: ChunkSizes {leaf, parent}	PARAM	prolly-tree chunk bounds per level	(4096,32768) both	graph.chunks: {leaf=[4096,32768], parent=[16384,131072]}	E448	changes roots/ids; a graph must be edited with the bounds it was built with, which nothing stores
+PR 131	packages/kernel/src/chunk_delta.rs:33	BASES	PARAM	related contents tried as a frame base	3	store.frames.bases_tried: 3	E448	duplicated in chunk_refs.rs (E456)
+PR 131	packages/kernel/src/chunk_delta.rs:36	FRAME_MIN	PARAM	contents shorter than this never framed	256 B	store.frames.min_bytes: 256	E448	duplicated in chunk_refs.rs
+PR 131	packages/kernel/src/repack.rs (unshare_trees)	frames and their bases stay content under object_contexts	KEEP	repack correctness with frames	-	-	E448	fixed further in E465 (#146)
+PR 132	packages/kernel/src/graph/compute.rs:189	graph_compute::Compute {Index, Degree, Hops{roots,k}, Components, PageRank{iters,quantum}}	METHOD	which computation and its parameters	caller	graph.compute: pagerank{iters=20, quantum=8}	E450	ALREADY SPEC-LIKE: Compute::spec()/parse() text ('pagerank 20 8', 'hops 3 a b') stored as the step func content 'ikam/graph-compute/1 <spec>'
+PR 132	packages/kernel/src/graph/compute.rs:201	PageRank damping 0.85, uniform start, dangling spread	PARAM	damping factor compiled in, not in the spec text	0.85	graph.compute: pagerank{iters=20, quantum=8, damping=0.85}	E450	RISK: the func text omits damping, so changing it in code would give different results under the same derivation id; it belongs in the spec
+PR 132	packages/kernel/src/graph/compute.rs:571	MASS 2^40 (integer fixed point)	KEEP	total rank mass	1<<40	-	E450	exactness; part of the definition
+PR 132	packages/kernel/src/graph/compute.rs:77	VALUE key zero (value carried on an edge to key 0)	KEEP	result node encoding	-	-	E450	owner choice: whether nodes get a value field
+PR 132	packages/kernel/src/graph/compute.rs (graph_compute_update)	incremental update vs full recompute; PageRank always full	METHOD	update strategy	full for PageRank	graph.compute.update: incremental	E450	
+PR 133	packages/kernel/src/object.rs:109	Arg::Graph (tag 2) and Object::GraphDerivation (tag H)	KEEP	graph roots as derivation args/outputs	not written unless used	-	E452	FORMAT CHANGE needing a decision (owner choice raised); used by E464 corpus records
+PR 133	packages/kernel/src/repo.rs:206	Repo::graph_result_layout: Layout {Key, Label}	METHOD	result node labels by key hex or input label	Key	graph.compute.layout: label	E452	function text names the layout ('ikam/graph-compute/1 label ...'); owner choice: label as default changes stored bytes
+PR 133	packages/kernel/src/graph/wasm_read.rs:36	FUEL	PARAM	fuel limit for WASM graph modules	1<<30	graph.wasm.fuel: 1073741824	E452	changing it can turn success into failure, so it is part of what a run means
+PR 133	packages/kernel/src/graph/wasm_read.rs:37	MAX_MEMORY	OPS	memory cap for WASM graph modules	256 MiB	runtime.wasm.max_memory: 256MiB	E452	
+PR 133	packages/kernel/src/graph/wasm_read.rs:101	config.floats(false)	KEEP	no floats in graph modules (determinism)	-	-	E452	
+PR 133	packages/kernel/src/graph/derive.rs (graph ledger, LinkIndex store)	graph records in their own ledger; link index in its own store	KEEP	where graph derivations and the link index live	separate	-	E452	owner choice: main ledger instead
+PR 133	packages/kernel/src/graph/derive.rs (graph_derive_fn)	func text 'ikam/graph-fn/1 <name>'	KEEP	native graph functions named by text	-	-	E452	EXISTING MECHANISM: a function named by a text content
+PR 134	packages/kernel/src/repo.rs:278	graph_chunk + graph_chunks merged (ChunkSizes::uniform)	PARAM	one chunk-size option	(4096,32768)	graph.chunks: uniform(4096, 32768)	E451	good pattern: two options folded into one
+PR 134	packages/kernel/src/repo.rs:303	Repo::short_chunk_records	METHOD	8-byte-prefix derivation records for tree/graph chunk contents	false	store.records.short_for_chunks: on	E451	stored form variant; reads accept both
+PR 134	packages/kernel/src/net.rs:1540	IKAM_NET_OPTIONS env (fast, delta, cache=N, threads=N, inline) behind feature test-net-options	OPS	turns options on in every Repo::new for tests	unset	(a run spec would replace it: 'net.read=fast net.write=delta runtime.graph_cache=N')	E451	EXISTING MECHANISM, test-only: a comma list of tokens mapped onto Repo fields at run time
+PR 134	packages/kernel/Cargo.toml:55	cargo feature test-net-options	OPS	compile-time gate for the env switch	off	-	E451	
+PR 134	packages/kernel/src/net/fast.rs (decode_compact)	strict compact parser; one stored form per version	KEEP	refuses forged/mixed chunks	-	-	E451	
+PR 135	packages/kernel/src/step.rs	step::Design {Wrapped, Run} removed; record_step always writes Run	KEEP	option collapsed after the owner chose Run	Run	-	E455	counter-pattern: an option decided and deleted rather than kept
+PR 136	packages/kernel/src/repo.rs:309	Repo::net_chunk_policy: Option<NetChunkPolicy>	METHOD	pick a net's chunk bounds from its size at first write	None	net.chunk_policy: by_size | fixed(...) | artifact('policies/net-bounds.tsv')	E453	
+PR 136	packages/kernel/src/net/bounds.rs:35	NetChunkPolicy {steps: [(max bytes, ChunkSizes)], heavy_from, heavy}	DATA	a lookup table of size steps to bounds	by_size()	net.chunk_policy: artifact('net-bounds.tsv')	E453	a table of rows; natural data file ingested as an artifact
+PR 136	packages/kernel/src/net/bounds.rs:55	by_size(): leaf min = bytes/6 clamped 4-8 KiB, max = 8x, parents 16-128 KiB, up to 1 MiB	DATA	the measured best policy (C) as a formula in code	-	net.chunk_policy.by_size: {leaf_frac=1/6, leaf_min=4KiB, leaf_cap=8KiB, leaf_ratio=8, parent=[16KiB,128KiB], max_net=1MiB}	E453	
+PR 136	packages/kernel/src/net/bounds.rs:122	bounds kept per net name in memory; recovered across handles by recomputing the stored root under each candidate (root_under)	KEEP	how a later write finds the bounds of the stored version	-	-	E453	KEY FINDING: the parameters a graph was built with are not stored; they are rediscovered by trial. A build spec stored with the net would make this a read
+PR 136	packages/kernel/src/net.rs	IKAM_NET_OPTIONS token 'policy'	OPS	test switch for by_size()	-	-	E453	
+PR 137	packages/kernel/src/repo.rs:209	Repo::graph_update: UpdateOptions	METHOD	bundle of graph-update speedups	all off	graph.update: {overlay, shared_labels, lean_reads, sparse_lookups, whole_result_leaves=8, pagerank_kept}	E454	every root equal either way; owner choice: make some the default path
+PR 137	packages/kernel/src/graph/compute.rs:266	UpdateOptions::overlay	METHOD	read earlier index with delta overlaid	false	graph.update.overlay: on	E454	
+PR 137	packages/kernel/src/graph/compute.rs:272	UpdateOptions::shared_labels	METHOD	resolve labels from what the update read	false	graph.update.shared_labels: on	E454	
+PR 137	packages/kernel/src/graph/compute.rs:276	UpdateOptions::whole_result_leaves	PARAM	read an earlier result whole when <= N leaves	0	graph.update.whole_result_leaves: 8	E454	
+PR 137	packages/kernel/src/graph/compute.rs:281	UpdateOptions::lean_reads	METHOD	visit nodes in place instead of cloning	false	graph.update.lean_reads: on	E454	
+PR 137	packages/kernel/src/graph/compute.rs:288	UpdateOptions::pagerank_kept	OPS	keep last adjacency and ranks in memory	false	runtime.graph.pagerank_kept: on	E454	owner choice: how much memory a repo may keep
+PR 137	packages/kernel/src/graph/compute.rs:292	UpdateOptions::sparse_lookups	METHOD	one descent for sorted labels	false	graph.update.sparse_lookups: on	E454	
+PR 137	packages/kernel/src/graph/derive.rs:711	LinkSegments merge when newer >= half the older	PARAM	segment merge ratio compiled in	1/2	graph.link_index.segments: {merge_ratio=0.5}	E454	
+PR 137	packages/kernel/src/graph/compute.rs (graph_delta_of_edits)	delta from edits vs E249 diff	METHOD	how a delta is obtained	diff	graph.delta: from_edits	E454	call-level choice
+PR 138	packages/kernel/src/embed_graph.rs:566	EmbedGraph::spec (nodes 'NN kind', params inline as sorted key=value, edge 'in', files by BLAKE3)	KEEP	an embedder as an ikam graph spec	-	-	E464	EXISTING BUILD SPEC: from_spec(nodes, dir) builds the embedder from a stored graph plus a model folder; weights pinned by BLAKE3, refused if different
+PR 138	packages/kernel/src/embed_graph.rs:62	ID_ROOT 'ikam-embed-graph/1' and the prefix id chain	KEEP	embedder id = hash chain of (kind, params)	-	-	E464	owner choice 1 decided: BERT reuses E387's Embedder::id
+PR 138	packages/kernel/src/embed_graph.rs:919	WordLlamaOptions.max_tokens	PARAM	token truncation for WordLlama	512	embed.wordllama.max_tokens: 512	E464	E500 (#149): the 512 cut changes 92% of OfficeQA pages; owner choice 2 to confirm
+PR 138	packages/kernel/src/embed_graph.rs:920	WordLlamaOptions.special	PARAM	add tokenizer special tokens (begin-of-text)	false	embed.wordllama.special: false	E464	owner choice 2
+PR 138	packages/kernel/src/embed_graph.rs:909	WordLlamaOptions.dims (Matryoshka truncate)	PARAM	output width	None (full)	embed.wordllama.dims: 256	E464	
+PR 138	packages/kernel/src/embed_graph.rs:354	Pooling {Mean, Cls, Max}	METHOD	pooling of token states	Mean (WordLlama), Cls (BERT)	embed.pool: mean	E464	in spec params; loaders pick it
+PR 138	packages/kernel/src/embed_graph.rs:897	WORDLLAMA_TENSORS name list	DATA	tensor names tried for the embedding matrix	embedding, embedding.weight, embed_tokens.weight, model.embed_tokens.weight, weight	embed.wordllama.tensor: "embedding"	E464	the chosen name is written into the spec, so only the search list is compiled in
+PR 138	packages/kernel/src/embed_graph.rs:1138	TextEmbedder.batch	OPS	texts per batch	32	runtime.embed.batch: 32	E464	uncut pages at batch 32 peaked at 8.2 GB in E500
+PR 138	packages/kernel/src/embed_graph.rs:1113	TextEmbedder::open: BERT if config.json has num_hidden_layers, BERT at 512 tokens, else WordLlama	METHOD	model kind detection and BERT max_tokens compiled in	auto, 512	embed = bert{dir=..., max_tokens=512} | wordllama{dir=..., dims=..}	E464	the entry point hides the spec; a spec file would name the kind explicitly
+PR 138	packages/kernel/src/embed_graph.rs:1124	query prefix = BGE_QUERY_PREFIX for BERT, none for WordLlama	DATA	prompt template compiled in (embed.rs:26 on main)	bge prefix / empty	embed.prompts: artifact('prompts/bge.txt') or {query="Represent this sentence...", passage=""}	E464	template text is data; query_prefix/passage_prefix are pub fields
+PR 138	packages/kernel/src/embed_graph.rs:1178	CorpusOptions.keep	METHOD	keep vectors after a prefix (e.g. pooled) as their own derivation	None	embed.corpus.keep: pooled	E464	owner choice 3
+PR 138	packages/kernel/src/embed_graph.rs:972	safetensors header cap 100 MiB	KEEP	loader limit	-	-	E464	
+PR 138	packages/kernel/Cargo.toml	cargo feature 'embed' gates all embedder code	OPS	compile-time gate (candle, tokenizers)	off	-	E464	a dependency gate, legitimately compile-time
+PR 138	docs/experiments/log.md (E464 weights)	weights read from a model folder, never ingested	DATA	model folder (tokenizer.json, *.safetensors, config.json) referenced by path and BLAKE3	-	embed.model: artifact(folder) -> ikam tables (E466)	E464	the spec references data files by hash; E466 (#148) ingests the table, tokenizer still a file
+PR 139	packages/compute/src/incr.rs:69	Passes {dead, merge, fold}, Passes::ALL	METHOD	graph optimization passes	caller	compute.optimize: {dead, merge, fold}	E457	
+PR 139	packages/compute/src/solve.rs:33	solve::Options.incremental	METHOD	incremental evaluation per graph	false	compute.solve.eval: staged	E457	
+PR 139	packages/compute/src/solve.rs:46	solve::Options.fused	METHOD	one fused energy/gradient/Hv graph evaluated incrementally	TRUE	compute.solve.eval: fused	E457	FLAG: on by default although the PR says off by default; same bits, but a behaviour (memory, first-eval time) change; owner choice raised
+PR 139	packages/compute/src/solve.rs:46	Options tol, max_iter, max_cg (pre-existing)	PARAM	solver tolerances	1e-10, 100, 1000	compute.solve: {tol=1e-10, max_iter=100, max_cg=1000}	E457	
+PR 139	packages/compute/src/solve.rs:323	PlanMode {Full, Staged, Fused}	METHOD	planned minimizer mode	Full (E432)	compute.plan.mode: fused	E457	
+PR 139	packages/compute/src/incr.rs:31	input-name bit cap (names past 63 share a bit)	KEEP	conservative dependence tracking	63	-	E457	
+PR 139	packages/compute/src/path.rs	Continuation::incremental() / optimized()	METHOD	continuation evaluation	off	compute.continuation: incremental	E457	
+PR 140	packages/compute/src/trace.rs:53	trace::Keep {All, Cut}	METHOD	which node values a trace keeps	caller	compute.trace.keep: cut	E458	
+PR 140	packages/compute/src/trace.rs:79	cheap ops recomputed instead of kept (Add, Sub, Mul, Div, Max, Gt, Neg, Fill, Reshape)	DATA	op list compiled in	-	compute.trace.recompute_ops: [add, sub, mul, div, max, gt, neg, fill, reshape]	E458	
+PR 140	packages/compute/src/trace.rs (eval_traced)	eval_traced vs eval_stored; check flag	METHOD	stored evaluation by trace or per-node records	eval_stored	compute.store: traced{keep=cut}	E458	owner choice: choose by graph size and reach (policy not built)
+PR 140	packages/compute/src/trace.rs:49	MAGIC 'ikTr1'	KEEP	trace encoding	-	-	E458	format
+PR 141	packages/kernel/src/repo.rs:371	Repo::content_contexts	METHOD	also frame new file contents as 'Q' against a related content	false	store.write.content_frames: on	E460	
+PR 141	packages/kernel/src/repo.rs:377	Repo::sketch_bases	METHOD	find frame bases by min-hash sketch index instead of seed counts	false	store.frames.bases: sketch | seeds	E460	
+PR 141	packages/kernel/src/repo.rs:382	Repo::frame_level	PARAM	zstd level of write-time frames	3 (MEASURE_LEVEL)	store.frames.level: 9	E460	
+PR 141	packages/kernel/src/sketch.rs:37	FEATURES	PARAM	min-hashes per sketch	16	store.sketch.features: 16	E460	
+PR 141	packages/kernel/src/sketch.rs:40	WINDOW_SHIFT	PARAM	gear shift; window 64/shift bytes	4 (16-byte windows)	store.sketch.window: 16	E460	
+PR 141	packages/kernel/src/sketch.rs:43	SAMPLE_SHIFT	PARAM	sampling rate	60 (1 in 16)	store.sketch.sample: 1/16	E460	
+PR 141	packages/kernel/src/sketch.rs:45	SLOTS	PARAM	newest bases kept per min-hash	4	store.sketch.slots: 4	E460	
+PR 141	packages/kernel/src/sketch.rs:48	MIN_SAMPLES	PARAM	fewest samples to make a sketch	8	store.sketch.min_samples: 8	E460	
+PR 141	packages/kernel/examples/bench.rs:883	bench --write-frames = (content_contexts, sketch_bases, frame_level 9)	OPS	preset bundling three options	off	preset write-frames = {store.write.content_frames=on, store.frames.bases=sketch, store.frames.level=9}	E460	presets are what a spec file would name
+PR 141	packages/kernel/examples/e460_write_dedup.rs:28	ARCHIVE_READ_WEIGHT = 2e-9 * (0.04/3600) / (0.023/1e9)	DATA	read weight derived from cloud prices (CPU $/h, storage $/GB)	~0.00097	store.read_weight: artifact('cost-models/archive.toml')	E460	cost model inputs are data
+PR 142	packages/kernel/src/bin/ikam/mcp.rs:104	ikam mcp --write-frames[=sketch|seeds]	OPS	turns on content_contexts with frame_level 9 hard-coded	off	mcp.store: preset(write-frames)	E461	level 9 is compiled into the flag; verdict dropped as a default
+PR 142	packages/kernel/experiments/agent-workload/agent_workload.py:41	IKAM_MCP_FLAGS env	OPS	extra ikam mcp flags for the workload	empty	-	E461	harness
+PR 143	packages/kernel/src/repo.rs:309	Repo::direct_chunks: DirectChunks {on, short_base, short_children} (OFF / ALL)	METHOD	store chunks under their own id, whole or as a frame, with 8-byte refs	OFF	store.chunks: direct{short_base, short_children}	E456	needs object_contexts; kept verdict
+PR 143	packages/kernel/src/chunk_refs.rs:81	DIRECT_FRAME mode 4, SHORT_BASE 0x40, short_children 0x80, SHORT_REF 8	KEEP	new stored object form	-	-	E456	FORMAT CHANGE needing a decision; reads accept both forms
+PR 143	packages/kernel/src/chunk_refs.rs:87	BASES (again)	PARAM	related chunks tried	3	store.frames.bases_tried: 3	E456	duplicate of chunk_delta.rs
+PR 143	packages/kernel/src/chunk_refs.rs:89	FRAME_MIN (again)	PARAM	smallest chunk framed	256 B	store.frames.min_bytes: 256	E456	duplicate
+PR 143	packages/kernel/src/chunk_refs.rs:91	MAX_TRIES	KEEP	prefix-collision candidates tried on read	4096	-	E456	read bound
+PR 143	packages/kernel/src/chunk_refs.rs	tree chunks >= 256 B stored unabbreviated when framed	KEEP	so a base survives gc	-	-	E456	
+PR 143	packages/kernel/src/net.rs	IKAM_NET_OPTIONS token 'direct'; examples env E450_E456=1	OPS	test/example switches	-	-	E456	
+PR 144	packages/kernel/src/bin/ikam/main.rs:459	db serve --vector-codes BITS	METHOD	vector index as rotated bit codes (1-8 bits)	off (exact scan)	vectors.index: bitcode{bits=4, rescore=50}	E462	owner choice: offer it, and whether 4 bits / 50 rescored is the suggested setting
+PR 144	packages/kernel/src/bin/ikam/main.rs:615	VECTOR_RESCORE / --vector-rescore N	PARAM	rows rescored exactly	100	vectors.index.rescore: 100	E462	
+PR 144	packages/kernel/src/bin/ikam/main.rs:494	--vector-codes excludes --hnsw	KEEP	one index at a time	-	vectors.index: exact | hnsw{..} | bitcode{..}	E462	an enum in a spec expresses the exclusion
+PR 144	packages/kernel/src/bin/ikam/dbsearch.rs:63	CODES_PREFILTER and max(1000, 10*rescore)	PARAM	top-plane prefilter size	1000	vectors.index.prefilter: max(1000, 10*rescore)	E462	
+PR 144	packages/kernel/src/rotq.rs:41	rotq::SEED	PARAM	rotation seed (with_seed exists, not exposed)	0x4531_3436_32d1_7a5e	vectors.index.seed: 0x453134363...	E462	owner choice: fix seed and code format as an on-disk format before anything stores codes
+PR 144	packages/kernel/src/rotq.rs:38	ROUNDS	PARAM	sign-flip/permute/WHT rounds	4	vectors.index.rotation_rounds: 4	E462	part of the code definition if persisted
+PR 144	packages/kernel/src/rotq.rs:210	default_query_bits = (bits+3) clamp 4..8 (with_query_bits not exposed)	PARAM	query quantization bits	bits+3	vectors.index.query_bits: 7	E462	
+PR 144	packages/kernel/src/rotq.rs:347	scale search over 27 candidates (4..=30)	PARAM	code scale grid	27	vectors.index.scale_candidates: 27	E462	
+PR 144	packages/kernel/src/bin/ikam/dbsearch.rs:187	center = mean of the first build page (always on in db serve)	METHOD	code x-c about a fixed centroid	on	vectors.index.center: first_page_mean | none	E462	stays as built, like IVF centroids
+PR 144	packages/kernel/src/rotq.rs (extend)	extend(rows, threads)	OPS	coding threads	caller	runtime.vectors.build_threads: 4	E462	
+PR 145	packages/kernel/src/repo.rs:331	Repo::float_deltas	METHOD	repack may store float content as XOR with an earlier version ('F')	false	repack.float_deltas: on	E463	fingerprinted into REPACKED_REF
+PR 145	packages/kernel/src/dict.rs:15	content tag 'F' ref[32] width[1] zstd(planes(xor))	KEEP	new content encoding	read always accepted	-	E463	FORMAT CHANGE needing a decision (owner choice); readers accept it at any setting
+PR 145	packages/kernel/src/planes.rs:77	DELTA_WIDTHS [2,4,8]	KEEP	allowed plane widths	-	-	E463	part of the format
+PR 145	packages/kernel/src/repack.rs:1343	FLOAT_SAMPLES	PARAM	high-byte samples in the float sketch	512	repack.float_deltas.samples: 512	E463	
+PR 145	packages/kernel/src/repack.rs:1373	agreement threshold at least a third	PARAM	minimum sketch agreement for a base	1/3	repack.float_deltas.min_agree: 0.33	E463	
+PR 145	docs/experiments/log.md (E463 owner choices)	XOR vs subtraction; greedy bases vs every-5th base	METHOD	delta operator and base selection	XOR, greedy	repack.float_deltas: {op=xor, bases=greedy|every(5)}	E463	op is a format choice; base selection is a plan
+PR 145	packages/kernel/src/repack.rs:142	repack fingerprint hashes float_deltas	KEEP	repack mark includes non-default planner settings	-	-	E463	EXISTING MECHANISM: non-default options hashed into REPACKED_REF (a hash only; the settings themselves are not readable from the store)
+PR 146	packages/kernel/src/repack.rs (replan_store)	crash-safe ordering of frames in a full repack	KEEP	fix, not an option	-	-	E465	no option
+PR 147	packages/ffi/include/ikam.h:38	IKAM_OPEN_TENSOR_CUTS open flag (sets Repo.tensor_cuts, E411)	OPS	per-handle option passed as a bit flag	off	store.tensor_cuts: on	E467	C callers can only pass options as flags; a spec id or text at open would carry any of them
+PR 147	packages/ffi/src/lib.rs:27	ABI_VERSION 1, IKAM_* error codes, DLPack v0.8 layout	KEEP	ABI contract	-	-	E467	
+PR 147	packages/ffi/rust-toolchain.toml:4	toolchain channel 1.97.0	OPS	compiler pin	1.97.0	build.toolchain: 1.97.0	E467	E427 notes the toolchain should be in a program's content id
+PR 147	packages/kernel/experiments/mlir-subgraph/src/main.rs:176	LOWER pass list (scf-to-cf ... reconcile-unrealized-casts)	METHOD	MLIR lowering pipeline	fixed list	compile.mlir.passes: [convert-scf-to-cf, convert-math-to-llvm, ...]	E467	
+PR 147	packages/kernel/experiments/mlir-subgraph/src/main.rs:228	llc -O2 -filetype=obj -relocation-model=pic	OPS	codegen flags	O2	compile.llc: {opt=O2, reloc=pic}	E467	
+PR 147	packages/kernel/experiments/mlir-subgraph/src/main.rs:301	variants llc/generic, opt3/generic, opt3-native, opt3-native-fast (fastmath<fast>)	METHOD	CPU target, opt level, fastmath	all four measured	compile = {cpu=native, opt=O3, fastmath=off}	E467	fastmath changes bits: must be a different func id (plan doc); keep that rule in code
+PR 147	packages/kernel/experiments/mlir-subgraph/src/kernel.mlir:1	hand-written fused kernel lookup->pool mean->truncate->l2	DATA	kernel template for one stage chain	-	compile.kernel: artifact('kernels/wordllama-mean-l2.mlir') or generated from the embed spec	E467	plan follow-up 5: compile the chain from a graph spec and cache by id
+PR 147	packages/kernel/experiments/mlir-subgraph/src/main.rs:17	ROWS 32000, WIDTH 1024, TEXTS 1000, BATCH 32	PARAM	experiment shape	-	run.e467: {rows=32000, width=1024, texts=1000, batch=32}	E467	
+PR 147	packages/kernel/experiments/mlir-subgraph/src/main.rs:159	MLIR_BIN env	OPS	tool location	PATH	runtime.mlir_bin: /opt/llvm/bin	E467	
+PR 147	docs/plans/2026-11-28-io-bindings.md:165	reference summation order (sequential vs candle)	KEEP	decides whether a compiled kernel may answer the graph's memo	undecided	-	E467	owner choice 1; correctness rule
+PR 148	packages/kernel/src/embed_table.rs:35	TableLayout {rows: 256, bands: []}	PARAM	rows per block and Matryoshka column bands of a stored table	256, none	embed.table: {rows_per_block=256, bands=[64,128,256,512,1024]}	E466	changes the root and so the embedder id (owner choice 4)
+PR 148	packages/kernel/src/embed_table.rs:206	put_table vs put_table_planned	METHOD	pieces stored plain or planned (slice/template search)	caller	embed.table.pieces: planned	E466	owner choice 1
+PR 148	packages/kernel/src/embed_table.rs:102	meta node text 'bands=.. dims=.. dtype=.. rows=.. rows_per_block=..'	KEEP	table metadata inline	-	-	E466	EXISTING MECHANISM: a data file (safetensors tensor) sorted into ikam format, its layout recorded inline
+PR 148	packages/kernel/src/embed_graph.rs:752	lookup params table=<root hex>, cols=<n>; spec node '01 lookup.table' links the table	KEEP	embed spec references a stored table	-	embed.wordllama.table: ikam(<root>)	E466	EXISTING MECHANISM: the spec links the ingested table, so gc keeps it
+PR 148	packages/kernel/src/embed_graph.rs:1112	wordllama_table_spec(.., narrow)	METHOD	narrow lookup (first cols) instead of truncate after pooling	caller	embed.lookup.narrow: on	E466	bit-equal vectors, different id
+PR 148	packages/kernel/src/embed_table.rs (GraphRows)	kept pieces as f32, no limit	OPS	memory for pieces read	unbounded	runtime.embed.table_cache: 512MiB	E466	owner choice 5
+PR 148	docs/experiments/log.md (E466 owner choice 4)	table id from root vs from logical content (type, shape, BLAKE3 of raw bytes)	KEEP	what names a table	root	-	E466	decision needed
+PR 148	docs/experiments/log.md (E466 owner choice 6)	tokenizer still a pinned file, not stored	DATA	tokenizer.json referenced by path and BLAKE3	file	embed.tokenizer: artifact('tokenizer.json')	E466	
+PR 149	packages/kernel/src/bm25.rs:38 (main)	bm25::K1, bm25::B used by served views; Bm25::with_weights (bm25.rs:183) not exposed	PARAM	BM25 weights for db serve search	K1 0.9, B 0.4 (Anserini)	search.bm25: {k1=1.2, b=0.75}	E500	E500: plain BM25 at Lucene 1.2/0.75 beats served search (recall@100 0.147 vs 0.108); fix 1 in the log
+PR 149	packages/kernel/src/bm25.rs:909 (main)	Bm25Mem::search (E388, ikam live / mcp ranked file search) scores with K1/B constants; no weights field	PARAM	second, separate place the BM25 weights are hard-coded	K1 0.9, B 0.4	search.bm25 (same entry, applied to db serve and live/mcp)	E500	exposing weights on db serve alone would leave the file search on 0.9/0.4
+PR 149	packages/kernel/src/bm25.rs (main analyzer)	terms alphanumeric lowercased; no letter/digit split	METHOD	analyzer	alnum-lower	search.analyzer: {lower, split_alpha_digit, stop=artifact('stoplists/officeqa.txt'), idf_floor=..}	E500	fixes 2 and 3 in the log (FY2020, instruction words); stop list is data
+PR 149	packages/kernel/src/bin/ikam/dbsearch.rs:493 (main)	RRF k = 60; convex alpha per query	PARAM	fusion constant	60	search.fuse: rrf{k=60} | convex{alpha=0.7}	E500	
+PR 149	packages/kernel/experiments/officeqa/officeqa_bench.py:130	harness BM25 k1=1.2, b=0.75, terms \w+	PARAM	baseline retriever	1.2, 0.75	eval.baseline.bm25: {k1=1.2, b=0.75, terms="\w+"}	E500	
+PR 149	packages/kernel/experiments/officeqa/officeqa_bench.py:55	BATCH 2000, DEPTH 100, KS (1,5,10,20,50,100)	PARAM	load batch, ranking depth, cutoffs	-	eval.officeqa: {depth=100, ks=[1,5,10,20,50,100]}	E500	
+PR 149	packages/kernel/experiments/officeqa/officeqa_bench.py:54	db serve FLAGS default --live; arms alpha 0.5/0.7/rrf, --hnsw	OPS	served configuration under test	--live	serve = preset(live); vectors.index: hnsw	E500	--live is itself a preset of flags (E356/E372)
+PR 149	packages/kernel/examples/e500_officeqa_embed.rs:94	--max-tokens N (default 512 via TextEmbedder::open), --dims	PARAM	embedder cut and width	512	embed.wordllama.max_tokens: 512	E500	
+PR 149	packages/kernel/experiments/officeqa/prepare.py:170	MODELS map (wordllama-l2/l3 -> l2_supercat/l3_supercat), dim 256	DATA	model names and width	256	embed.model: wordllama(l3_supercat, dims=256)	E500	
+PR 149	packages/kernel/experiments/officeqa/prepare.py:7	page rows: one line a PDF page, tables a row a line; page base checked by year	DATA	corpus template (how documents become rows)	-	corpus.officeqa: {source=artifact(parsed jsons), row=page, table=row_per_line}	E500	fix 4: add title, year and neighbour header to a page; a template is data
+PR 149	docs/experiments/log.md (E500 fix 5)	embed pages in chunks, keep the best chunk	METHOD	proposed passage chunking	-	embed.corpus.chunk: {tokens=512, keep=best}	E500	proposed, not built
