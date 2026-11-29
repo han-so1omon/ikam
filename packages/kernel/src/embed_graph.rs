@@ -1423,12 +1423,24 @@ pub fn wordllama_table_spec(
             ]),
         ),
         ("lookup".into(), table_params(root, cols)),
-        ("pool".into(), Pool(Pooling::Mean).params()),
+        (
+            "pool".into(),
+            match o.order {
+                None => Pool(Pooling::Mean).params(),
+                Some(q) => OrderedMean(q).params(),
+            },
+        ),
     ];
     if let (Some(d), None) = (o.dims, cols) {
         stages.push(("truncate".into(), Truncate(d).params()));
     }
-    stages.push(("l2".into(), String::new()));
+    // The same sum order as the file path's spec (E469), so the vectors
+    // are the same.
+    let l2 = match o.order {
+        None => L2.params(),
+        Some(q) => OrderedL2(q).params(),
+    };
+    stages.push(("l2".into(), l2));
     let mut nodes = spec_nodes(&stages);
     nodes.extend(link_nodes("01 lookup", &[*root]));
     Ok(nodes)
