@@ -6547,13 +6547,40 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Not measured: none of the vendors' numbers is reproduced here; OpenSearch's disk-based vector, binary quantization, normalization and RRF pages returned navigation only; the SPFresh and RaBitQ papers were not read.
 
 ### E530 bm25-pruning (exact top-k BM25 that skips postings that cannot reach it)
-- Branch / parent: exp/530-bm25-pruning / main
+- Branch / parent: exp/530-bm25-pruning / exp/529-search-systems (E529); the search-spec key on exp/530-pruning-spec / exp/501-search-spec (E501)
 - Question: BM25 scores every posting of every query term (E324; E338's dense sum). That costs 0.15 ms at 11,384 READMEs, but it grows with the total length of the query's lists, and agents' and benchmarks' questions are long. How much can exact dynamic pruning skip, and from what row count does it pay?
 - Hypothesis: for k 10 to 100, MaxScore skips most postings of common terms on long queries and block-max WAND skips more on short ones, both returning today's top k, keys and score bits. Because E349 and E501 set k1 and b per query, a block keeps the Pareto frontier of (max tf, min row length) over its postings and the bound is computed at query time, as Kosha does. Expected: nothing at 11k rows; several times fewer postings scored, and a lower p99, at 1M rows and on long queries. (Source: search-systems.md sources 1, 2, 5, 6: Kosha's DESIGN.md; turbopuffer's full-text v2 posts; Milvus's `inverted_index_algo`; Tantivy's skip data; Dimopoulos et al.: MaxScore 34.17 ms against WAND 75.43 ms, block-max WAND 27.44 ms on GOV2.)
-- Change (planned): `search.bm25.pruning: none | maxscore | block-max-wand` (default none, today's code) and `search.bm25.block` (128) in the search spec. Lists are sorted by key in every term, so traversal can go document at a time on today's layout. A test: every mode returns `none`'s top k for k from 1 to every row, on random rows with random k1 and b.
-- Result: not yet run.
-- Verdict: planned.
-- Measure: postings scored, blocks skipped, p50 and p99 a query, index bytes, at k 10 and 100 by query length; E326's READMEs, OfficeQA's pages (E500) and synthetic sets of 1M and 10M rows; `cmp` of keys and score bits against `none`.
+- Change: `src/bm25/prune.rs`, `Pruning { None, MaxScore, BlockMax }`, default `None` (today's code). Bounds come from `(tf, row length)` only: per term the Pareto frontier of (largest tf, smallest length), per block of 128 postings its largest tf and smallest length, scored at query time with the query's k1 and b, so the same bounds hold for any k1 above 0 and b in [0, 1] (other weights score every posting). Document at a time over today's lists (rows in key order): `MaxScore` takes rows only from the terms that can still reach the k-th score and looks the others up by galloping while the row can; `BlockMax` also skips the rows up to the nearest block end when the blocks' bounds cannot reach it (block-max MaxScore, Dimopoulos et al.'s BMM, not block-max WAND). Exact to the bit: a kept row's terms are summed in the query's own order, as the full sum does, and a row is dropped only when its bound times (1 + (terms + 4) / 2^21) is below the k-th score, so rounding and ties never drop a row the full sum keeps. Loaded index: `Bm25::with_pruning` (bounds made once, 8 bytes a point), `search_counted`, `bounds_bytes`. Served view: `Repo::bm25_live_search_with`, bounds made from the lists as they are read. On exp/530-pruning-spec, `search.bm25.pruning: none | maxscore | block-max` (default none) in `SEARCH_KEYS` and `Bm25Spec::pruning`, read by `bm25_live_search_spec`, so `db serve` search with `spec=` uses it; query time only, so it is not part of the view, and a lock kept before E530 reads as none. The planned `search.bm25.block` is not a key: blocks did not pay (below), so 128 stays fixed.
+- Tests: `tests/bm25_prune.rs`: five (k1, b) pairs, k from 0 to more than every row, rows with tied scores, 36 queries of 1 to 12 terms: `maxscore` and `block-max` give `none`'s keys and score bits; b 1.5 scores every posting and gives the same; a live view through six rounds of updates and removals. On the spec branch also a spec with k1 1.2, b 0.75, the letter-digit split and max_df 0.5, and `searchspec` tests (values, a bad one refused, a lock kept without the key).
+- Result (a 4-core cloud Xeon; each query's best of 3; mean ms, p99 in brackets; every result of every run the same as `none`, keys and score bits). 11,000 PyPI READMEs (a fresh sample, `experiments/bm25-pruning/readmes.py`; 862 terms a row) and 1,100 queries, each a package's summary (27,845 postings a query) and its first two terms (5,773):
+
+  | Path, queries | k | none | maxscore | block-max | Scored (maxscore) |
+  |---|---|---|---|---|---|
+  | Loaded, 2 terms | 10 | 0.051 (0.129) | 0.035 (0.162) | 0.042 (0.218) | 30.7% |
+  | Loaded, 2 terms | 100 | 0.062 (0.130) | 0.085 (0.216) | 0.096 (0.264) | 47.3% |
+  | Loaded, summary | 10 | 0.157 (0.346) | 0.124 (0.536) | 0.131 (0.632) | 6.9% |
+  | Loaded, summary | 100 | 0.163 (0.342) | 0.277 (0.976) | 0.326 (1.217) | 17.6% |
+  | Served view, 2 terms | 10 | 0.949 (2.18) | 0.499 (1.13) | 0.508 (1.16) | 30.7% |
+  | Served view, 2 terms | 100 | 0.907 (2.04) | 0.549 (1.20) | 0.577 (1.29) | 47.3% |
+  | Served view, summary | 10 | 3.37 (22.7) | 2.41 (21.9) | 2.44 (21.6) | 6.9% |
+  | Served view, summary | 100 | 3.28 (22.6) | 2.66 (22.9) | 2.80 (23.7) | 17.6% |
+
+  Synthetic rows (`zipf`: words about as Zipf's law has them, 98 terms a row; 300 queries of each length, words drawn less skewed), loaded index at 1M rows (the served view at 1M needs more than this machine's 16 GB with the database in memory):
+
+  | Queries | k | none | maxscore | block-max | Scored (maxscore) |
+  |---|---|---|---|---|---|
+  | 2 words | 10 | 3.16 (10.6) | 0.52 (6.4) | 0.61 (7.1) | 12.6% |
+  | 2 words | 100 | 3.29 (11.0) | 1.66 (12.6) | 2.14 (17.5) | 36.7% |
+  | 4 words | 10 | 4.85 (13.7) | 0.55 (2.0) | 0.64 (2.4) | 3.1% |
+  | 4 words | 100 | 4.95 (13.9) | 1.43 (7.5) | 1.67 (9.0) | 8.5% |
+  | 8 words | 10 | 8.51 (17.0) | 1.24 (3.5) | 1.53 (4.5) | 2.4% |
+  | 8 words | 100 | 8.70 (17.2) | 2.34 (6.0) | 2.69 (7.5) | 4.3% |
+
+  At 100k synthetic rows: loaded, k=10 0.24 to 0.12 ms (2 words), 0.44 to 0.16 (4), 0.67 to 0.21 (8); k=100 0.27 to 0.46 (2 words, slower), 0.41 to 0.34 (4), 0.71 to 0.49 (8). Served view 2.9 to 3.4 times faster at every length and k (8 words, k=10: 14.0 to 4.3 ms; p99 31.5 to 11.0). Bounds: 4.3 MB at the READMEs, 3.5 MB at 100k rows, 7.3 MB at 1M (load and bounds 0.27, 0.43 and 2.4 s). Block-max skipped at most 0.1 runs of rows a query: in key order a block's largest tf and smallest length are close to its term's, so it only adds work (5 to 30% over maxscore).
+- Trade-off: maxscore goes row by row, so when few postings can be skipped (k=100, two to four common terms, a small index) it is slower than E338's dense sum, and its p99 is higher wherever the loaded index is small (READMEs, summary, k=100: 0.342 to 0.976 ms). The served view never got slower (its p99 on long queries is reading the lists, not scoring); it makes its bounds from the lists each query, so it stores nothing. Hypothesis: confirmed for maxscore at 1M rows (k=10 6 to 9 times faster, 2 to 4 at k=100) and at 11k as expected (no gain on the loaded index at k=100); refuted for block-max on rows in key order.
+- Verdict: **kept as an option** (off by default): `maxscore` for the served view and for loaded indexes of 100k rows and more; `block-max` kept as a value for E531 and H9 (reordered rows), no gain on its own.
+- Not measured: an Apple silicon run; the served view at 1M rows; OfficeQA's pages (E500, on the Mac); bounds stored in the view instead of made per query; rows reordered so similar rows share blocks (H9); block-max WAND itself.
+- Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `cargo run --release --example bm25_prune -- readmes DIR`; `SERVED=0 cargo run --release --example bm25_prune -- zipf 1000000`; `cargo test --release --test bm25_prune`.
 
 ### E531 bm25-blocks (postings as bitpacked blocks of row numbers, read group by group)
 - Branch / parent: exp/531-bm25-blocks / E530
