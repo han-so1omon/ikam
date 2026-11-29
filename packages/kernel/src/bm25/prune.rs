@@ -257,15 +257,12 @@ pub(crate) fn top_k<L: List>(
     let mut cut = f64::NEG_INFINITY;
     // ord[ess..] are the essential terms.
     let mut ess = 0;
-    loop {
-        let Some(d) = ord[ess..]
-            .iter()
-            .filter(|&&j| pos[j] < terms[j].list.len())
-            .map(|&j| terms[j].list.key(pos[j]))
-            .min()
-        else {
-            break;
-        };
+    while let Some(d) = ord[ess..]
+        .iter()
+        .filter(|&&j| pos[j] < terms[j].list.len())
+        .map(|&j| terms[j].list.key(pos[j]))
+        .min()
+    {
         if block {
             // The rows from d to the first block end of the essential terms.
             let mut end: Option<L::Key> = None;
