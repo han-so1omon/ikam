@@ -30,10 +30,19 @@ optimized and incremental. `Minimizer::plain`,
 keep the plain path (the comparison baseline; host-arithmetic comparisons
 should use `Minimizer::plain`).
 
+Optional traced evaluation (E458): `trace::eval_traced` stores one trace
+per run (the graph, its inputs' ids and the kept values' ids) under the
+exact key and as the graph's latest trace; a rerun after an input changes
+computes only the nodes that input reaches, reading the latest trace's
+values for the rest. `Keep::Cut` keeps only the outputs and the values on
+a cut between input dependence sets. With `check`, everything is computed
+again and compared with the exact trace.
+
 ```
 cargo test
 cargo run --release --example engine_numbers
 cargo run --release --example e439_paths
 cargo run --release --example float_bounds
 cargo run --release --example e457_incremental
+cargo run --release --example e458_traced
 ```
