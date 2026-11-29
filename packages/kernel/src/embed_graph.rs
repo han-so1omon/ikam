@@ -28,10 +28,17 @@
 //! embedder's id is a hash chain over its whole graph: changing any node,
 //! any parameter, any weight or the order of the nodes gives another id,
 //! and vectors from different embedders are never mixed (E387's guarantee,
-//! for any graph). Every prefix of the chain has its own id, which is what
-//! lets [`crate::Repo::embed_corpus`] keep and share a stage's output
-//! (pooled vectors before a truncation, for example). The id does not
-//! depend on how the graph is stored.
+//! for any graph). One exception, the owner's choice: a graph that is
+//! exactly E387's BERT (as [`bert_spec`] gives it for its folder, built by
+//! [`EmbedGraph::from_spec`]) reports E387's `Embedder::id`, computed as
+//! E387 computes it, because its vectors are bit-equal to
+//! `Embedder::embed`; so vectors E387 stored serve the graph. Every other
+//! graph keeps its chain id, which can never be an E387 id: the chain
+//! hashes under its own prefix (`ikam-embed-graph/1`), E387 under
+//! `ikam-embed/1 cls-l2`. Every prefix of the chain has its own id, which
+//! is what lets [`crate::Repo::embed_corpus`] keep and share a stage's
+//! output (pooled vectors before a truncation, for example). The id does
+//! not depend on how the graph is stored.
 //!
 //! A graph is stored as an ikam graph ([`EmbedGraph::spec`]): node `NN
 //! kind`, its parameters inline, an edge `in` to the node before. Built-in
@@ -518,12 +525,14 @@ impl EmbedGraph {
         })
     }
 
-    /// The id stored vectors are kept under (hex).
+    /// The id stored vectors are kept under (hex): the id chain's last, or,
+    /// for exactly E387's BERT built by [`Self::from_spec`], E387's
+    /// `Embedder::id` (its vectors are bit-equal).
     pub fn id(&self) -> &str {
         self.ids.last().unwrap()
     }
 
-    /// The id of the first `n` stages.
+    /// The id of the first `n` stages (of all of them: [`Self::id`]).
     pub fn prefix_id(&self, n: usize) -> &str {
         &self.ids[n]
     }
@@ -682,7 +691,11 @@ impl EmbedGraph {
             }
             stages.push(stage);
         }
-        EmbedGraph::new(stages)
+        let mut g = EmbedGraph::new(stages)?;
+        if let Some(id) = files.e387_id(&g)? {
+            *g.ids.last_mut().unwrap() = id;
+        }
+        Ok(g)
     }
 }
 
@@ -719,6 +732,48 @@ impl Files {
             });
         }
         Ok(bytes)
+    }
+
+    /// E387's `Embedder::id` for `g` when `g` is exactly E387's BERT, as
+    /// [`bert_spec`] gives it for this folder (the same stages and
+    /// parameters, so the same weights, tokenizer, config, `max_tokens`
+    /// and pooling, read from the files E387 reads), computed as E387
+    /// computes it; None for any other graph, which keeps its chain id.
+    fn e387_id(&mut self, g: &EmbedGraph) -> Result<Option<String>, EmbedError> {
+        let kinds: Vec<&str> = g.stages.iter().map(|s| s.kind()).collect();
+        if kinds != ["tokenize", "lookup", "bert-encoder", "pool", "l2"] {
+            return Ok(None);
+        }
+        let p: Vec<_> = g.stages.iter().map(|s| parse_params(&s.params())).collect();
+        let named = |i: usize, k: &str, file: &str| p[i].get(k).is_some_and(|f| f == file);
+        // The files E387 reads (which the stages have just read and pinned).
+        if !(named(0, "file", "tokenizer.json")
+            && named(1, "file", "model.safetensors")
+            && named(2, "file", "model.safetensors")
+            && named(2, "config", "config.json"))
+        {
+            return Ok(None);
+        }
+        let Some(max_tokens) = p[0].get("max_tokens").and_then(|m| m.parse::<usize>().ok()) else {
+            return Ok(None);
+        };
+        let want = bert_spec(&self.dir, max_tokens)?;
+        let same = want.len() == g.stages.len()
+            && (want.iter().zip(&g.stages)).all(|(n, s)| {
+                n.label.split_once(' ').map(|x| x.1) == Some(s.kind())
+                    && n.target == Target::Inline(s.params().into_bytes())
+            });
+        if !same {
+            return Ok(None);
+        }
+        let Some(weights) = self.read.get("model.safetensors").map(|e| e.1.clone()) else {
+            return Ok(None);
+        };
+        let tokenizer = self.read("tokenizer.json", None)?.to_vec();
+        let config = self.read("config.json", None)?.to_vec();
+        Ok(Some(crate::embed::vectors_id(
+            &weights, &tokenizer, &config, max_tokens,
+        )))
     }
 
     fn tensors(&mut self, file: &str, pin: &str) -> Result<&HashMap<String, Tensor>, EmbedError> {
