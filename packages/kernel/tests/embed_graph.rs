@@ -3,6 +3,8 @@
 //! BERT as a graph equals `Embedder::embed`, ids change with any node, a
 //! spec read back from a store builds the same embedder, and a corpus
 //! re-embedded after a few documents change runs only those documents.
+//! E469: new WordLlama specs add in f64 by default, bit for bit a plain
+//! loop with f64 sums, and take any order, candle's included, by name.
 #![cfg(feature = "embed")]
 
 use std::collections::BTreeMap;
@@ -13,8 +15,9 @@ use candle_nn::{VarBuilder, VarMap};
 use candle_transformers::models::bert::{BertModel, Config};
 use ikam_kernel::embed::{EmbedError, Embedder};
 use ikam_kernel::embed_graph::{
-    CorpusOptions, EmbedGraph, L2, Pool, Pooling, Role, Stage, TextEmbedder, Tokenize, Truncate,
-    WordLlamaOptions, bert, bert_spec, synthetic, wordllama, wordllama_spec,
+    CorpusOptions, EmbedGraph, L2, OrderedL2, OrderedMean, Pool, Pooling, Role, Stage, SumOrder,
+    TextEmbedder, Tokenize, Truncate, WORDLLAMA_ORDER, WORDLLAMA_ORDERS, WordLlamaOptions, bert,
+    bert_spec, synthetic, with_order, wordllama, wordllama_spec,
 };
 use ikam_kernel::{Arg, Id, MemStore, Node, Repo, Target};
 use tokenizers::Tokenizer;
@@ -68,6 +71,49 @@ fn plain(dir: &Path, texts: &[&str], dims: usize) -> Vec<Vec<f32>> {
         .collect()
 }
 
+/// [`plain`] with its sums in f64 (E469's `f64` order): each column's sum
+/// of the tokens' rows and the sum of squares (of f32 squares) added in
+/// f64 and rounded to f32 once, then the same division and square root.
+fn plain_f64(dir: &Path, texts: &[&str], dims: usize) -> Vec<Vec<f32>> {
+    let map = candle_core::safetensors::load(dir.join("wl.safetensors"), &Device::Cpu).unwrap();
+    let table: Vec<Vec<f32>> = map["embedding"]
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_vec2()
+        .unwrap();
+    let mut tok = Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+    tok.with_truncation(Some(tokenizers::TruncationParams {
+        max_length: 512,
+        ..Default::default()
+    }))
+    .unwrap();
+    texts
+        .iter()
+        .map(|t| {
+            let ids = tok.encode(*t, false).unwrap().get_ids().to_vec();
+            let mut v = vec![0f64; DIMS];
+            for &i in &ids {
+                for (a, b) in v.iter_mut().zip(&table[i as usize]) {
+                    *a += f64::from(*b);
+                }
+            }
+            let n = ids.len().max(1) as f32;
+            let mut v: Vec<f32> = v.iter().take(dims).map(|x| *x as f32 / n).collect();
+            let norm = (v.iter().fold(0f64, |a, x| a + f64::from(x * x)) as f32).sqrt();
+            if norm > 0.0 {
+                v.iter_mut().for_each(|x| *x /= norm);
+            }
+            v
+        })
+        .collect()
+}
+
+fn bits(v: &[Vec<f32>]) -> Vec<Vec<u32>> {
+    v.iter()
+        .map(|r| r.iter().map(|x| x.to_bits()).collect())
+        .collect()
+}
+
 fn max_diff(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
     assert_eq!(a.len(), b.len());
     a.iter()
@@ -116,6 +162,105 @@ fn wordllama_graph_equals_a_plain_loop_alone_and_in_batch() {
             assert!(empty[0].iter().all(|x| *x == 0.0), "no tokens: zeros");
             assert!(g.embed(&[], 4).unwrap().is_empty());
         }
+    }
+}
+
+#[test]
+fn new_wordllama_specs_add_in_f64_bit_for_bit() {
+    // E469 owner choice 1, Nov 29: "f64 sum".
+    assert_eq!(WORDLLAMA_ORDER, SumOrder::Wide);
+    assert_eq!(WordLlamaOptions::default().order, Some(SumOrder::Wide));
+    assert_eq!(WordLlamaOptions::default().order_word(), "f64");
+    let owned = texts();
+    let texts: Vec<&str> = owned.iter().map(String::as_str).collect();
+    for dtype in [DType::F32, DType::F16] {
+        let dir = folder(dtype);
+        for dims in [None, Some(64), Some(16)] {
+            let o = WordLlamaOptions {
+                dims,
+                ..Default::default()
+            };
+            let spec = wordllama_spec(dir.path(), &o).unwrap();
+            // The order is written into the spec, so it is in the id.
+            let param = |kind: &str| {
+                let n = spec.iter().find(|n| n.label.ends_with(kind)).unwrap();
+                match &n.target {
+                    Target::Inline(b) => String::from_utf8(b.clone()).unwrap(),
+                    _ => panic!("{kind}: not inline"),
+                }
+            };
+            assert_eq!(param(" pool"), "by=mean\norder=f64");
+            assert_eq!(param(" l2"), "order=f64");
+            let g = wordllama(dir.path(), &o).unwrap();
+            assert_eq!(g.spec(), spec);
+            let want = bits(&plain_f64(dir.path(), &texts, dims.unwrap_or(DIMS)));
+            for batch in [0, 1, 5] {
+                assert_eq!(
+                    bits(&g.embed(&texts, batch).unwrap()),
+                    want,
+                    "{dtype:?} {dims:?} batch {batch}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wordllama_spec_takes_any_order_by_name() {
+    let dir = folder(DType::F32);
+    // The words are candle's, then every built order's name.
+    let mut names = vec!["candle"];
+    names.extend(SumOrder::ALL.iter().map(|q| q.name()));
+    assert_eq!(WORDLLAMA_ORDERS.to_vec(), names);
+    let mut candle = WordLlamaOptions::default();
+    candle.set_order("candle").unwrap();
+    assert_eq!(candle.order, None);
+    let e464 = wordllama_spec(dir.path(), &candle).unwrap();
+    // Candle's is E464's spec as it was: its pool and l2 name no order.
+    let text = |s: &[Node], kind: &str| match &s
+        .iter()
+        .find(|n| n.label.ends_with(kind))
+        .unwrap()
+        .target
+    {
+        Target::Inline(b) => String::from_utf8(b.clone()).unwrap(),
+        _ => panic!("{kind}: not inline"),
+    };
+    assert_eq!(text(&e464, " pool"), Pool(Pooling::Mean).params());
+    assert_eq!(text(&e464, " l2"), L2.params());
+    let owned = texts();
+    let texts: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let mut ids = std::collections::BTreeSet::new();
+    for w in WORDLLAMA_ORDERS {
+        let mut o = WordLlamaOptions::default();
+        o.set_order(w).unwrap();
+        assert_eq!(o.order_word(), w);
+        let spec = wordllama_spec(dir.path(), &o).unwrap();
+        if let Some(q) = o.order {
+            assert_eq!(text(&spec, " pool"), OrderedMean(q).params(), "{w}");
+            assert_eq!(text(&spec, " l2"), OrderedL2(q).params(), "{w}");
+            assert_eq!(spec, with_order(&e464, q), "{w}");
+        }
+        let g = wordllama(dir.path(), &o).unwrap();
+        // A stored spec read back builds the same embedder, order and all.
+        let mut repo = Repo::new(MemStore::default());
+        let root = repo.put_graph(spec.clone()).unwrap();
+        let back = EmbedGraph::from_spec(&repo.graph_nodes(&root).unwrap(), dir.path()).unwrap();
+        assert_eq!(back.id(), g.id(), "{w}");
+        assert_eq!(back.embed(&texts, 3).unwrap(), g.embed(&texts, 3).unwrap());
+        assert!(
+            max_diff(
+                &g.embed(&texts, 4).unwrap(),
+                &plain(dir.path(), &texts, DIMS)
+            ) < 1e-5
+        );
+        assert!(ids.insert(g.id().to_string()), "{w}: its own id");
+    }
+    // An unknown word is refused and changes nothing.
+    for w in ["", "F64", "fast", "kahan", "f32"] {
+        let mut o = WordLlamaOptions::default();
+        assert!(o.set_order(w).is_err(), "{w:?}");
+        assert_eq!(o.order, Some(WORDLLAMA_ORDER));
     }
 }
 
@@ -236,17 +381,25 @@ fn ids_change_with_any_node_and_specs_round_trip_through_a_store() {
         dims,
         max_tokens,
         special,
+        ..Default::default()
     };
     let base = wordllama(dir.path(), &o(Some(64), 512, false)).unwrap();
     let same = wordllama(dir.path(), &o(Some(64), 512, false)).unwrap();
     assert_eq!(base.id(), same.id());
     let mut ids = vec![base.id().to_string()];
-    for other in [
+    let mut others = vec![
         o(Some(32), 512, false),
         o(None, 512, false),
         o(Some(64), 64, false),
         o(Some(64), 512, true),
-    ] {
+    ];
+    // E469: every other order of the sums, candle's included.
+    for w in WORDLLAMA_ORDERS.iter().filter(|w| **w != "f64") {
+        let mut other = o(Some(64), 512, false);
+        other.set_order(w).unwrap();
+        others.push(other);
+    }
+    for other in others {
         ids.push(wordllama(dir.path(), &other).unwrap().id().to_string());
     }
     // Truncations share every stage before the truncation.
@@ -603,6 +756,11 @@ fn the_entry_point_opens_a_wordllama_folder_at_a_width() {
     let dir = folder(DType::F16);
     let e = TextEmbedder::open(dir.path(), Some(32)).unwrap();
     assert_eq!(e.dims(), 32);
+    let o = WordLlamaOptions {
+        dims: Some(32),
+        ..Default::default()
+    };
+    assert_eq!(e.id(), wordllama(dir.path(), &o).unwrap().id(), "f64 sums");
     let q = e.embed(&["w5 w6"], Role::Query).unwrap();
     let p = e.embed(&["w5 w6"], Role::Passage).unwrap();
     assert_eq!(q, p, "WordLlama has no prefixes");

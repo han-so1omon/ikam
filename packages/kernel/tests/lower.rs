@@ -2,16 +2,19 @@
 //! given and is an ikam artifact (its spec reads back to the same id); the
 //! reference evaluator gives the plain loop's bits; moving slices to the
 //! inputs changes no bit; and a kernel compiled at run time gives the
-//! evaluator's bits, fused per row or not. The compile tests skip, saying
-//! so, where MLIR's tools are not on PATH (or in MLIR_BIN).
+//! evaluator's bits, fused per row or not. E469: a sum's order is a spec
+//! setting, and a compiled kernel gives each order's bits, along a row or
+//! across rows, with zeros, infinities and NaNs. The compile tests skip,
+//! saying so, where MLIR's tools are not on PATH (or in MLIR_BIN).
 #![cfg(feature = "lower")]
 
 use std::collections::HashMap;
 
-use ikam_kernel::lower::chains::{cosine_softmax, mean_l2};
+use ikam_kernel::lower::chains::{cosine_softmax, mean_l2, mean_l2_in};
 use ikam_kernel::lower::emit::{lower, pushdown};
 use ikam_kernel::lower::eval::{Array, ArrayRef, Data, eval};
 use ikam_kernel::lower::{Bin, DType, LowerError, Op, OpGraph, Red, Un};
+use ikam_kernel::sum_order::SumOrder;
 use ikam_kernel::{MemStore, Repo};
 
 struct Rng(u64);
@@ -83,6 +86,30 @@ fn plain(table: &[f32], dims: usize, texts: &[Vec<i32>], width: usize) -> Vec<f3
         out.extend(v);
     }
     out
+}
+
+/// [`plain`] with both sums in order `q`, each text's own rows only.
+fn plain_in(q: SumOrder, table: &[f32], dims: usize, texts: &[Vec<i32>], width: usize) -> Vec<f32> {
+    let mut out = Vec::new();
+    for t in texts {
+        let n = t.len().max(1) as f32;
+        let mut v: Vec<f32> = (0..width)
+            .map(|c| q.sum(t.len(), |j| table[t[j] as usize * dims + c]) / n)
+            .collect();
+        let norm = q.sum(width, |k| v[k] * v[k]).sqrt();
+        if norm > 0.0 {
+            v.iter_mut().for_each(|x| *x /= norm);
+        }
+        out.extend(v);
+    }
+    out
+}
+
+/// The orders a compiled kernel computes (pairwise stays in Rust).
+fn lowered_orders() -> impl Iterator<Item = SumOrder> {
+    SumOrder::ALL
+        .into_iter()
+        .filter(|&q| q != SumOrder::Pairwise)
 }
 
 fn bits(v: &[f32]) -> Vec<u32> {
@@ -217,6 +244,84 @@ fn graph_ids_ignore_build_order_and_specs_read_back() {
 }
 
 #[test]
+fn sum_orders_are_spec_settings() {
+    let seq = mean_l2(DIMS, 16).unwrap();
+    assert_eq!(
+        mean_l2_in(DIMS, 16, SumOrder::Sequential).unwrap().id(),
+        seq.id()
+    );
+    let text = |g: &OpGraph| {
+        g.spec()
+            .iter()
+            .filter_map(|n| match &n.target {
+                ikam_kernel::Target::Inline(p) => Some(String::from_utf8_lossy(p).into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        !text(&seq).contains("order="),
+        "the plain loop's specs are unchanged"
+    );
+    let mut ids = vec![seq.id()];
+    for q in SumOrder::ALL.into_iter().skip(1) {
+        let g = mean_l2_in(DIMS, 16, q).unwrap();
+        assert!(text(&g).contains(&format!("order={}", q.name())), "{q:?}");
+        assert_eq!(OpGraph::from_spec(&g.spec()).unwrap().id(), g.id());
+        ids.push(g.id());
+    }
+    ids.sort();
+    ids.dedup();
+    assert_eq!(
+        ids.len(),
+        SumOrder::ALL.len(),
+        "each order is another graph"
+    );
+    // An unknown order, the default written out, and an ordered max are
+    // refused.
+    let g = mean_l2_in(DIMS, 16, SumOrder::Lanes8).unwrap();
+    for bad in ["order=fast", "order=sequential"] {
+        let mut spec = g.spec();
+        for n in &mut spec {
+            if let ikam_kernel::Target::Inline(p) = &mut n.target {
+                let t = String::from_utf8_lossy(p).replace("order=lanes8", bad);
+                *p = t.into_bytes();
+            }
+        }
+        assert!(OpGraph::from_spec(&spec).is_err(), "{bad}");
+    }
+    let mut h = OpGraph::new();
+    let x = h.input("x", DType::F32, "N,D").unwrap();
+    assert!(h.add(Op::Reduce(Red::Max, x, 1, SumOrder::Lanes8)).is_err());
+    assert!(h.sum_in(SumOrder::Binned, x, 0).is_ok());
+    // Pairwise is computed in Rust only.
+    assert!(matches!(
+        lower(&mean_l2_in(DIMS, 16, SumOrder::Pairwise).unwrap(), true),
+        Err(LowerError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn the_evaluator_gives_each_orders_bits() {
+    for seed in [1, 7] {
+        let (table, b) = embed_case(seed);
+        for q in SumOrder::ALL {
+            for width in [DIMS, 5] {
+                let g = mean_l2_in(DIMS, width, q).unwrap();
+                let out = eval(&g, &embed_inputs(&table, &b)).unwrap();
+                let want = plain_in(q, &table, DIMS, &b.texts, width);
+                assert_eq!(bits(&f32s(&out, "vectors")), bits(&want), "{q:?}");
+            }
+        }
+        assert_eq!(
+            bits(&plain_in(SumOrder::Sequential, &table, DIMS, &b.texts, 9)),
+            bits(&plain(&table, DIMS, &b.texts, 9))
+        );
+    }
+}
+
+#[test]
 fn evaluator_is_the_plain_loop() {
     for seed in [1, 7, 99] {
         let (table, b) = embed_case(seed);
@@ -333,6 +438,158 @@ mod compiled {
             &j.compile(&g).unwrap(),
             &j.compile(&g).unwrap()
         ));
+    }
+
+    /// Rows of the numbers a sum meets: across binades, cancelling, zero,
+    /// subnormal, infinite and NaN.
+    fn hard(rng: &mut Rng, n: usize, d: usize, case: usize) -> Vec<f32> {
+        let mut x: Vec<f32> = (0..n * d)
+            .map(|_| {
+                let k = (rng.next() % 61) as i32 - 30;
+                rng.f() * 2f32.powi(if case == 0 { 0 } else { k })
+            })
+            .collect();
+        if case == 2 && n > 6 && d > 6 {
+            x[2 * d + 3] = f32::NAN;
+            x[4 * d + 1] = f32::INFINITY;
+            x[5 * d + 1] = f32::NEG_INFINITY;
+            x[5 * d + 2] = f32::INFINITY;
+            for c in 0..d {
+                x[3 * d + c] = if c % 2 == 0 { -0.0 } else { 0.0 };
+                x[6 * d + c] = f32::from_bits(1 + c as u32);
+            }
+            x[d] = 3e38;
+            x[d + 1] = 3e38;
+            x[2] = 1e30;
+            x[3 * d + 2] = -1e30;
+        }
+        x
+    }
+
+    /// Bit for bit, with any NaN equal to any NaN (a NaN's payload is the
+    /// hardware's, not the order's).
+    fn same(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()))
+    }
+
+    #[test]
+    fn compiled_sums_keep_each_order() {
+        let Some(j) = jit(JitOptions::default()) else {
+            return;
+        };
+        let unfused = jit(JitOptions {
+            fuse: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut rng = Rng(17);
+        for q in lowered_orders() {
+            let mut g = OpGraph::new();
+            let x = g.input("x", DType::F32, "N,D").unwrap();
+            let rows = g.sum_in(q, x, 1).unwrap();
+            let cols = g.sum_in(q, x, 0).unwrap();
+            g.output("rows", rows).unwrap();
+            g.output("cols", cols).unwrap();
+            let (k, u) = (j.compile(&g).unwrap(), unfused.compile(&g).unwrap());
+            for (n, d) in [(37, 19), (9, 300), (300, 9), (1, 1), (8, 16), (13, 7)] {
+                for case in 0..3 {
+                    let v = hard(&mut rng, n, d, case);
+                    let inputs = HashMap::from([("x", ArrayRef::f32(&[n, d], &v))]);
+                    let want = eval(&g, &inputs).unwrap();
+                    let r: Vec<f32> = (0..n).map(|i| q.sum_slice(&v[i * d..][..d])).collect();
+                    let c: Vec<f32> = (0..d).map(|c| q.sum(n, |i| v[i * d + c])).collect();
+                    assert!(same(&f32s(&want, "rows"), &r), "{q:?}");
+                    assert!(same(&f32s(&want, "cols"), &c), "{q:?}");
+                    for kernel in [&k, &u] {
+                        let got = kernel.run(&inputs).unwrap();
+                        for name in ["rows", "cols"] {
+                            assert!(
+                                same(&f32s(&got, name), &f32s(&want, name)),
+                                "{q:?} {name} {n}x{d} case {case}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_binned_sums_past_their_headroom_stay_in_order() {
+        let Some(j) = jit(JitOptions::default()) else {
+            return;
+        };
+        // 2^20 numbers and more no longer add exactly in f64: the kernel
+        // keeps the index order there, as the Rust sum does.
+        let mut rng = Rng(23);
+        let n = (1 << ikam_kernel::sum_order::BINNED_HEADROOM) + 5;
+        let random: Vec<f32> = (0..n).map(|_| rng.f() * 1e3).collect();
+        // 2^21 + 5 ones and two numbers with a 2^-32 bit: in index order the
+        // f64 sum rounds those bits away (2097157), eight running sums
+        // would not (2097157.25), as `tests/sum_order.rs` shows.
+        let t = 2f32.powi(-9) + 2f32.powi(-32);
+        let mut built = vec![1f32; (1 << 21) + 8];
+        let m = built.len();
+        built[0] = 0.125 - 2f32.powi(-8);
+        built[m - 2] = t;
+        built[m - 1] = t;
+        for (v, (shape, axis)) in [&random, &random, &built, &built].into_iter().zip([
+            ("A,N", 1),
+            ("N,A", 0),
+            ("A,N", 1),
+            ("N,A", 0),
+        ]) {
+            let n = v.len();
+            let mut g = OpGraph::new();
+            let x = g.input("x", DType::F32, shape).unwrap();
+            let s = g.sum_in(SumOrder::Binned, x, axis).unwrap();
+            g.output("s", s).unwrap();
+            let dims = if axis == 1 { [1, n] } else { [n, 1] };
+            let inputs = HashMap::from([("x", ArrayRef::f32(&dims, v))]);
+            let want = SumOrder::Binned.sum_slice(v);
+            assert_eq!(
+                bits(&f32s(&eval(&g, &inputs).unwrap(), "s")),
+                vec![want.to_bits()]
+            );
+            let got = j.compile(&g).unwrap().run(&inputs).unwrap();
+            assert_eq!(bits(&f32s(&got, "s")), vec![want.to_bits()], "{shape}");
+        }
+    }
+
+    #[test]
+    fn compiled_ordered_chains_match_the_evaluator() {
+        let Some(j) = jit(JitOptions::default()) else {
+            return;
+        };
+        let unfused = jit(JitOptions {
+            fuse: false,
+            ..Default::default()
+        })
+        .unwrap();
+        for q in lowered_orders() {
+            for width in [DIMS, 16, 5] {
+                let g = mean_l2_in(DIMS, width, q).unwrap();
+                let (k, u) = (j.compile(&g).unwrap(), unfused.compile(&g).unwrap());
+                for seed in [1, 7, 99] {
+                    let (table, b) = embed_case(seed);
+                    let inputs = embed_inputs(&table, &b);
+                    let want = bits(&plain_in(q, &table, DIMS, &b.texts, width));
+                    assert_eq!(
+                        bits(&f32s(&k.run(&inputs).unwrap(), "vectors")),
+                        want,
+                        "{q:?}"
+                    );
+                    assert_eq!(
+                        bits(&f32s(&u.run(&inputs).unwrap(), "vectors")),
+                        want,
+                        "{q:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

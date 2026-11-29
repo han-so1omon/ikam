@@ -23,6 +23,7 @@ use std::fmt::Write;
 
 use super::LowerError;
 use super::ir::{Bcast, Bin, Cmp, DType, Dim, NodeId, Op, OpGraph, Red, Un, bcast};
+use crate::sum_order::{BINNED_HEADROOM, SumOrder};
 
 /// The C-interface symbol of every lowered function, with `_mlir_ciface_`.
 pub const FUNC: &str = "ikam_kernel";
@@ -95,10 +96,10 @@ fn push(
             let (k, a, c) = (operand(g, k)?, operand(g, a)?, operand(g, c)?);
             g.select(k, a, c)
         }
-        Op::Reduce(r, y, raxis) => {
+        Op::Reduce(r, y, raxis, q) => {
             let ya = if axis < raxis { axis } else { axis + 1 };
             let y = push(g, y, ya, start, len)?;
-            g.reduce(r, y, raxis)
+            g.add(Op::Reduce(r, y, raxis, q))
         }
         Op::Gather(t, ids) => {
             let ir = g.node(ids).dims.len();
@@ -163,7 +164,7 @@ fn rows(g: &OpGraph, seen: &[bool]) -> Option<(String, Vec<bool>)> {
         // Operands this node reads at its own row index.
         let keeps_row = |o: NodeId, k: usize| -> bool {
             match &n.op {
-                Op::Reduce(_, _, axis) => *axis != 0,
+                Op::Reduce(_, _, axis, _) => *axis != 0,
                 Op::Gather(..) => k == 1 && !g.node(o).dims.is_empty(),
                 Op::Slice(_, axis, ..) => *axis != 0,
                 _ => matches!(
@@ -196,6 +197,8 @@ struct Emitter<'g> {
     syms: BTreeMap<String, String>,
     args: HashMap<NodeId, String>,
     bufs: HashMap<NodeId, String>,
+    /// A sum's extra state buffers for its order (E469), with their types.
+    extra: HashMap<NodeId, Vec<(String, String)>>,
     /// Row-local nodes (their buffers drop the row axis), when fused.
     row: Vec<bool>,
 }
@@ -387,77 +390,493 @@ impl<'g> Emitter<'g> {
         }
     }
 
+    /// `scf.for %j = lo to hi step step iter_args(inits) -> (types)`, with
+    /// `body(j, accs)` giving the next values. Returns the results.
+    fn for_iter(
+        &mut self,
+        lo: &str,
+        hi: &str,
+        step: usize,
+        inits: &[(String, &str)],
+        mut body: impl FnMut(&mut Self, &str, &[String]) -> Vec<String>,
+    ) -> Vec<String> {
+        let st = self.index(step);
+        let (res, j) = (self.fresh(), self.fresh());
+        let accs: Vec<String> = inits.iter().map(|_| self.fresh()).collect();
+        let args: Vec<String> = accs
+            .iter()
+            .zip(inits)
+            .map(|(a, (i, _))| format!("{a} = {i}"))
+            .collect();
+        let tys: Vec<&str> = inits.iter().map(|x| x.1).collect();
+        let lhs = if inits.len() == 1 {
+            res.clone()
+        } else {
+            format!("{res}:{}", inits.len())
+        };
+        self.line(&format!(
+            "{lhs} = scf.for {j} = {lo} to {hi} step {st} iter_args({}) -> ({}) {{",
+            args.join(", "),
+            tys.join(", ")
+        ));
+        self.depth += 1;
+        self.scopes.push(HashMap::new());
+        let next = body(self, &j, &accs);
+        self.line(&format!(
+            "scf.yield {} : {}",
+            next.join(", "),
+            tys.join(", ")
+        ));
+        self.close();
+        if inits.len() == 1 {
+            vec![res]
+        } else {
+            (0..inits.len()).map(|k| format!("{res}#{k}")).collect()
+        }
+    }
+
+    /// `scf.if cond -> (ty)`, each branch giving its value.
+    fn if_else(
+        &mut self,
+        cond: &str,
+        ty: &str,
+        then: impl FnOnce(&mut Self) -> String,
+        els: impl FnOnce(&mut Self) -> String,
+    ) -> String {
+        let r = self.fresh();
+        self.line(&format!("{r} = scf.if {cond} -> ({ty}) {{"));
+        self.depth += 1;
+        self.scopes.push(HashMap::new());
+        let a = then(self);
+        self.line(&format!("scf.yield {a} : {ty}"));
+        self.scopes.pop();
+        self.depth -= 1;
+        self.line("} else {");
+        self.depth += 1;
+        self.scopes.push(HashMap::new());
+        let b = els(self);
+        self.line(&format!("scf.yield {b} : {ty}"));
+        self.close();
+        r
+    }
+
+    /// Neumaier's step: `(s, c)` after adding `v`.
+    fn neumaier_step(&mut self, s: &str, c: &str, v: &str) -> (String, String) {
+        let t = self.def(format!("arith.addf {s}, {v} : f32"));
+        let as_ = self.def(format!("math.absf {s} : f32"));
+        let av = self.def(format!("math.absf {v} : f32"));
+        let k = self.def(format!("arith.cmpf oge, {as_}, {av} : f32"));
+        let d1 = self.def(format!("arith.subf {s}, {t} : f32"));
+        let e1 = self.def(format!("arith.addf {d1}, {v} : f32"));
+        let d2 = self.def(format!("arith.subf {v}, {t} : f32"));
+        let e2 = self.def(format!("arith.addf {d2}, {s} : f32"));
+        let e = self.def(format!("arith.select {k}, {e1}, {e2} : f32"));
+        let c2 = self.def(format!("arith.addf {c}, {e} : f32"));
+        (t, c2)
+    }
+
+    /// Neumaier's result: `s + c`, or `s` when `s` is infinite or NaN.
+    fn neumaier_end(&mut self, s: &str, c: &str) -> String {
+        let inf = self.constant("0x7f800000 : f32".into());
+        let a = self.def(format!("math.absf {s} : f32"));
+        let fin = self.def(format!("arith.cmpf olt, {a}, {inf} : f32"));
+        let sc = self.def(format!("arith.addf {s}, {c} : f32"));
+        self.def(format!("arith.select {fin}, {sc}, {s} : f32"))
+    }
+
+    /// The running max of `|v|` from `m`.
+    fn absmax_step(&mut self, m: &str, v: &str) -> String {
+        // maximumf is NaN once either side is (sum_order::absmax).
+        let a = self.def(format!("math.absf {v} : f32"));
+        self.def(format!("arith.maximumf {a}, {m} : f32"))
+    }
+
+    /// [`crate::sum_order::binned_shift`] of `m`, as an `f64`.
+    fn binned_shift(&mut self, m: &str) -> String {
+        let (c23, c255, c0, c127) = (
+            self.constant("23 : i32".into()),
+            self.constant("255 : i32".into()),
+            self.constant("0 : i32".into()),
+            self.constant("127 : i32".into()),
+        );
+        let cm127 = self.constant("-127 : i32".into());
+        let ck = self.constant(format!("{} : i32", BINNED_HEADROOM + 1023));
+        let (c52, chalf) = (
+            self.constant("52 : i64".into()),
+            self.constant(format!("{} : i64", 1u64 << 51)),
+        );
+        let b = self.def(format!("arith.bitcast {m} : f32 to i32"));
+        let f = self.def(format!("arith.shrui {b}, {c23} : i32"));
+        let f = self.def(format!("arith.andi {f}, {c255} : i32"));
+        let z = self.def(format!("arith.cmpi eq, {f}, {c0} : i32"));
+        let e = self.def(format!("arith.subi {f}, {c127} : i32"));
+        let e = self.def(format!("arith.select {z}, {cm127}, {e} : i32"));
+        let k = self.def(format!("arith.addi {e}, {ck} : i32"));
+        let k = self.def(format!("arith.extui {k} : i32 to i64"));
+        let k = self.def(format!("arith.shli {k}, {c52} : i64"));
+        let k = self.def(format!("arith.ori {k}, {chalf} : i64"));
+        self.def(format!("arith.bitcast {k} : i64 to f64"))
+    }
+
+    /// `v` on `sigma`'s grid, as an `f64`: `(v + sigma) - sigma`.
+    fn binned_term(&mut self, v: &str, sigma: &str) -> String {
+        let w = self.def(format!("arith.extf {v} : f32 to f64"));
+        let h = self.def(format!("arith.addf {w}, {sigma} : f64"));
+        self.def(format!("arith.subf {h}, {sigma} : f64"))
+    }
+
+    /// The fold of `x` along its last axis at `idx` (the other indices),
+    /// `n` long, in `r`'s order `q`: one `f32`.
+    fn fold_last(&mut self, r: Red, q: SumOrder, x: NodeId, idx: &[String], n: &str) -> String {
+        let z = self.index(0);
+        let at = |e: &mut Self, j: &str| {
+            let mut xi = idx.to_vec();
+            xi.push(j.to_string());
+            e.val(x, &xi)
+        };
+        let zero = self.constant("0x00000000 : f32".into());
+        let zero64 = self.constant("0x0000000000000000 : f64".into());
+        match (r, q) {
+            (Red::Max, _) | (Red::Sum, SumOrder::Sequential) => {
+                let init = match r {
+                    Red::Sum => zero,
+                    Red::Max => self.constant("0xff800000 : f32".into()),
+                };
+                self.for_iter(&z, n, 1, &[(init, "f32")], |e, j, a| {
+                    let v = at(e, j);
+                    vec![e.fold(r, &a[0], &v)]
+                })
+                .remove(0)
+            }
+            (Red::Sum, SumOrder::Wide) => {
+                let s = self
+                    .for_iter(&z, n, 1, &[(zero64, "f64")], |e, j, a| {
+                        let v = at(e, j);
+                        let w = e.def(format!("arith.extf {v} : f32 to f64"));
+                        vec![e.def(format!("arith.addf {}, {w} : f64", a[0]))]
+                    })
+                    .remove(0);
+                self.def(format!("arith.truncf {s} : f64 to f32"))
+            }
+            (Red::Sum, SumOrder::Neumaier) => {
+                let sc = self.for_iter(
+                    &z,
+                    n,
+                    1,
+                    &[(zero.clone(), "f32"), (zero, "f32")],
+                    |e, j, a| {
+                        let v = at(e, j);
+                        let (s, c) = e.neumaier_step(&a[0], &a[1], &v);
+                        vec![s, c]
+                    },
+                );
+                self.neumaier_end(&sc[0], &sc[1])
+            }
+            (Red::Sum, SumOrder::Lanes8) => {
+                let c8 = self.index(8);
+                let rem = self.def(format!("arith.remui {n}, {c8} : index"));
+                let n8 = self.def(format!("arith.subi {n}, {rem} : index"));
+                let inits: Vec<(String, &str)> = (0..8).map(|_| (zero.clone(), "f32")).collect();
+                let mut lanes = self.for_iter(&z, &n8, 8, &inits, |e, j, a| {
+                    (0..8)
+                        .map(|k| {
+                            let ck = e.index(k);
+                            let jk = e.def(format!("arith.addi {j}, {ck} : index"));
+                            let v = at(e, &jk);
+                            e.def(format!("arith.addf {}, {v} : f32", a[k]))
+                        })
+                        .collect()
+                });
+                for (k, lane) in lanes.iter_mut().enumerate().take(7) {
+                    let ck = self.index(k);
+                    let jk = self.def(format!("arith.addi {n8}, {ck} : index"));
+                    let c = self.def(format!("arith.cmpi ult, {jk}, {n} : index"));
+                    let cur = lane.clone();
+                    *lane = self.if_else(
+                        &c,
+                        "f32",
+                        |e| {
+                            let v = at(e, &jk);
+                            e.def(format!("arith.addf {cur}, {v} : f32"))
+                        },
+                        |_| cur.clone(),
+                    );
+                }
+                self.tree8(&lanes)
+            }
+            (Red::Sum, SumOrder::Binned) => {
+                let m = self
+                    .for_iter(&z, n, 1, &[(zero.clone(), "f32")], |e, j, a| {
+                        let v = at(e, j);
+                        vec![e.absmax_step(&a[0], &v)]
+                    })
+                    .remove(0);
+                let inf = self.constant("0x7f800000 : f32".into());
+                // Infinite or NaN: the plain loop.
+                let is_inf = self.def(format!("arith.cmpf uge, {m}, {inf} : f32"));
+                let cap = self.index(1 << BINNED_HEADROOM);
+                self.if_else(
+                    &is_inf,
+                    "f32",
+                    |e| {
+                        e.for_iter(&z, n, 1, &[(zero.clone(), "f32")], |e, j, a| {
+                            let v = at(e, j);
+                            vec![e.def(format!("arith.addf {}, {v} : f32", a[0]))]
+                        })
+                        .remove(0)
+                    },
+                    |e| {
+                        let sigma = e.binned_shift(&m);
+                        let small = e.def(format!("arith.cmpi ult, {n}, {cap} : index"));
+                        // Fewer than 2^HEADROOM grid values add exactly in any
+                        // order, so the compiler may reorder (and vectorize)
+                        // the additions; otherwise they stay in index order.
+                        let s = e.if_else(
+                            &small,
+                            "f64",
+                            |e| {
+                                e.for_iter(&z, n, 1, &[(zero64.clone(), "f64")], |e, j, a| {
+                                    let v = at(e, j);
+                                    let t = e.binned_term(&v, &sigma);
+                                    vec![e.def(format!(
+                                        "arith.addf {}, {t} fastmath<reassoc> : f64",
+                                        a[0]
+                                    ))]
+                                })
+                                .remove(0)
+                            },
+                            |e| {
+                                e.for_iter(&z, n, 1, &[(zero64.clone(), "f64")], |e, j, a| {
+                                    let v = at(e, j);
+                                    let t = e.binned_term(&v, &sigma);
+                                    vec![e.def(format!("arith.addf {}, {t} : f64", a[0]))]
+                                })
+                                .remove(0)
+                            },
+                        );
+                        e.def(format!("arith.truncf {s} : f64 to f32"))
+                    },
+                )
+            }
+            (Red::Sum, SumOrder::Pairwise) => unreachable!("refused by lower"),
+        }
+    }
+
+    /// `((s0+s1)+(s2+s3))+((s4+s5)+(s6+s7))`.
+    fn tree8(&mut self, s: &[String]) -> String {
+        let add = |e: &mut Self, a: &str, b: &str| e.def(format!("arith.addf {a}, {b} : f32"));
+        let a = add(self, &s[0], &s[1]);
+        let b = add(self, &s[2], &s[3]);
+        let c = add(self, &s[4], &s[5]);
+        let d = add(self, &s[6], &s[7]);
+        let ab = add(self, &a, &b);
+        let cd = add(self, &c, &d);
+        add(self, &ab, &cd)
+    }
+
+    /// Open loops over `id`'s indices after `fixed`, call `f` with the
+    /// buffer index, and close them.
+    fn each_out(&mut self, id: NodeId, fixed: &[String], mut f: impl FnMut(&mut Self, &[String])) {
+        let osz = self.sizes(id);
+        let mut idx = fixed.to_vec();
+        let mut opened = 0;
+        for s in &osz[fixed.len()..] {
+            idx.push(self.open(s));
+            opened += 1;
+        }
+        let bi = self.buf_index(id, &idx).to_vec();
+        f(self, &bi);
+        for _ in 0..opened {
+            self.close();
+        }
+    }
+
+    /// Open loops over `x`'s indices in order (its leading indices from
+    /// `fixed`), call `f` with the reduction's buffer index, the index
+    /// along `axis` and the value, and close them.
+    fn each_in(
+        &mut self,
+        id: NodeId,
+        x: NodeId,
+        axis: usize,
+        fixed: &[String],
+        mut f: impl FnMut(&mut Self, &[String], &str, &str),
+    ) {
+        let xsz = self.sizes(x);
+        let mut xi = Vec::with_capacity(xsz.len());
+        let mut opened = 0;
+        for (k, size) in xsz.iter().enumerate() {
+            let ko = if k > axis { k - 1 } else { k };
+            if k != axis && ko < fixed.len() {
+                xi.push(fixed[ko].clone());
+            } else {
+                xi.push(self.open(size));
+                opened += 1;
+            }
+        }
+        let mut oi = xi.clone();
+        let j = oi.remove(axis);
+        let bi = self.buf_index(id, &oi).to_vec();
+        let v = self.val(x, &xi);
+        f(self, &bi, &j, &v);
+        for _ in 0..opened {
+            self.close();
+        }
+    }
+
     /// Fill reduction `id`'s buffer, with its leading indices `fixed`.
     fn reduce(&mut self, id: NodeId, fixed: &[String]) {
         let g = self.g;
-        let Op::Reduce(r, x, axis) = g.node(id).op else {
+        let Op::Reduce(r, x, axis, q) = g.node(id).op else {
             unreachable!()
         };
-        let init = self.constant(match r {
-            Red::Sum => "0x00000000 : f32".into(),
-            Red::Max => "0xff800000 : f32".into(),
-        });
         let (b, rank) = (self.bufs[&id].clone(), g.node(id).dims.len());
         let bt = memref(DType::F32, rank - if self.row[id] { 1 } else { 0 });
-        let (osz, xsz) = (self.sizes(id), self.sizes(x));
-        let xr = xsz.len();
-        let mut opened = 0;
-        if axis + 1 == xr {
-            // The folded axis is the last: one running value per element.
+        let xsz = self.sizes(x);
+        if axis + 1 == xsz.len() {
+            // The folded axis is the last: running values per element.
+            let n = xsz[axis].clone();
+            let osz = self.sizes(id);
             let mut idx = fixed.to_vec();
+            let mut opened = 0;
             for s in &osz[fixed.len()..] {
                 idx.push(self.open(s));
                 opened += 1;
             }
-            let (z, one) = (self.index(0), self.index(1));
-            let (res, j, acc) = (self.fresh(), self.fresh(), self.fresh());
-            self.line(&format!(
-                "{res} = scf.for {j} = {z} to {} step {one} iter_args({acc} = {init}) -> (f32) {{",
-                xsz[axis]
-            ));
-            self.depth += 1;
-            self.scopes.push(HashMap::new());
-            let mut xi = idx.clone();
-            xi.push(j);
-            let v = self.val(x, &xi);
-            let next = self.fold(r, &acc, &v);
-            self.line(&format!("scf.yield {next} : f32"));
-            self.close();
+            let res = self.fold_last(r, q, x, &idx, &n);
             let bi = self.buf_index(id, &idx).join(", ");
             self.line(&format!("memref.store {res}, {b}[{bi}] : {bt}"));
-        } else {
-            // Start every element, then fold in the input's index order.
-            let mut idx = fixed.to_vec();
-            for s in &osz[fixed.len()..] {
-                idx.push(self.open(s));
-                opened += 1;
-            }
-            let bi = self.buf_index(id, &idx).join(", ");
-            self.line(&format!("memref.store {init}, {b}[{bi}] : {bt}"));
             for _ in 0..opened {
                 self.close();
             }
-            opened = 0;
-            let mut xi = Vec::with_capacity(xr);
-            for (k, size) in xsz.iter().enumerate().take(xr) {
-                let ko = if k > axis { k - 1 } else { k };
-                if k != axis && ko < fixed.len() {
-                    xi.push(fixed[ko].clone());
+            return;
+        }
+        // Start every element, then fold in the input's index order, with
+        // the order's state in extra buffers.
+        let extra = self.extra.get(&id).cloned().unwrap_or_default();
+        let zero = self.constant("0x00000000 : f32".into());
+        let zero64 = self.constant("0x0000000000000000 : f64".into());
+        let init = match r {
+            Red::Sum => zero.clone(),
+            Red::Max => self.constant("0xff800000 : f32".into()),
+        };
+        let load = |e: &mut Self, (buf, t): &(String, String), bi: &[String]| {
+            e.def(format!("memref.load {buf}[{}] : {t}", bi.join(", ")))
+        };
+        let store = |e: &mut Self, v: &str, (buf, t): &(String, String), bi: &[String]| {
+            e.line(&format!("memref.store {v}, {buf}[{}] : {t}", bi.join(", ")));
+        };
+        let main = (b.clone(), bt.clone());
+        let elem_ty = |t: &str| if t.ends_with("f64>") { "f64" } else { "f32" };
+        // Initial values.
+        self.each_out(id, fixed, |e, bi| {
+            store(e, &init, &main, bi);
+            for slot in &extra {
+                if slot.1.matches("?x").count() > bi.len() {
+                    for k in 0..8 {
+                        let mut li = bi.to_vec();
+                        li.push(e.index(k));
+                        store(e, &zero, slot, &li);
+                    }
                 } else {
-                    xi.push(self.open(size));
-                    opened += 1;
+                    let z = if elem_ty(&slot.1) == "f64" {
+                        &zero64
+                    } else {
+                        &zero
+                    };
+                    store(e, z, slot, bi);
                 }
             }
-            let mut oi = xi.clone();
-            oi.remove(axis);
-            let bi = self.buf_index(id, &oi).join(", ");
-            let a = self.def(format!("memref.load {b}[{bi}] : {bt}"));
-            let v = self.val(x, &xi);
-            let next = self.fold(r, &a, &v);
-            self.line(&format!("memref.store {next}, {b}[{bi}] : {bt}"));
-        }
-        for _ in 0..opened {
-            self.close();
+        });
+        match (r, q) {
+            (Red::Max, _) | (Red::Sum, SumOrder::Sequential) => {
+                self.each_in(id, x, axis, fixed, |e, bi, _, v| {
+                    let a = load(e, &main, bi);
+                    let next = e.fold(r, &a, v);
+                    store(e, &next, &main, bi);
+                });
+            }
+            (Red::Sum, SumOrder::Wide) => {
+                self.each_in(id, x, axis, fixed, |e, bi, _, v| {
+                    let a = load(e, &extra[0], bi);
+                    let w = e.def(format!("arith.extf {v} : f32 to f64"));
+                    let next = e.def(format!("arith.addf {a}, {w} : f64"));
+                    store(e, &next, &extra[0], bi);
+                });
+                self.each_out(id, fixed, |e, bi| {
+                    let s = load(e, &extra[0], bi);
+                    let f = e.def(format!("arith.truncf {s} : f64 to f32"));
+                    store(e, &f, &main, bi);
+                });
+            }
+            (Red::Sum, SumOrder::Neumaier) => {
+                self.each_in(id, x, axis, fixed, |e, bi, _, v| {
+                    let s = load(e, &extra[0], bi);
+                    let c = load(e, &extra[1], bi);
+                    let (s, c) = e.neumaier_step(&s, &c, v);
+                    store(e, &s, &extra[0], bi);
+                    store(e, &c, &extra[1], bi);
+                });
+                self.each_out(id, fixed, |e, bi| {
+                    let s = load(e, &extra[0], bi);
+                    let c = load(e, &extra[1], bi);
+                    let f = e.neumaier_end(&s, &c);
+                    store(e, &f, &main, bi);
+                });
+            }
+            (Red::Sum, SumOrder::Lanes8) => {
+                self.each_in(id, x, axis, fixed, |e, bi, j, v| {
+                    let c8 = e.index(8);
+                    let lane = e.def(format!("arith.remui {j}, {c8} : index"));
+                    let mut li = bi.to_vec();
+                    li.push(lane);
+                    let a = load(e, &extra[0], &li);
+                    let next = e.def(format!("arith.addf {a}, {v} : f32"));
+                    store(e, &next, &extra[0], &li);
+                });
+                self.each_out(id, fixed, |e, bi| {
+                    let lanes: Vec<String> = (0..8)
+                        .map(|k| {
+                            let mut li = bi.to_vec();
+                            li.push(e.index(k));
+                            load(e, &extra[0], &li)
+                        })
+                        .collect();
+                    let f = e.tree8(&lanes);
+                    store(e, &f, &main, bi);
+                });
+            }
+            (Red::Sum, SumOrder::Binned) => {
+                // The largest magnitude first, then the plain sum (kept for
+                // an infinite one) and the grid sum together.
+                self.each_in(id, x, axis, fixed, |e, bi, _, v| {
+                    let m = load(e, &extra[0], bi);
+                    let next = e.absmax_step(&m, v);
+                    store(e, &next, &extra[0], bi);
+                });
+                self.each_in(id, x, axis, fixed, |e, bi, _, v| {
+                    let a = load(e, &main, bi);
+                    let next = e.def(format!("arith.addf {a}, {v} : f32"));
+                    store(e, &next, &main, bi);
+                    let m = load(e, &extra[0], bi);
+                    let sigma = e.binned_shift(&m);
+                    let t = e.binned_term(v, &sigma);
+                    let s = load(e, &extra[1], bi);
+                    let s = e.def(format!("arith.addf {s}, {t} : f64"));
+                    store(e, &s, &extra[1], bi);
+                });
+                self.each_out(id, fixed, |e, bi| {
+                    let m = load(e, &extra[0], bi);
+                    let inf = e.constant("0x7f800000 : f32".into());
+                    let is_inf = e.def(format!("arith.cmpf uge, {m}, {inf} : f32"));
+                    let plain = load(e, &main, bi);
+                    let s = load(e, &extra[1], bi);
+                    let f = e.def(format!("arith.truncf {s} : f64 to f32"));
+                    let f = e.def(format!("arith.select {is_inf}, {plain}, {f} : f32"));
+                    store(e, &f, &main, bi);
+                });
+            }
+            (Red::Sum, SumOrder::Pairwise) => unreachable!("refused by lower"),
         }
     }
 
@@ -493,6 +912,9 @@ pub fn lower(g: &OpGraph, fuse: bool) -> Result<Kernel, LowerError> {
     let g = pushdown(g)?;
     let seen = g.reachable();
     for (i, n) in g.nodes().iter().enumerate() {
+        if let (true, Op::Reduce(_, _, _, SumOrder::Pairwise)) = (seen[i], &n.op) {
+            return Err(LowerError::Unsupported("a pairwise sum".into()));
+        }
         if let (true, Op::Gather(_, ids)) = (seen[i], &n.op)
             && sliced_input(&g, *ids).is_none()
         {
@@ -515,6 +937,7 @@ pub fn lower(g: &OpGraph, fuse: bool) -> Result<Kernel, LowerError> {
         syms: BTreeMap::new(),
         args: HashMap::new(),
         bufs: HashMap::new(),
+        extra: HashMap::new(),
         row: fusion
             .as_ref()
             .map(|f| f.1.clone())
@@ -555,6 +978,33 @@ pub fn lower(g: &OpGraph, fuse: bool) -> Result<Kernel, LowerError> {
         let b = e.def(format!("memref.alloc({}) : {t}", sz.join(", ")));
         frees.push(format!("memref.dealloc {b} : {t}"));
         e.bufs.insert(id, b);
+        let Op::Reduce(_, x, axis, q) = g.node(id).op else {
+            unreachable!()
+        };
+        if axis + 1 == g.node(x).dims.len() {
+            continue;
+        }
+        // A sum folded along an inner axis keeps its order's state per
+        // element.
+        let mut extra = Vec::new();
+        let kinds: &[(&str, bool)] = match q {
+            SumOrder::Sequential | SumOrder::Pairwise => &[],
+            SumOrder::Wide => &[("f64", false)],
+            SumOrder::Neumaier => &[("f32", false), ("f32", false)],
+            SumOrder::Lanes8 => &[("f32", true)],
+            SumOrder::Binned => &[("f32", false), ("f64", false)],
+        };
+        for &(ty, lanes) in kinds {
+            let mut sz = sz.clone();
+            if lanes {
+                sz.push(e.index(8));
+            }
+            let t = format!("memref<{}{ty}>", "?x".repeat(sz.len()));
+            let b = e.def(format!("memref.alloc({}) : {t}", sz.join(", ")));
+            frees.push(format!("memref.dealloc {b} : {t}"));
+            extra.push((b, t));
+        }
+        e.extra.insert(id, extra);
     }
     match &fusion {
         Some((s, row)) => {

@@ -45,6 +45,9 @@ pub enum Cpu {
     Native,
     /// The target's baseline.
     Generic,
+    /// An LLVM CPU name, such as `x86-64-v3` or `apple-m1` (E469 builds one
+    /// graph for several vector widths to compare their bits).
+    Named(&'static str),
 }
 
 #[derive(Clone, Debug)]
@@ -269,6 +272,7 @@ impl Jit {
         let cpu = match self.options.cpu {
             Cpu::Native => "-mcpu=native".to_string(),
             Cpu::Generic => "-mcpu=generic".to_string(),
+            Cpu::Named(name) => format!("-mcpu={name}"),
         };
         let triple = format!("-mtriple={}", self.triple);
         let mut ir = p("ll");

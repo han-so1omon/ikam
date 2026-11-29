@@ -4,10 +4,12 @@
 //! value a stage takes (tokens, states or vectors, each an input of the op
 //! graph) and each stage that can be lowered adds its ops
 //! ([`crate::embed_graph::Stage::lower`]). The kernel's stages that lower
-//! are a plain-table `lookup`, `truncate`, and the plain-loop-order
-//! `pool` by mean and `l2` ([`crate::embed_graph::SeqMean`],
-//! [`crate::embed_graph::SeqL2`]); the default `pool` and `l2` keep
-//! candle's order, which no compiled loop reproduces, so they don't.
+//! are a plain-table `lookup`, `truncate`, and the ordered `pool` by mean
+//! and `l2` ([`crate::embed_graph::OrderedMean`],
+//! [`crate::embed_graph::OrderedL2`], in any order of
+//! [`crate::sum_order::SumOrder`] but `pairwise`, E469); the default `pool`
+//! and `l2` keep candle's order, which no compiled loop reproduces, so they
+//! don't.
 //!
 //! [`Lowering`] (Linux and macOS) plans a graph's range of stages into
 //! stages and compiled kernels, runs them, and on a kernel's first batch
@@ -16,9 +18,10 @@
 
 use candle_core::Tensor;
 
-use super::chains::{l2, masked_mean};
+use super::chains::{l2_in, masked_mean_in};
 use super::ir::{DType, NodeId, OpGraph};
 use crate::embed_graph::Flow;
+use crate::sum_order::SumOrder;
 
 /// The op graph value a segment is at.
 #[derive(Clone, Copy, Debug)]
@@ -83,12 +86,12 @@ impl Segment {
         true
     }
 
-    /// States to their masked mean, in the plain loop's order.
-    pub fn mean(&mut self) -> bool {
+    /// States to their masked mean, with the sum in order `q`.
+    pub fn mean(&mut self, q: SumOrder) -> bool {
         let Cur::States { x, mask } = self.cur else {
             return false;
         };
-        match masked_mean(&mut self.g, x, mask) {
+        match masked_mean_in(&mut self.g, x, mask, q) {
             Ok(v) => {
                 self.cur = Cur::Vectors(v);
                 true
@@ -111,12 +114,12 @@ impl Segment {
         }
     }
 
-    /// Vectors to unit length, in the plain loop's order.
-    pub fn l2(&mut self) -> bool {
+    /// Vectors to unit length, with the sum of squares in order `q`.
+    pub fn l2(&mut self, q: SumOrder) -> bool {
         let Cur::Vectors(v) = self.cur else {
             return false;
         };
-        match l2(&mut self.g, v) {
+        match l2_in(&mut self.g, v, q) {
             Ok(v) => {
                 self.cur = Cur::Vectors(v);
                 true
