@@ -52,6 +52,28 @@ pub struct Embedder {
     pub max_tokens: usize,
 }
 
+/// `Embedder::id`: a BLAKE3 of the weights' BLAKE3 (hex), the bytes of
+/// `tokenizer.json` and `config.json`, and `max_tokens` (already capped at
+/// the model's positions), under E387's own prefix. E464's BERT graph,
+/// whose vectors are bit-equal, reports the same id
+/// (`embed_graph::EmbedGraph::from_spec`); no graph id chain can give one,
+/// since the chain hashes under another prefix.
+pub(crate) fn vectors_id(
+    weights: &str,
+    tokenizer: &[u8],
+    config: &[u8],
+    max_tokens: usize,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"ikam-embed/1 cls-l2\0");
+    for part in [weights.as_bytes(), tokenizer, config] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    h.update(&(max_tokens as u64).to_le_bytes());
+    h.finalize().to_hex().to_string()
+}
+
 impl Embedder {
     /// Open a model folder, on the CPU. With `pinned`, the weights' BLAKE3
     /// (hex) must equal it.
@@ -73,14 +95,7 @@ impl Embedder {
         let mut tokenizer =
             Tokenizer::from_bytes(&tok).map_err(|e| EmbedError::Tokenizer(e.to_string()))?;
         let max_tokens = max_tokens.min(config.max_position_embeddings);
-        let mut h = blake3::Hasher::new();
-        h.update(b"ikam-embed/1 cls-l2\0");
-        for part in [weights.as_bytes(), &tok, cfg.as_bytes()] {
-            h.update(&(part.len() as u64).to_le_bytes());
-            h.update(part);
-        }
-        h.update(&(max_tokens as u64).to_le_bytes());
-        let id = h.finalize().to_hex().to_string();
+        let id = vectors_id(&weights, &tok, cfg.as_bytes(), max_tokens);
         tokenizer
             .with_truncation(Some(TruncationParams {
                 max_length: max_tokens,
