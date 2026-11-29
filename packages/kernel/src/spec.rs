@@ -2,19 +2,35 @@
 //! as text that is stored, versioned and shared like any other content
 //! (E510, E511; design in `docs/plans/2026-11-29-build-specs.md`).
 //!
-//! A spec is a YAML file, stored in ikam like any other file. Nested keys
-//! and dotted keys name the same key, and the top-level `use` names specs
-//! to start from:
+//! A spec is a YAML file, stored in ikam like any other file, laid out the
+//! way Kubernetes lays out a resource: `apiVersion` (the format, so that a
+//! later reader still reads older specs), `kind` (what the spec is for),
+//! `metadata` (a name and labels to find it by; not part of a build's
+//! identity) and `spec` (the body). Under `spec`, nested keys and dotted
+//! keys name the same key, and `use` names specs to start from:
 //!
 //! ```yaml
-//! use: template:templates/search.yaml@main
-//! search:
-//!   bm25:
-//!     k1: 1.2
-//!     b: 0.75
-//!   terms.stem: porter
-//!   query.drop: file:local:stopwords.txt
+//! apiVersion: ikam/v1
+//! kind: Build
+//! metadata:
+//!   name: search-live
+//!   labels:
+//!     corpus: officeqa
+//! spec:
+//!   use: template:templates/search.yaml@main
+//!   search:
+//!     bm25:
+//!       k1: 1.2
+//!       b: 0.75
+//!     terms.stem: porter
+//!     query.drop: file:local:stopwords.txt
 //! ```
+//!
+//! Kinds: a `Build` sets a build's parameters and names its inputs as
+//! references; a `Load` says what to load and how and names at least one
+//! source; a `Template` is a spec to start from, with holes, and is only
+//! used, never locked; a `Case` is the spec at a case tree's root
+//! (`case.yaml`) and may do both; a `Lock` is what locking writes.
 //!
 //! A value is a number, `true`/`false`, a word naming a variant, text
 //! (quoted, or plain text that is none of the others), a list `[a, b]`, a
@@ -39,11 +55,14 @@
 //! loader's own keys follow under the same prefix:
 //!
 //! ```yaml
-//! source:
-//!   invoices:
-//!     from: file:local:invoices.csv
-//!     as: csv
-//!     delimiter: ";"
+//! apiVersion: ikam/v1
+//! kind: Load
+//! spec:
+//!   source:
+//!     invoices:
+//!       from: file:local:invoices.csv
+//!       as: csv
+//!       delimiter: ";"
 //! ```
 //!
 //! Loaders are a run-time list given to [`lock_with`]; a template can say
@@ -55,11 +74,13 @@
 //! replaces an earlier one. Locking checks every key against the
 //! component's registry ([`Key`]), fills the defaults (today's behaviour),
 //! fails on any hole left, stores every reference's content in the
-//! repository and writes the canonical text, itself a spec: `ikam-spec: 1`,
-//! then one sorted `key: value` line per registry key, references as
-//! `kind:id:<hex>`. That text's content id is the build's identity: the
-//! same parameters and the same input bytes give the same id wherever the
-//! inputs were read from, however the spec was laid out or commented.
+//! repository and writes the canonical text, itself a spec of kind `Lock`
+//! with one sorted `key: value` line per registry key under `spec`,
+//! references as `kind:id:<hex>`. That text's content id is the build's
+//! identity: the same parameters and the same input bytes give the same id
+//! wherever the inputs were read from, however the spec was laid out or
+//! commented, and whatever its metadata says. The kind and metadata are
+//! kept beside the lock.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -71,8 +92,8 @@ use yaml_rust2::scanner::TScalarStyle;
 use crate::worktree::split_path;
 use crate::{Error, Id, Kind, Object, Repo, Store, TreeEntry};
 
-/// First line of a lock's canonical text.
-pub const HEADER: &str = "ikam-spec: 1";
+/// How a lock's canonical text starts; its keys follow, indented.
+pub const HEADER: &str = "apiVersion: ikam/v1\nkind: Lock\nspec:\n";
 /// Refs that hold locked specs, one per name: `specs/<name>`.
 pub const SPECS_REF: &str = "specs";
 /// The spec at the root of a `case:` tree.
@@ -282,9 +303,61 @@ pub struct Key {
     pub since: &'static str,
 }
 
-/// A parsed spec: its `use` references in order and its own entries.
+/// What a spec is for: its `kind`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpecKind {
+    /// Parameters for a build; inputs are references, no sources.
+    #[default]
+    Build,
+    /// "Load from here like this": names at least one source.
+    Load,
+    /// A spec to start from, with `~` holes; used, never locked itself.
+    Template,
+    /// The spec at a case tree's root (`case.yaml`): how to build the case.
+    Case,
+    /// A resolved spec: what locking writes.
+    Lock,
+}
+
+impl SpecKind {
+    const ALL: [(SpecKind, &'static str); 5] = [
+        (SpecKind::Build, "Build"),
+        (SpecKind::Load, "Load"),
+        (SpecKind::Template, "Template"),
+        (SpecKind::Case, "Case"),
+        (SpecKind::Lock, "Lock"),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(k, _)| *k == self).unwrap().1
+    }
+
+    fn parse(s: &str) -> Option<SpecKind> {
+        Self::ALL.iter().find(|(_, n)| *n == s).map(|(k, _)| *k)
+    }
+}
+
+/// A spec's `metadata`: a name and labels to find it by, and free-text
+/// annotations. None of it is part of a build's identity.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Meta {
+    pub name: Option<String>,
+    pub labels: BTreeMap<String, String>,
+    pub annotations: BTreeMap<String, String>,
+}
+
+impl Meta {
+    fn is_empty(&self) -> bool {
+        self.name.is_none() && self.labels.is_empty() && self.annotations.is_empty()
+    }
+}
+
+/// A parsed spec: its kind and metadata, its `use` references in order and
+/// its own entries.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Spec {
+    pub kind: SpecKind,
+    pub meta: Meta,
     pub uses: Vec<Ref>,
     pub entries: BTreeMap<String, Value>,
 }
@@ -293,70 +366,234 @@ fn bad(line: usize, what: impl std::fmt::Display) -> Error {
     Error::Spec(format!("line {line}: {what}"))
 }
 
-/// The version key a spec may carry at its top level, and every lock does.
-pub const VERSION_KEY: &str = "ikam-spec";
+/// The `apiVersion` this reader reads and writes.
+pub const API_VERSION: &str = "ikam/v1";
 /// Deepest nesting of mappings and lists read.
 const MAX_NEST: usize = 64;
 
+fn envelope_hint() -> Error {
+    Error::Spec(format!(
+        "a spec starts with apiVersion: {API_VERSION} and a kind (Build, Load, \
+         Template or Case), then its keys under spec:"
+    ))
+}
+
 impl Spec {
-    /// Read a spec: a YAML mapping. Nested keys and dotted keys name the
-    /// same key (`search: {bm25: {k1: 1.2}}` is `search.bm25.k1: 1.2`), the
-    /// top-level `use` takes a reference or a list of them, and
-    /// `ikam-spec: 1` may say the format's version. Only plain YAML is read:
-    /// one document, no anchors, aliases or tags.
+    /// Read a spec: a YAML mapping laid out as Kubernetes lays out a
+    /// resource, `apiVersion`, `kind`, `metadata` (optional) and `spec`.
+    /// Under `spec`, nested keys and dotted keys name the same key
+    /// (`search: {bm25: {k1: 1.2}}` is `search.bm25.k1: 1.2`) and `use`
+    /// takes a reference or a list of them. Only plain YAML is read: one
+    /// document, no anchors, aliases or tags.
     pub fn parse(text: &str) -> Result<Spec, Error> {
-        let mut spec = Spec::default();
-        let Some(root) = yaml(text)? else {
-            return Ok(spec);
-        };
+        let root = yaml(text)?.ok_or_else(envelope_hint)?;
         let Node::Map(entries, _) = root else {
-            return Err(bad(root.line(), "a spec is a mapping of keys to values"));
+            return Err(envelope_hint());
+        };
+        let (mut version, mut kind, mut meta, mut body) = (None, None, None, None);
+        for (key, line, node) in entries {
+            let slot = match key.as_str() {
+                "apiVersion" => &mut version,
+                "kind" => &mut kind,
+                "metadata" => &mut meta,
+                "spec" => &mut body,
+                _ => {
+                    return Err(bad(
+                        line,
+                        format!("unknown top-level key {key:?} (apiVersion, kind, metadata, spec)"),
+                    ));
+                }
+            };
+            if slot.replace(node).is_some() {
+                return Err(bad(line, format!("{key} is set twice")));
+            }
+        }
+        match version {
+            Some(Node::Scalar(v, _, _)) if v == API_VERSION => {}
+            Some(n) => {
+                return Err(bad(
+                    n.line(),
+                    format!("this reader reads apiVersion: {API_VERSION}"),
+                ));
+            }
+            None => return Err(envelope_hint()),
+        }
+        let kind = match kind {
+            Some(Node::Scalar(k, _, line)) => SpecKind::parse(&k).ok_or_else(|| {
+                bad(
+                    line,
+                    format!("kind {k} is not one of Build, Load, Template, Case, Lock"),
+                )
+            })?,
+            Some(n) => return Err(bad(n.line(), "kind is a word such as Build")),
+            None => return Err(envelope_hint()),
+        };
+        let mut spec = Spec {
+            kind,
+            meta: meta.map(metadata).transpose()?.unwrap_or_default(),
+            ..Spec::default()
+        };
+        let entries = match body {
+            None => Vec::new(),
+            Some(Node::Scalar(s, false, _)) if matches!(s.as_str(), "" | "~" | "null") => {
+                Vec::new()
+            }
+            Some(Node::Map(entries, _)) => entries,
+            Some(n) => return Err(bad(n.line(), "spec is a mapping of keys to values")),
         };
         let mut seen_use = false;
         for (key, line, node) in entries {
-            match key.as_str() {
-                "use" => {
-                    if std::mem::replace(&mut seen_use, true) {
-                        return Err(bad(line, "use is set twice"));
-                    }
-                    let items = match node {
-                        Node::Seq(items, _) => items,
-                        n => vec![n],
-                    };
-                    for n in items {
-                        let line = n.line();
-                        match n.value().map(|v| fit(Ty::AnyRef, v)) {
-                            Ok(Ok(Value::Ref(r))) => spec.uses.push(r),
-                            Ok(Err(e)) | Err(e) => return Err(bad(line, format!("use: {e}"))),
-                            Ok(Ok(_)) => return Err(bad(line, "use takes references")),
-                        }
-                    }
+            if key != "use" {
+                flatten(&mut spec.entries, "", key, line, node)?;
+                continue;
+            }
+            if std::mem::replace(&mut seen_use, true) {
+                return Err(bad(line, "use is set twice"));
+            }
+            let items = match node {
+                Node::Seq(items, _) => items,
+                n => vec![n],
+            };
+            for n in items {
+                let line = n.line();
+                match n.value().map(|v| fit(Ty::AnyRef, v)) {
+                    Ok(Ok(Value::Ref(r))) => spec.uses.push(r),
+                    Ok(Err(e)) | Err(e) => return Err(bad(line, format!("use: {e}"))),
+                    Ok(Ok(_)) => return Err(bad(line, "use takes references")),
                 }
-                VERSION_KEY => match node {
-                    Node::Scalar(s, false, _) if s == "1" => {}
-                    n => return Err(bad(n.line(), "this reader reads ikam-spec: 1")),
-                },
-                _ => flatten(&mut spec.entries, "", key, line, node)?,
             }
         }
         Ok(spec)
     }
 
-    /// The spec as YAML: `use`, then entries sorted by key, one dotted key
-    /// per line.
+    /// The spec as YAML: the envelope, then under `spec` its `use` and its
+    /// entries sorted by key, one dotted key per line.
     pub fn text(&self) -> String {
-        let mut out = String::new();
+        let mut out = head_text(self.kind, &self.meta);
+        if self.uses.is_empty() && self.entries.is_empty() {
+            out.push_str("spec: {}\n");
+            return out;
+        }
+        out.push_str("spec:\n");
         if !self.uses.is_empty() {
-            out.push_str("use:\n");
+            out.push_str("  use:\n");
             for r in &self.uses {
-                writeln!(out, "  - {}", Value::Ref(r.clone())).unwrap();
+                writeln!(out, "    - {}", Value::Ref(r.clone())).unwrap();
             }
         }
         for (k, v) in &self.entries {
-            writeln!(out, "{k}: {v}").unwrap();
+            writeln!(out, "  {k}: {v}").unwrap();
         }
         out
     }
+}
+
+/// `apiVersion`, `kind` and `metadata` as YAML.
+fn head_text(kind: SpecKind, meta: &Meta) -> String {
+    let mut out = format!("apiVersion: {API_VERSION}\nkind: {}\n", kind.name());
+    if !meta.is_empty() {
+        out.push_str("metadata:\n");
+        if let Some(n) = &meta.name {
+            writeln!(out, "  name: {}", yaml_text(n)).unwrap();
+        }
+        for (field, map) in [("labels", &meta.labels), ("annotations", &meta.annotations)] {
+            if !map.is_empty() {
+                writeln!(out, "  {field}:").unwrap();
+                for (k, v) in map {
+                    writeln!(out, "    {}: {}", yaml_text(k), yaml_text(v)).unwrap();
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Text as YAML: plain where it is a word that reads back as itself,
+/// quoted otherwise.
+fn yaml_text(s: &str) -> String {
+    match scalar(s, false) {
+        Ok(Value::Word(w)) if w == s => Value::Word(w).to_string(),
+        _ => Value::Str(s.into()).to_string(),
+    }
+}
+
+/// `metadata`: `name` (a Kubernetes-style name: lowercase letters, digits,
+/// `-` and `.`), `labels` and `annotations` (text by key).
+fn metadata(node: Node) -> Result<Meta, Error> {
+    let Node::Map(entries, _) = node else {
+        return Err(bad(
+            node.line(),
+            "metadata is a mapping (name, labels, annotations)",
+        ));
+    };
+    let mut meta = Meta::default();
+    for (key, line, node) in entries {
+        match key.as_str() {
+            "name" => {
+                let Node::Scalar(n, _, _) = node else {
+                    return Err(bad(line, "metadata.name is a name"));
+                };
+                if !valid_name(&n) {
+                    return Err(bad(
+                        line,
+                        format!(
+                            "metadata.name {n:?}: lowercase letters, digits, - and ., up to 253"
+                        ),
+                    ));
+                }
+                if meta.name.replace(n).is_some() {
+                    return Err(bad(line, "metadata.name is set twice"));
+                }
+            }
+            "labels" | "annotations" => {
+                let Node::Map(items, _) = node else {
+                    return Err(bad(line, format!("metadata.{key} is a mapping of text")));
+                };
+                let map = if key == "labels" {
+                    &mut meta.labels
+                } else {
+                    &mut meta.annotations
+                };
+                for (k, l, n) in items {
+                    if !valid_label(&k) {
+                        return Err(bad(l, format!("metadata.{key}: bad key {k:?}")));
+                    }
+                    let v = n
+                        .value()
+                        .and_then(|v| fit(Ty::Str, v))
+                        .map_err(|e| bad(l, format!("metadata.{key}.{k}: {e}")))?;
+                    let Value::Str(v) = v else {
+                        return Err(bad(l, format!("metadata.{key}.{k}: takes text")));
+                    };
+                    if map.insert(k.clone(), v).is_some() {
+                        return Err(bad(l, format!("metadata.{key}.{k} is set twice")));
+                    }
+                }
+            }
+            _ => {
+                return Err(bad(
+                    line,
+                    format!("unknown metadata key {key:?} (name, labels, annotations)"),
+                ));
+            }
+        }
+    }
+    Ok(meta)
+}
+
+fn valid_name(n: &str) -> bool {
+    (1..=253).contains(&n.len())
+        && n.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && n.as_bytes()[0].is_ascii_alphanumeric()
+        && n.as_bytes()[n.len() - 1].is_ascii_alphanumeric()
+}
+
+fn valid_label(k: &str) -> bool {
+    (1..=253).contains(&k.len())
+        && k.as_bytes()[0].is_ascii_alphanumeric()
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
 }
 
 /// The YAML a spec is read as: scalars (with whether they were quoted),
@@ -786,7 +1023,7 @@ fn ingest<S: Store>(repo: &mut Repo<S>, path: &Path) -> Result<(Kind, Id), Error
 #[derive(Clone, Debug)]
 pub struct Lock {
     /// Canonical text, itself a spec: [`HEADER`], then one sorted
-    /// `key: value` line per key.
+    /// `key: value` line per key, indented under `spec`.
     pub text: String,
     /// The build's identity: the content id of `text`.
     pub id: Id,
@@ -797,6 +1034,12 @@ pub struct Lock {
     pub origins: String,
     /// The spec's sources by name: what to load and how.
     pub sources: BTreeMap<String, Source>,
+    /// The kind of the spec that was locked. Kept beside the lock; not part
+    /// of its identity.
+    pub kind: SpecKind,
+    /// The metadata of the spec that was locked. Kept beside the lock; not
+    /// part of its identity.
+    pub meta: Meta,
 }
 
 /// One input a lock loads: "load from here like this".
@@ -836,7 +1079,12 @@ pub fn lock_with<S: Store>(
 ) -> Result<Lock, Error> {
     let mut origins = String::new();
     let mut seen = BTreeSet::new();
-    let merged = compose(repo, text, &from, resolver, &mut seen, &mut origins, 0)?;
+    let (head, merged) = compose(repo, text, &from, resolver, &mut seen, &mut origins, 0)?;
+    if head.kind == SpecKind::Template {
+        return Err(Error::Spec(
+            "a Template is filled in by a spec that uses it, not locked itself".into(),
+        ));
+    }
 
     let mut registry: BTreeMap<String, Key> =
         keys.iter().map(|k| (k.name.to_string(), *k)).collect();
@@ -852,6 +1100,20 @@ pub fn lock_with<S: Store>(
         .filter_map(|k| k.strip_prefix(SOURCE)?.strip_prefix('.')?.split_once('.'))
         .map(|(name, _)| name)
         .collect();
+    match head.kind {
+        SpecKind::Build if !names.is_empty() => {
+            return Err(Error::Spec(format!(
+                "a Build names its inputs as references; sources ({}) go in a Load or a Case",
+                names.iter().copied().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        SpecKind::Load if names.is_empty() => {
+            return Err(Error::Spec(format!(
+                "a Load names at least one source ({SOURCE}.<name>.from and .as)"
+            )));
+        }
+        _ => {}
+    }
     let mut chosen = BTreeMap::new();
     for name in &names {
         let base = format!("{SOURCE}.{name}");
@@ -889,7 +1151,7 @@ pub fn lock_with<S: Store>(
     if !unknown.is_empty() {
         return Err(Error::Spec(format!("unknown keys: {}", unknown.join(", "))));
     }
-    let mut out = format!("{HEADER}\n");
+    let mut out = String::from(HEADER);
     let (mut inputs, mut unset) = (BTreeMap::new(), Vec::new());
     let mut values = BTreeMap::new();
     for (name, key) in &registry {
@@ -923,7 +1185,7 @@ pub fn lock_with<S: Store>(
                 r.loc = Loc::Id(id);
             }
         }
-        writeln!(out, "{name}: {value}").unwrap();
+        writeln!(out, "  {name}: {value}").unwrap();
         values.insert(name, value);
     }
     if !unset.is_empty() {
@@ -955,6 +1217,8 @@ pub fn lock_with<S: Store>(
         inputs,
         origins,
         sources,
+        kind: head.kind,
+        meta: head.meta,
     })
 }
 
@@ -979,8 +1243,11 @@ fn resolve_kind<S: Store>(
     Ok((kind, id))
 }
 
-/// Entries of `text` after its `use` lines, each with the origin of the spec
-/// that set it.
+/// Entries by key, each with the origin of the spec that set it.
+type Entries = BTreeMap<String, (Value, Origin)>;
+
+/// The spec in `text` (its entries left empty) and its entries after its
+/// `use` lines, each with the origin of the spec that set it.
 fn compose<S: Store>(
     repo: &mut Repo<S>,
     text: &str,
@@ -989,11 +1256,11 @@ fn compose<S: Store>(
     seen: &mut BTreeSet<Id>,
     origins: &mut String,
     depth: usize,
-) -> Result<BTreeMap<String, (Value, Origin)>, Error> {
+) -> Result<(Spec, Entries), Error> {
     if depth > MAX_DEPTH {
         return Err(Error::Spec(format!("`use` deeper than {MAX_DEPTH}")));
     }
-    let spec = Spec::parse(text)?;
+    let mut spec = Spec::parse(text)?;
     let mut merged = BTreeMap::new();
     for u in &spec.uses {
         if !matches!(u.kind, RefKind::Template | RefKind::Case) {
@@ -1010,7 +1277,7 @@ fn compose<S: Store>(
         writeln!(origins, "use={u} id:{spec_id}").unwrap();
         let base = String::from_utf8(repo.read_content(&spec_id)?)
             .map_err(|_| Error::Spec(format!("use {u}: not text")))?;
-        merged.extend(compose(
+        let (used, entries) = compose(
             repo,
             &base,
             &Origin::Store,
@@ -1018,22 +1285,37 @@ fn compose<S: Store>(
             seen,
             origins,
             depth + 1,
-        )?);
+        )?;
+        let wanted = match u.kind {
+            RefKind::Case => SpecKind::Case,
+            _ => SpecKind::Template,
+        };
+        if used.kind != wanted {
+            return Err(Error::Spec(format!(
+                "use {u}: is a {}, not a {}",
+                used.kind.name(),
+                wanted.name()
+            )));
+        }
+        merged.extend(entries);
     }
-    for (k, v) in spec.entries {
+    for (k, v) in std::mem::take(&mut spec.entries) {
         merged.insert(k, (v, from.clone()));
     }
-    Ok(merged)
+    Ok((spec, merged))
 }
 
 impl Lock {
-    /// Store the lock with its inputs as one tree (`lock`, `origins`,
-    /// `inputs/<key>`) and commit it on `specs/<name>`, so the inputs live
+    /// Store the lock with its inputs as one tree (`lock`, `metadata`: the
+    /// locked spec's kind and metadata, `origins`, `inputs/<key>`) and commit it on `specs/<name>`, so the inputs live
     /// as long as the ref. Committing the same lock again changes nothing.
     pub fn commit<S: Store>(&self, repo: &mut Repo<S>, name: &str) -> Result<Id, Error> {
         let lock = repo.put_content(self.text.as_bytes())?.id;
         debug_assert_eq!(lock, self.id);
         let origins = repo.put_content(self.origins.as_bytes())?.id;
+        let metadata = repo
+            .put_content(head_text(self.kind, &self.meta).as_bytes())?
+            .id;
         let inputs: Vec<TreeEntry> = self
             .inputs
             .iter()
@@ -1048,6 +1330,11 @@ impl Lock {
                 name: "lock".into(),
                 kind: Kind::File,
                 id: lock,
+            },
+            TreeEntry {
+                name: "metadata".into(),
+                kind: Kind::File,
+                id: metadata,
             },
             TreeEntry {
                 name: "origins".into(),
@@ -1129,12 +1416,12 @@ pub fn built_with<S: Store>(repo: &Repo<S>, commit: &Id) -> Result<Option<Id>, E
         .and_then(|h| h.trim().parse().ok()))
 }
 
-/// Every key with its type, default and doc, as a spec with no values set:
-/// what `ikam spec defaults` would print.
+/// Every key with its type, default and doc, as a `Build` spec with no
+/// values set: what `ikam spec defaults` would print.
 pub fn defaults(keys: &[Key]) -> String {
     let mut keys = keys.to_vec();
     keys.sort_by_key(|k| k.name);
-    let mut out = String::new();
+    let mut out = format!("apiVersion: {API_VERSION}\nkind: Build\nspec:\n");
     for k in keys {
         let since = if k.since.is_empty() {
             String::new()
@@ -1143,7 +1430,7 @@ pub fn defaults(keys: &[Key]) -> String {
         };
         writeln!(
             out,
-            "# {}{since}; {:?}\n{}: {}",
+            "  # {}{since}; {:?}\n  {}: {}",
             k.doc, k.ty, k.name, k.default
         )
         .unwrap();

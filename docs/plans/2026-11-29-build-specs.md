@@ -92,25 +92,60 @@ A spec is a YAML file (YAML 1.2), stored in ikam like any other file: on a
 branch, in a share, under `specs/` or `templates/`, versioned, merged and
 fragmented the same way. The owner, Nov 29: "Spec files could be a
 standard ... which could be stored in ikam format as well, since ikam is a
-filesystem", and then "Yaml". Nested keys and dotted keys name the same
-key, so a spec can group keys or keep one key a line:
+filesystem", and then "Yaml". Asked "Kind of in kubernetes style ?" and
+whether specs should take Kubernetes' layout, the owner said "If it's
+helpful" (E515). It is: a spec is laid out the way Kubernetes lays out a
+resource, four keys at the top.
 
 ```yaml
 # search for OfficeQA: Lucene's weights, a stop list next to this file
-use: template:templates/search.yaml@main
-search:
-  bm25:
-    k1: 1.2
-    b: 0.75
-  terms.stem: porter
-  query.drop: file:local:officeqa-stop.txt
-  corpora: [corpus:officeqa/pages@main]
+apiVersion: ikam/v1
+kind: Build
+metadata:
+  name: officeqa-search
+  labels:
+    corpus: officeqa
+spec:
+  use: template:templates/search.yaml@main
+  search:
+    bm25:
+      k1: 1.2
+      b: 0.75
+    terms.stem: porter
+    query.drop: file:local:officeqa-stop.txt
+    corpora: [corpus:officeqa/pages@main]
 ```
 
-is the same spec as `search.bm25.k1: 1.2`, `search.bm25.b: 0.75` and so
-on, one dotted key a line (tested). One key a line diffs and merges by line
-on a share (E417's line merge); nested is easier to read by hand. Either
-locks to the same text.
+- **`apiVersion`** is the format. This reader reads `ikam/v1` and refuses
+  any other, naming the one it reads. A later format is `ikam/v2`; a
+  reader of v2 keeps reading v1, so specs already stored on a host still
+  read after the format changes (Kubernetes' API versions, which convert
+  older objects on read).
+- **`kind`** says what the spec is for, and locking holds each kind to it
+  (tested):
+  - `Build`: a build's parameters, with inputs named as references. It
+    has no sources.
+  - `Load`: what to load and how, with at least one source (Sources,
+    below).
+  - `Template`: a spec to start from, with `~` holes. It is used, never
+    locked; `use: template:` must name one.
+  - `Case`: the spec at a case tree's root, `case.yaml`. It may set
+    parameters and name sources; `use: case:` must find one.
+  - `Lock`: what locking writes (The lock, below).
+- **`metadata`** is a `name` (Kubernetes' rule: lowercase letters, digits,
+  `-` and `.`), `labels` to find specs by (`corpus: officeqa`, `tier: "2"`)
+  and free-text `annotations`. It is not part of a build's identity: two
+  specs that differ only in metadata lock to the same id (tested). It is
+  kept beside the lock (below), so a host can list specs by name and label.
+- **`spec`** is the body: `use` and the keys. Missing, empty or `{}` is an
+  empty body.
+
+Any other top-level key is refused, naming the four. Under `spec`, nested
+keys and dotted keys name the same key, so the body above is the same as
+`search.bm25.k1: 1.2`, `search.bm25.b: 0.75` and so on, one dotted key a
+line (tested). One key a line diffs and merges by line on a share (E417's
+line merge); nested is easier to read by hand. Either locks to the same
+text.
 
 - **Keys** are dotted lowercase names, `component.part.knob`, written
   nested, dotted or mixed. Every component declares its keys in code
@@ -137,8 +172,8 @@ locks to the same text.
 - **`use`** takes a reference or a list of them: bases apply in order,
   later values replace earlier ones and the spec's own entries come last. A
   template is a spec with `~` holes; a lock fails until every hole is
-  filled, naming the keys. `ikam-spec: 1` may say the format's version; a
-  reader refuses a version it does not know.
+  filled, naming the keys. A `use` base applies only its `spec` body; its
+  metadata stays its own.
 - **Defaults are today's behaviour.** An empty spec builds what the code
   builds now, byte for byte; that is each key's test.
 - **Only plain YAML.** One document with a mapping at the top, no anchors
@@ -169,20 +204,24 @@ registry; proposed).
 
 ## The lock, identity and versions
 
-Locking resolves a spec into canonical text, itself a spec: `ikam-spec:
-1`, then one sorted `key: value` line for every registry key, defaults
-filled, references replaced by `kind:id:<hex>`, text double-quoted with
-JSON's escapes, and any word YAML could read as a bool or a null quoted.
-Locking a lock gives the same lock (tested).
+Locking resolves a spec into canonical text, itself a spec of kind
+`Lock`: the same envelope with no metadata, then under `spec` one sorted
+`key: value` line for every registry key, defaults filled, references
+replaced by `kind:id:<hex>`, text double-quoted with JSON's escapes, and
+any word YAML could read as a bool or a null quoted. The lock stays a
+separate resolved file, as Kubernetes keeps an object's spec apart from
+what the system resolved, and locking a lock gives the same lock (tested).
 
 ```yaml
-ikam-spec: 1
-search.bm25.b: 0.75
-search.bm25.k1: 1.2
-search.corpora: [corpus:id:4be1...]
-search.depth: 100
-search.query.drop: file:id:9c07...
-search.terms.stem: porter
+apiVersion: ikam/v1
+kind: Lock
+spec:
+  search.bm25.b: 0.75
+  search.bm25.k1: 1.2
+  search.corpora: [corpus:id:4be1...]
+  search.depth: 100
+  search.query.drop: file:id:9c07...
+  search.terms.stem: porter
 ```
 
 - **The lock's content id is the build's identity.** The same parameters and
@@ -196,8 +235,11 @@ search.terms.stem: porter
 - **Origins are kept beside the lock, not in it:** one `key=ref` line per
   reference and `use` line as written, so `ikam spec update` knows where to
   look again (DVC's `rev`/`rev_lock`, Nix's `original`/`locked`).
-- **Stored with its inputs.** `Lock::commit` stores a tree `{lock, origins,
-  inputs/<key>}` and commits it on `specs/<name>`, so gc keeps the inputs
+- **Kind and metadata are kept beside the lock, not in it.** The kind that
+  was locked and its metadata are stored next to the lock as `metadata`,
+  so renaming or relabelling a spec never changes a build's identity.
+- **Stored with its inputs.** `Lock::commit` stores a tree `{lock, metadata,
+  origins, inputs/<key>}` and commits it on `specs/<name>`, so gc keeps the inputs
   while the ref lives, and the ref's history is the spec's history.
   Committing the same lock again changes nothing.
 - **Derivations take the lock id as an argument.** A build recorded in the
@@ -221,24 +263,29 @@ search.terms.stem: porter
 Every load or build of data into ikam reads a spec, not only the bench. A
 spec names each input as a **source**: `from` (where it is, any reference),
 `as` (the loader that reads it) and that loader's own keys, all under
-`source.<name>.`:
+`source.<name>.`, in a spec of kind `Load` (or `Case`):
 
 ```yaml
-source:
-  weights:
-    from: file:url:https://example.com/models/model.safetensors#id=6f1e...
-    as: safetensors
-    dtype: f32
-  invoices:
-    from: file:local:invoices.csv
-    as: csv
-    delimiter: ";"
-  ledger:
-    from: file:share:lib/cases/hotel/ledger.sql
-    as: sql
-    dialect: sqlite
-  plan: {from: file:local:plan.docx, as: docx}
-  assembly: {from: file:nets/assembly.net@main, as: net}
+apiVersion: ikam/v1
+kind: Load
+metadata:
+  name: hotel-inputs
+spec:
+  source:
+    weights:
+      from: file:url:https://example.com/models/model.safetensors#id=6f1e...
+      as: safetensors
+      dtype: f32
+    invoices:
+      from: file:local:invoices.csv
+      as: csv
+      delimiter: ";"
+    ledger:
+      from: file:share:lib/cases/hotel/ledger.sql
+      as: sql
+      dialect: sqlite
+    plan: {from: file:local:plan.docx, as: docx}
+    assembly: {from: file:nets/assembly.net@main, as: net}
 ```
 
 - **Loaders are a run-time list, not code paths per type.** A loader
@@ -457,7 +504,8 @@ transfer, and its caution about cross-tenant dedup.
    fields and files in a kept spec, as here. With choices 2 and 3 decided
    (every key, YAML), it moves onto this format: its JSON sections become
    the same keys nested in YAML (`{"bm25": {"k1": 1.2}}` is `search:
-   bm25: k1: 1.2`), and its lock lists every key.
+   bm25: k1: 1.2`) under the `spec` of a `kind: Build`, and its lock lists
+   every key.
 2. Sources: `ikam load SPEC` over `Lock::load`, with built-in loaders that
    wrap today's readers (`files`, `zip`, `pdf`, `safetensors`, `net`), then
    `csv`, `sql` and `jsonl`. `ingest`, `put`, `commit` and `apply` take
@@ -475,10 +523,10 @@ transfer, and its caution about cross-tenant dedup.
 
 ## Choices, decided
 
-All five are decided. The owner, Nov 29: "Not just benchmarks but general
+All six are decided. The owner, Nov 29: "Not just benchmarks but general
 data loaded into ikam" (choice 1), then "Go with your picks" (choices 2 to
 5), then "Yaml" for spec files (choice 3, replacing the pick of line
-text).
+text), then, asked about Kubernetes' layout, "If it's helpful" (choice 6).
 
 1. **Every load of data reads a spec**, not only the benchmarks. `docs/experiments/README.md` says "Tunables live in code"
    and "never pass extra flags or environment variables"; it changes so the
@@ -493,3 +541,7 @@ text).
 4. **Today's flags stay as aliases** for keys; none is retired.
 5. **Dedup stays per project** on a shared host; a shared pool for public
    corpora waits until a case needs it.
+6. **Specs take Kubernetes' layout**: `apiVersion`, `kind`, `metadata` and
+   `spec` (The format, above). The kinds and their rules (a Build has no
+   sources, a Load has at least one, a Template is never locked) are
+   picks that can change.
