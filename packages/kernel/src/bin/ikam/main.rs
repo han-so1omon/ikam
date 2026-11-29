@@ -46,7 +46,7 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
   ls [REV[:PATH]] [-r]             list a directory of REV (default main)
   grep TEXT [REV]                  files of REV containing TEXT, with lines
   stats [REV]                      objects and bytes the store holds
-  db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--keep-on-hangup] [PORT]
+  db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--keep-on-hangup] [PORT]
                                    the store's databases over HTTP, for programs
                                    (default port 8740, 127.0.0.1 only; dbserve.rs);
                                    --live turns on the options a live database
@@ -57,7 +57,11 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    ignores SIGHUP (E374); --skip-unchanged drops
                                    upserts of a key's current value (E376, off);
                                    --hnsw-threads N links --hnsw's first build on
-                                   N threads (E389, off); --fold-flush N writes a
+                                   N threads (E389, off); --vector-codes BITS keeps
+                                   vectors as rotated codes of 1 to 8 bits a
+                                   dimension and rescores the best
+                                   --vector-rescore N (100) from the database
+                                   (E462, off); --fold-flush N writes a
                                    deferred catch-up's view every N events (E392, off); --lean-ledger keeps
                                    record ids in memory, not derivations (E391, off)
   db squash [--cold [--group]]     on a stopped pack store: drop each database's
@@ -295,7 +299,7 @@ fn main() -> ExitCode {
 }
 
 /// `ikam db serve [--live] [--packs] [--plain-events] [--no-object-templates]
-/// [--concurrent-reads] [--edit-index] [--seed-index-max N] [--plain-writes] [--hnsw] [--hnsw-threads N] [--lean-ledger] [--bm25-pack BYTES] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N]
+/// [--concurrent-reads] [--edit-index] [--seed-index-max N] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--lean-ledger] [--bm25-pack BYTES] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N]
 /// [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views]
 /// [--allow-host NAME]...
 /// [--log-requests] [--keep-on-hangup] [PORT]`:
@@ -331,6 +335,9 @@ fn main() -> ExitCode {
 /// searches them with a graph (E332: about 0.93 of the exact top 10);
 /// `--hnsw-threads N` (E389, off) links the graph's first build on N
 /// threads, a slightly different graph (E332's `with_threads`).
+/// `--vector-codes BITS` (E462, off) keeps each vector only as a rotated
+/// code of BITS bits a dimension (`rotq`), scans the codes and rescores the
+/// best `--vector-rescore N` (100) rows exactly, read from the database.
 /// `--fold-flush N` (E392, off; not under `--live`) writes the kv view every
 /// N events of a deferred catch-up, not once at its end, so the catch-up
 /// holds at most N events' changes; the view's root is the same, and the
@@ -400,7 +407,7 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
         return db_squash(store_dir, &args[1..]);
     }
     if args.first().map(String::as_str) != Some("serve") {
-        return Err("usage: ikam [--store DIR] db squash [--cold [--group]] | db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--allow-host NAME]... [--log-requests] [--keep-on-hangup] [PORT]".into());
+        return Err("usage: ikam [--store DIR] db squash [--cold [--group]] | db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--allow-host NAME]... [--log-requests] [--keep-on-hangup] [PORT]".into());
     }
     args.remove(0);
     let keep_on_hangup = take_switch(&mut args, "--keep-on-hangup");
@@ -455,6 +462,14 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
         Some(n) => Some(n.parse().map_err(err)?),
         None => None,
     };
+    let vector_codes: Option<u32> = match take_flag(&mut args, "--vector-codes") {
+        Some(n) => Some(n.parse().map_err(err)?),
+        None => None,
+    };
+    let vector_rescore: Option<usize> = match take_flag(&mut args, "--vector-rescore") {
+        Some(n) => Some(n.parse().map_err(err)?),
+        None => None,
+    };
     let fold_flush: Option<u64> = match take_flag(&mut args, "--fold-flush") {
         Some(n) => Some(n.parse().map_err(err)?),
         None => None,
@@ -476,6 +491,21 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
             return Err("--hnsw-threads needs --hnsw".into());
         }
         serve_opts.hnsw_threads = n.max(1);
+    }
+    if let Some(b) = vector_codes {
+        if !(1..=8).contains(&b) {
+            return Err("--vector-codes takes 1 to 8 (bits a dimension)".into());
+        }
+        if serve_opts.hnsw {
+            return Err("--vector-codes and --hnsw are two indexes: give one".into());
+        }
+        serve_opts.vector_codes = b;
+    }
+    if let Some(n) = vector_rescore {
+        if serve_opts.vector_codes == 0 {
+            return Err("--vector-rescore needs --vector-codes".into());
+        }
+        serve_opts.vector_rescore = n.max(1);
     }
     if let Some(n) = take_flag(&mut args, "--bm25-pack") {
         serve_opts.bm25_pack = n.parse().map_err(err)?;
@@ -571,6 +601,8 @@ fn db_flags(
         skip_unchanged,
         seed_index_max,
         hnsw_threads: 1,
+        vector_codes: 0,
+        vector_rescore: VECTOR_RESCORE,
         fold_flush: 0,
         lean_ledger,
         bm25_pack: 0,
@@ -584,6 +616,9 @@ const LIVE_DEFER_KV: u64 = 20_000;
 
 /// `--seed-index-max` under `--live` (E385): the N measured in E383.
 const LIVE_SEED_INDEX_MAX: usize = 250_000;
+
+/// `--vector-rescore` unless given (E462).
+const VECTOR_RESCORE: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct DbServeOpts {
@@ -604,6 +639,10 @@ struct DbServeOpts {
     seed_index_max: usize,
     /// E389: threads linking a graph's first build (1: one at a time).
     hnsw_threads: usize,
+    /// E462: keep vectors as rotated codes of this many bits (0: off).
+    vector_codes: u32,
+    /// E462: rows rescored exactly from the database a query.
+    vector_rescore: usize,
     /// E392: a deferred catch-up writes the kv view every N events (0: once).
     fold_flush: u64,
     /// E391: the ledger keeps record ids, not decoded derivations.
@@ -618,9 +657,13 @@ struct DbServeOpts {
 /// `db serve` on `store`; with `concurrent_reads` the store is shared, so
 /// reads get `Repo`s of their own (E232).
 fn search(o: DbServeOpts) -> dbsearch::SearchOpts {
-    let index = match o.hnsw {
-        true => dbsearch::VectorIndex::Hnsw,
-        false => dbsearch::VectorIndex::Exact,
+    let index = match (o.hnsw, o.vector_codes) {
+        (true, _) => dbsearch::VectorIndex::Hnsw,
+        (false, 0) => dbsearch::VectorIndex::Exact,
+        (false, bits) => dbsearch::VectorIndex::Codes {
+            bits,
+            rescore: o.vector_rescore,
+        },
     };
     dbsearch::SearchOpts {
         index,
@@ -1627,6 +1670,8 @@ mod tests {
             skip_unchanged: false,
             seed_index_max: LIVE_SEED_INDEX_MAX,
             hnsw_threads: 1,
+            vector_codes: 0,
+            vector_rescore: VECTOR_RESCORE,
             fold_flush: 0,
             lean_ledger: false,
             bm25_pack: 0,
@@ -1677,6 +1722,8 @@ mod tests {
             skip_unchanged: false,
             seed_index_max: 0,
             hnsw_threads: 1,
+            vector_codes: 0,
+            vector_rescore: VECTOR_RESCORE,
             fold_flush: 0,
             lean_ledger: false,
             bm25_pack: 0,
