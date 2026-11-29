@@ -528,7 +528,7 @@ fn reused_ranges(repo: &Repo<MemStore>, content: &Id, before: &HashSet<Id>) -> V
         let (id, len) = match a {
             Arg::Whole(id) => (*id, repo.read_content(id).unwrap().len()),
             Arg::Range { id, len, .. } => (*id, *len as usize),
-            Arg::Graph(_) => unreachable!("chunk records take no graph args"),
+            Arg::Graph(id) => (*id, 0),
         };
         if before.contains(&id) {
             out.push((at, at + len));
