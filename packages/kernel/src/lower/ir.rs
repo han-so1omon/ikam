@@ -9,7 +9,9 @@
 //!
 //! The reference order: a reduction folds its axis in index order, from
 //! `+0.0` for a sum and `-inf` for a max, one operation at a time; `max`
-//! and `min` are `a > b ? a : b` and `a < b ? a : b`. Every way of running
+//! and `min` are `a > b ? a : b` and `a < b ? a : b`. A sum may name
+//! another order ([`SumOrder`], E469; `order=` in its parameters, absent for
+//! the plain loop), which is then its reference. Every way of running
 //! a graph (the evaluator, a compiled kernel) gives these bits; an
 //! implementation that does not is another function.
 //!
@@ -22,6 +24,7 @@
 use std::collections::HashMap;
 
 use super::LowerError;
+use crate::sum_order::SumOrder;
 use crate::{Edge, Node as GNode, Target, node_key};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -135,8 +138,8 @@ pub enum Op {
     Compare(Cmp, NodeId, NodeId),
     /// `cond ? a : b`, elementwise.
     Select(NodeId, NodeId, NodeId),
-    /// Fold one axis away, in index order.
-    Reduce(Red, NodeId, usize),
+    /// Fold one axis away: a max in index order, a sum in its order.
+    Reduce(Red, NodeId, usize, SumOrder),
     /// `table[ids[i..]][j..]`: the result's shape is the ids' then the
     /// table's after its first axis. An id outside the table is an error.
     Gather(NodeId, NodeId),
@@ -148,7 +151,7 @@ impl Op {
     pub fn operands(&self) -> Vec<NodeId> {
         match *self {
             Op::Input { .. } | Op::ConstF(_) | Op::ConstI(_) => vec![],
-            Op::Unary(_, a) | Op::Reduce(_, a, _) | Op::Slice(a, ..) => vec![a],
+            Op::Unary(_, a) | Op::Reduce(_, a, ..) | Op::Slice(a, ..) => vec![a],
             Op::Binary(_, a, b) | Op::Compare(_, a, b) | Op::Gather(a, b) => vec![a, b],
             Op::Select(c, a, b) => vec![c, a, b],
         }
@@ -157,7 +160,7 @@ impl Op {
     fn with_operands(&self, o: &[NodeId]) -> Op {
         match self.clone() {
             Op::Unary(u, _) => Op::Unary(u, o[0]),
-            Op::Reduce(r, _, a) => Op::Reduce(r, o[0], a),
+            Op::Reduce(r, _, a, q) => Op::Reduce(r, o[0], a, q),
             Op::Slice(_, a, s, l) => Op::Slice(o[0], a, s, l),
             Op::Binary(b, ..) => Op::Binary(b, o[0], o[1]),
             Op::Compare(c, ..) => Op::Compare(c, o[0], o[1]),
@@ -223,12 +226,16 @@ impl Op {
                 String::new(),
             ),
             Op::Select(..) => ("select", String::new()),
-            Op::Reduce(r, _, a) => (
+            Op::Reduce(r, _, a, q) => (
                 match r {
                     Red::Sum => "sum",
                     Red::Max => "reduce_max",
                 },
-                kv(&[("axis", a.to_string())]),
+                if *q == SumOrder::Sequential {
+                    kv(&[("axis", a.to_string())])
+                } else {
+                    kv(&[("axis", a.to_string()), ("order", q.name().into())])
+                },
             ),
             Op::Gather(..) => ("gather", String::new()),
             Op::Slice(_, a, s, l) => (
@@ -299,8 +306,8 @@ impl Op {
             "gt" => cmp(Cmp::Gt)?,
             "ge" => cmp(Cmp::Ge)?,
             "select" => need(3).map(|_| Op::Select(o[0], o[1], o[2]))?,
-            "sum" => need(1).map(|_| Op::Reduce(Red::Sum, o[0], 0))?,
-            "reduce_max" => need(1).map(|_| Op::Reduce(Red::Max, o[0], 0))?,
+            "sum" => need(1).map(|_| Op::Reduce(Red::Sum, o[0], 0, SumOrder::Sequential))?,
+            "reduce_max" => need(1).map(|_| Op::Reduce(Red::Max, o[0], 0, SumOrder::Sequential))?,
             "gather" => need(2).map(|_| Op::Gather(o[0], o[1]))?,
             "slice" => {
                 need(1)?;
@@ -309,7 +316,15 @@ impl Op {
             k => return Err(invalid(format!("unknown op {k:?}"))),
         })
         .and_then(|op| match op {
-            Op::Reduce(r, x, _) => Ok(Op::Reduce(r, x, num("axis")?)),
+            Op::Reduce(r, x, ..) => {
+                let q = match p.get("order") {
+                    None => SumOrder::Sequential,
+                    Some(o) => SumOrder::parse(o)
+                        .filter(|q| *q != SumOrder::Sequential)
+                        .ok_or_else(|| invalid(format!("{name}: order {o:?}")))?,
+                };
+                Ok(Op::Reduce(r, x, num("axis")?, q))
+            }
             op => Ok(op),
         })
     }
@@ -486,7 +501,10 @@ impl OpGraph {
                 }
                 (t, self.elementwise(&[*c, *x, *y])?)
             }
-            Op::Reduce(r, x, axis) => {
+            Op::Reduce(r, x, axis, q) => {
+                if *r == Red::Max && *q != SumOrder::Sequential {
+                    return Err(invalid("a max has no order"));
+                }
                 let n = self.get(*x)?;
                 if n.dtype != DType::F32 {
                     return Err(invalid(format!("{r:?} of {}", n.dtype.name())));
@@ -591,7 +609,12 @@ impl OpGraph {
     }
 
     pub fn reduce(&mut self, r: Red, x: NodeId, axis: usize) -> Result<NodeId, LowerError> {
-        self.add(Op::Reduce(r, x, axis))
+        self.add(Op::Reduce(r, x, axis, SumOrder::Sequential))
+    }
+
+    /// A sum over `axis` in order `q` (E469).
+    pub fn sum_in(&mut self, q: SumOrder, x: NodeId, axis: usize) -> Result<NodeId, LowerError> {
+        self.add(Op::Reduce(Red::Sum, x, axis, q))
     }
 
     pub fn gather(&mut self, table: NodeId, ids: NodeId) -> Result<NodeId, LowerError> {

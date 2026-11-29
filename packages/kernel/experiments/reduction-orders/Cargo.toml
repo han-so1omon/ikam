@@ -1,0 +1,20 @@
+# E469: orders for adding up f32 numbers (the kernel's `sum_order`), against
+# the exact sum: accuracy, speed in Rust and in compiled kernels, the same
+# bits across vector widths, and whether a compiled kernel can share the
+# graph cache. A separate crate so the kernel's builds never depend on MLIR.
+[package]
+name = "reduction-orders"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+ikam-kernel = { path = "../..", features = ["embed", "lower"] }
+candle-core = { version = "0.11.1", default-features = false }
+libc = "=0.2.189"
+tempfile = "3.27.0"
+
+[profile.release]
+debug = false

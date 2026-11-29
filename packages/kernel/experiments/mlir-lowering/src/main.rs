@@ -23,8 +23,8 @@ use std::time::Instant;
 
 use candle_core::{Device, Tensor};
 use ikam_kernel::embed_graph::{
-    EmbedGraph, L2, Lookup, Pool, Pooling, SeqL2, SeqMean, Stage, Tokenize, Tokens, Truncate,
-    Value, synthetic,
+    EmbedGraph, L2, Lookup, OrderedL2, OrderedMean, Pool, Pooling, Stage, SumOrder, Tokenize,
+    Tokens, Truncate, Value, synthetic,
 };
 use ikam_kernel::lower::OpGraph;
 use ikam_kernel::lower::chains;
@@ -130,9 +130,9 @@ fn stages(table: &Tensor, dims: usize, sequential: bool) -> Vec<Box<dyn Stage>> 
         vec![
             tokenize,
             Box::new(lookup),
-            Box::new(SeqMean),
+            Box::new(OrderedMean(SumOrder::Sequential)),
             Box::new(Truncate(dims)),
-            Box::new(SeqL2),
+            Box::new(OrderedL2(SumOrder::Sequential)),
         ]
     } else {
         vec![

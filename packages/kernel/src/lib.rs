@@ -65,6 +65,7 @@ pub mod stem;
 pub mod step;
 pub mod stepcache;
 mod store;
+pub mod sum_order;
 pub mod temperature;
 mod template;
 pub mod tensors;

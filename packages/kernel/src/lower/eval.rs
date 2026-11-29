@@ -305,35 +305,26 @@ pub fn eval(g: &OpGraph, inputs: &Inputs) -> Result<HashMap<String, Array>, Lowe
                     }
                 }
             }
-            Op::Reduce(r, x, axis) => {
+            Op::Reduce(r, x, axis, q) => {
                 let xd = sizes(&g.node(*x).dims, &b);
                 let xs = strides(&xd);
                 let xv = get(*x).f();
                 let mut out = Vec::with_capacity(total);
+                let (n, step) = (xd[*axis], xs[*axis]);
                 walk(&od, |idx| {
                     let base: usize = idx
                         .iter()
                         .enumerate()
                         .map(|(k, &i)| i * xs[if k < *axis { k } else { k + 1 }])
                         .sum();
-                    let mut acc = match r {
-                        Red::Sum => 0.0f32,
-                        Red::Max => f32::NEG_INFINITY,
-                    };
-                    for j in 0..xd[*axis] {
-                        let v = xv[base + j * xs[*axis]];
-                        acc = match r {
-                            Red::Sum => acc + v,
-                            Red::Max => {
-                                if v > acc {
-                                    v
-                                } else {
-                                    acc
-                                }
-                            }
-                        };
-                    }
-                    out.push(acc);
+                    let at = |j: usize| xv[base + j * step];
+                    out.push(match r {
+                        Red::Sum => q.sum(n, at),
+                        Red::Max => (0..n).fold(f32::NEG_INFINITY, |acc, j| {
+                            let v = at(j);
+                            if v > acc { v } else { acc }
+                        }),
+                    });
                 });
                 Val::F32(out.into())
             }

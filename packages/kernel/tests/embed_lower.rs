@@ -3,7 +3,10 @@
 //! (the default ones are within 1e-6 of it); with lowering on, a graph
 //! runs its lookup, pool, truncate and l2 as one kernel with the same bits
 //! and the same ids, so a corpus embedded either way has the same root.
-//! The kernel tests skip, saying so, where MLIR's tools are not found.
+//! E469: every sum order is a spec setting of `pool` and `l2`, another
+//! graph with another id, and each order but pairwise lowers with its
+//! stages' bits. The kernel tests skip, saying so, where MLIR's tools are
+//! not found.
 #![cfg(all(feature = "embed", feature = "lower"))]
 
 use std::collections::BTreeMap;
@@ -12,7 +15,8 @@ use std::sync::Arc;
 
 use candle_core::{DType, Device};
 use ikam_kernel::embed_graph::{
-    CorpusOptions, EmbedGraph, WordLlamaOptions, sequential, synthetic, wordllama, wordllama_spec,
+    CorpusOptions, EmbedGraph, SumOrder, WordLlamaOptions, sequential, synthetic, with_order,
+    wordllama, wordllama_spec,
 };
 use ikam_kernel::{Arg, Id, MemStore, Node, Repo, Target};
 use tokenizers::Tokenizer;
@@ -137,6 +141,38 @@ fn sequential_specs_read_back_and_are_checked() {
     }
 }
 
+#[test]
+fn each_order_is_its_own_graph() {
+    let dir = folder(DType::F32);
+    let spec = wordllama_spec(dir.path(), &WordLlamaOptions::default()).unwrap();
+    assert_eq!(with_order(&spec, SumOrder::Sequential), sequential(&spec));
+    let owned = texts();
+    let texts: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let mut ids = Vec::new();
+    for q in SumOrder::ALL {
+        let s = with_order(&spec, q);
+        let g = EmbedGraph::from_spec(&s, dir.path()).unwrap();
+        assert_eq!(g.spec(), s);
+        assert_eq!(
+            with_order(&s, SumOrder::Lanes8),
+            with_order(&spec, SumOrder::Lanes8)
+        );
+        let pool = s.iter().find(|n| n.label.ends_with(" pool")).unwrap();
+        assert_eq!(
+            pool.target,
+            Target::Inline(format!("by=mean\norder={}", q.name()).into_bytes())
+        );
+        ids.push(g.id().to_string());
+        // Batching never changes a bit, in any order.
+        let one = bits(&g.embed(&texts, 1).unwrap());
+        assert_eq!(bits(&g.embed(&texts, 0).unwrap()), one, "{q:?}");
+        assert_eq!(bits(&g.embed(&texts, 5).unwrap()), one, "{q:?}");
+    }
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), SumOrder::ALL.len());
+}
+
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 mod lowered {
     use super::*;
@@ -199,6 +235,48 @@ mod lowered {
                 bits(&g.embed_from(at, &pooled).unwrap())
             );
             assert_eq!(l.lowering().unwrap().stats().kernels, 2);
+        }
+    }
+
+    #[test]
+    fn each_order_lowers_with_its_stages_bits_but_pairwise() {
+        let Some(j) = jit() else {
+            return;
+        };
+        let dir = folder(DType::F16);
+        let spec = wordllama_spec(
+            dir.path(),
+            &WordLlamaOptions {
+                dims: Some(64),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let owned = texts();
+        let texts: Vec<&str> = owned.iter().map(String::as_str).collect();
+        for q in SumOrder::ALL {
+            let s = with_order(&spec, q);
+            let g = EmbedGraph::from_spec(&s, dir.path()).unwrap();
+            let mut l = EmbedGraph::from_spec(&s, dir.path()).unwrap();
+            l.set_lowering(Some(Lowering::new(j.clone())));
+            assert_eq!(l.id(), g.id());
+            for batch in [0, 5] {
+                assert_eq!(
+                    bits(&l.embed(&texts, batch).unwrap()),
+                    bits(&g.embed(&texts, batch).unwrap()),
+                    "{q:?}"
+                );
+            }
+            let st = l.lowering().unwrap().stats();
+            if q == SumOrder::Pairwise {
+                assert_eq!((st.kernels, st.kernel_batches), (0, 0), "{st:?}");
+            } else {
+                assert_eq!(
+                    (st.kernels, st.mismatches, st.fallbacks),
+                    (1, 0, 0),
+                    "{q:?} {st:?}"
+                );
+            }
         }
     }
 

@@ -56,6 +56,7 @@ use candle_transformers::models::bert::{BertEncoder, Config};
 use tokenizers::{PaddingParams, Tokenizer, TruncationParams};
 
 use crate::embed::{BGE_QUERY_PREFIX, EmbedError};
+pub use crate::sum_order::SumOrder;
 use crate::{Edge, Node, Target, node_key};
 
 /// What the id chain starts from.
@@ -510,20 +511,21 @@ pub(crate) fn with_f32<R>(t: &Tensor, f: impl FnOnce(&[f32]) -> R) -> Result<R, 
     Ok(f(&v))
 }
 
-/// E468: `pool` by mean in E464's plain-loop order: each text's unmasked
-/// tokens added in order from `+0.0`, divided by their count (at least 1).
-/// [`Pool`]'s mean is a batched matrix product, whose order is the
-/// library's; this one's is fixed, so its vectors equal the plain loop's
-/// and a kernel lowered from it ([`crate::lower`]) gives the same bits.
-/// Parameters `by=mean`, `order=sequential`.
-pub struct SeqMean;
+/// E468, E469: `pool` by mean with its sum in a fixed order
+/// ([`SumOrder`]): each text's tokens added in that order (a masked token
+/// counts as `+0.0`), divided by their count (at least 1). [`Pool`]'s mean
+/// is a batched matrix product, whose order is the library's; this one's is
+/// fixed, so a kernel lowered from it ([`crate::lower`]) gives the same
+/// bits. `OrderedMean(SumOrder::Sequential)` is E464's plain loop.
+/// Parameters `by=mean`, `order=<name>`.
+pub struct OrderedMean(pub SumOrder);
 
-impl Stage for SeqMean {
+impl Stage for OrderedMean {
     fn kind(&self) -> &str {
         "pool"
     }
     fn params(&self) -> String {
-        params_text(&[("by", "mean".into()), ("order", "sequential".into())])
+        params_text(&[("by", "mean".into()), ("order", self.0.name().into())])
     }
     fn flow(&self) -> (Flow, Flow) {
         (Flow::States, Flow::Vectors)
@@ -540,17 +542,13 @@ impl Stage for SeqMean {
         if mask.len() != n * len {
             return Err(bad("pool: mask and states differ"));
         }
+        let q = self.0;
         let out = with_f32(&x, |x| {
             let mut out = vec![0f32; n * d];
             for (i, v) in out.chunks_mut(d.max(1)).enumerate().take(n) {
-                let mut count = 0f32;
-                for j in 0..len {
-                    if mask[i * len + j] != 0 {
-                        let row = &x[(i * len + j) * d..][..d];
-                        v.iter_mut().zip(row).for_each(|(a, b)| *a += b);
-                        count += 1.0;
-                    }
-                }
+                let row = |j: usize| (mask[i * len + j] != 0).then(|| &x[(i * len + j) * d..][..d]);
+                q.sum_rows(len, row, v);
+                let count = (0..len).filter(|&j| mask[i * len + j] != 0).count() as f32;
                 let c = if count > 1.0 { count } else { 1.0 };
                 v.iter_mut().for_each(|a| *a /= c);
             }
@@ -560,21 +558,21 @@ impl Stage for SeqMean {
     }
     #[cfg(feature = "lower")]
     fn lower(&self, seg: &mut crate::lower::embed::Segment) -> bool {
-        seg.mean()
+        seg.mean(self.0)
     }
 }
 
-/// E468: `l2` in E464's plain-loop order: the squares added in order from
-/// `+0.0`, a square root, and each number divided by it when it is above
-/// zero (a zero vector stays as it is). Parameters `order=sequential`.
-pub struct SeqL2;
+/// E468, E469: `l2` with its sum of squares in a fixed order
+/// ([`SumOrder`]), a square root, and each number divided by it when it
+/// is above zero (a zero vector stays as it is). Parameters `order=<name>`.
+pub struct OrderedL2(pub SumOrder);
 
-impl Stage for SeqL2 {
+impl Stage for OrderedL2 {
     fn kind(&self) -> &str {
         "l2"
     }
     fn params(&self) -> String {
-        params_text(&[("order", "sequential".into())])
+        params_text(&[("order", self.0.name().into())])
     }
     fn flow(&self) -> (Flow, Flow) {
         (Flow::Vectors, Flow::Vectors)
@@ -587,10 +585,11 @@ impl Stage for SeqL2 {
             return Err(wrong("l2", &v));
         };
         let (n, d) = x.dims2()?;
+        let q = self.0;
         let out = with_f32(&x, |x| {
             let mut out = x.to_vec();
             for v in out.chunks_mut(d.max(1)).take(n) {
-                let norm = v.iter().fold(0f32, |a, x| a + x * x).sqrt();
+                let norm = q.sum(v.len(), |k| v[k] * v[k]).sqrt();
                 if norm > 0.0 {
                     v.iter_mut().for_each(|x| *x /= norm);
                 }
@@ -601,24 +600,36 @@ impl Stage for SeqL2 {
     }
     #[cfg(feature = "lower")]
     fn lower(&self, seg: &mut crate::lower::embed::Segment) -> bool {
-        seg.l2()
+        seg.l2(self.0)
     }
 }
 
 /// A spec with its `pool` by mean and its `l2` in the plain loop's order
-/// ([`SeqMean`], [`SeqL2`]): another embedder (another id), whose vectors
-/// are E464's plain loop's, bit for bit, and which can be lowered.
+/// ([`OrderedMean`], [`OrderedL2`]): another embedder (another id), whose
+/// vectors are E464's plain loop's, bit for bit, and which can be lowered.
 pub fn sequential(spec: &[Node]) -> Vec<Node> {
+    with_order(spec, SumOrder::Sequential)
+}
+
+/// A spec with its `pool` by mean and its `l2` (default or ordered) in
+/// order `q` (E469): another embedder, another id.
+pub fn with_order(spec: &[Node], q: SumOrder) -> Vec<Node> {
     spec.iter()
         .map(|n| {
             let kind = n.label.split_once(' ').map(|x| x.1).unwrap_or_default();
             let text = match &n.target {
-                Target::Inline(b) => b.as_slice(),
-                _ => &[],
+                Target::Inline(b) => std::str::from_utf8(b).unwrap_or_default(),
+                _ => "",
             };
+            let mean = text == Pool(Pooling::Mean).params()
+                || SumOrder::ALL
+                    .iter()
+                    .any(|&o| text == OrderedMean(o).params());
+            let l2 =
+                text == L2.params() || SumOrder::ALL.iter().any(|&o| text == OrderedL2(o).params());
             let seq = match kind {
-                "pool" if text == Pool(Pooling::Mean).params().as_bytes() => SeqMean.params(),
-                "l2" if text == L2.params().as_bytes() => SeqL2.params(),
+                "pool" if mean => OrderedMean(q).params(),
+                "l2" if l2 => OrderedL2(q).params(),
                 _ => return n.clone(),
             };
             Node {
@@ -873,14 +884,18 @@ impl EmbedGraph {
                 "bert-encoder" => Box::new(files.bert_layers(&p, text.clone())?),
                 "pool" => match p.get("order").map(String::as_str) {
                     None => Box::new(Pool(Pooling::parse(&get("by")?)?)),
-                    Some("sequential") if get("by")? == "mean" => Box::new(SeqMean),
-                    Some(o) => return Err(bad(format!("pool: order {o:?} by {:?}", p.get("by")))),
+                    Some(o) => match SumOrder::parse(o) {
+                        Some(q) if get("by")? == "mean" => Box::new(OrderedMean(q)),
+                        _ => return Err(bad(format!("pool: order {o:?} by {:?}", p.get("by")))),
+                    },
                 },
                 "truncate" => Box::new(Truncate(num("dims")?)),
                 "l2" => match p.get("order").map(String::as_str) {
                     None => Box::new(L2),
-                    Some("sequential") => Box::new(SeqL2),
-                    Some(o) => return Err(bad(format!("l2: order {o:?}"))),
+                    Some(o) => match SumOrder::parse(o) {
+                        Some(q) => Box::new(OrderedL2(q)),
+                        None => return Err(bad(format!("l2: order {o:?}"))),
+                    },
                 },
                 k => return Err(bad(format!("unknown stage kind {k:?}"))),
             };
