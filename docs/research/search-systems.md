@@ -1,0 +1,132 @@
+# Research note: search on object storage (Kosha, turbopuffer, Quickwit, Lance) and hybrid ranking (OpenSearch, Qdrant, Vespa, Milvus), E529 (2026-11-29)
+
+**[read]** means the text was read in this session at its own page or in its own repository. **[part]** means only part of it came back. **[inf]** means my own inference. OpenResearch (`orx`) is not available in this environment, so sources were found with web search and read at their own pages.
+
+The earlier note on `exp/259-fusion-tune` (`docs/research/search-engines.md` there; that branch shares no root with main) already covers Tantivy 0.24's postings, skip data and block-max WAND, HNSW, FreshDiskANN, the SPFresh abstract, Bruch et al. on fusion functions and ACORN on filters, with E251 to E259's results. This note builds on it and does not repeat it.
+
+## Question
+
+What do Kosha, turbopuffer, OpenSearch and similar engines do that ikam's search should borrow? The gaps they bear on, from the log:
+
+1. **Keyword cost grows with list length.** BM25 scores every posting of every query term (E324; E338 made the sum dense). That is 0.15 ms a query at 11,384 READMEs, but it has not been measured at millions of rows or on long questions such as OfficeQA's 90 over 115,329 pages (E500, unmerged).
+2. **Vector memory.** `db serve` holds every row's vector or code in memory: 1.7 GB exact and 1.9 GB with HNSW at 1M rows of 384 dimensions, and HNSW takes 400 to 797 s to build (E389).
+3. **Scopes.** A search is scoped by key prefix only. Any other condition is applied to the results, which loses rows when the condition is tight (E254, synthetic).
+4. **Fusion settings.** Fusion is convex min-max or RRF (`fusion.rs`), and the best alpha moves with the kind of query (E259).
+5. **Cold reads.** A stored content is read whole to check its id (E124), so a cold query reads every list it touches in full. This matters if the store moves to object storage (`store-backends.md`, S6 and S9).
+
+## ikam today (read in code at main 437aef6)
+
+- **BM25** (`bm25.rs`): Lucene's idf, `K1` 0.9 and `B` 0.4, or other weights per query (E349; search specs, E501, unmerged). The whole index stores postings as row-number deltas and tf. `Bm25View` keeps one graph node per term whose postings content is `{ key tf dl }` sorted by key. `Bm25Live` adds a delta graph folded into the base past `merge_rows` (E329). Every posting of every query term is scored; there is no WAND or MaxScore.
+- **Vectors** (`vectors.rs`, `hnsw.rs`): an IVF view with int8 codes, exact rescoring of the best `rescore`, and centroids that stay as trained (E253, E325); HNSW in memory with optional int8 codes (E332, E334); exact scoring below about 20,000 rows. Embeddings are cached by content id (E255).
+- **Fusion** (`fusion.rs`): `convex` (min-max, alpha) and `rrf` (k). The served fused route takes the top 100 of each list (`FUSE_DEPTH` in `dbsearch.rs`).
+- **Storage:** content-addressed objects and refs moved by compare-and-swap, on files, packs or key-value engines (`backends.rs`).
+
+## Sources read
+
+**1. Kosha (github.com/decover-tech/kosha at a08a4fb: README, DESIGN.md, CHANGELOG, `kosha-vector-spfresh` and `kosha-segment` sources, `kosha-query/src/two_tier.rs`) [read].**
+- **Which Kosha:** this one is a Rust search engine on object storage (BM25, kNN and hybrid), Apache-2.0 (LICENSE [read]), version 0.2.0 released 2026-11-28 with a post titled "Introducing Kosha: Open source search for AI agents". The other projects of that name found (a Python package and an ML data store) are not search engines [inf: the one meant].
+- **Storage:** immutable segments on object storage (doc store, inverted index, vector index with offsets, doc vectors, columnar filters, a JSON footer) and a namespace manifest replaced by compare-and-swap. The write-ahead log is local, or on S3 through conditional PUTs with group commit.
+- **BM25:** block-max WAND. Each block keeps the Pareto frontier of (max tf, min field length) pairs over its postings, and the bound is computed at query time from it, so it holds for any k1 and b. Statistics are namespace-wide. Segments are visited by their ceiling, with one top-k floor shared across them. Document reordering by recursive graph bisection (BP) exists, off by default. A two-tier head/tail impact index is research.
+- **Vectors:** a SPANN/SPFresh cluster index per segment. Lists are split by balanced 2-means and kept balanced by split, merge and reassign (LIRE). Triangle-inequality radii skip clusters that cannot hold a better row. Entries are i8, rescored with f32. A RaBitQ module rotates vectors with a randomized Hadamard transform before 1-bit coding.
+- **Filtered kNN:** filters become a document set per segment first. When at most 50,000 documents pass namespace-wide, or at most 1% in a segment, scoring is exact; otherwise the probe budget widens by 1/selectivity, capped at 8x.
+- **Filters** are columnar: a dictionary plus a roaring bitmap per value, and zone maps per 4,096 rows.
+- **Cold BM25 query:** 3 round trips (scaffolding, posting spans, a page of documents), with a span cache and warming driven by use.
+- **Hybrid:** RRF (k 60) over global ranks, a rescore window, and a rerank hook.
+- **Its benchmarks** (README): 10M MS MARCO passages, BM25 warm p50 29 ms with its cache off; kNN over 10M vectors of 1,024 dimensions, p50 88 ms at recall@10 0.90. No matched comparison with another engine.
+
+**2. turbopuffer (turbopuffer.com: architecture, vector, query (about half) and full-text docs; posts on ANN v3, native filtering and full-text search v2) [read; query doc part].**
+- **A hosted, closed service** (a customer-cloud deployment is offered). Only the ideas in its public pages are usable.
+- **Storage:** per namespace, a write-ahead log and an index (centroids, cluster files, a filter index) on object storage, cached on NVMe and in memory. The log takes about one group-committed entry a second per namespace. Rows not yet indexed are searched exhaustively, so reads are strongly consistent by default.
+- **Cold queries:** 3 to 4 round trips, about 400 ms; an S3 GET's p50 is 63 ms. Vector queries: warm p50 14 ms, cold 874 ms (its pages give this for both 1M and 10M rows).
+- **ANN:** an SPFresh-based centroid tree with a branching factor of about 100, RaBitQ 1-bit codes (16 to 32x smaller), and under 1% of candidates rescored at full precision. ANN v3: 100 billion 1,024-dimension vectors at 200 ms p99 and 1,000 queries a second.
+- **Native filtering:** an attribute index keyed by (value, cluster) to a bitmap of rows in that cluster, so a query visits the nearest clusters that hold at least one passing row.
+- **Full-text v2:** postings in blocks of about 256 (128 to 512) per key-value pair of an LSM on object storage, bitpacked in frames of 128 (741M postings a second a core), each posting carrying its BM25 weight, block-max scores, and a vectorized MAXSCORE. MS MARCO v1 (40M) went from 51.6 GiB to 5.22 GiB. On 5M Wikipedia pages at k 100, "lord of the rings" fell from 75 to 6 ms and a long query from 174 to 20 ms. BM25 k1 1.2, b 0.75.
+- **Query:** `rank_by` vectors, BM25, sparse vectors or attributes; up to 16 subqueries in one atomic multi-query; RRF and model reranking on the server.
+
+**3. OpenSearch (opensearch.org neural sparse post, first published 2023, updated 2025 [read]; Geng et al., arXiv 2411.04403v2 [part, to section 5.4]).**
+- **Document-only sparse retrieval:** documents are expanded by a learned sparse encoder at index time; queries are only tokenized, with no model at search time. On 13 BEIR sets plus Amazon ESCI, avg NDCG@10 is BM25 0.419, dense TAS-B 0.41, hybrid 0.45, bi-encoder sparse 0.492 and document-only 0.462 (the table's columns are misaligned on the page, so the mapping is inferred). P50 on 1M MS MARCO v2 passages: BM25 8 ms, TAS-B 56.6, bi-encoder 176.3, document-only 10.2 ms. Index size on 8.8M passages: BM25 1 GB, TAS-B 65.4 GB, document-only 6.8 GB.
+- **Geng et al.:** an IDF-aware penalty and ensemble distillation lift an inference-free sparse retriever to BEIR avg NDCG@10 50.35 (BM25 44.48, SPLADE++ 50.56), at "client-side latency only 1.1x that of BM25".
+- **Not read:** the disk-based vector search, binary quantization, normalization processor and RRF pages returned only the site's navigation. The site's footer calls OpenSearch Apache 2.0.
+
+**4. Qdrant (hybrid queries, vector search filtering) and Vespa (phased ranking) docs [read].**
+- **Qdrant:** a query prefetches lists and fuses or rescores them. RRF's default k is 2 (zero-based ranks); weighted RRF since 1.17. DBSF maps each list's scores by (s − (μ − 3σ)) / 6σ over its top results. Its guide: weighted RRF when there is an evaluation set, DBSF when the scores are trusted, plain RRF otherwise. Multi-stage: prefetch 1,000 by cheap vectors, rescore 10 by full ones.
+- **Qdrant filters:** filterable HNSW adds edges per indexed payload value; the planner scores exactly below `full_scan_threshold` (10,000 KB); ACORN is an option (`max_selectivity` 0.4).
+- **Vespa:** a cheap first phase on every hit, a second phase on the top 100 per node, a global phase on the top 100 after merging; `normalize_linear` and `reciprocal_rank` (k 60).
+
+**5. Milvus (sparse inverted index docs) and Zilliz (BM25 function, full-text search) [read].** `inverted_index_algo`: DAAT_MAXSCORE (the BM25 default), DAAT_WAND, TAAT_NAIVE, BLOCK_MAX_MAXSCORE, BLOCK_MAX_WAND and SINDI. MaxScore is advised for large k or many terms, WAND for small k and short queries. `drop_ratio_search` skips the smallest values (approximate). TF and length normalization are stored at ingest and idf is applied at query time.
+
+**6. Tantivy 0.26.1 `postings/skip.rs` [read]; Dimopoulos, Nepomnyachiy and Suel, "Optimizing Top-k Document Retrieval Strategies for Block-Max Indexes", WSDM 2013 [part].**
+- **Tantivy** keeps one block-max pair per full block, (fieldnorm id, tf capped at 255), and scores it with the query's BM25 weight. The last, varint-coded block has none.
+- **The paper** (GOV2, 25.2M pages, top 10, 64 postings a block, one core): WAND 75.43 ms against MaxScore 34.17; block-max WAND 27.44, block-max MaxScore 32.77, their optimized variant 25.95, hierarchical block maxima 24.47.
+
+**7. Lance (its file-format paper, arXiv 2504.15247 [part, first half]; its README [read]) and Quickwit (architecture docs 0.9; "Quickwit 101", 2023 [read]).**
+- **Lance:** small values in mini-block chunks of 4 to 8 KiB (at most 4,096 values); values of 128 bytes or more full-zipped with a repetition index, for at most 2 IOPS a random read. S3 is "generally limited to tens of thousands of IOPS" and reads under about 100 KB gain nothing. Versions, tags and branches; IVF_PQ and BM25 indexes.
+- **Quickwit:** splits on object storage, each with a hotcache under 0.1% of its size (about 10 MB for 15 GB) at a footer byte range recorded in the metastore, so a searcher opens a split in under 60 ms. A cold search reads the metastore, then per split the hotcache, the posting ranges and the postings. Splits go from Staged to Published. Its docs now say "Quickwit joins Datadog".
+
+## Already the same in ikam
+
+- **The unindexed tail searched exhaustively** (turbopuffer, Kosha's WAL) is `Bm25Live`'s delta (E329) and the deferred kv fold (E368).
+- **Immutable segments and a manifest moved by CAS** (Kosha, Quickwit, Lance) are content objects and refs.
+- **Staged then published** (Quickwit) is objects first, the ref last.
+- **The analysis chain recorded with the index** (Kosha's footer) is E344's analyzer byte and E501's spec.
+
+## Hypotheses
+
+Each would be a search-spec field (E501), off by default with today's results bit for bit, so it is set per build or per query and not coded into the kernel.
+
+**H1. Exact pruning for BM25 (sources 1, 2, 5, 6).** Planned as **E530**.
+- Change: `search.bm25.pruning: none | maxscore | block-max-wand`. Per block, the Pareto frontier of (max tf, min row length), so the bound holds for any k1 and b. Lists are already sorted by key, so document-at-a-time traversal works on today's layout.
+- Expected: no gain at 11k rows; several times fewer postings scored at 1M rows and on long queries, with the same top k.
+- Status: open.
+
+**H2. Blocked, bitpacked postings (sources 2, 6; exp/259 note, hypothesis 1).** Planned as **E531**, after E530.
+- Change: `search.postings.layout: records | blocks`. Blocks of 128 row-number deltas and tf with a skip entry each (last row, bit widths, the H1 frontier), grouped into contents of a set size so a pruned query reads only the groups it needs.
+- E251 found that turning numbers back into keys dominated word-index queries. A ranked query needs only k keys [inf], so that cost should not carry over.
+- Status: open.
+
+**H3. A cluster index kept balanced by SPFresh's split, merge and reassign (sources 1, 2).** Planned as **E532**.
+- Change: `search.vectors.index: exact | ivf | hnsw | clusters`. Lists of a set size as contents, boundary rows in two lists, centroids in memory, lists read when probed.
+- Expected: resident memory an order of magnitude under E389's at 1M rows, recall@10 of 0.9 or more, and recall kept after new rows drift from the trained centroids, which today needs a rebuild.
+- Status: open.
+
+**H4. RaBitQ 1-bit codes with exact rescoring (sources 1, 2).** Planned as **E533**.
+- Change: `search.vectors.codes: f32 | int8 | rabitq`, with the rotation's seed stored with the view.
+- Expected: about 56 bytes a row at 384 dimensions against int8's 384, at int8's recall for a similar rescore count. Low-dimension vectors (WordLlama's 256) may lose more [inf]. The RaBitQ paper itself was not read.
+- Status: open.
+
+**H5. Filters planned per query (sources 1, 2, 4; exp/259 note, hypothesis 6).** Planned as **E534**.
+- Change: `search.filter.plan: post | auto | exact`, with `exact_below` and `widen_cap` thresholds and a per-list bitmap of each filter value.
+- Expected: recall@10 near exact from 50% down to 0.1% of rows passing, where post-filtering falls toward zero.
+- Status: open.
+
+**H6. More fusion methods and a rescore window (sources 1, 2, 4; exp/259 note, hypothesis 5).** Planned as **E535**.
+- Change: `search.fusion.method: convex | rrf | dbsf | weighted-rrf`, with `weights`, `rrf_k`, `depth` (today's fixed 100) and `search.rank.rescore_window`.
+- Expected: one DBSF or weighted-RRF setting lands closer to each task's tuned convex result than one alpha did in E259.
+- Status: open.
+
+**H7. Fewer round trips on a cold query (sources 1, 2, 7; `store-backends.md` S6, S9).**
+- Change: a small footer object per index view (term ranges, list offsets, centroids) named in the view's root, and ranged reads with verified ranges.
+- Measure: round trips and bytes per cold query against a store with an R2-like delay.
+- Status: open; waits on ranged reads (S9).
+
+**H8. Document-only learned sparse terms (source 3).**
+- Change: `search.terms.expand: none | <model>`: rows expanded at index time and scored by the inverted index, queries only tokenized.
+- Needs a model's weights on the Mac (never committed) and the owner's choice of model.
+- Status: open.
+
+**H9. Row reordering by recursive graph bisection (source 1).** After H2, as an option on the fold. Status: open.
+
+## Not borrowed
+
+- turbopuffer's code is closed; only its published ideas are used.
+- Cluster services (Quickwit's metastore on PostgreSQL and its membership protocol, OpenSearch's plugins): ikam is one process over refs.
+- Lance's file format as a whole; its IOPS targets inform list and group sizes.
+- Approximate keyword pruning (Milvus's `drop_ratio_search`) changes results. At most a later option.
+
+## Unknowns
+
+- OpenSearch's disk-based vector, binary quantization, normalization and RRF pages were not read (they returned navigation only).
+- Every number above is its vendor's or authors', on their data and machines. None is reproduced here.
+- The licenses of Qdrant, Vespa, Milvus, Tantivy, Lance and Quickwit were not checked in this session.
+- Not read: the SPFresh and RaBitQ papers. Read only in part: the last part of Dimopoulos et al. and the second half of the Lance paper.
+- Code copied from Kosha, rather than ideas, would carry its Apache-2.0 notice.
