@@ -2,35 +2,48 @@
 //! as text that is stored, versioned and shared like any other content
 //! (E510, E511; design in `docs/plans/2026-11-29-build-specs.md`).
 //!
-//! A spec is lines of `key = value`, `use <ref>` and `#` comments:
+//! A spec is a YAML file, stored in ikam like any other file. Nested keys
+//! and dotted keys name the same key, and the top-level `use` names specs
+//! to start from:
 //!
-//! ```text
-//! use template:templates/search.spec@main
-//! search.bm25.k1 = 1.2
-//! search.bm25.b = 0.75
-//! search.terms.stem = porter
-//! search.query.drop = file:local:stopwords.txt
+//! ```yaml
+//! use: template:templates/search.yaml@main
+//! search:
+//!   bm25:
+//!     k1: 1.2
+//!     b: 0.75
+//!   terms.stem: porter
+//!   query.drop: file:local:stopwords.txt
 //! ```
 //!
-//! A value is a number, `true`/`false`, a word naming a variant, a quoted
-//! string, a list `[a, b]`, a reference `<kind>:<locator>`, `none` (no
-//! reference), or `?` (to be filled in: a template's holes). Reference kinds
-//! are `file`, `corpus` (a tree), `case` (a tree with `case.spec` at its
-//! root) and `template` (a spec to start from). Locators are `id:<hex>`, a
-//! store path with an optional `@rev` (default `main`), `local:<path>`
-//! (read from disk next to the spec and ingested; only in a spec read from
-//! disk), `share:<alias>/<share>/<path>` (resolved by a host), or
+//! A value is a number, `true`/`false`, a word naming a variant, text
+//! (quoted, or plain text that is none of the others), a list `[a, b]`, a
+//! reference `<kind>:<locator>`, `none` (no reference), or `~` (to be
+//! filled in: a template's holes). Reference kinds are `file`, `corpus` (a
+//! tree), `case` (a tree with `case.yaml` at its root) and `template` (a
+//! spec to start from). Locators are `id:<hex>`, a store path with an
+//! optional `@rev` (default `main`), `local:<path>` (read from disk next to
+//! the spec and ingested; only in a spec read from disk),
+//! `share:<alias>/<share>/<path>` (resolved by a host), or
 //! `url:<https url>#id=<hex>` (a download pinned by content id; it resolves
 //! here once those bytes are stored, and a fetching resolver gets them).
+//!
+//! Only plain YAML is read: one document, no anchors, aliases or tags, so
+//! a spec means the same in any YAML reader and no part of it stands for
+//! another. Plain scalars follow YAML 1.2's core schema (`no` is a word,
+//! not false); a key that takes text refuses a number or a bool, so a value
+//! that must be text is quoted.
 //!
 //! Sources say "load from here like this". `source.<name>.from` is a
 //! reference of any kind, `source.<name>.as` names a loader, and that
 //! loader's own keys follow under the same prefix:
 //!
-//! ```text
-//! source.invoices.from = file:local:invoices.csv
-//! source.invoices.as = csv
-//! source.invoices.delimiter = ";"
+//! ```yaml
+//! source:
+//!   invoices:
+//!     from: file:local:invoices.csv
+//!     as: csv
+//!     delimiter: ";"
 //! ```
 //!
 //! Loaders are a run-time list given to [`lock_with`]; a template can say
@@ -38,28 +51,32 @@
 //! the loaders and commits what they make with a `spec: <lock id>` trailer,
 //! so loaded data names the lock that loaded it ([`built_with`]).
 //!
-//! `use` lines apply in order and the spec's own entries last; a later value
+//! `use` specs apply in order and the spec's own entries last; a later value
 //! replaces an earlier one. Locking checks every key against the
 //! component's registry ([`Key`]), fills the defaults (today's behaviour),
-//! fails on any `?` left, stores every reference's content in the repository
-//! and writes the canonical text: a header and one sorted `key=value` line
-//! per registry key, references as `kind:id:<hex>`. That text's content id
-//! is the build's identity: the same parameters and the same input bytes
-//! give the same id wherever the inputs were read from.
+//! fails on any hole left, stores every reference's content in the
+//! repository and writes the canonical text, itself a spec: `ikam-spec: 1`,
+//! then one sorted `key: value` line per registry key, references as
+//! `kind:id:<hex>`. That text's content id is the build's identity: the
+//! same parameters and the same input bytes give the same id wherever the
+//! inputs were read from, however the spec was laid out or commented.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use yaml_rust2::parser::{Event, Parser, Tag};
+use yaml_rust2::scanner::TScalarStyle;
+
 use crate::worktree::split_path;
 use crate::{Error, Id, Kind, Object, Repo, Store, TreeEntry};
 
 /// First line of a lock's canonical text.
-pub const HEADER: &str = "ikam-spec/1";
+pub const HEADER: &str = "ikam-spec: 1";
 /// Refs that hold locked specs, one per name: `specs/<name>`.
 pub const SPECS_REF: &str = "specs";
 /// The spec at the root of a `case:` tree.
-pub const CASE_SPEC: &str = "case.spec";
+pub const CASE_SPEC: &str = "case.yaml";
 /// Deepest chain of `use` lines followed.
 const MAX_DEPTH: usize = 16;
 
@@ -151,37 +168,71 @@ pub enum Value {
 }
 
 impl std::fmt::Display for Value {
+    /// The value as YAML that reads back as the same value: words YAML
+    /// would read as another type, and references with characters plain
+    /// YAML cannot hold, are quoted.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Value::Num(n) => write!(f, "{n}"),
             Value::Bool(b) => write!(f, "{b}"),
+            Value::Word(w) if RESERVED.contains(&w.as_str()) => quoted(f, w),
             Value::Word(w) => f.write_str(w),
-            Value::Str(s) => {
-                f.write_char('"')?;
-                for c in s.chars() {
-                    match c {
-                        '"' => f.write_str("\\\"")?,
-                        '\\' => f.write_str("\\\\")?,
-                        '\n' => f.write_str("\\n")?,
-                        c => f.write_char(c)?,
-                    }
-                }
-                f.write_char('"')
-            }
+            Value::Str(s) => quoted(f, s),
             Value::List(vs) => {
                 f.write_char('[')?;
                 for (i, v) in vs.iter().enumerate() {
                     if i > 0 {
-                        f.write_char(',')?;
+                        f.write_str(", ")?;
                     }
                     write!(f, "{v}")?;
                 }
                 f.write_char(']')
             }
-            Value::Ref(r) => write!(f, "{r}"),
-            Value::Unset => f.write_char('?'),
+            Value::Ref(r) => {
+                let s = r.to_string();
+                if plain_safe(&s) {
+                    f.write_str(&s)
+                } else {
+                    quoted(f, &s)
+                }
+            }
+            Value::Unset => f.write_char('~'),
         }
     }
+}
+
+/// Words a YAML reader takes as a bool or a null (YAML 1.2's core schema,
+/// and YAML 1.1's yes/no/on/off), written quoted.
+const RESERVED: &[&str] = &[
+    "null", "Null", "NULL", "true", "True", "TRUE", "false", "False", "FALSE", "y", "Y", "yes",
+    "Yes", "YES", "n", "N", "no", "No", "NO", "on", "On", "ON", "off", "Off", "OFF",
+];
+
+/// A double-quoted YAML string, with JSON's escapes.
+fn quoted(f: &mut std::fmt::Formatter<'_>, s: &str) -> std::fmt::Result {
+    f.write_char('"')?;
+    for c in s.chars() {
+        match c {
+            '"' => f.write_str("\\\"")?,
+            '\\' => f.write_str("\\\\")?,
+            '\n' => f.write_str("\\n")?,
+            '\t' => f.write_str("\\t")?,
+            '\r' => f.write_str("\\r")?,
+            c if c.is_control() => write!(f, "\\u{:04x}", c as u32)?,
+            c => f.write_char(c)?,
+        }
+    }
+    f.write_char('"')
+}
+
+/// Whether `s` reads back unchanged as a plain YAML scalar, also inside a
+/// `[...]` list.
+fn plain_safe(s: &str) -> bool {
+    !s.is_empty()
+        && !s.ends_with(':')
+        && s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.:/@#=+-~%".contains(c))
 }
 
 /// The type a registry key takes.
@@ -231,7 +282,7 @@ pub struct Key {
     pub since: &'static str,
 }
 
-/// A parsed spec: its `use` lines in order and its own entries.
+/// A parsed spec: its `use` references in order and its own entries.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Spec {
     pub uses: Vec<Ref>,
@@ -242,65 +293,226 @@ fn bad(line: usize, what: impl std::fmt::Display) -> Error {
     Error::Spec(format!("line {line}: {what}"))
 }
 
+/// The version key a spec may carry at its top level, and every lock does.
+pub const VERSION_KEY: &str = "ikam-spec";
+/// Deepest nesting of mappings and lists read.
+const MAX_NEST: usize = 64;
+
 impl Spec {
+    /// Read a spec: a YAML mapping. Nested keys and dotted keys name the
+    /// same key (`search: {bm25: {k1: 1.2}}` is `search.bm25.k1: 1.2`), the
+    /// top-level `use` takes a reference or a list of them, and
+    /// `ikam-spec: 1` may say the format's version. Only plain YAML is read:
+    /// one document, no anchors, aliases or tags.
     pub fn parse(text: &str) -> Result<Spec, Error> {
         let mut spec = Spec::default();
-        for (i, raw) in text.lines().enumerate() {
-            let n = i + 1;
-            let line = strip_comment(raw).trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(r) = line.strip_prefix("use ") {
-                match parse_value(r.trim()).map_err(|e| bad(n, e))? {
-                    Value::Ref(r) => spec.uses.push(r),
-                    _ => return Err(bad(n, "`use` takes a reference")),
+        let Some(root) = yaml(text)? else {
+            return Ok(spec);
+        };
+        let Node::Map(entries, _) = root else {
+            return Err(bad(root.line(), "a spec is a mapping of keys to values"));
+        };
+        let mut seen_use = false;
+        for (key, line, node) in entries {
+            match key.as_str() {
+                "use" => {
+                    if std::mem::replace(&mut seen_use, true) {
+                        return Err(bad(line, "use is set twice"));
+                    }
+                    let items = match node {
+                        Node::Seq(items, _) => items,
+                        n => vec![n],
+                    };
+                    for n in items {
+                        let line = n.line();
+                        match n.value().map(|v| fit(Ty::AnyRef, v)) {
+                            Ok(Ok(Value::Ref(r))) => spec.uses.push(r),
+                            Ok(Err(e)) | Err(e) => return Err(bad(line, format!("use: {e}"))),
+                            Ok(Ok(_)) => return Err(bad(line, "use takes references")),
+                        }
+                    }
                 }
-                continue;
-            }
-            let (key, value) = line
-                .split_once('=')
-                .ok_or_else(|| bad(n, "expected key = value"))?;
-            let key = key.trim();
-            if !valid_key(key) {
-                return Err(bad(n, format!("bad key {key:?}")));
-            }
-            let value = parse_value(value.trim()).map_err(|e| bad(n, e))?;
-            if spec.entries.insert(key.into(), value).is_some() {
-                return Err(bad(n, format!("{key} is set twice")));
+                VERSION_KEY => match node {
+                    Node::Scalar(s, false, _) if s == "1" => {}
+                    n => return Err(bad(n.line(), "this reader reads ikam-spec: 1")),
+                },
+                _ => flatten(&mut spec.entries, "", key, line, node)?,
             }
         }
         Ok(spec)
     }
 
-    /// The spec as text: `use` lines, then entries sorted by key.
+    /// The spec as YAML: `use`, then entries sorted by key, one dotted key
+    /// per line.
     pub fn text(&self) -> String {
         let mut out = String::new();
-        for r in &self.uses {
-            writeln!(out, "use {r}").unwrap();
+        if !self.uses.is_empty() {
+            out.push_str("use:\n");
+            for r in &self.uses {
+                writeln!(out, "  - {}", Value::Ref(r.clone())).unwrap();
+            }
         }
         for (k, v) in &self.entries {
-            writeln!(out, "{k} = {v}").unwrap();
+            writeln!(out, "{k}: {v}").unwrap();
         }
         out
     }
 }
 
-/// Drop a `#` comment: at the start of a line or after whitespace, outside
-/// quotes.
-fn strip_comment(line: &str) -> &str {
-    let (mut quoted, mut escaped, mut prev_space) = (false, false, true);
-    for (i, c) in line.char_indices() {
-        match c {
-            _ if escaped => escaped = false,
-            '\\' if quoted => escaped = true,
-            '"' => quoted = !quoted,
-            '#' if !quoted && prev_space => return &line[..i],
-            _ => {}
+/// The YAML a spec is read as: scalars (with whether they were quoted),
+/// lists and mappings, each with its line.
+enum Node {
+    Scalar(String, bool, usize),
+    Seq(Vec<Node>, usize),
+    Map(Vec<(String, usize, Node)>, usize),
+}
+
+impl Node {
+    fn line(&self) -> usize {
+        match self {
+            Node::Scalar(_, _, l) | Node::Seq(_, l) | Node::Map(_, l) => *l,
         }
-        prev_space = c.is_whitespace();
     }
-    line
+
+    /// A scalar or a list of scalars as a value.
+    fn value(self) -> Result<Value, String> {
+        match self {
+            Node::Scalar(s, quoted, _) => scalar(&s, quoted),
+            Node::Seq(items, _) => items
+                .into_iter()
+                .map(|n| match n {
+                    Node::Scalar(s, q, _) => match scalar(&s, q)? {
+                        Value::Unset => Err("a list holds values, not ~".into()),
+                        v => Ok(v),
+                    },
+                    _ => Err("a list holds plain values".into()),
+                })
+                .collect::<Result<_, _>>()
+                .map(Value::List),
+            Node::Map(..) => Err("expected a value, not a mapping".into()),
+        }
+    }
+}
+
+/// Read the one YAML document in `text` (none if it is empty or only
+/// comments).
+fn yaml(text: &str) -> Result<Option<Node>, Error> {
+    let mut p = Parser::new_from_str(text);
+    let mut next = move || -> Result<(Event, usize), Error> {
+        p.next_token()
+            .map(|(e, m)| (e, m.line()))
+            .map_err(|e| bad(e.marker().line(), e.info()))
+    };
+    let mut root = None;
+    loop {
+        match next()? {
+            (Event::StreamStart | Event::DocumentEnd, _) => {}
+            (Event::StreamEnd, _) => return Ok(root),
+            (Event::DocumentStart, line) if root.is_some() => {
+                return Err(bad(line, "a spec is one YAML document"));
+            }
+            (Event::DocumentStart, _) => {
+                let (e, line) = next()?;
+                root = Some(node(&mut next, e, line, 0)?);
+            }
+            (_, line) => return Err(bad(line, "unexpected YAML")),
+        }
+    }
+}
+
+fn node(
+    next: &mut impl FnMut() -> Result<(Event, usize), Error>,
+    event: Event,
+    line: usize,
+    depth: usize,
+) -> Result<Node, Error> {
+    if depth > MAX_NEST {
+        return Err(bad(line, format!("nested deeper than {MAX_NEST}")));
+    }
+    match event {
+        Event::Scalar(s, style, anchor, tag) => {
+            plain_node(anchor, &tag, line)?;
+            Ok(Node::Scalar(s, style != TScalarStyle::Plain, line))
+        }
+        Event::SequenceStart(anchor, tag) => {
+            plain_node(anchor, &tag, line)?;
+            let mut items = Vec::new();
+            loop {
+                match next()? {
+                    (Event::SequenceEnd, _) => return Ok(Node::Seq(items, line)),
+                    (e, l) => items.push(node(next, e, l, depth + 1)?),
+                }
+            }
+        }
+        Event::MappingStart(anchor, tag) => {
+            plain_node(anchor, &tag, line)?;
+            let mut entries = Vec::new();
+            loop {
+                match next()? {
+                    (Event::MappingEnd, _) => return Ok(Node::Map(entries, line)),
+                    (Event::Scalar(k, _, anchor, tag), l) => {
+                        plain_node(anchor, &tag, l)?;
+                        let (e, vl) = next()?;
+                        entries.push((k, l, node(next, e, vl, depth + 1)?));
+                    }
+                    (Event::Alias(_), l) => {
+                        return Err(bad(l, "specs do not use YAML aliases (*name)"));
+                    }
+                    (_, l) => return Err(bad(l, "a key is a name, not a list or mapping")),
+                }
+            }
+        }
+        Event::Alias(_) => Err(bad(line, "specs do not use YAML aliases (*name)")),
+        _ => Err(bad(line, "unexpected YAML")),
+    }
+}
+
+/// Refuse an anchor or a tag: a spec reads the same in any YAML reader, and
+/// no part of it stands for another.
+fn plain_node(anchor: usize, tag: &Option<Tag>, line: usize) -> Result<(), Error> {
+    match (anchor, tag) {
+        (0, None) => Ok(()),
+        (0, Some(_)) => Err(bad(line, "specs do not use YAML tags (!!type)")),
+        _ => Err(bad(line, "specs do not use YAML anchors (&name)")),
+    }
+}
+
+/// Add a mapping entry to `out` under `prefix`, nested mappings as dotted
+/// keys.
+fn flatten(
+    out: &mut BTreeMap<String, Value>,
+    prefix: &str,
+    key: String,
+    line: usize,
+    node: Node,
+) -> Result<(), Error> {
+    if !valid_key(&key) {
+        return Err(bad(line, format!("bad key {key:?}")));
+    }
+    let full = if prefix.is_empty() {
+        key
+    } else {
+        format!("{prefix}.{key}")
+    };
+    match node {
+        Node::Map(entries, _) if entries.is_empty() => {
+            Err(bad(line, format!("{full}: an empty mapping sets nothing")))
+        }
+        Node::Map(entries, _) => {
+            for (k, l, n) in entries {
+                flatten(out, &full, k, l, n)?;
+            }
+            Ok(())
+        }
+        n => {
+            let value = n.value().map_err(|e| bad(line, format!("{full}: {e}")))?;
+            if out.contains_key(&full) {
+                return Err(bad(line, format!("{full} is set twice")));
+            }
+            out.insert(full, value);
+            Ok(())
+        }
+    }
 }
 
 fn valid_key(k: &str) -> bool {
@@ -313,71 +525,34 @@ fn valid_key(k: &str) -> bool {
         && k.as_bytes()[0].is_ascii_lowercase()
 }
 
+/// One value in YAML (a registry default): a scalar or a list.
 fn parse_value(s: &str) -> Result<Value, String> {
-    let (v, rest) = value(s)?;
-    if !rest.trim().is_empty() {
-        return Err(format!("unexpected {:?} after the value", rest.trim()));
+    match yaml(s).map_err(|e| e.to_string())? {
+        Some(n) => n.value(),
+        None => Ok(Value::Unset),
     }
-    Ok(v)
 }
 
-/// One value from the start of `s`, and what follows it.
-fn value(s: &str) -> Result<(Value, &str), String> {
-    let s = s.trim_start();
-    if let Some(mut rest) = s.strip_prefix('[') {
-        let mut items = Vec::new();
-        loop {
-            rest = rest.trim_start();
-            if let Some(after) = rest.strip_prefix(']') {
-                return Ok((Value::List(items), after));
-            }
-            if !items.is_empty() {
-                rest = rest.strip_prefix(',').ok_or("expected , or ] in a list")?;
-            }
-            let (v, after) = value(rest)?;
-            if matches!(v, Value::List(_) | Value::Unset) {
-                return Err("a list holds plain values".into());
-            }
-            items.push(v);
-            rest = after;
-        }
+/// A scalar's value. Quoted text is a string; plain text is read by YAML
+/// 1.2's core schema (`~`, `null` or nothing is a hole, `true`/`false`, a
+/// decimal number), then as a reference `<kind>:<locator>`, then as a word;
+/// other plain text is a string.
+fn scalar(t: &str, quoted: bool) -> Result<Value, String> {
+    if quoted {
+        return Ok(Value::Str(t.into()));
     }
-    if let Some(body) = s.strip_prefix('"') {
-        let mut out = String::new();
-        let mut chars = body.char_indices();
-        while let Some((i, c)) = chars.next() {
-            match c {
-                '"' => return Ok((Value::Str(out), &body[i + 1..])),
-                '\\' => match chars.next() {
-                    Some((_, '"')) => out.push('"'),
-                    Some((_, '\\')) => out.push('\\'),
-                    Some((_, 'n')) => out.push('\n'),
-                    _ => return Err("bad escape in a string".into()),
-                },
-                c => out.push(c),
-            }
-        }
-        return Err("unterminated string".into());
-    }
-    let end = s
-        .find(|c: char| c.is_whitespace() || c == ',' || c == ']')
-        .unwrap_or(s.len());
-    let (tok, rest) = s.split_at(end);
-    Ok((token(tok)?, rest))
-}
-
-fn token(t: &str) -> Result<Value, String> {
     match t {
-        "" => return Err("missing value".into()),
-        "?" => return Ok(Value::Unset),
-        "true" => return Ok(Value::Bool(true)),
-        "false" => return Ok(Value::Bool(false)),
+        "" | "~" | "null" | "Null" | "NULL" => return Ok(Value::Unset),
+        "true" | "True" | "TRUE" => return Ok(Value::Bool(true)),
+        "false" | "False" | "FALSE" => return Ok(Value::Bool(false)),
         _ => {}
     }
     if t.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '+' || c == '.') {
         return match t.parse::<f64>() {
             Ok(n) if n.is_finite() => Ok(Value::Num(n)),
-            _ => Err(format!("bad number {t:?}")),
+            _ => Err(format!(
+                "bad number {t:?} (quote text that starts like a number)"
+            )),
         };
     }
     if let Some((kind, loc)) = t.split_once(':')
@@ -391,11 +566,11 @@ fn token(t: &str) -> Result<Value, String> {
     let word = t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && t.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b));
-    if word {
-        Ok(Value::Word(t.into()))
+    Ok(if word {
+        Value::Word(t.into())
     } else {
-        Err(format!("bad value {t:?}"))
-    }
+        Value::Str(t.into())
+    })
 }
 
 fn locator(s: &str) -> Result<Loc, String> {
@@ -454,19 +629,34 @@ fn locator(s: &str) -> Result<Loc, String> {
     })
 }
 
-/// Check `v` against `ty`.
-fn check(ty: Ty, v: &Value) -> Result<(), String> {
-    let ok = match (ty, v) {
-        (_, Value::Unset) => true,
-        (Ty::Bool, Value::Bool(_)) | (Ty::Str, Value::Str(_)) | (Ty::Float, Value::Num(_)) => true,
-        (Ty::Int, Value::Num(n)) => n.fract() == 0.0 && n.abs() < 2f64.powi(53),
-        (Ty::Word(ws), Value::Word(w)) => {
-            if !ws.contains(&w.as_str()) {
-                return Err(format!("{w} is not one of {}", ws.join(", ")));
-            }
-            true
+/// Check `v` against `ty` and give it the form the lock writes: a word or
+/// a quoted string for a text key is a string, a quoted word or reference
+/// is read as one where the key takes one.
+fn fit(ty: Ty, v: Value) -> Result<Value, String> {
+    match (ty, v) {
+        (_, Value::Unset) => Ok(Value::Unset),
+        (Ty::Bool, v @ Value::Bool(_)) | (Ty::Float, v @ Value::Num(_)) => Ok(v),
+        (Ty::Bool, v) => Err(format!("takes true or false, not {v}")),
+        (Ty::Int, Value::Num(n)) if n.fract() == 0.0 && n.abs() < 2f64.powi(53) => {
+            Ok(Value::Num(n))
         }
-        (Ty::Ref(_), Value::Word(w)) => w == "none",
+        (Ty::Str, Value::Str(s) | Value::Word(s)) => Ok(Value::Str(s)),
+        (Ty::Str, v @ (Value::Num(_) | Value::Bool(_) | Value::Ref(_))) => {
+            Err(format!("{v} is not text; quote it to make it text"))
+        }
+        (Ty::Word(ws), Value::Word(w) | Value::Str(w)) => {
+            if ws.contains(&w.as_str()) {
+                Ok(Value::Word(w))
+            } else {
+                Err(format!("{w} is not one of {}", ws.join(", ")))
+            }
+        }
+        (Ty::Loader, Value::Word(w) | Value::Str(w)) => Ok(Value::Word(w)),
+        (Ty::Ref(_) | Ty::AnyRef, Value::Str(s)) => match scalar(&s, false) {
+            Ok(v @ (Value::Ref(_) | Value::Word(_))) => fit(ty, v),
+            _ => Err(format!("{s:?} is not a reference")),
+        },
+        (Ty::Ref(_), Value::Word(w)) if w == "none" => Ok(Value::Word(w)),
         (Ty::Ref(k), Value::Ref(r)) => {
             if r.kind != k {
                 return Err(format!(
@@ -475,21 +665,15 @@ fn check(ty: Ty, v: &Value) -> Result<(), String> {
                     r.kind.name()
                 ));
             }
-            true
+            Ok(Value::Ref(r))
         }
-        (Ty::List(t), Value::List(vs)) => {
-            for v in vs {
-                check(*t, v)?;
-            }
-            true
-        }
-        (Ty::AnyRef, Value::Ref(_)) | (Ty::Loader, Value::Word(_)) => true,
-        _ => false,
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("{v} is not a {ty:?}"))
+        (Ty::AnyRef, v @ Value::Ref(_)) => Ok(v),
+        (Ty::List(t), Value::List(vs)) => vs
+            .into_iter()
+            .map(|v| fit(*t, v))
+            .collect::<Result<_, _>>()
+            .map(Value::List),
+        (ty, v) => Err(format!("{v} is not a {ty:?}")),
     }
 }
 
@@ -534,7 +718,10 @@ impl<S: Store> Resolve<S> for Local {
                         "{r}: local files only in a spec read from disk"
                     )));
                 };
-                ingest(repo, &dir.join(p))
+                ingest(repo, &dir.join(p)).map_err(|e| match e {
+                    Error::Io(io) => Error::Spec(format!("{r}: {io}")),
+                    e => e,
+                })
             }
             Loc::Share { .. } => Err(Error::Spec(format!("{r}: share refs resolve on a host"))),
             // No network here: a pinned url whose content is already stored
@@ -598,7 +785,8 @@ fn ingest<S: Store>(repo: &mut Repo<S>, path: &Path) -> Result<(Kind, Id), Error
 /// A resolved, checked spec.
 #[derive(Clone, Debug)]
 pub struct Lock {
-    /// Canonical text: [`HEADER`], then one sorted `key=value` line per key.
+    /// Canonical text, itself a spec: [`HEADER`], then one sorted
+    /// `key: value` line per key.
     pub text: String,
     /// The build's identity: the content id of `text`.
     pub id: Id,
@@ -655,7 +843,7 @@ pub fn lock_with<S: Store>(
     let source_key = |doc, ty| Key {
         name: "",
         ty,
-        default: "?",
+        default: "~",
         doc,
         since: "",
     };
@@ -675,7 +863,7 @@ pub fn lock_with<S: Store>(
             format!("{base}.as"),
             source_key("the loader that reads it", Ty::Loader),
         );
-        if let Some((Value::Word(w), _)) = merged.get(&format!("{base}.as")) {
+        if let Some((Value::Word(w) | Value::Str(w), _)) = merged.get(&format!("{base}.as")) {
             let Some(l) = loaders.iter().find(|l| l.name == w) else {
                 let known: Vec<&str> = loaders.iter().map(|l| l.name).collect();
                 return Err(Error::Spec(format!(
@@ -714,7 +902,7 @@ pub fn lock_with<S: Store>(
                 (v, Origin::Store)
             }
         };
-        check(key.ty, &value).map_err(|e| Error::Spec(format!("{name}: {e}")))?;
+        value = fit(key.ty, value).map_err(|e| Error::Spec(format!("{name}: {e}")))?;
         if value == Value::Unset {
             unset.push(name);
             continue;
@@ -735,7 +923,7 @@ pub fn lock_with<S: Store>(
                 r.loc = Loc::Id(id);
             }
         }
-        writeln!(out, "{name}={value}").unwrap();
+        writeln!(out, "{name}: {value}").unwrap();
         values.insert(name, value);
     }
     if !unset.is_empty() {
@@ -955,7 +1143,7 @@ pub fn defaults(keys: &[Key]) -> String {
         };
         writeln!(
             out,
-            "# {}{since}; {:?}\n{} = {}",
+            "# {}{since}; {:?}\n{}: {}",
             k.doc, k.ty, k.name, k.default
         )
         .unwrap();

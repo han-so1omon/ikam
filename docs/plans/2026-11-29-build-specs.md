@@ -88,28 +88,41 @@ What matters most:
 
 ## The format
 
-A spec is UTF-8 text, one entry a line, so it diffs by line, merges by line
-on a share (E417's line merge) and stores as fragments:
+A spec is a YAML file (YAML 1.2), stored in ikam like any other file: on a
+branch, in a share, under `specs/` or `templates/`, versioned, merged and
+fragmented the same way. The owner, Nov 29: "Spec files could be a
+standard ... which could be stored in ikam format as well, since ikam is a
+filesystem", and then "Yaml". Nested keys and dotted keys name the same
+key, so a spec can group keys or keep one key a line:
 
-```text
+```yaml
 # search for OfficeQA: Lucene's weights, a stop list next to this file
-use template:templates/search.spec@main
-search.bm25.k1 = 1.2
-search.bm25.b = 0.75
-search.terms.stem = porter
-search.query.drop = file:local:officeqa-stop.txt
-search.corpora = [corpus:officeqa/pages@main]
+use: template:templates/search.yaml@main
+search:
+  bm25:
+    k1: 1.2
+    b: 0.75
+  terms.stem: porter
+  query.drop: file:local:officeqa-stop.txt
+  corpora: [corpus:officeqa/pages@main]
 ```
 
-- **Keys** are dotted lowercase names, `component.part.knob`. Every
-  component declares its keys in code (`spec::Key`: name, type, default,
-  doc, the experiment that measured it). Unknown keys and wrong types are
-  refused, naming the key.
-- **Values:** a number, `true`/`false`, a word (a method's variant), a quoted
-  string, a list `[a, b]`, a reference, `none`, or `?`.
+is the same spec as `search.bm25.k1: 1.2`, `search.bm25.b: 0.75` and so
+on, one dotted key a line (tested). One key a line diffs and merges by line
+on a share (E417's line merge); nested is easier to read by hand. Either
+locks to the same text.
+
+- **Keys** are dotted lowercase names, `component.part.knob`, written
+  nested, dotted or mixed. Every component declares its keys in code
+  (`spec::Key`: name, type, default, doc, the experiment that measured it).
+  Unknown keys and wrong types are refused, naming the key; a key given
+  twice, however it is written, is refused with its line (tested).
+- **Values:** a number, `true`/`false`, a word (a method's variant), text
+  (quoted, or plain text that is none of the others), a list `[a, b]`, a
+  reference, `none`, or `~` (a hole; `null` or nothing is the same).
 - **References** are `<kind>:<locator>`. Kinds: `file`, `corpus` (a tree),
-  `case` (a tree with `case.spec` at its root: data plus the spec that builds
-  it), `template` (a spec to start from). Locators:
+  `case` (a tree with `case.yaml` at its root: data plus the spec that
+  builds it), `template` (a spec to start from). Locators:
   - `id:<hex>`: a content id, for fixed inputs such as model weights;
   - `path@rev`: a path in this store at a ref or commit (default `main`);
   - `local:path`: a file or folder next to the spec, ingested when the spec
@@ -121,31 +134,55 @@ search.corpora = [corpus:officeqa/pages@main]
     names.
   - `url:https://...#id=<hex>`: a download pinned by the content id it
     must have (Sources, below).
-- **`use` lines** apply bases in order; later values replace earlier ones
-  and the spec's own entries come last. A template is a spec with `?` holes;
-  a lock fails until every hole is filled, naming the keys.
+- **`use`** takes a reference or a list of them: bases apply in order,
+  later values replace earlier ones and the spec's own entries come last. A
+  template is a spec with `~` holes; a lock fails until every hole is
+  filled, naming the keys. `ikam-spec: 1` may say the format's version; a
+  reader refuses a version it does not know.
 - **Defaults are today's behaviour.** An empty spec builds what the code
   builds now, byte for byte; that is each key's test.
+- **Only plain YAML.** One document with a mapping at the top, no anchors
+  or aliases (`&a`, `*a`), no tags (`!!str`), nesting at most 64 deep. A
+  spec then reads the same in any YAML reader, no part of it stands for
+  another, and a small file cannot expand into a large one through aliases
+  (tested).
+- **No type surprises.** Plain values follow YAML 1.2's core schema, so
+  `no`, `yes`, `on` and `off` are words, not booleans as in YAML 1.1. Each
+  key checks its value against its type: a bool key takes only `true` or
+  `false`, and a text key refuses a number or a bool, so `version: 1.10`
+  is an error that says to quote it rather than a silent 1.1. A quoted word
+  or reference is read as one where the key takes one, so plain and quoted
+  spellings of the same value lock the same (tested).
+- **Comments and layout are not identity.** Comments, key order, nesting
+  and quoting stay in the authored file and are dropped by the lock.
 
-The text form follows what the repo already uses (`key=value` in E464, the
-net text, `--views`, the host config) rather than YAML or TOML: one entry a
-line has one canonical form and merges line by line. YAML stays readable
-where it is the stored document (PR 106).
+The reader is yaml-rust2 (pure Rust, MIT or Apache-2.0, YAML 1.2), its
+event parser only and without its encoding feature, which adds two crates
+to the kernel (yaml-rust2 and arraydeque). `spec.rs` builds its own small
+tree from the parse events, so the subset is enforced while reading rather
+than after a full YAML load. Against line text, YAML costs that dependency
+and more ways to write one thing; the lock answers the second, since every
+way of writing a spec locks to one text. It gains a standard that editors
+and other tools read, nesting for groups of keys such as a source, and a
+path to schema checks in editors (a JSON Schema generated from the
+registry; proposed).
 
 ## The lock, identity and versions
 
-Locking resolves a spec into canonical text: a header, then one sorted
-`key=value` line for every registry key, defaults filled, references
-replaced by `kind:id:<hex>`.
+Locking resolves a spec into canonical text, itself a spec: `ikam-spec:
+1`, then one sorted `key: value` line for every registry key, defaults
+filled, references replaced by `kind:id:<hex>`, text double-quoted with
+JSON's escapes, and any word YAML could read as a bool or a null quoted.
+Locking a lock gives the same lock (tested).
 
-```text
-ikam-spec/1
-search.bm25.b=0.75
-search.bm25.k1=1.2
-search.corpora=[corpus:id:4be1...]
-search.depth=100
-search.query.drop=file:id:9c07...
-search.terms.stem=porter
+```yaml
+ikam-spec: 1
+search.bm25.b: 0.75
+search.bm25.k1: 1.2
+search.corpora: [corpus:id:4be1...]
+search.depth: 100
+search.query.drop: file:id:9c07...
+search.terms.stem: porter
 ```
 
 - **The lock's content id is the build's identity.** The same parameters and
@@ -186,20 +223,22 @@ spec names each input as a **source**: `from` (where it is, any reference),
 `as` (the loader that reads it) and that loader's own keys, all under
 `source.<name>.`:
 
-```text
-source.weights.from = file:url:https://example.com/models/model.safetensors#id=6f1e...
-source.weights.as = safetensors
-source.weights.dtype = f32
-source.invoices.from = file:local:invoices.csv
-source.invoices.as = csv
-source.invoices.delimiter = ";"
-source.ledger.from = file:share:lib/cases/hotel/ledger.sql
-source.ledger.as = sql
-source.ledger.dialect = sqlite
-source.plan.from = file:local:plan.docx
-source.plan.as = docx
-source.assembly.from = file:nets/assembly.net@main
-source.assembly.as = net
+```yaml
+source:
+  weights:
+    from: file:url:https://example.com/models/model.safetensors#id=6f1e...
+    as: safetensors
+    dtype: f32
+  invoices:
+    from: file:local:invoices.csv
+    as: csv
+    delimiter: ";"
+  ledger:
+    from: file:share:lib/cases/hotel/ledger.sql
+    as: sql
+    dialect: sqlite
+  plan: {from: file:local:plan.docx, as: docx}
+  assembly: {from: file:nets/assembly.net@main, as: net}
 ```
 
 - **Loaders are a run-time list, not code paths per type.** A loader
@@ -214,7 +253,7 @@ source.assembly.as = net
   loader key with defaults filled, and `from` by content id, so the same
   bytes read the same way are the same build wherever they came from, and
   the same bytes read another way are another build (tested). A template
-  can say how (`as` and its keys) and leave `from = ?`: a load profile that
+  can say how (`as` and its keys) and leave `from: ~`: a load profile that
   a library shares and a project fills with its own data (tested).
 - **A load commit names its lock.** `Lock::load` runs each source's loader,
   commits what they make onto a ref with a `spec: <lock id>` trailer, and
@@ -237,7 +276,7 @@ source.assembly.as = net
   (Nix's `locked`). The prototype resolves pinned and stored urls only and
   refuses the rest (tested).
 - **Plain commands become sources.** `ikam ingest DIR` is
-  `source.dir.from = corpus:local:DIR` with `as = files` and today's
+  `source.dir.from: corpus:local:DIR` with `as: files` and today's
   snapshot settings as that loader's keys; the flag form stays as an alias
   (choice 4).
 
@@ -324,10 +363,10 @@ code.
 3. `ikam spec defaults COMPONENT` prints every key with its default and doc
    (as a spec that locks to the defaults); `ikam spec lock FILE` prints the
    lock and its id; `ikam spec diff A B` compares two locks by key.
-4. Profiles become stored specs: `profiles/live.spec` holds `--live`'s eight
-   values, and `--live` becomes `--spec profiles/live.spec`.
+4. Profiles become stored specs: `profiles/live.yaml` holds `--live`'s eight
+   values, and `--live` becomes `--spec profiles/live.yaml`.
 5. Method choices start as words over the variants already compiled in
-   (`search.terms.stem = porter`). Later a `fn:` reference names a function
+   (`search.terms.stem: porter`). Later a `fn:` reference names a function
    artifact (WASM by content id, already listed in `meta/functions`), for
    analyzers, fragmenters, group proposers and view rules; stemmer rule
    tables become data the index records by id instead of a byte.
@@ -348,12 +387,12 @@ decision.
 
 ## Business cases, corpora and templates
 
-- A **case** is a tree: its documents and data, and `case.spec` at the root
+- A **case** is a tree: its documents and data, and `case.yaml` at the root
   saying how to build it (which corpora, which views, which search). The 28
   business cases under `tests/fixtures/cases` are the first instances; their
   `*-template.md`, `cs-qbr-template.pptx` and the hotel development model
   workbooks are templates in the business sense.
-- A **template** is a spec with `?` holes plus the files it starts from;
+- A **template** is a spec with `~` holes plus the files it starts from;
   filling it is a spec that `use`s it and sets the holes. Updating a template
   reaches its instances as a merge on the template's own lines; an
   instance's filled-in values are its own lines and are not touched.
@@ -366,7 +405,7 @@ decision.
   separators, precision, iteration) is one calc profile, which is a spec;
   the function registry is a list of references with capability flags and a
   version salt; a template's typed inputs and outputs follow SheetPort's
-  port manifest, with ports as `?` holes bound to ikam artifacts. IronCalc
+  port manifest, with ports as `~` holes bound to ikam artifacts. IronCalc
   and formualizer (both MIT or Apache-2.0, Rust) are usable as xlsx readers
   and as oracles for formula results; HyperFormula (GPL) and ONLYOFFICE
   (AGPL) are ideas only.
@@ -387,7 +426,7 @@ separate, with scoped shares and merges. For specs it needs:
 4. **Resolution never widens access.** Reads are authorized by reachability
    from a granted scope, never by knowing an id; a lock from another project
    names ids the receiver can only use if its own grants reach them.
-5. **Each project keeps a load spec.** A project's `load.spec` says where
+5. **Each project keeps a load spec.** A project's `load.yaml` says where
    its data comes from and how it is read; the library shares load profiles
    (templates that set `as` and its keys and leave `from` as a hole).
 6. **Dedup stays per project.** Shares never serve storage objects (E126).
@@ -416,8 +455,9 @@ transfer, and its caution about cross-tenant dedup.
    `{"content": ID}` is `id:`, and its ref `specs/search/NAME` is
    `specs/<name>` with the name `search/NAME`. It already refuses unknown
    fields and files in a kept spec, as here. With choices 2 and 3 decided
-   (every key, line text), it moves onto this format: a parser swap and a
-   lock of every key.
+   (every key, YAML), it moves onto this format: its JSON sections become
+   the same keys nested in YAML (`{"bm25": {"k1": 1.2}}` is `search:
+   bm25: k1: 1.2`), and its lock lists every key.
 2. Sources: `ikam load SPEC` over `Lock::load`, with built-in loaders that
    wrap today's readers (`files`, `zip`, `pdf`, `safetensors`, `net`), then
    `csv`, `sql` and `jsonl`. `ingest`, `put`, `commit` and `apply` take
@@ -426,28 +466,30 @@ transfer, and its caution about cross-tenant dedup.
    that order.
 3. `Repo` settings as one struct from a lock; flags as aliases; `ikam spec`.
 4. `--live` and options.md's profiles as stored specs.
-5. Host project lines take a spec; projects keep a `load.spec`.
-6. The bench reads `experiments/bench.spec`; the self-loop's catalog becomes
+5. Host project lines take a spec; projects keep a `load.yaml`.
+6. The bench reads `experiments/bench.yaml`; the self-loop's catalog becomes
    spec candidates.
-7. Cases as `case:` trees with `case.spec`; templates in a library project.
+7. Cases as `case:` trees with `case.yaml`; templates in a library project.
 8. Workbooks as trees with formula shapes (the Univer note's E-U1 to E-U5).
-9. Loaders as function artifacts (`as = fn:id:<hex>`).
+9. Loaders as function artifacts (`as: fn:id:<hex>`).
 
 ## Choices, decided
 
 All five are decided. The owner, Nov 29: "Not just benchmarks but general
 data loaded into ikam" (choice 1), then "Go with your picks" (choices 2 to
-5).
+5), then "Yaml" for spec files (choice 3, replacing the pick of line
+text).
 
 1. **Every load of data reads a spec**, not only the benchmarks. `docs/experiments/README.md` says "Tunables live in code"
    and "never pass extra flags or environment variables"; it changes so the
-   bench reads one committed spec, `experiments/bench.spec`, and prints its
+   bench reads one committed spec, `experiments/bench.yaml`, and prints its
    lock id, and an experiment edits that file instead of constants. The same
    holds for every load and build (Sources, above).
 2. **The lock lists every key**, not only non-default keys. E501, which
    keeps only the fields given, moves to every key.
-3. **Authored specs are line text**, not TOML, YAML or JSON. E501's JSON
-   moves to line text.
+3. **Specs are YAML files** stored in ikam like any other file, read as
+   plain YAML (The format, above); nested and dotted keys are one key, and
+   the lock is canonical YAML. E501's JSON moves to YAML.
 4. **Today's flags stay as aliases** for keys; none is retired.
 5. **Dedup stays per project** on a shared host; a shared pool for public
    corpora waits until a case needs it.

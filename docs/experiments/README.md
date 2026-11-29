@@ -35,7 +35,7 @@ How we improve the kernel: one fixed command, one score, hard gates, one hypothe
   - Sizes are deterministic and reproduce exactly. Times are noisy.
   - A change that worsens time by more than 2× must say so in its result.
 - **Tunables live in code** (constants such as `DEFAULT_READ_WEIGHT`, `GAP_DIFF`, `STAR_CANDIDATES`, dictionary sizing, the zstd levels `MEASURE_LEVEL` and `STORE_LEVEL`). An experiment edits them on its branch.
-  - Decided Nov 29 (E510, `docs/plans/2026-11-29-build-specs.md`): tunables and the inputs the bench loads move into one committed spec, `experiments/bench.spec`, which the bench will read and whose lock id it will print; an experiment will then edit that file instead of constants. Until the bench reads it, this rule and the rule against extra flags stand.
+  - Decided Nov 29 (E510, `docs/plans/2026-11-29-build-specs.md`): tunables and the inputs the bench loads move into one committed spec, `experiments/bench.yaml`, which the bench will read and whose lock id it will print; an experiment will then edit that file instead of constants. Until the bench reads it, this rule and the rule against extra flags stand.
 
 
 ## North score (since E099)
