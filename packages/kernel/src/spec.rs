@@ -76,9 +76,10 @@
 //! that path), `edges.<edge label>` (labels of other nodes of that graph)
 //! and `needs` (sources lowered first, whose output its loader reads).
 //! [`Lock::lower`] runs the loaders in that order and puts what they make
-//! where the lock says, on top of what the target ref already holds. The
-//! lock names a fetched link by content id, so a lock never needs the
-//! network.
+//! where the lock says, on top of what the target ref already holds, and
+//! adds edges only from the nodes it places. The lock names a fetched link
+//! by content id, so a lock never needs the network, and only a spec read
+//! from disk downloads.
 //!
 //! `use` specs apply in order and the spec's own entries last; a later value
 //! replaces an earlier one. Locking checks every key against the
@@ -993,19 +994,21 @@ impl<S: Store> Resolve<S> for Local {
 }
 
 /// Resolves `url:` references by fetching them (E516) and every other
-/// reference as [`Local`] does. `fetch` is the host's downloader: it gets
-/// the url and the origin of the spec that names it, so the host decides
-/// which hosts may be reached and whether a spec from a share may make it
-/// download at all. A pinned url whose bytes are already stored is not
-/// fetched again; fetched bytes that differ from the pin are refused. The
-/// lock names what was fetched by content id (`file:id:<hex>`) and the
-/// origins keep the link, so locking a lock again needs no network and a
-/// link whose content changes gives a new lock id.
+/// reference as [`Local`] does. `fetch` is the host's downloader, which
+/// decides which hosts it may reach. Only a spec read from disk fetches:
+/// like `local:` files, a spec that arrives in a share or from the store
+/// never makes its reader download, and its links resolve only once their
+/// bytes are stored, pinned (a shared lock carries them in its inputs).
+/// A pinned url whose bytes are already stored is not fetched again;
+/// fetched bytes that differ from the pin are refused. The lock names
+/// what was fetched by content id (`file:id:<hex>`) and the origins keep
+/// the link, so locking a lock again needs no network and a link whose
+/// content changes gives a new lock id.
 pub struct Fetch<F>(pub F);
 
 impl<S: Store, F> Resolve<S> for Fetch<F>
 where
-    F: FnMut(&str, &Origin) -> Result<Vec<u8>, Error>,
+    F: FnMut(&str) -> Result<Vec<u8>, Error>,
 {
     fn resolve(&mut self, repo: &mut Repo<S>, r: &Ref, from: &Origin) -> Result<(Kind, Id), Error> {
         let Loc::Url { url, pin } = &r.loc else {
@@ -1016,7 +1019,13 @@ where
         {
             return Ok((Kind::File, *id));
         }
-        let bytes = (self.0)(url, from).map_err(|e| Error::Spec(format!("{r}: {e}")))?;
+        if !matches!(from, Origin::Disk(_)) {
+            return Err(Error::Spec(format!(
+                "{r}: a spec from a share or the store downloads nothing; \
+                 its link resolves once its bytes are stored, pinned"
+            )));
+        }
+        let bytes = (self.0)(url).map_err(|e| Error::Spec(format!("{r}: {e}")))?;
         let id = Id::of_content(&bytes);
         if let Some(p) = pin
             && *p != id
@@ -1663,6 +1672,8 @@ impl Lock {
     /// a file's content or for a tree or graph object; its edges go to
     /// labels of the same graph, and an edge to a label the graph does not
     /// have refuses the whole lowering before anything is committed.
+    /// Lowering adds edges only from the nodes it places; it plugs into a
+    /// graph by placing a node at a label other nodes already point at.
     pub fn lower<S: Store>(
         &self,
         repo: &mut Repo<S>,

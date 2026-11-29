@@ -318,8 +318,8 @@ spec:
   fetching resolver (E516, Links and lowering below) downloads, checks the
   bytes against the pin and stores them. The lock always names the bytes
   by id, so an unpinned url is pinned by locking, and the origins keep the
-  link (Nix's `original` and `locked`). Which specs may make the reader
-  download is the host's call (choice 7).
+  link (Nix's `original` and `locked`). Only a spec read from disk or given
+  on the command line downloads (choice 7).
 - **Plain commands become sources.** `ikam ingest DIR` is
   `source.dir.from: corpus:local:DIR` with `as: files` and today's
   snapshot settings as that loader's keys; the flag form stays as an alias
@@ -450,9 +450,11 @@ spec:
   they were fetched, read from disk or named by id; new bytes at the same
   link are a new build; a pinned link whose bytes are stored is not fetched
   again; and bytes that differ from a pin are refused (tested). The
-  downloader is given the link and where the spec came from (`Origin`), so
-  the host decides which hosts may be reached and whether a spec from a
-  share may make it download at all.
+  downloader is the host's, so the host decides which hosts it may reach.
+  Like `local:` files, a spec that arrives in a share or from the store
+  never makes its reader download: its links resolve once their bytes are
+  stored, pinned, as a shared lock's inputs are, and are refused otherwise
+  without calling the downloader (tested; choice 7).
 - **Lowering is the loader, run where the spec places it.** `Lock::lower`
   runs each source's loader (after the sources it `needs`, given their
   outputs), then puts what it makes into the tree on the target ref,
@@ -615,25 +617,13 @@ transfer, and its caution about cross-tenant dedup.
 8. Workbooks as trees with formula shapes (the Univer note's E-U1 to E-U5).
 9. Loaders as function artifacts (`as: fn:id:<hex>`).
 
-## Choices, open
-
-7. **May a spec that arrives in a share or a store make its reader
-   download?** Pick: no, as with `local:` files. A shared spec's link
-   resolves once its bytes are stored (a shared lock carries them in its
-   inputs), and a link in a spec read from disk or given on the command
-   line is fetched. The other way: fetch for any spec, from hosts on an
-   allow list the reader sets.
-8. **May a spec add edges onto nodes it did not place?** Pick: no; it adds
-   edges only from its own nodes, and plugs into a graph by filling a label
-   other nodes already point at. The other way: `edges_in` keys that edit
-   nodes the spec did not make.
-
 ## Choices, decided
 
-All six are decided. The owner, Nov 29: "Not just benchmarks but general
+All eight are decided. The owner, Nov 29: "Not just benchmarks but general
 data loaded into ikam" (choice 1), then "Go with your picks" (choices 2 to
 5), then "Yaml" for spec files (choice 3, replacing the pick of line
-text), then, asked about Kubernetes' layout, "If it's helpful" (choice 6).
+text), then, asked about Kubernetes' layout, "If it's helpful" (choice 6),
+then, on links and lowering, "Keep your picks" (choices 7 and 8).
 
 1. **Every load of data reads a spec**, not only the benchmarks. `docs/experiments/README.md` says "Tunables live in code"
    and "never pass extra flags or environment variables"; it changes so the
@@ -652,3 +642,11 @@ text), then, asked about Kubernetes' layout, "If it's helpful" (choice 6).
    `spec` (The format, above). The kinds and their rules (a Build has no
    sources, a Load has at least one, a Template is never locked) are
    picks that can change.
+7. **A spec that arrives in a share or from the store never makes its
+   reader download**, as with `local:` files. Its links resolve once their
+   bytes are stored, pinned (a shared lock carries them in its inputs); a
+   link in a spec read from disk or given on the command line is fetched.
+   Not taken: fetching for any spec from hosts on an allow list.
+8. **A spec adds edges only from the nodes it places**, and plugs into a
+   graph by filling a label other nodes already point at. Not taken:
+   `edges_in` keys that edit nodes the spec did not make.

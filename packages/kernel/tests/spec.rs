@@ -930,16 +930,23 @@ fn as_is(
 fn lock_fetch(
     repo: &mut Repo<MemStore>,
     text: &str,
-    fetch: impl FnMut(&str, &Origin) -> Result<Vec<u8>, Error>,
+    from: Origin,
+    fetch: impl FnMut(&str) -> Result<Vec<u8>, Error>,
 ) -> Result<spec::Lock, Error> {
     spec::lock_with(
         repo,
         &whole(text, "Load"),
-        Origin::Store,
+        from,
         KEYS,
         LOADERS,
         &mut Fetch(fetch),
     )
+}
+
+/// A spec read from disk (it names no local files, so the folder is not
+/// read).
+fn disk() -> Origin {
+    Origin::Disk(".".into())
 }
 
 fn head_tree(repo: &Repo<MemStore>, rf: &str) -> Id {
@@ -955,7 +962,7 @@ fn a_link_is_fetched_once_and_pinned_by_its_lock() {
     let link = "source.w.from: file:url:https://example.com/w.csv\nsource.w.as: csv\n";
     let mut r = repo();
     let mut calls = Vec::new();
-    let l = lock_fetch(&mut r, link, |url, _| {
+    let l = lock_fetch(&mut r, link, disk(), |url| {
         calls.push(url.to_string());
         Ok(body.to_vec())
     })
@@ -979,32 +986,53 @@ fn a_link_is_fetched_once_and_pinned_by_its_lock() {
     // A pinned link whose bytes are stored is not fetched again.
     let pinned =
         format!("source.w.from: file:url:https://example.com/w.csv#id={id}\nsource.w.as: csv\n");
-    let p = lock_fetch(&mut r, &pinned, |_, _| unreachable!()).unwrap();
+    let p = lock_fetch(&mut r, &pinned, disk(), |_| unreachable!()).unwrap();
     assert_eq!(p.id, l.id);
     // New bytes at the link are a new build, and bytes that are not the
     // pinned ones are refused.
-    let changed = lock_fetch(&mut repo(), link, |_, _| Ok(b"a,b\n3,4\n".to_vec())).unwrap();
+    let changed = lock_fetch(&mut repo(), link, disk(), |_| Ok(b"a,b\n3,4\n".to_vec())).unwrap();
     assert_ne!(changed.id, l.id);
-    let e = lock_fetch(&mut repo(), &pinned, |_, _| Ok(b"other".to_vec()))
+    let e = lock_fetch(&mut repo(), &pinned, disk(), |_| Ok(b"other".to_vec()))
         .unwrap_err()
         .to_string();
     assert!(e.contains("not the pinned"), "{e}");
-    // The host decides what may be fetched, knowing where the spec came
-    // from; its refusal names the link.
-    let e = lock_fetch(&mut repo(), link, |_, from| match from {
-        Origin::Store => Err(Error::Spec("not fetched for a shared spec".into())),
-        Origin::Disk(_) => Ok(body.to_vec()),
+    // The downloader's refusal names the link.
+    let e = lock_fetch(&mut repo(), link, disk(), |_| {
+        Err(Error::Spec("host not allowed".into()))
     })
     .unwrap_err()
     .to_string();
     assert!(
-        e.contains("https://example.com/w.csv") && e.contains("not fetched"),
+        e.contains("https://example.com/w.csv") && e.contains("host not allowed"),
         "{e}"
     );
     // Other references resolve as they do without fetching.
     let f = r.put_content(b"x\n").unwrap().id;
     let by_id = format!("source.w.from: file:id:{f}\nsource.w.as: lines\n");
-    assert!(lock_fetch(&mut r, &by_id, |_, _| unreachable!()).is_ok());
+    assert!(lock_fetch(&mut r, &by_id, Origin::Store, |_| unreachable!()).is_ok());
+}
+
+#[test]
+fn a_shared_spec_never_makes_its_reader_download() {
+    let body: &[u8] = b"a,b\n1,2\n";
+    let id = repo().put_content(body).unwrap().id;
+    let link = "source.w.from: file:url:https://example.com/w.csv\nsource.w.as: csv\n";
+    let pinned =
+        format!("source.w.from: file:url:https://example.com/w.csv#id={id}\nsource.w.as: csv\n");
+    let mut r = repo();
+    // Unpinned, or pinned to bytes not stored: refused, and the
+    // downloader is never called.
+    for text in [link.to_string(), pinned.clone()] {
+        let e = lock_fetch(&mut r, &text, Origin::Store, |_| unreachable!())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("downloads nothing"), "{e}");
+    }
+    // Pinned to bytes that are stored, as a shared lock's inputs are, it
+    // resolves to them.
+    r.put_content(body).unwrap();
+    let l = lock_fetch(&mut r, &pinned, Origin::Store, |_| unreachable!()).unwrap();
+    assert_eq!(l.sources["w"].input, (Kind::File, id));
 }
 
 #[test]
