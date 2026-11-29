@@ -147,6 +147,49 @@ pub struct Bm25Spec {
     /// `Blocks`, the same rows and score bits either way. It changes what
     /// a view holds, so a view is built and searched with the same one.
     pub layout: Layout,
+    /// How a view's chunks are stored when it is built, updated or folded
+    /// (E536): the same graphs, roots and rows either way, so it is not
+    /// part of the view.
+    pub writes: Writes,
+}
+
+/// How a BM25 view's chunks are stored (E536, an option; planned by
+/// default). The graphs, and so their roots and every result, are the
+/// same; what differs is the time a write takes and the bytes it stores.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Writes {
+    /// As the repository plans every write (as before): a chunk may be
+    /// stored as a slice of a stored chunk or against a template fitted
+    /// to similar ones, as its settings allow.
+    #[default]
+    Planned,
+    /// Planned as slices only, without the template search
+    /// (`Repo::object_templates` off while the view is written).
+    Slices,
+    /// Stored as they are, compressed, without any plan search
+    /// (`Repo::plain_hot_writes` on while the view is written).
+    Plain,
+}
+
+impl Writes {
+    /// The setting's name, as a search spec writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Writes::Planned => "planned",
+            Writes::Slices => "slices",
+            Writes::Plain => "plain",
+        }
+    }
+
+    /// The setting a name gives.
+    pub fn from_name(s: &str) -> Option<Writes> {
+        Some(match s {
+            "planned" => Writes::Planned,
+            "slices" => Writes::Slices,
+            "plain" => Writes::Plain,
+            _ => return None,
+        })
+    }
 }
 
 /// Where a term is split (E501).
@@ -169,6 +212,7 @@ impl Default for Bm25Spec {
             context: BTreeMap::new(),
             pruning: Pruning::None,
             layout: Layout::Records,
+            writes: Writes::Planned,
         }
     }
 }
@@ -949,6 +993,19 @@ impl<S: Store> Repo<S> {
         prefix: &str,
         spec: &Bm25Spec,
     ) -> Result<Bm25View, Error> {
+        self.bm25_writes(spec.writes, |r| {
+            r.bm25_view_update_in(v, old, new, prefix, spec)
+        })
+    }
+
+    fn bm25_view_update_in(
+        &mut self,
+        v: &Bm25View,
+        old: &Db,
+        new: &Db,
+        prefix: &str,
+        spec: &Bm25Spec,
+    ) -> Result<Bm25View, Error> {
         // Blocks number rows in key order, so a change renumbers them: the
         // view is built again (E531).
         if matches!(spec.layout, Layout::Blocks(_)) {
@@ -982,7 +1039,29 @@ impl<S: Store> Repo<S> {
         prefix: &str,
         spec: &Bm25Spec,
     ) -> Result<Bm25View, Error> {
-        self.bm25_view_build_observed(db, prefix, None, spec)
+        self.bm25_writes(spec.writes, |r| {
+            r.bm25_view_build_observed(db, prefix, None, spec)
+        })
+    }
+
+    /// `f`, with this repository's writes set as `w` asks (E536) and its
+    /// own settings back after. `Planned` changes nothing, so a repository
+    /// that already plans without templates (`db serve --live`) keeps
+    /// doing so.
+    fn bm25_writes<T>(
+        &mut self,
+        w: Writes,
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let kept = (self.object_templates, self.plain_hot_writes);
+        match w {
+            Writes::Planned => {}
+            Writes::Slices => self.object_templates = false,
+            Writes::Plain => self.plain_hot_writes = true,
+        }
+        let out = f(self);
+        (self.object_templates, self.plain_hot_writes) = kept;
+        out
     }
 
     /// E403: `bm25_view_build` that also gathers the rows' column
@@ -1508,6 +1587,18 @@ impl<S: Store> Repo<S> {
         merge_rows: usize,
         spec: &Bm25Spec,
     ) -> Result<Bm25Live, Error> {
+        self.bm25_writes(spec.writes, |r| {
+            r.bm25_live_build_in(db, prefix, merge_rows, spec)
+        })
+    }
+
+    fn bm25_live_build_in(
+        &mut self,
+        db: &Db,
+        prefix: &str,
+        merge_rows: usize,
+        spec: &Bm25Spec,
+    ) -> Result<Bm25Live, Error> {
         let base = self.bm25_view_build_spec(db, prefix, spec)?;
         let stats = self.bm25_stats(&base.root)?;
         let node = self.bm25_stats_node(stats.0, stats.1)?;
@@ -1534,6 +1625,19 @@ impl<S: Store> Repo<S> {
 
     /// `bm25_live_update` for a view built with `spec` (E501).
     pub fn bm25_live_update_spec(
+        &mut self,
+        v: &Bm25Live,
+        old: &Db,
+        new: &Db,
+        prefix: &str,
+        spec: &Bm25Spec,
+    ) -> Result<Bm25Live, Error> {
+        self.bm25_writes(spec.writes, |r| {
+            r.bm25_live_update_in(v, old, new, prefix, spec)
+        })
+    }
+
+    fn bm25_live_update_in(
         &mut self,
         v: &Bm25Live,
         old: &Db,
