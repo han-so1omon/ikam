@@ -17,6 +17,9 @@ similar = "3.2.0"
 thiserror = "2.0.21"
 wasmi = { version = "=2.0.0", features = ["auto-dispatch", "deterministic"] }
 xz2 = { version = "=0.1.7", features = ["static"] }
+# Build specs are YAML (E510): a pure-Rust YAML 1.2 reader, read as a safe
+# subset (one document, no anchors, aliases or tags).
+yaml-rust2 = { version = "0.13.2", default-features = false }
 zstd = { version = "0.14.0", features = ["experimental"] }
 
 # Optional store backends (E122 bake-off). Each is a swappable `Store`;

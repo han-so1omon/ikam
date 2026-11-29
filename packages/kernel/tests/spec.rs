@@ -64,72 +64,182 @@ fn empty_spec_locks_to_the_defaults() {
     let l = lock(&mut r, "").unwrap();
     assert_eq!(
         l.text,
-        "ikam-spec/1\nsearch.bm25.b=0.4\nsearch.bm25.k1=0.9\nsearch.corpora=[]\n\
-         search.depth=100\nsearch.query.drop=none\nsearch.terms.stem=plain\n"
+        "ikam-spec: 1\nsearch.bm25.b: 0.4\nsearch.bm25.k1: 0.9\nsearch.corpora: []\n\
+         search.depth: 100\nsearch.query.drop: none\nsearch.terms.stem: plain\n"
     );
     assert_eq!(l.id, Id::of_content(l.text.as_bytes()));
     // Setting a key to its default is the same build.
     assert_eq!(
-        lock(&mut r, "search.bm25.k1 = 0.90 # same").unwrap().id,
+        lock(&mut r, "search.bm25.k1: 0.90 # same").unwrap().id,
         l.id
     );
-    assert_ne!(lock(&mut r, "search.bm25.k1 = 1.2").unwrap().id, l.id);
+    assert_ne!(lock(&mut r, "search.bm25.k1: 1.2").unwrap().id, l.id);
 }
 
 #[test]
 fn parse_round_trips_and_keeps_comments_out() {
-    let text = "# Lucene weights\nuse template:t/search.spec@main\nsearch.bm25.k1 = 1.2  # Lucene\n\
-                note = \"a # is kept \\\"quoted\\\"\"\nlist = [1, two, \"3\"]\nhole = ?\n";
+    let text = "# Lucene weights\nuse: template:t/search.yaml@main\nsearch.bm25.k1: 1.2  # Lucene\n\
+                note: \"a # is kept \\\"quoted\\\"\"\nlist: [1, two, \"3\"]\nhole: ~\n\
+                title: plain text is text\nempty:\n";
     let s = Spec::parse(text).unwrap();
     assert_eq!(
         s.entries["note"],
         Value::Str("a # is kept \"quoted\"".into())
     );
     assert_eq!(s.entries["hole"], Value::Unset);
+    assert_eq!(s.entries["empty"], Value::Unset);
+    assert_eq!(s.entries["title"], Value::Str("plain text is text".into()));
+    assert_eq!(
+        s.entries["list"],
+        Value::List(vec![
+            Value::Num(1.0),
+            Value::Word("two".into()),
+            Value::Str("3".into())
+        ])
+    );
     assert_eq!(Spec::parse(&s.text()).unwrap(), s);
-    for bad in [
-        "K1 = 1.2",
-        "a.b = 1\na.b = 2",
-        "a = [1",
-        "a = -nan",
-        "a = x y",
-        "a = \"x",
+    // Only plain YAML: one mapping, no anchors, aliases, tags or second
+    // documents, each key once however it is written.
+    for (bad, why) in [
+        ("K1: 1.2", "bad key"),
+        ("a.b: 1\na.b: 2", "set twice"),
+        ("a:\n  b: 1\na.b: 2", "set twice"),
+        ("a: [1", ""),
+        ("a: -nan", "bad number"),
+        ("a: 2026-11-29", "quote text"),
+        ("a: &x 1\nb: *x", "anchors"),
+        ("a: !!str 1", "tags"),
+        ("a: 1\n---\nb: 2", "one YAML document"),
+        ("- a\n- b", "a mapping"),
+        ("a: {}", "empty mapping"),
+        ("? [a]\n: 1", "a key is a name"),
+        ("a: [[1]]", "plain values"),
+        ("a: [1, ~]", "not ~"),
+        ("use: [search.bm25.k1]", "use"),
+        ("ikam-spec: 2", "ikam-spec: 1"),
     ] {
-        assert!(Spec::parse(bad).is_err(), "{bad}");
+        let e = Spec::parse(bad).unwrap_err().to_string();
+        assert!(e.contains(why), "{bad}: {e}");
     }
+    assert_eq!(Spec::parse("# only a comment\n").unwrap(), Spec::default());
+}
+
+#[test]
+fn nested_and_dotted_keys_name_the_same_key() {
+    let mut r = repo();
+    let dotted = lock(&mut r, "search.bm25.k1: 1.2\nsearch.terms.stem: porter\n").unwrap();
+    for text in [
+        "search:\n  bm25:\n    k1: 1.2\n  terms:\n    stem: porter\n",
+        "search:\n  terms.stem: porter # mixed\n  bm25.k1: 1.2\n",
+        "{search: {bm25: {k1: 1.2}, terms: {stem: \"porter\"}}}",
+        "ikam-spec: 1\nsearch.terms.stem: 'porter'\nsearch:\n  bm25:\n    k1: 1.20\n",
+    ] {
+        assert_eq!(lock(&mut r, text).unwrap().id, dotted.id, "{text}");
+    }
+}
+
+#[test]
+fn a_lock_is_a_spec_that_locks_to_itself() {
+    let mut r = repo();
+    let stop = r.put_content(b"the\n").unwrap().id;
+    let docs = r
+        .edit_tree(
+            None,
+            &[Edit::Put {
+                path: "a.md".into(),
+                id: stop,
+            }],
+        )
+        .unwrap();
+    let text = format!(
+        "search:\n  query.drop: file:id:{stop}\n  corpora: [corpus:id:{docs}]\n  depth: 7\n\
+         source.s.from: file:id:{stop}\nsource.s.as: csv\nsource.s.delimiter: \"\\t\"\n"
+    );
+    let l = lock_sources(&mut r, &text, Origin::Store).unwrap();
+    assert!(Spec::parse(&l.text).is_ok(), "{}", l.text);
+    assert!(
+        l.text.contains("source.s.delimiter: \"\\t\"\n"),
+        "{}",
+        l.text
+    );
+    let again = lock_sources(&mut r, &l.text, Origin::Store).unwrap();
+    assert_eq!((again.id, again.text), (l.id, l.text));
+}
+
+#[test]
+fn yaml_types_do_not_surprise() {
+    let mut r = repo();
+    let f = r.put_content(b"a;b\n").unwrap().id;
+    let base = format!("source.s.from: file:id:{f}\nsource.s.as: csv\n");
+    // YAML 1.2: `no` is a word, not false, so a bool key refuses it.
+    let e = lock_sources(
+        &mut r,
+        &format!("{base}source.s.header: no\n"),
+        Origin::Store,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("takes true or false"), "{e}");
+    // A text key refuses a number; quoted, it is text.
+    let e = lock_sources(
+        &mut r,
+        &format!("{base}source.s.delimiter: 1\n"),
+        Origin::Store,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("quote it"), "{e}");
+    // Plain or quoted, the same text is the same build.
+    let plain = lock_sources(
+        &mut r,
+        &format!("{base}source.s.delimiter: ;\n"),
+        Origin::Store,
+    )
+    .unwrap();
+    let quoted = lock_sources(
+        &mut r,
+        &format!("{base}source.s.delimiter: \";\"\n"),
+        Origin::Store,
+    )
+    .unwrap();
+    assert_eq!(plain.id, quoted.id);
+    assert_eq!(
+        plain.sources["s"].params["delimiter"],
+        Value::Str(";".into())
+    );
 }
 
 #[test]
 fn unknown_keys_and_wrong_types_are_refused() {
     let mut r = repo();
-    let e = lock(&mut r, "search.bm25.k = 1").unwrap_err().to_string();
+    let e = lock(&mut r, "search.bm25.k: 1").unwrap_err().to_string();
     assert!(e.contains("unknown keys: search.bm25.k"), "{e}");
-    let e = lock(&mut r, "search.terms.stem = snowball")
+    let e = lock(&mut r, "search.terms.stem: snowball")
         .unwrap_err()
         .to_string();
     assert!(e.contains("not one of plain, plural, porter"), "{e}");
-    assert!(lock(&mut r, "search.depth = 1.5").is_err());
-    assert!(lock(&mut r, "search.bm25.b = porter").is_err());
-    assert!(lock(&mut r, "search.query.drop = corpus:a/b@main").is_err());
+    assert!(lock(&mut r, "search.depth: 1.5").is_err());
+    assert!(lock(&mut r, "search.bm25.b: porter").is_err());
+    assert!(lock(&mut r, "search.query.drop: corpus:a/b@main").is_err());
 }
 
 #[test]
 fn templates_fill_in_order_and_holes_must_be_filled() {
     let mut r = repo();
     let template = r
-        .put_content(b"search.bm25.k1 = ?\nsearch.terms.stem = porter\n")
+        .put_content(b"search.bm25.k1: ~\nsearch.terms.stem: porter\n")
         .unwrap()
         .id;
-    let base = format!("use template:id:{template}\n");
+    let base = format!("use: template:id:{template}\n");
     let e = lock(&mut r, &base).unwrap_err().to_string();
     assert!(e.contains("not filled in: search.bm25.k1"), "{e}");
     let l = lock(
         &mut r,
-        &format!("{base}search.bm25.k1 = 1.2\nsearch.terms.stem = plural\n"),
+        &format!("{base}search.bm25.k1: 1.2\nsearch.terms.stem: plural\n"),
     )
     .unwrap();
     assert!(
-        l.text.contains("search.bm25.k1=1.2\n") && l.text.contains("search.terms.stem=plural\n")
+        l.text.contains("search.bm25.k1: 1.2\n") && l.text.contains("search.terms.stem: plural\n")
     );
     assert!(
         l.origins
@@ -138,15 +248,15 @@ fn templates_fill_in_order_and_holes_must_be_filled() {
 
     // A later `use` wins over an earlier one; a cycle is refused.
     let lucene = r
-        .put_content(b"search.bm25.k1 = 1.2\nsearch.bm25.b = 0.75\n")
+        .put_content(b"search.bm25.k1: 1.2\nsearch.bm25.b: 0.75\n")
         .unwrap()
         .id;
-    let both = format!("use template:id:{template}\nuse template:id:{lucene}\n");
+    let both = format!("use:\n  - template:id:{template}\n  - template:id:{lucene}\n");
     let l = lock(&mut r, &both).unwrap();
     assert!(
-        l.text.contains("search.terms.stem=porter\n") && l.text.contains("search.bm25.b=0.75\n")
+        l.text.contains("search.terms.stem: porter\n") && l.text.contains("search.bm25.b: 0.75\n")
     );
-    let twice = format!("use template:id:{lucene}\nuse template:id:{lucene}\n");
+    let twice = format!("use: [template:id:{lucene}, template:id:{lucene}]\n");
     assert!(
         lock(&mut r, &twice)
             .unwrap_err()
@@ -162,7 +272,7 @@ fn local_files_and_folders_are_ingested_and_named_by_content() {
     std::fs::create_dir_all(dir.path().join("docs/q1")).unwrap();
     std::fs::write(dir.path().join("docs/q1/a.md"), "# A\n").unwrap();
     std::fs::write(dir.path().join("docs/b.md"), "# B\n").unwrap();
-    let text = "search.query.drop = file:local:stop.txt\nsearch.corpora = [corpus:local:docs]\n";
+    let text = "search.query.drop: file:local:stop.txt\nsearch.corpora: [corpus:local:docs]\n";
     let mut r = repo();
     let l = spec::lock(
         &mut r,
@@ -179,7 +289,7 @@ fn local_files_and_folders_are_ingested_and_named_by_content() {
     );
     assert!(
         l.text
-            .contains(&format!("search.query.drop=file:id:{stop}\n"))
+            .contains(&format!("search.query.drop: file:id:{stop}\n"))
     );
     let (kind, docs) = l.inputs["search.corpora.0"];
     assert_eq!(kind, Kind::Tree);
@@ -202,26 +312,41 @@ fn local_files_and_folders_are_ingested_and_named_by_content() {
         .unwrap();
     r.commit("main", root, "").unwrap();
     let by_path = format!(
-        "search.query.drop = file:lists/stop.txt@main\nsearch.corpora = [corpus:id:{docs}]\n"
+        "search.query.drop: file:lists/stop.txt@main\nsearch.corpora: [corpus:id:{docs}]\n"
     );
     assert_eq!(lock(&mut r, &by_path).unwrap().id, l.id);
 }
 
 #[test]
+fn a_missing_local_file_names_its_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = spec::lock(
+        &mut repo(),
+        "search.query.drop: file:local:missing.txt\n",
+        Origin::Disk(dir.path().into()),
+        KEYS,
+        &mut Local,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("file:local:missing.txt"), "{e}");
+}
+
+#[test]
 fn a_spec_not_read_from_disk_cannot_name_local_files() {
     let mut r = repo();
-    let e = lock(&mut r, "search.query.drop = file:local:/etc/passwd")
+    let e = lock(&mut r, "search.query.drop: file:local:/etc/passwd")
         .unwrap_err()
         .to_string();
     assert!(e.contains("only in a spec read from disk"), "{e}");
     // Nor can a template it uses, even when the top spec came from disk.
     let t = r
-        .put_content(b"search.query.drop = file:local:secret.txt\n")
+        .put_content(b"search.query.drop: file:local:secret.txt\n")
         .unwrap()
         .id;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("secret.txt"), "x").unwrap();
-    let text = format!("use template:id:{t}\n");
+    let text = format!("use: template:id:{t}\n");
     let e = spec::lock(
         &mut r,
         &text,
@@ -236,7 +361,7 @@ fn a_spec_not_read_from_disk_cannot_name_local_files() {
     );
     let e = lock(
         &mut r,
-        "search.query.drop = file:share:lib/templates/stop.txt",
+        "search.query.drop: file:share:lib/templates/stop.txt",
     )
     .unwrap_err();
     assert!(e.to_string().contains("resolve on a host"), "{e}");
@@ -245,14 +370,14 @@ fn a_spec_not_read_from_disk_cannot_name_local_files() {
 #[test]
 fn a_case_is_a_tree_with_its_spec_at_the_root() {
     let mut r = repo();
-    let spec_id = r.put_content(b"search.terms.stem = porter\n").unwrap().id;
+    let spec_id = r.put_content(b"search.terms.stem: porter\n").unwrap().id;
     let data = r.put_content(b"invoice,total\n1,10\n").unwrap().id;
     let case = r
         .edit_tree(
             None,
             &[
                 Edit::Put {
-                    path: "case.spec".into(),
+                    path: "case.yaml".into(),
                     id: spec_id,
                 },
                 Edit::Put {
@@ -262,8 +387,10 @@ fn a_case_is_a_tree_with_its_spec_at_the_root() {
             ],
         )
         .unwrap();
-    let l = lock(&mut r, &format!("use case:id:{case}\nsearch.depth = 50\n")).unwrap();
-    assert!(l.text.contains("search.terms.stem=porter\n") && l.text.contains("search.depth=50\n"));
+    let l = lock(&mut r, &format!("use: case:id:{case}\nsearch.depth: 50\n")).unwrap();
+    assert!(
+        l.text.contains("search.terms.stem: porter\n") && l.text.contains("search.depth: 50\n")
+    );
     let not_case = r
         .edit_tree(
             None,
@@ -273,7 +400,7 @@ fn a_case_is_a_tree_with_its_spec_at_the_root() {
             }],
         )
         .unwrap();
-    assert!(lock(&mut r, &format!("use case:id:{not_case}\n")).is_err());
+    assert!(lock(&mut r, &format!("use: case:id:{not_case}\n")).is_err());
 }
 
 #[test]
@@ -281,7 +408,7 @@ fn a_lock_commits_with_its_inputs_once() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("stop.txt"), "the\n").unwrap();
     let mut r = repo();
-    let text = "search.bm25.k1 = 1.2\nsearch.query.drop = file:local:stop.txt\n";
+    let text = "search.bm25.k1: 1.2\nsearch.query.drop: file:local:stop.txt\n";
     let l = spec::lock(
         &mut r,
         text,
@@ -312,7 +439,7 @@ fn defaults_lists_every_key() {
         d.lines().filter(|l| !l.starts_with('#')).count(),
         KEYS.len()
     );
-    assert!(d.contains("# BM25 k1 (E324); Float\nsearch.bm25.k1 = 0.9\n"));
+    assert!(d.contains("# BM25 k1 (E324); Float\nsearch.bm25.k1: 0.9\n"));
     // The printed defaults are themselves a spec that locks to the defaults.
     let mut r = repo();
     assert_eq!(lock(&mut r, &d).unwrap().id, lock(&mut r, "").unwrap().id);
@@ -366,9 +493,9 @@ fn lock_sources(
 fn a_source_says_where_and_how_and_its_keys_are_the_loaders() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("invoices.csv"), "invoice;total\n1;10\n").unwrap();
-    let text = "source.invoices.from = file:local:invoices.csv\n\
-                source.invoices.as = csv\n\
-                source.invoices.delimiter = \";\"\n";
+    let text = "source.invoices.from: file:local:invoices.csv\n\
+                source.invoices.as: csv\n\
+                source.invoices.delimiter: \";\"\n";
     let mut r = repo();
     let l = lock_sources(&mut r, text, Origin::Disk(dir.path().into())).unwrap();
     let s = &l.sources["invoices"];
@@ -383,10 +510,10 @@ fn a_source_says_where_and_how_and_its_keys_are_the_loaders() {
     assert_eq!(s.params["delimiter"], Value::Str(";".into()));
     assert_eq!(s.params.len(), 2);
     for line in [
-        "source.invoices.as=csv\n".to_string(),
-        "source.invoices.delimiter=\";\"\n".to_string(),
-        format!("source.invoices.from=file:id:{}\n", s.input.1),
-        "source.invoices.header=true\n".to_string(),
+        "source.invoices.as: csv\n".to_string(),
+        "source.invoices.delimiter: \";\"\n".to_string(),
+        format!("source.invoices.from: file:id:{}\n", s.input.1),
+        "source.invoices.header: true\n".to_string(),
     ] {
         assert!(l.text.contains(&line), "{line} in {}", l.text);
     }
@@ -397,8 +524,8 @@ fn a_source_says_where_and_how_and_its_keys_are_the_loaders() {
     // The same bytes named in the store load the same build; the same
     // bytes read another way are another build.
     let by_id = format!(
-        "source.invoices.from = file:id:{}\nsource.invoices.as = csv\n\
-         source.invoices.delimiter = \";\"\n",
+        "source.invoices.from: file:id:{}\nsource.invoices.as: csv\n\
+         source.invoices.delimiter: \";\"\n",
         s.input.1
     );
     assert_eq!(
@@ -406,7 +533,7 @@ fn a_source_says_where_and_how_and_its_keys_are_the_loaders() {
         l.id
     );
     let as_lines = format!(
-        "source.invoices.from = file:id:{}\nsource.invoices.as = lines\n",
+        "source.invoices.from: file:id:{}\nsource.invoices.as: lines\n",
         s.input.1
     );
     assert_ne!(
@@ -420,12 +547,12 @@ fn a_template_can_say_how_and_the_spec_where() {
     let mut r = repo();
     let stop = r.put_content(b"The\nOf\n").unwrap().id;
     let profile = r
-        .put_content(b"source.stop.as = lines\nsource.stop.lower = true\n")
+        .put_content(b"source.stop.as: lines\nsource.stop.lower: true\n")
         .unwrap()
         .id;
     let l = lock_sources(
         &mut r,
-        &format!("use template:id:{profile}\nsource.stop.from = file:id:{stop}\n"),
+        &format!("use: template:id:{profile}\nsource.stop.from: file:id:{stop}\n"),
         Origin::Store,
     )
     .unwrap();
@@ -433,7 +560,7 @@ fn a_template_can_say_how_and_the_spec_where() {
     assert_eq!(l.sources["stop"].params["lower"], Value::Bool(true));
     let e = lock_sources(
         &mut r,
-        &format!("use template:id:{profile}\n"),
+        &format!("use: template:id:{profile}\n"),
         Origin::Store,
     )
     .unwrap_err()
@@ -452,27 +579,30 @@ fn unknown_loaders_and_their_keys_are_refused() {
     };
     let e = err(
         &mut r,
-        format!("source.x.from = file:id:{f}\nsource.x.as = parquet\n"),
+        format!("source.x.from: file:id:{f}\nsource.x.as: parquet\n"),
     );
     assert!(e.contains("no loader parquet (loaders: csv, lines)"), "{e}");
     let e = err(
         &mut r,
-        format!("source.x.from = file:id:{f}\nsource.x.as = lines\nsource.x.delimiter = \",\"\n"),
+        format!("source.x.from: file:id:{f}\nsource.x.as: lines\nsource.x.delimiter: \",\"\n"),
     );
     assert!(e.contains("unknown keys: source.x.delimiter"), "{e}");
-    let e = err(&mut r, format!("source.x.from = file:id:{f}\n"));
+    let e = err(&mut r, format!("source.x.from: file:id:{f}\n"));
     assert!(e.contains("not filled in: source.x.as"), "{e}");
-    let e = err(&mut r, "source.x.as = csv\n".into());
+    let e = err(&mut r, "source.x.as: csv\n".into());
     assert!(e.contains("not filled in: source.x.from"), "{e}");
-    let e = err(
+    // Quoted or plain, a loader's name is the same loader.
+    let quoted = lock_sources(
         &mut r,
-        format!("source.x.from = file:id:{f}\nsource.x.as = \"csv\"\n"),
-    );
-    assert!(e.contains("source.x.as"), "{e}");
+        &format!("source.x.from: file:id:{f}\nsource.x.as: \"csv\"\n"),
+        Origin::Store,
+    )
+    .unwrap();
+    assert_eq!(quoted.sources["x"].loader, "csv");
     // With no loaders given, a spec with sources is refused.
     let e = lock(
         &mut r,
-        &format!("source.x.from = file:id:{f}\nsource.x.as = csv\n"),
+        &format!("source.x.from: file:id:{f}\nsource.x.as: csv\n"),
     )
     .unwrap_err()
     .to_string();
@@ -484,7 +614,7 @@ fn a_url_resolves_here_only_pinned_and_stored() {
     let body: &[u8] = b"a,b\n1,2\n";
     let id = repo().put_content(body).unwrap().id;
     let pinned =
-        format!("source.w.from = file:url:https://example.com/w.csv#id={id}\nsource.w.as = csv\n");
+        format!("source.w.from: file:url:https://example.com/w.csv#id={id}\nsource.w.as: csv\n");
     let mut r = repo();
     let e = lock_sources(&mut r, &pinned, Origin::Store)
         .unwrap_err()
@@ -499,7 +629,7 @@ fn a_url_resolves_here_only_pinned_and_stored() {
     // Downloaded or read from disk, the same bytes are the same build.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("w.csv"), body).unwrap();
-    let local = "source.w.from = file:local:w.csv\nsource.w.as = csv\n";
+    let local = "source.w.from: file:local:w.csv\nsource.w.as: csv\n";
     assert_eq!(
         lock_sources(&mut r, local, Origin::Disk(dir.path().into()))
             .unwrap()
@@ -509,7 +639,7 @@ fn a_url_resolves_here_only_pinned_and_stored() {
     // An unpinned url never resolves here, and a url names a web host.
     let e = lock_sources(
         &mut r,
-        "source.w.from = file:url:https://example.com/w.csv\nsource.w.as = csv\n",
+        "source.w.from: file:url:https://example.com/w.csv\nsource.w.as: csv\n",
         Origin::Store,
     )
     .unwrap_err()
@@ -517,7 +647,7 @@ fn a_url_resolves_here_only_pinned_and_stored() {
     assert!(e.contains("urls are fetched"), "{e}");
     for bad in ["url:ftp://example.com/w", "url:https://", "url:https:///w"] {
         assert!(
-            Spec::parse(&format!("search.query.drop = file:{bad}\n")).is_err(),
+            Spec::parse(&format!("search.query.drop: file:{bad}\n")).is_err(),
             "{bad}"
         );
     }
@@ -528,7 +658,7 @@ fn a_load_commits_what_the_loaders_make_and_names_its_lock() {
     let mut r = repo();
     let stop = r.put_content(b"The\nOf\n").unwrap().id;
     let text = format!(
-        "source.stop.from = file:id:{stop}\nsource.stop.as = lines\nsource.stop.lower = true\n"
+        "source.stop.from: file:id:{stop}\nsource.stop.as: lines\nsource.stop.lower: true\n"
     );
     let l = lock_sources(&mut r, &text, Origin::Store).unwrap();
     // A toy `lines` loader: one file per line.
