@@ -51,9 +51,9 @@ use crate::{Error, Id, Repo, Store, codec};
 
 pub(crate) const DICT_REF: &str = "meta/zstd-dict";
 /// Mode-byte flag: a tree body with abbreviated ids (see `abbrev.rs`).
-const ABBREVIATED: u8 = 0x80;
+pub(crate) const ABBREVIATED: u8 = 0x80;
 /// Mode: an uncompressed body (only worth it abbreviated).
-const RAW: u8 = 3;
+pub(crate) const RAW: u8 = 3;
 /// Bytes of a dictionary's id stored in each encoding that uses it.
 pub(crate) const DICT_REF_LEN: usize = 4;
 
@@ -118,6 +118,12 @@ pub(crate) fn needs(encoded: &[u8]) -> Vec<&[u8]> {
             .into_iter()
             .collect(),
         [b'Q' | b'M', ..] => contexts(encoded),
+        // E456: a chunk stored as a frame needs its base.
+        [b't' | b'g', ..] if crate::chunk_refs::is_direct_frame(encoded) => {
+            crate::chunk_refs::direct_base_ref(encoded)
+                .into_iter()
+                .collect()
+        }
         _ => dict_of(encoded)
             .map(|_| {
                 let at = if matches!(encoded[0], b'Y' | b'K') {
@@ -348,6 +354,16 @@ thread_local! {
 }
 
 pub(crate) fn unzstd_prefix_with(frame: &[u8], dict: Dict, limit: usize) -> Option<Vec<u8>> {
+    unzstd_with(frame, dict, limit, false)
+}
+
+/// `unzstd_frame`, refusing a frame followed by any other byte (E456's
+/// strict chunk frames).
+pub(crate) fn unzstd_frame_exact(frame: &[u8], dict: &[u8]) -> Option<Vec<u8>> {
+    unzstd_with(frame, Dict::Raw(dict), usize::MAX, true)
+}
+
+fn unzstd_with(frame: &[u8], dict: Dict, limit: usize, exact: bool) -> Option<Vec<u8>> {
     use zstd::zstd_safe::{DCtx, DParameter, FrameFormat, ResetDirective};
     let magicless = DParameter::Format(FrameFormat::Magicless);
     match dict {
@@ -355,7 +371,7 @@ pub(crate) fn unzstd_prefix_with(frame: &[u8], dict: Dict, limit: usize) -> Opti
             let mut ctx = DCtx::create();
             ctx.set_parameter(magicless).ok()?;
             ctx.ref_ddict(ddict).ok()?;
-            unzstd_stream(&mut ctx, frame, limit)
+            unzstd_stream(&mut ctx, frame, limit, exact)
         }
         Dict::Raw(raw) => {
             // Taken out while in use, so a read inside a read gets its own.
@@ -366,7 +382,7 @@ pub(crate) fn unzstd_prefix_with(frame: &[u8], dict: Dict, limit: usize) -> Opti
             if !raw.is_empty() {
                 ctx.load_dictionary(raw).ok()?;
             }
-            let out = unzstd_stream(&mut ctx, frame, limit);
+            let out = unzstd_stream(&mut ctx, frame, limit, exact);
             DCTX.set(Some(ctx));
             out
         }
@@ -377,6 +393,7 @@ fn unzstd_stream(
     ctx: &mut zstd::zstd_safe::DCtx<'_>,
     frame: &[u8],
     limit: usize,
+    exact: bool,
 ) -> Option<Vec<u8>> {
     use zstd::zstd_safe::{InBuffer, OutBuffer};
     // Stream until the frame ends or `limit` bytes are out, straight into
@@ -393,7 +410,11 @@ fn unzstd_stream(
         let left = ctx.decompress_stream(&mut buf, &mut input).ok()?;
         let n = buf.pos() - pos;
         if left == 0 {
-            break; // the frame is complete
+            // The frame is complete; `exact`: and nothing follows it.
+            if exact && input.pos() != frame.len() {
+                return None;
+            }
+            break;
         }
         if n == 0 && input.pos() == frame.len() {
             return None; // truncated
@@ -604,11 +625,29 @@ impl<S: Store> Repo<S> {
     /// may abbreviate its entry ids (see `abbrev.rs`), flagged by
     /// `ABBREVIATED` in the mode byte.
     pub(crate) fn encode_object(&self, canonical: &[u8]) -> Vec<u8> {
+        self.encode_object_at(canonical, self.read_weight)
+    }
+
+    /// `encode_object` with decoding priced at `read_weight`.
+    pub(crate) fn encode_object_at(&self, canonical: &[u8], read_weight: f64) -> Vec<u8> {
+        self.encode_object_with(canonical, read_weight, true)
+    }
+
+    /// `encode_object_at`, with a tree's ids abbreviated only if
+    /// `abbreviate` (E456: a chunk stored whole must decode alone to serve
+    /// as a base, and an abbreviated tree needs the objects its prefixes
+    /// name).
+    pub(crate) fn encode_object_with(
+        &self,
+        canonical: &[u8],
+        read_weight: f64,
+        abbreviate: bool,
+    ) -> Vec<u8> {
         let Some((&tag, rest)) = canonical.split_first() else {
             return canonical.to_vec();
         };
         let short = match tag {
-            b'T' => self.abbreviate(rest).ok().flatten(),
+            b'T' if abbreviate => self.abbreviate(rest).ok().flatten(),
             b'D' if self.short_records || (self.short_chunk_records && self.writing_object) => {
                 crate::abbrev::abbreviate_derivation(rest, &|p| self.ids_with_prefix(p))
                     .ok()
@@ -626,7 +665,7 @@ impl<S: Store> Repo<S> {
                 false if encoded[1] & !ABBREVIATED == RAW => 1.0 / DECODE_UNITS as f64,
                 false => 1.0,
             };
-            encoded.len() as f64 + self.read_weight * decode * reads as f64
+            encoded.len() as f64 + read_weight * decode * reads as f64
         };
         let tag = tag.to_ascii_lowercase();
         let mut best = canonical.to_vec();
@@ -683,6 +722,9 @@ impl<S: Store> Repo<S> {
                 finish(rest)
             }
             RAW if t.is_ascii_lowercase() => finish(z.to_vec()),
+            _ if crate::chunk_refs::is_direct_frame(&encoded) => {
+                self.read_direct_frame(id, &encoded)
+            }
             _ => match tree_content(&encoded) {
                 Some(content) => {
                     self.hint(&content);

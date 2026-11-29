@@ -418,6 +418,15 @@ pub struct Repo<S: Store> {
     pub net_chunk_policy: Option<crate::net::NetChunkPolicy>,
     /// The bounds kept for each net name under `net_chunk_policy` (E453).
     pub(crate) net_bounds: HashMap<String, crate::graph::ChunkSizes>,
+    /// Store a new tree or graph chunk under its own id, whole or as a
+    /// frame against a chunk stored whole, instead of a pointer object and
+    /// a content (E456, `chunk_refs.rs`); with `short_base` and
+    /// `short_children`, 8-byte references in the frame. Takes effect only
+    /// with `object_contexts`. Off by default; reads accept both forms.
+    pub direct_chunks: crate::DirectChunks,
+    /// Chunks stored whole under `direct_chunks`: the bases frames are
+    /// planned against. A projection, rebuilt from the store.
+    pub(crate) chunk_index: Option<Index>,
 }
 
 /// Old chunk contents read during one edit with `replace_hints` on.
@@ -509,6 +518,8 @@ impl<S: Store> Repo<S> {
             short_chunk_records: false,
             net_chunk_policy: None,
             net_bounds: Default::default(),
+            direct_chunks: crate::DirectChunks::OFF,
+            chunk_index: None,
         };
         // E451: a test-only switch (never in a default build) that turns
         // the fragment-net options on for every handle, to run the whole
@@ -882,6 +893,7 @@ impl<S: Store> Repo<S> {
         r.net_fast_read = self.net_fast_read;
         r.net_delta_write = self.net_delta_write;
         r.short_chunk_records = self.short_chunk_records;
+        r.direct_chunks = self.direct_chunks;
         r.short_records = self.short_records;
         r.catch_up_flush = self.catch_up_flush;
         r.markup_layers = self.markup_layers;
@@ -916,6 +928,7 @@ impl<S: Store> Repo<S> {
 
     pub(crate) fn reset_projections(&mut self) {
         self.index = None;
+        self.chunk_index = None;
         *self.ledger.write().unwrap_or_else(|e| e.into_inner()) = None;
         self.dict = OnceLock::new();
         *self.needed.lock().unwrap() = None;
@@ -1013,16 +1026,26 @@ impl<S: Store> Repo<S> {
         if self.store.has(&id) {
             return Ok(false);
         }
+        let mut base = false;
         let stored = match object_tag(encoded) {
             // Trees and graph chunks are stored as content, so a new version
-            // is derived from earlier ones (slices); see `dict.rs`.
+            // is derived from earlier ones (slices); see `dict.rs`. With
+            // `direct_chunks` (E456), under their own id instead.
             Some(tag @ (b'T' | b'G')) => {
                 self.index_hints()?;
-                let outer = std::mem::replace(&mut self.writing_object, true);
-                let put = self.put_content(encoded);
-                self.writing_object = outer;
-                let content = put?.id;
-                [&[tag.to_ascii_lowercase(), 2][..], content.as_bytes()].concat()
+                match self.direct_chunk(encoded)? {
+                    Some((stored, whole)) => {
+                        base = whole;
+                        stored
+                    }
+                    None => {
+                        let outer = std::mem::replace(&mut self.writing_object, true);
+                        let put = self.put_content(encoded);
+                        self.writing_object = outer;
+                        let content = put?.id;
+                        [&[tag.to_ascii_lowercase(), 2][..], content.as_bytes()].concat()
+                    }
+                }
             }
             Some(_) => self.encode_object(encoded),
             None => encoded.to_vec(),
@@ -1031,6 +1054,9 @@ impl<S: Store> Repo<S> {
         self.note_needs(&stored);
         if fresh {
             self.bytes_written += stored.len();
+            if base {
+                self.chunk_index_add(id, encoded);
+            }
         }
         Ok(fresh)
     }

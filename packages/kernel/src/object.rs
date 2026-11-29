@@ -888,9 +888,120 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Bytes kept of a child id in `short_children` (E456).
+pub(crate) const SHORT_CHILD: usize = 8;
+
+/// E456: a compact parent chunk's canonical encoding with each child id cut
+/// to its first `SHORT_CHILD` bytes, in the same layout otherwise ("G",
+/// compact level, count, then front-coded labels each followed by the id
+/// prefix). A stored form only: it is never hashed as an object. `None`
+/// for anything but a canonical compact parent chunk.
+pub(crate) fn short_children(canonical: &[u8]) -> Option<Vec<u8>> {
+    if !matches!(canonical, [b'G', tag, ..] if tag & COMPACT != 0 && tag & !COMPACT != 0) {
+        return None;
+    }
+    let Ok(Object::Graph(Graph::Children(level, children))) = Object::decode(canonical) else {
+        return None;
+    };
+    let short: Vec<(String, [u8; 32])> = children
+        .into_iter()
+        .map(|(l, id)| (l, *id.as_bytes()))
+        .collect();
+    Some(encode_short_children(level, &short))
+}
+
+fn encode_short_children<K: AsRef<[u8]>>(level: u8, children: &[(String, K)]) -> Vec<u8> {
+    let mut out = vec![b'G', COMPACT | level];
+    put_varint(&mut out, children.len());
+    for (i, (first, id)) in children.iter().enumerate() {
+        put_front(
+            &mut out,
+            if i == 0 { "" } else { &children[i - 1].0 },
+            first,
+        );
+        out.extend_from_slice(&id.as_ref()[..SHORT_CHILD]);
+    }
+    out
+}
+
+/// A child of a `short_children` form: its first label and id prefix.
+pub(crate) type ShortChild = (String, [u8; SHORT_CHILD]);
+
+/// The level and children of a `short_children` form, strictly: only
+/// bytes `short_children` writes are accepted (labels ascending, at least
+/// one child, a level above 0, nothing trailing, and the same bytes when
+/// encoded again).
+pub(crate) fn parse_short_children(short: &[u8]) -> Option<(u8, Vec<ShortChild>)> {
+    let mut r = Reader(short);
+    if r.take(1).ok()? != b"G" {
+        return None;
+    }
+    let tag = r.take(1).ok()?[0];
+    let level = tag & !COMPACT;
+    if tag & COMPACT == 0 || level == 0 {
+        return None;
+    }
+    let n = r.varint().ok()?;
+    let mut children: Vec<ShortChild> = Vec::with_capacity(n.min(short.len()));
+    let mut prev = String::new();
+    for _ in 0..n {
+        let first = r.front(&prev).ok()?;
+        let key: [u8; SHORT_CHILD] = r.take(SHORT_CHILD).ok()?.try_into().ok()?;
+        prev.clone_from(&first);
+        children.push((first, key));
+    }
+    r.finish().ok()?;
+    let ascending = children.windows(2).all(|w| w[0].0 < w[1].0);
+    (ascending && !children.is_empty() && encode_short_children(level, &children) == short)
+        .then_some((level, children))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// E456: the short form of a parent chunk keeps its labels and cuts
+    /// each child id to 8 bytes; only bytes it writes parse back.
+    #[test]
+    fn short_children_parse_strictly() {
+        let children: Vec<(String, Id)> = (0..5u8)
+            .map(|i| (format!("label-{i}"), Id::of(&[i])))
+            .collect();
+        let canonical = Object::Graph(Graph::Children(2, children.clone())).encode();
+        let short = short_children(&canonical).unwrap();
+        assert_eq!(short.len(), canonical.len() - 5 * (32 - SHORT_CHILD));
+        let (level, parsed) = parse_short_children(&short).unwrap();
+        assert_eq!(level, 2);
+        for ((l, id), (pl, key)) in children.iter().zip(&parsed) {
+            assert_eq!((l, &id.as_bytes()[..SHORT_CHILD]), (pl, &key[..]));
+        }
+        // A leaf, a canonical chunk passed as short, and every truncation
+        // or added byte are refused.
+        let leaf = Object::Graph(Graph::Nodes(vec![])).encode();
+        assert!(short_children(&leaf).is_none());
+        assert!(parse_short_children(&canonical).is_none());
+        for n in 0..short.len() {
+            assert!(parse_short_children(&short[..n]).is_none(), "{n}");
+        }
+        assert!(parse_short_children(&[&short[..], b"x"].concat()).is_none());
+        // Labels out of order, a level of 0, a long varint for the count.
+        let mut swapped = children.clone();
+        swapped.swap(0, 1);
+        let unsorted = encode_short_children(
+            2,
+            &(swapped.iter())
+                .map(|(l, id)| (l.clone(), *id.as_bytes()))
+                .collect::<Vec<_>>(),
+        );
+        assert!(parse_short_children(&unsorted).is_none());
+        let mut flat = short.clone();
+        flat[1] = COMPACT;
+        assert!(parse_short_children(&flat).is_none());
+        let mut long = short[..2].to_vec();
+        long.extend_from_slice(&[0x85, 0x00]);
+        long.extend_from_slice(&short[3..]);
+        assert!(parse_short_children(&long).is_none());
+    }
 
     /// E335: `graph_scan` keeps the same nodes, follows the same child and
     /// fails with the same error as decoding the whole chunk, on chunks and

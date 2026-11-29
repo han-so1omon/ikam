@@ -9,6 +9,7 @@ pub mod answers;
 pub mod backends;
 pub mod bm25;
 mod chunk_delta;
+mod chunk_refs;
 mod claims;
 mod codec;
 pub mod colblock;
@@ -70,6 +71,7 @@ pub mod views;
 mod wasm;
 pub mod worktree;
 
+pub use chunk_refs::DirectChunks;
 pub use coldpass::{COLD_PASS_REF, ColdPass, ColdPassOpts};
 pub use container::expand;
 pub use db::{Counts, Db, Event, Op, prefix_end};
