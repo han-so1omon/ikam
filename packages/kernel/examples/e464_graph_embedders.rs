@@ -176,7 +176,7 @@ fn speed(dir: &Path, file: &str, vocab: usize, width: usize, n: usize, words: us
     for d in dims {
         let o = WordLlamaOptions {
             dims: (d < width).then_some(d),
-            ..Default::default()
+            ..e464()
         };
         let (g, open_g, mem_g) = measure(|| wordllama(dir, &o).unwrap());
         if d == width {
@@ -197,9 +197,18 @@ fn speed(dir: &Path, file: &str, vocab: usize, width: usize, n: usize, words: us
     }
 }
 
+/// E464's WordLlama spec: candle's sums, as measured then (new specs add in
+/// f64 since E469).
+fn e464() -> WordLlamaOptions {
+    WordLlamaOptions {
+        order: None,
+        ..Default::default()
+    }
+}
+
 /// Re-embedding a corpus where 1% and 10% of the documents changed.
 fn reuse(dir: &Path, vocab: usize, docs_n: usize, words: usize) {
-    let g = wordllama(dir, &WordLlamaOptions::default()).unwrap();
+    let g = wordllama(dir, &e464()).unwrap();
     let mut docs: BTreeMap<String, String> = texts(docs_n, words, vocab, 10)
         .into_iter()
         .enumerate()
@@ -264,7 +273,7 @@ fn reuse(dir: &Path, vocab: usize, docs_n: usize, words: usize) {
             dir,
             &WordLlamaOptions {
                 dims: Some(d),
-                ..Default::default()
+                ..e464()
             },
         )
         .unwrap();

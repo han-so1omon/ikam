@@ -54,3 +54,7 @@ All of these fix the order per platform and version; none promises the same bits
 - The Mac (arm64, NEON, 4-wide f32 lanes): every order is defined without the machine, so the same bits are expected (inference); the harness prints digests of fixed sums to compare with a Mac run (E469's "Not measured").
 - Qualcomm HVX's qf32 adds: no float order here would give IEEE bits there unless each add converts back (inference from Qualcomm's document).
 - Multi-bin binned sums (Ahrens et al.'s K > 1) for sums far smaller than their largest term: not built.
+
+## Decision
+
+The owner, Nov 29: "f64 sum", "But able to be specified any way". New WordLlama specs add their mean and norm in the f64 order (`order=f64` on `pool` and `l2`, so the order is in the spec and its id); any built order, or candle's own sums (E464's spec), is a setting by name. Stored specs keep their ids. Op graphs keep the plain loop as their default.

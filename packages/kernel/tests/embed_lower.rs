@@ -1,11 +1,12 @@
 //! E468: an embed graph's stages lowered to compiled kernels. The
 //! plain-loop-order `pool` and `l2` give E464's plain loop bit for bit
-//! (the default ones are within 1e-6 of it); with lowering on, a graph
+//! (candle's are within 1e-6 of it); with lowering on, a graph
 //! runs its lookup, pool, truncate and l2 as one kernel with the same bits
 //! and the same ids, so a corpus embedded either way has the same root.
 //! E469: every sum order is a spec setting of `pool` and `l2`, another
 //! graph with another id, and each order but pairwise lowers with its
-//! stages' bits. The kernel tests skip, saying so, where MLIR's tools are
+//! stages' bits, the f64 order of new WordLlama specs among them. The
+//! kernel tests skip, saying so, where MLIR's tools are
 //! not found.
 #![cfg(all(feature = "embed", feature = "lower"))]
 
@@ -281,13 +282,17 @@ mod lowered {
     }
 
     #[test]
-    fn the_default_pool_keeps_its_stages() {
+    fn candles_pool_keeps_its_stages() {
         let Some(j) = jit() else {
             return;
         };
         let dir = folder(DType::F32);
-        let g = wordllama(dir.path(), &WordLlamaOptions::default()).unwrap();
-        let mut l = wordllama(dir.path(), &WordLlamaOptions::default()).unwrap();
+        let o = WordLlamaOptions {
+            order: None,
+            ..Default::default()
+        };
+        let g = wordllama(dir.path(), &o).unwrap();
+        let mut l = wordllama(dir.path(), &o).unwrap();
         l.set_lowering(Some(Lowering::new(j)));
         let owned = texts();
         let texts: Vec<&str> = owned.iter().map(String::as_str).collect();
@@ -301,6 +306,34 @@ mod lowered {
             (0, 0),
             "candle's mean is not lowered"
         );
+    }
+
+    #[test]
+    fn the_default_f64_order_lowers_with_its_stages_bits() {
+        let Some(j) = jit() else {
+            return;
+        };
+        let dir = folder(DType::F32);
+        let owned = texts();
+        let texts: Vec<&str> = owned.iter().map(String::as_str).collect();
+        for dims in [None, Some(16)] {
+            let o = WordLlamaOptions {
+                dims,
+                ..Default::default()
+            };
+            let g = wordllama(dir.path(), &o).unwrap();
+            let mut l = wordllama(dir.path(), &o).unwrap();
+            l.set_lowering(Some(Lowering::new(j.clone())));
+            assert_eq!(l.id(), g.id());
+            assert_eq!(
+                bits(&l.embed(&texts, 4).unwrap()),
+                bits(&g.embed(&texts, 4).unwrap()),
+                "{dims:?}"
+            );
+            let s = l.lowering().unwrap().stats();
+            assert_eq!(s.kernels, 1, "{dims:?}: one kernel");
+            assert_eq!(s.mismatches, 0, "{dims:?}");
+        }
     }
 
     #[test]

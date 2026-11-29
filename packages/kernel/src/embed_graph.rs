@@ -15,11 +15,13 @@
 //! - `bert-encoder`: candle's BERT layers over the states, masked (a
 //!   candle-backed layer; any other candle layer is a [`Stage`] too).
 //! - `pool`: one vector a text, by `mean`, `cls` (first token) or `max`
-//!   over the unmasked tokens.
+//!   over the unmasked tokens; a mean may name the `order` of its sums
+//!   (E469, [`SumOrder`]).
 //! - `truncate`: the first `dims` numbers (Matryoshka truncation).
-//! - `l2`: unit length (a zero vector stays zero).
+//! - `l2`: unit length (a zero vector stays zero), with an `order` too.
 //!
-//! WordLlama is `tokenize, lookup, pool mean, [truncate], l2`; E387's BERT
+//! WordLlama is `tokenize, lookup, pool mean, [truncate], l2`, its sums in
+//! the f64 order unless set otherwise ([`WordLlamaOptions::order`]); E387's BERT
 //! is the same shape with one more node: `tokenize, lookup (with positions,
 //! types and norm), bert-encoder, pool cls, l2`.
 //!
@@ -1123,7 +1125,30 @@ pub struct WordLlamaOptions {
     pub max_tokens: usize,
     /// Add the tokenizer's special tokens (Llama 3's begin-of-text).
     pub special: bool,
+    /// The order of `pool`'s mean and `l2`'s sum of squares (E469): a
+    /// fixed order ([`OrderedMean`], [`OrderedL2`]), written into the spec
+    /// and so into the id, or `None` for candle's own sums ([`Pool`],
+    /// [`L2`]: E464's spec and its ids). [`WORDLLAMA_ORDER`] by default.
+    pub order: Option<SumOrder>,
 }
+
+/// The order new WordLlama specs add in: the f64 sum, the owner's choice
+/// of Nov 29 (E469 owner choice 1: "f64 sum", "But able to be specified any
+/// way"). Any other order is a setting ([`WordLlamaOptions::order`]).
+pub const WORDLLAMA_ORDER: SumOrder = SumOrder::Wide;
+
+/// The words a setting names a WordLlama order by
+/// ([`WordLlamaOptions::set_order`]): `candle` for candle's own sums, then
+/// each [`SumOrder`]'s name. A build spec's word key takes this list.
+pub const WORDLLAMA_ORDERS: [&str; 7] = [
+    "candle",
+    "sequential",
+    "lanes8",
+    "pairwise",
+    "neumaier",
+    "f64",
+    "binned",
+];
 
 impl Default for WordLlamaOptions {
     fn default() -> Self {
@@ -1131,14 +1156,38 @@ impl Default for WordLlamaOptions {
             dims: None,
             max_tokens: 512,
             special: false,
+            order: Some(WORDLLAMA_ORDER),
         }
+    }
+}
+
+impl WordLlamaOptions {
+    /// The order's word in [`WORDLLAMA_ORDERS`].
+    pub fn order_word(&self) -> &'static str {
+        self.order.map_or(WORDLLAMA_ORDERS[0], SumOrder::name)
+    }
+
+    /// Set the order by its word in [`WORDLLAMA_ORDERS`]; any other word
+    /// is refused and leaves the options as they were.
+    pub fn set_order(&mut self, word: &str) -> Result<(), EmbedError> {
+        self.order = match word {
+            "candle" => None,
+            w => Some(SumOrder::parse(w).ok_or_else(|| {
+                bad(format!(
+                    "order {w:?}: one of {}",
+                    WORDLLAMA_ORDERS.join(", ")
+                ))
+            })?),
+        };
+        Ok(())
     }
 }
 
 /// The spec of a WordLlama embedder (dleemiller/wordllama-l3-supercat and
 /// its kind): `tokenizer.json` and one `.safetensors` file holding the
 /// embedding matrix `[vocab, width]`; mean pooling over the tokens,
-/// Matryoshka truncation, L2.
+/// Matryoshka truncation, L2, with the mean's and the norm's sums in
+/// `o.order` (the f64 sum unless set; `None`, candle's, is E464's spec).
 pub fn wordllama_spec(dir: &Path, o: &WordLlamaOptions) -> Result<Vec<Node>, EmbedError> {
     let file = safetensors_in(dir)?;
     let hash = hash_file(dir, &file)?;
@@ -1166,12 +1215,22 @@ pub fn wordllama_spec(dir: &Path, o: &WordLlamaOptions) -> Result<Vec<Node>, Emb
             "lookup".into(),
             params_text(&[("file", file), ("blake3", hash), ("word", word)]),
         ),
-        ("pool".into(), Pool(Pooling::Mean).params()),
+        (
+            "pool".into(),
+            match o.order {
+                None => Pool(Pooling::Mean).params(),
+                Some(q) => OrderedMean(q).params(),
+            },
+        ),
     ];
     if let Some(d) = o.dims {
         stages.push(("truncate".into(), Truncate(d).params()));
     }
-    stages.push(("l2".into(), String::new()));
+    let l2 = match o.order {
+        None => L2.params(),
+        Some(q) => OrderedL2(q).params(),
+    };
+    stages.push(("l2".into(), l2));
     Ok(spec_nodes(&stages))
 }
 
@@ -1322,7 +1381,8 @@ impl TextEmbedder {
     /// Open a model folder: a BERT (E387's folder, `config.json` with
     /// `num_hidden_layers`; bge's query prefix, 512 tokens, `dims` must be
     /// None or its width) or else a WordLlama (`tokenizer.json` and one
-    /// `.safetensors`; `dims` its Matryoshka truncation, no prefixes).
+    /// `.safetensors`; `dims` its Matryoshka truncation, no prefixes, sums
+    /// in [`WORDLLAMA_ORDER`]; [`wordllama`] takes any other order).
     pub fn open(dir: &Path, dims: Option<usize>) -> Result<Self, EmbedError> {
         let cfg = std::fs::read(dir.join("config.json")).ok();
         let is_bert = cfg
