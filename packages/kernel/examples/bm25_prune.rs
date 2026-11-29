@@ -28,7 +28,10 @@ impl Lcg {
     }
 }
 
-fn zipf(rows: usize) -> (Vec<(String, String)>, Vec<(String, Vec<String>)>) {
+/// Rows as (key, text), and named sets of queries.
+type Bench = (Vec<(String, String)>, Vec<(String, Vec<String>)>);
+
+fn zipf(rows: usize) -> Bench {
     let vocab = 200_000usize;
     let mut rng = Lcg(530);
     // Word r about as often as 1 / (r + 1): a sample of u^(1/(1-s)) with
@@ -63,7 +66,7 @@ fn zipf(rows: usize) -> (Vec<(String, String)>, Vec<(String, Vec<String>)>) {
     (docs, queries)
 }
 
-fn readmes(dir: &str) -> (Vec<(String, String)>, Vec<(String, Vec<String>)>) {
+fn readmes(dir: &str) -> Bench {
     let docs: Vec<(String, String)> = std::fs::read_to_string(format!("{dir}/docs.tsv"))
         .unwrap()
         .lines()
