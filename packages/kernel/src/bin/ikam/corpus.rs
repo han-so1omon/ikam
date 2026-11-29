@@ -385,6 +385,7 @@ fn kind_name(tag: Option<&u8>) -> String {
         Some(b'V') => "content: zstd, byte planes",
         Some(b'Y') => "content: zstd+dict",
         Some(b'Q' | b'M') => "content: zstd+related",
+        Some(b'F') => "content: float delta, byte planes",
         Some(b'X') => "content: xz",
         Some(b'R') => "content: brotli",
         Some(b'P') => "content: ppmd",

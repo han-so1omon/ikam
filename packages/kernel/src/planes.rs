@@ -37,6 +37,45 @@ pub fn join(planes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// `bytes` as `w` planes of `w`-byte values (E463; `split` is `w` 4),
+/// then the bytes left over.
+pub fn split_w(bytes: &[u8], w: usize) -> Vec<u8> {
+    let n = bytes.len() / w;
+    let mut out = vec![0u8; bytes.len()];
+    for (i, v) in bytes.chunks_exact(w).enumerate() {
+        for (j, &b) in v.iter().enumerate() {
+            out[j * n + i] = b;
+        }
+    }
+    out[w * n..].copy_from_slice(&bytes[w * n..]);
+    out
+}
+
+/// The inverse of `split_w`.
+pub fn join_w(planes: &[u8], w: usize) -> Vec<u8> {
+    let n = planes.len() / w;
+    let mut out = vec![0u8; planes.len()];
+    for i in 0..n {
+        for j in 0..w {
+            out[w * i + j] = planes[j * n + i];
+        }
+    }
+    out[w * n..].copy_from_slice(&planes[w * n..]);
+    out
+}
+
+/// `bytes` XOR `base`, as long as `bytes` (a shorter base counts as
+/// zeros past its end). Its own inverse: `xor(&xor(a, b), b) == a`.
+pub fn xor(bytes: &[u8], base: &[u8]) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    out.iter_mut().zip(base).for_each(|(a, b)| *a ^= b);
+    out
+}
+
+/// Widths a float delta ("F", E463) may cut its planes at: bfloat16 and
+/// half, float32, float64.
+pub const DELTA_WIDTHS: [u8; 3] = [2, 4, 8];
+
 /// Content shorter than this is never split: too small for the planes'
 /// statistics to differ, or to repay a second zstd run.
 pub const MIN_LEN: usize = 4096;
@@ -93,6 +132,22 @@ pub fn predict(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planes_of_every_width_and_xor_round_trip() {
+        for w in [1, 2, 3, 4, 8] {
+            for len in 0..40 {
+                let b: Vec<u8> = (0..len as u8).map(|i| i.wrapping_mul(37)).collect();
+                assert_eq!(join_w(&split_w(&b, w), w), b, "{w} {len}");
+                if w == 4 {
+                    assert_eq!(split_w(&b, 4), split(&b));
+                }
+                let base: Vec<u8> = (0..(len / 2) as u8).map(|i| i ^ 0x5a).collect();
+                assert_eq!(xor(&xor(&b, &base), &base), b);
+                assert_eq!(xor(&b, &[]), b);
+            }
+        }
+    }
 
     #[test]
     fn planes_round_trip_at_every_length() {

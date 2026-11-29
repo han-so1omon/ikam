@@ -139,6 +139,9 @@ impl<S: Store + Sync> Repo<S> {
         if self.tensor_cuts {
             h.update(b"tensor_cuts");
         }
+        if self.float_deltas {
+            h.update(b"float_deltas");
+        }
         if let Some(planner) = &self.planner {
             h.update(b"planner").update(planner.text().as_bytes());
         }
@@ -308,7 +311,7 @@ impl<S: Store + Sync> Repo<S> {
         let mut replace = (replace.into_iter())
             .map(|id| Ok((id, fresh.store.read(&id)?)))
             .collect::<Result<Vec<_>, Error>>()?;
-        let chained = |e: &[u8]| matches!(e.first(), Some(b'S' | b'Q' | b'M'));
+        let chained = |e: &[u8]| matches!(e.first(), Some(b'S' | b'Q' | b'M' | b'F'));
         while !replace.is_empty() || !garbage.is_empty() {
             let (mut named, mut contexts, mut frames) = (
                 crate::dict::Needed::default(),
@@ -385,6 +388,7 @@ impl<S: Store + Sync> Repo<S> {
         fresh.slow_codec_max = self.slow_codec_max;
         fresh.float_planes = self.float_planes;
         fresh.tensor_cuts = self.tensor_cuts;
+        fresh.float_deltas = self.float_deltas;
         fresh.group_size = self.group_size;
         fresh.screen_trials = self.screen_trials;
         fresh.trial_threads = self.trial_threads;
@@ -794,6 +798,38 @@ impl<S: Store + Sync> Repo<S> {
                 }
             }
         }
+        // E463: float content as the XOR with an earlier version of
+        // itself, in byte planes of the width that compresses best.
+        if self.float_deltas
+            && !speculate
+            && Some(*id) != dict
+            && !used.contains(id)
+            && crate::planes::predict(bytes)
+            && let Some((base, base_bytes)) = bases.floats.nearest(id, bytes, related)
+        {
+            let extra = self.read_weight * (reads + model.events(id) * base_bytes.len()) as f64;
+            let delta = crate::planes::xor(bytes, base_bytes);
+            let planes = |w: u8| crate::planes::split_w(&delta, w as usize);
+            let fast =
+                |w: u8| zstd_frame(&planes(w), &[], MEASURE_LEVEL).map_or(usize::MAX, |z| z.len());
+            let w = crate::planes::DELTA_WIDTHS
+                .into_iter()
+                .min_by_key(|&w| (fast(w), w))
+                .unwrap_or(4);
+            if let Some(z) = zstd_frame(&planes(w), &[], STORE_LEVEL) {
+                let (len, n) = (34 + z.len(), base_bytes.len());
+                let f_cost = len as f64 + extra;
+                log("float-delta", n, 1, cost, None, Some((len, f_cost, 0)));
+                if f_cost < cost {
+                    let mut f = vec![b'F'];
+                    f.extend_from_slice(base.as_bytes());
+                    f.push(w);
+                    f.extend_from_slice(&z);
+                    (encoded, cost) = (f, f_cost);
+                    chosen = Some(vec![*base]);
+                }
+            }
+        }
         (encoded, cost, chosen)
     }
 
@@ -959,11 +995,23 @@ impl<S: Store + Sync> Repo<S> {
                 continue;
             }
             let stored = self.store.read(&id)?;
-            if !matches!(stored[0], b'B' | b'W' | b'Z' | b'Y') || Some(id) == dict {
+            // E463: float content stored as planes ("V") is a float
+            // delta's base too, never a "Q" context.
+            let float_base = self.float_deltas && stored[0] == b'V';
+            if !(matches!(stored[0], b'B' | b'W' | b'Z' | b'Y') || float_base) || Some(id) == dict {
                 continue;
             }
             let bytes = self.decode_plain(&id, &stored)?;
-            if bytes.len() >= RELATED_MIN && Id::of_content(&bytes) == id {
+            if Id::of_content(&bytes) != id {
+                continue;
+            }
+            if self.float_deltas && crate::planes::predict(&bytes) {
+                bases.floats.add(id, &bytes);
+            }
+            if float_base {
+                continue;
+            }
+            if bytes.len() >= RELATED_MIN {
                 for h in shingles(&bytes) {
                     bases.index.entry(h).or_default().push(bases.items.len());
                 }
@@ -1298,6 +1346,55 @@ const RELATED_MIN: usize = 2048;
 struct Bases {
     items: Vec<(Id, Vec<u8>)>,
     index: HashMap<u64, Vec<usize>>,
+    /// E463: float contents, the candidate bases of "F" encodings.
+    floats: FloatBases,
+}
+
+/// Values a float content's sketch samples (E463).
+const FLOAT_SAMPLES: usize = 512;
+
+/// Float contents by length, each with a sketch: the high byte of
+/// `FLOAT_SAMPLES` 4-byte values taken evenly (sign and the top of the
+/// exponent for float32; for float64, every other sample). A new version
+/// of a tensor or vector table after an update keeps most of them, as
+/// updates rarely move a value by a factor of two; the shingles of "Q" do
+/// not see it, since every value's low bytes change. Two unrelated
+/// contents of one distribution agree at a few samples in ten.
+#[derive(Default)]
+struct FloatBases {
+    items: Vec<(Id, Vec<u8>, Vec<u8>)>,
+    by_len: HashMap<usize, Vec<usize>>,
+}
+
+fn float_sketch(bytes: &[u8]) -> Vec<u8> {
+    let n = bytes.len() / 4;
+    (0..FLOAT_SAMPLES.min(n))
+        .map(|k| bytes[4 * (k * n / FLOAT_SAMPLES.min(n)) + 3])
+        .collect()
+}
+
+impl FloatBases {
+    fn add(&mut self, id: Id, bytes: &[u8]) {
+        let at = self.items.len();
+        self.by_len.entry(bytes.len()).or_default().push(at);
+        self.items.push((id, bytes.to_vec(), float_sketch(bytes)));
+    }
+
+    /// The stored float content of `bytes`' length whose sketch agrees
+    /// with `bytes`' at the most samples, at least a third (not `id`, nor
+    /// one already encoded against another).
+    fn nearest(&self, id: &Id, bytes: &[u8], related: &HashSet<Id>) -> Option<(&Id, &[u8])> {
+        let sketch = float_sketch(bytes);
+        self.by_len
+            .get(&bytes.len())?
+            .iter()
+            .map(|&i| &self.items[i])
+            .filter(|(c, _, _)| c != id && !related.contains(c))
+            .map(|(c, b, s)| (s.iter().zip(&sketch).filter(|(x, y)| x == y).count(), c, b))
+            .filter(|(n, _, _)| 3 * n >= sketch.len())
+            .max_by_key(|(n, c, _)| (*n, std::cmp::Reverse(**c)))
+            .map(|(_, c, b)| (c, b.as_slice()))
+    }
 }
 
 impl Bases {
