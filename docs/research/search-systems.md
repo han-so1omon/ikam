@@ -84,10 +84,10 @@ Each would be a search-spec field (E501), off by default with today's results bi
 - Result: every result the same, keys and score bits. 25 to 45% smaller, not several times. Long queries on the served view 2 to 5 times faster at p50 (100k rows, eight words, k=10: 13.7 to 2.7 ms) and their p99 far lower; two-word queries with MaxScore faster on records. Updates 9 to 18% slower, folds 13 to 42 times faster.
 - Status: kept as an option, off by default. Block-max skipped no group on blocks either; it waits on H9.
 
-**H3. A cluster index kept balanced by SPFresh's split, merge and reassign (sources 1, 2).** Planned as **E532**.
-- Change: `search.vectors.index: exact | ivf | hnsw | clusters`. Lists of a set size as contents, boundary rows in two lists, centroids in memory, lists read when probed.
-- Expected: resident memory an order of magnitude under E389's at 1M rows, recall@10 of 0.9 or more, and recall kept after new rows drift from the trained centroids, which today needs a rebuild.
-- Status: open.
+**H3. A cluster index kept balanced by SPFresh's split, merge and reassign (sources 1, 2).** Measured in **E532**.
+- Change: `search.vectors.index: server | clusters`, with `list_rows`, `replicas`, `slack`, `probes`, `rescore`, `reassign`, `fold` and `writes`. Lists by nearest centroid as contents with a log of changes, boundary rows in up to two lists, centroids and the table of lists in memory, lists read when probed and the best candidates rescored exactly. The planned `ivf` and `hnsw` values were left out: the server's flags choose those.
+- Result: at 1M of E389's rows through `db serve`, 23.7 ms a query against exact's 168 ms at the same recall, 98 MB live against 1,742 MB (810 MB resident just after the build, freed memory the Linux allocator kept), first query 137 s. At 100k slower than exact. After half the rows drift, recall 0.956 at 16 probes where a trained IVF view gives 0.831.
+- Status: kept as an option, off by default. Open: keeping the index across restarts, giving the build's memory back, and real vectors (OfficeQA's pages, on the Mac).
 
 **H4. RaBitQ 1-bit codes with exact rescoring (sources 1, 2).** Planned as **E533**.
 - Change: `search.vectors.codes: f32 | int8 | rabitq`, with the rotation's seed stored with the view.

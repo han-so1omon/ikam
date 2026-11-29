@@ -722,15 +722,15 @@ fn handle<S: Store>(srv: &Server<S>, req: &Request) -> Response {
     })
 }
 
-/// `search` and `vsearch` (E358, `dbsearch.rs`): the keyword view is
-/// brought to the head under the writer's lock (it writes postings), then
-/// the query runs on a reader.
+/// `search` and `vsearch` (E358, `dbsearch.rs`): the keyword view, and a
+/// spec's cluster index (E532), are brought to the head under the writer's
+/// lock (they write postings and lists), then the query runs on a reader.
 fn search<S: Store>(srv: &Server<S>, name: &str, req: &Request) -> Response {
     let q = match crate::dbsearch::Query::parse(req, req.path.ends_with("/vsearch")) {
         Ok(q) => q,
         Err(r) => return r,
     };
-    let (db, bm25, spec) = {
+    let (db, bm25, clusters, spec) = {
         let mut w = srv.writer.lock().unwrap();
         let db = match open(&srv.heads, &mut w, name) {
             Ok((_, db)) => db,
@@ -740,17 +740,37 @@ fn search<S: Store>(srv: &Server<S>, name: &str, req: &Request) -> Response {
             Ok(s) => s,
             Err(r) => return r,
         };
-        match q.keyword_prefix() {
-            None => (db, None, spec),
+        let bm25 = match q.keyword_prefix() {
+            None => None,
             Some(p) => match srv.search.bm25_at(&mut w, name, p, &db, spec.as_deref()) {
-                Ok(v) => (db, Some(v), spec),
+                Ok(v) => Some(v),
                 Err(e) => return fail(e),
             },
-        }
+        };
+        // E532: a spec's cluster index, when it asks for one.
+        let clusters = match q.vector_prefix() {
+            None => None,
+            Some(vp) => match srv
+                .search
+                .clusters_at(&mut w, name, vp, &db, spec.as_deref())
+            {
+                Ok(c) => c,
+                Err(r) => return r,
+            },
+        };
+        (db, bm25, clusters, spec)
     };
     srv.read(|r| {
-        srv.search
-            .answer(r, name, &db, bm25, spec.as_deref(), &q, req)
+        srv.search.answer(
+            r,
+            name,
+            &db,
+            bm25,
+            clusters.as_deref(),
+            spec.as_deref(),
+            &q,
+            req,
+        )
     })
 }
 
@@ -1364,10 +1384,18 @@ pub(crate) mod tests {
             status(&st, "GET", "/db/s/search?q=x&prefix=t/&spec=bad%20name"),
             400
         );
-        assert_eq!(
-            status(&st, "POST", "/db/s/vsearch?prefix=v/&spec=split"),
-            400
+        // E532: vsearch takes a spec too; this one leaves vectors to the
+        // server's index (no rows under v/: no answers).
+        let r = handle(
+            &st,
+            &req(
+                "POST",
+                "/db/s/vsearch?prefix=v/&spec=split",
+                &vec_body(&[1.0]),
+                &[],
+            ),
         );
+        assert!(keys_of(&r).is_empty());
         // Each view on a ref of its own.
         let plain = crate::dbsearch::bm25_ref("s", "t/");
         let l = crate::searchspec::load(&Repo::new(store.clone()), "split")
@@ -1393,6 +1421,146 @@ pub(crate) mod tests {
             get(&again, "/db/s/search?q=2020&prefix=t/&spec=split"),
             with
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clusters_spec_searches_vectors_as_the_exact_index_does() {
+        // E532: `spec=NAME` on vsearch and fused search. A spec whose
+        // cluster index is read whole answers as the exact index does,
+        // keys and scores, through appends, changes and removals; one that
+        // reads two lists finds most of it; a spec that leaves vectors to
+        // the server answers as no spec; a query of the wrong length and
+        // rows that are not vectors are refused.
+        let dir = std::env::temp_dir().join(format!("ikam-e532-serve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let head = "apiVersion: ikam/v1\nkind: Build\nspec:\n";
+        for (name, body) in [
+            (
+                "all",
+                "  search.vectors: {index: clusters, list_rows: 16, probes: 1000000, rescore: 100000}\n",
+            ),
+            (
+                "few",
+                "  search.vectors: {index: clusters, list_rows: 16, probes: 2, rescore: 20}\n",
+            ),
+            ("weights", "  search.bm25.k1: 1.2\n"),
+        ] {
+            std::fs::write(dir.join(format!("{name}.yaml")), format!("{head}{body}")).unwrap();
+        }
+        let store = ikam_kernel::SharedStore::new(MemStore::default());
+        let st = Server::new(Repo::new(store.clone()), None);
+        for name in ["all", "few", "weights"] {
+            let src = crate::searchspec::read(&format!(
+                "{name}={}",
+                dir.join(format!("{name}.yaml")).display()
+            ))
+            .unwrap();
+            st.search
+                .add_spec(crate::searchspec::put(&mut Repo::new(store.clone()), &src).unwrap());
+        }
+        let mut seed = 532u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) % 2001) as f32 / 1000.0 - 1.0
+        };
+        let mut vec8 = || {
+            let v: Vec<f32> = (0..8).map(|_| rnd()).collect();
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            vec_body(&v.iter().map(|x| x / n).collect::<Vec<_>>())
+        };
+        let ct = [("content-type", EVENTS)];
+        let mut ev = Vec::new();
+        for i in 0..300 {
+            ev.push(Event::upsert(
+                &format!("v/{i:03}"),
+                &vec8(),
+                &format!("v{i}"),
+            ));
+            let text = if i % 3 == 0 {
+                "red apple"
+            } else {
+                "green pear"
+            };
+            ev.push(Event::upsert(
+                &format!("t/{i:03}"),
+                text.as_bytes(),
+                &format!("t{i}"),
+            ));
+        }
+        let append = |ev: &[Event]| {
+            assert_eq!(
+                handle(&st, &req("POST", "/db/s/append", &encode_events(ev), &ct)).status,
+                200
+            )
+        };
+        append(&ev);
+        let queries: Vec<Vec<u8>> = (0..8).map(|_| vec8()).collect();
+        let body = |q: &str, v: &[u8]| {
+            let r = handle(&st, &req("POST", q, v, &[]));
+            assert_eq!(r.status, 200, "{q}: {}", String::from_utf8_lossy(&r.body));
+            r.body
+        };
+        let same = |round: &str| {
+            for v in &queries {
+                for q in [
+                    "/db/s/vsearch?prefix=v/&k=10",
+                    "/db/s/search?q=apple&prefix=t/&vectors=v/&k=10",
+                ] {
+                    let want = body(q, v);
+                    assert_eq!(body(&format!("{q}&spec=all"), v), want, "{round} {q}");
+                    assert_eq!(body(&format!("{q}&spec=weights"), v), want, "{round} {q}");
+                }
+            }
+        };
+        same("built");
+        // Appends, changes and removals: the index follows them.
+        for round in 0..3 {
+            let ev: Vec<Event> = (0..60)
+                .map(|j| {
+                    let id = format!("u{round}.{j}");
+                    match j % 3 {
+                        0 => Event::remove(&format!("v/{:03}", (j * 7 + round) % 300), false, &id),
+                        1 => {
+                            Event::upsert(&format!("v/{:03}", (j * 11 + round) % 300), &vec8(), &id)
+                        }
+                        _ => Event::upsert(&format!("v/n{round}.{j}"), &vec8(), &id),
+                    }
+                })
+                .collect();
+            append(&ev);
+            same(&format!("round {round}"));
+        }
+        // Two lists of up to 32 rows, 20 rescored: most of the exact top 10
+        // (59 of 80 here).
+        let mut hit = 0;
+        for v in &queries {
+            let want = keys_of(&handle(
+                &st,
+                &req("POST", "/db/s/vsearch?prefix=v/&k=10", v, &[]),
+            ));
+            let got = keys_of(&handle(
+                &st,
+                &req("POST", "/db/s/vsearch?prefix=v/&k=10&spec=few", v, &[]),
+            ));
+            assert_eq!(got.len(), 10);
+            hit += got.iter().filter(|k| want.contains(k)).count();
+        }
+        assert!(hit >= 48, "{hit} of 80");
+        // Refusals.
+        let status = |q: &str, b: &[u8]| handle(&st, &req("POST", q, b, &[])).status;
+        let short = vec_body(&[1.0, 0.0]);
+        assert_eq!(status("/db/s/vsearch?prefix=v/&spec=all", &short), 400);
+        assert_eq!(
+            status("/db/s/vsearch?prefix=v/&spec=nope", &queries[0]),
+            404
+        );
+        assert_eq!(status("/db/s/vsearch?prefix=t/&spec=all", &queries[0]), 422);
+        append(&[Event::upsert("v/zz", b"abc", "bad")]);
+        assert_eq!(status("/db/s/vsearch?prefix=v/&spec=all", &queries[0]), 422);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,0 +1,12 @@
+# E532: vsearch reads a cluster index (lists kept balanced as rows
+# change) in place of the server's own; the kernel's defaults otherwise.
+apiVersion: ikam/v1
+kind: Build
+metadata:
+  name: clusters
+  labels:
+    experiment: E532
+spec:
+  search:
+    vectors:
+      index: clusters

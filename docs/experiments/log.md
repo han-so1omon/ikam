@@ -10719,13 +10719,64 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `cargo run --release --example bm25_blocks -- readmes DIR` and `cargo run --release --example bm25_blocks -- zipf 100000` (`BLOCK_GROUPS`, `PRUNINGS`, `UPDATES=0` and `QUERIES=0` as its comment says); `cargo test --release --test bm25_blocks`.
 
 ### E532 vector-clusters (a cluster index kept balanced as rows change, read list by list)
-- Branch / parent: exp/532-vector-clusters / main
+- Branch / parent: exp/532-vector-clusters / exp/536-bm25-fold (E536)
 - Question: the IVF view (E253, E325) keeps its centroids as trained, so data that drifts needs a rebuild, and `db serve` holds every vector or code in memory (E389: 1.7 GB exact, 1.9 GB HNSW at 1M rows of 384 dimensions; HNSW built in 400-797 s). Can a cluster index whose lists are contents, kept balanced by SPFresh's split, merge and reassign, answer from its centroids and the lists a query probes, at HNSW's recall with a small resident set?
 - Hypothesis: lists of a set size with boundary rows in two lists, centroids in memory and lists read when probed bring resident memory an order of magnitude under E389's at 1M rows, at recall@10 of 0.9 or more, and keep recall after half the rows are new and drawn from a shifted distribution. (Source: search-systems.md sources 1 and 2: Kosha's `kosha-vector-spfresh`, turbopuffer's ANN v3 post; the SPFresh abstract in exp/259's note.)
-- Change (planned): `search.vectors.index: exact | ivf | hnsw | clusters`, with `list_rows`, `replicas` and `probes`; splits by balanced 2-means past twice `list_rows`, merges under a quarter of it, and reassignment of a split list's neighbours, as edits of the IVF view's graph.
-- Result: not yet run.
-- Verdict: planned.
-- Measure: recall@10 against exact, p50 and p99 cold and warm, resident MB, build time, cost of 1,000 inserts, recall after drift; E389's 1M rows and OfficeQA's page vectors (E500).
+- Change (`src/clusters.rs`, opt-in; nothing indexes this way unless a caller asks):
+  - `Repo::clusters_build`, `clusters_update` (from one database to the next: the rows new, changed or gone under the prefix), `clusters_load` (a `ClusterIndex`: the centroids and the table of lists, nothing more), `ClusterIndex::search`, `clusters_check` and `clusters_stats`. `ClusterSpec { list_rows: 1000, replicas: 2, slack: 0.1, probes: 16, rescore: 100, reassign: 8, fold: 0.1, writes: Plain, threads: 1 }`.
+  - A row goes to the list of its nearest centroid, and to up to `replicas - 1` more whose centroid is within `slack` of the nearest's distance and not nearer a list already chosen than to the row (SPANN's two rules). A list past twice `list_rows` splits by a balanced 2-means; one under a quarter is merged into its neighbours; after a split the rows of the `reassign` lists nearest it are placed again where a new centroid could take them. A row whose two new centroids are both farther than its own list's, by the slack, cannot move and is skipped: the same index (table hashes equal at 100k and 1M), and half the build time at 1M with `list_rows` 500.
+  - Each list is one content of keys and int8 codes; changes since it was written go to one log graph labelled by list and row, and a list is written again when it splits or its changes pass `fold` times `list_rows`. Decisions after the first placement read the codes, never the database. A query reads the `probes` lists nearest it with their changes, scores the codes and rescores the best `rescore` with the exact vectors, scored as the server's exact index scores them.
+  - The index's contents are stored plain by default (E536's setting, `writes`): planned as slices or templates of earlier chunks, after a few updates a query read three times the bytes and took four times as long, since a log chunk is read with the chunks it was planned against.
+  - Search-spec keys (E501's): `search.vectors.index: server | clusters` (default `server`: the server's own exact or `--hnsw` index, as before), and `search.vectors.list_rows`, `replicas`, `slack`, `probes`, `rescore`, `reassign`, `fold` and `writes` (the kernel's defaults). `vsearch` now takes `spec=`; with a clusters spec, `vsearch` and fused `search` read the spec's cluster index, built at its first query and brought to the head under the writer's lock at later ones. It is kept in memory for each database, prefix and the keys that shape it (specs that differ only in `probes` or `rescore` share one), not across restarts. The plan's `ivf` and `hnsw` values were left out: the server's own flags choose those.
+- Tests: `tests/vector_clusters.rs`: 1,500 rows of 16 dimensions near 12 centres and ten rounds of new rows from 12 others, removals and changes, with lists written whole at every change, folded after a fifth of `list_rows` and kept in the log until they split: reading every list answers as an exact scan does, keys and score bits, after the build and every round; the index checks clean (every row in one to `replicas` lists with its own code, lists within their bounds, the table, log and rows graph agreeing); an update with nothing under the prefix keeps the index; 3 probes find at least 150 of the exact 200. Threads give the same build; an emptied index, rows arriving into it and 400 copies of one vector keep working. `dbserve`: `a_clusters_spec_searches_vectors_as_the_exact_index_does` (300 rows of 8 dimensions: a spec that reads every list answers `vsearch` and fused `search` byte for byte as no spec does, after the build and three rounds of edits; 2 probes find 59 of 80; a short query 400, an unknown spec 404, text rows and a 3-byte row 422). `searchspec`: an index-only spec gives the kernel's defaults, every key read back from its lock, keys without the index build nothing, eight bad values refused.
+- Result (a 4-core cloud Xeon, 15 GB; E389's rows: 384 f32s, unit vectors near 1,000 centres, noise 0.05 a value; 200 queries from the same centres, k=10, rescore 100; recall@10 against an exact scan; `examples/vector_clusters.rs` with the store in memory, best of three p50; one run each):
+
+  | rows, `list_rows` | build | lists (rows in each) | lists a row is in | index in memory | stored |
+  |---|---|---|---|---|---|
+  | 100k, 500 | 5.0 s | 202 (287 to 971) | 1.33 | 0.32 MB | 33 MB |
+  | 100k, 1,000 | 4.7 s | 101 (965 to 1,980) | 1.59 | 0.16 MB | 38 MB |
+  | 100k, 2,000 | 5.0 s | 53 (2,466 to 3,956) | 1.79 | 0.08 MB | 43 MB |
+  | 1M, 500 | 140.5 s (270.6 s placing every neighbour row again) | 1,693 (125 to 1,000) | 1.00 | 2.68 MB | 251 MB |
+  | 1M, 1,000 | 67.4 s (78.6 s) | 982 (270 to 1,999) | 1.00 | 1.56 MB | 176 MB |
+
+  Recall@10 and query p50 by lists read (`probes`):
+
+  | rows, `list_rows` | 4 | 8 | 16 | 32 | 64 |
+  |---|---|---|---|---|---|
+  | 100k, 500 | 0.957, 5.5 ms | 0.977, 8.0 ms | 0.986, 12.8 ms | 0.996, 22.8 ms | 1.000, 43.0 ms |
+  | 100k, 1,000 | 0.934, 8.2 ms | 0.966, 13.5 ms | 0.992, 23.8 ms | 0.998, 45.9 ms | 1.000, 106.8 ms |
+  | 100k, 2,000 | 0.919, 14.6 ms | 0.974, 26.2 ms | 0.995, 49.3 ms | 1.000, 115.9 ms | 1.000, 184.2 ms |
+  | 1M, 500 | 1.000, 8.0 ms | 1.000, 10.8 ms | 1.000, 16.9 ms | 1.000, 28.2 ms | 1.000, 56.9 ms |
+  | 1M, 1,000 | 1.000, 9.7 ms | 1.000, 14.5 ms | 1.000, 22.9 ms | 1.000, 42.7 ms | 1.000, 92.1 ms |
+
+  A query at 4 probes read 323 objects and 1.1 MB at 100k (`list_rows` 500), 476 and 1.3 MB at 1M.
+
+  1,000 new rows (from the same centres, `list_rows` 500): 105 ms and 0.35 MB stored at 100k (202 lists before and after), 3.1 s and 5.0 MB at 1M (1,693 lists to 1,696); into an IVF view of as many lists, 11.1 s and 0.41 MB at 100k and 448.8 s and 0.64 MB at 1M.
+
+  Drift (100k rows: an index built on 50k, then 50k rows from centres moved to cosine 0.5 of the first, in ten rounds of 5,000, `list_rows` 500): the cluster index went from 102 to 201 lists (424 to 995 rows each) in 18.1 s of updates and 289 MB stored; an IVF view of 102 lists kept its 102 (743 to 1,244 rows) in 36.5 s and 13 MB.
+
+  | after drift, probes | 4 | 8 | 16 | 32 | 64 |
+  |---|---|---|---|---|---|
+  | cluster index: recall, p50 | 0.842, 5.4 ms | 0.910, 7.8 ms | 0.956, 12.4 ms | 0.984, 22.1 ms | 0.995, 42.3 ms |
+  | IVF view (trained centroids): recall, p50 | 0.610, 3.5 ms | 0.721, 3.9 ms | 0.831, 4.9 ms | 0.933, 6.3 ms | 0.992, 8.9 ms |
+
+  The IVF view's queries read 487 KB at every probe count, against the cluster index's 1.2 to 11.7 MB: faster, and wrong about the moved rows.
+
+  Through `db serve` (`experiments/vectors-1m/vec_1m.py`, E389's harness; a fresh server per mode, the first query builds the index, 199 more timed one by one over HTTP; memory is the server's resident set after the first query):
+
+  | rows | index | first query (the build) | resident after it (peak) | query p50 / p99 | recall@10 | store |
+  |---|---|---|---|---|---|---|
+  | 100k | exact (the server's) | 1.7 s | 205 MB | 19.1 / 26.1 ms | 1.0 | 163 MB |
+  | 100k | clusters | 8.7 s | 293 MB (304) | 24.0 / 39.8 ms | 0.994 | +39 MB |
+  | 1M | exact | 19.9 s | 1,742 MB | 168.0 / 207.4 ms | 1.0 | 1,671 MB |
+  | 1M | clusters | 137.4 s | 810 MB (925) | 23.7 / 35.0 ms | 1.0 | +244 MB |
+
+  Loading took 60 and 766 s cumulative (E389: 74 and 536 s; part of the 1M load shared the machine with a 1M example run).
+- Found: the 810 MB after the 1M build is mostly memory the build freed and the Linux allocator (glibc) kept. A second server on the same store built in 115.1 s to 800 MB resident, and `malloc_trim(0)`, called from gdb (not in the code), took it to 98 MB. The exact index's 1,742 MB is its vectors (1,536 MB) and stays. macOS's allocator returns freed memory its own way (not measured).
+- Trade-off: at 1M rows through the server the cluster index answers in 23.7 ms against the exact index's 168 ms, with the same recall on these rows, and holds 98 MB live against 1,742 MB. For that its first query builds for 137 s (exact 20 s; HNSW 400 to 797 s in E389), its contents add 15% to the store (244 MB), and on Linux the build's freed memory stays with the server (810 MB) until trimmed. At 100k it is slower than exact (24.0 against 19.1 ms, recall 0.994) and holds more after its build, so it pays only on large tables. Against E389's HNSW at 1M (about 1.1 ms, recall 0.842 to 0.913, 1.9 GB) it is about 20 times slower per query, finds more of the exact answers on these rows and holds a twentieth of the memory live. After drift it keeps recall where a trained IVF view loses it (0.956 against 0.831 at 16 probes) for 2.6 times the query time and 22 times the bytes written by the updates (289 against 13 MB). `list_rows` 1,000 is the default: at 1M it builds in half the time of 500 and stores 30% less; 500 answers 18 to 38% faster at the same probes there. Hypothesis: memory an order of magnitude under E389's is met for what the server holds live (98 MB; 1.6 MB for the index itself), not for its resident set just after a build on Linux (810 MB); recall@10 of 0.9 or more is met at every probe count measured (0.919 to 0.957 at 4 probes at 100k, 1.000 at 1M); recall after drift is 0.91 to 0.96 at 8 to 16 probes.
+- Verdict: **kept as an option** (`search.vectors.index: clusters` in a search spec; the server's own index by default): for a large table whose vectors change and whose server memory matters. HNSW stays the fastest per query. Next: keep the index across restarts (its contents are already in the store), give the build's memory back, and real vectors on the Mac.
+- Not measured: the Mac; real embeddings, including OfficeQA's page vectors (E500; on the Mac): E389's synthetic rows sit about a thousand to a centre at 1M, so each list stays inside one centre and four lists find every answer, an easy case for lists and a hard one for HNSW (0.842), while at 100k (a hundred to a centre) lists cross centres and recall at 4 probes falls to 0.92 to 0.96; drift at 1M; keeping the index across restarts (as `--keep-search` keeps BM25 views); a build or update off the writer's lock (E394's problem); `replicas` and `slack` other than 2 and 0.1, and `rescore` other than 100; why an IVF view's update of 1,000 rows took 449 s at 1M; more than one run each.
+- Run: `cargo run --release --example vector_clusters -- 100000 384` and `-- 1000000 384` (`LIST_ROWS=500,1000,2000`, `PROBES=4,8,16,32,64`; `DRIFT=0 IVF=0` at 1M except for the 1,000-row line); `python3 -I experiments/vectors-1m/vec_1m.py WORK OUT.jsonl 100000,1000000 "exact=BIN:;clusters=BIN:--search-spec clusters=experiments/vectors-1m/clusters.yaml" 200`; `cargo test --release --test vector_clusters`.
 
 ### E533 rabitq-codes (1-bit codes with exact rescoring)
 - Branch / parent: exp/533-rabitq-codes / main

@@ -8,6 +8,7 @@ mod abbrev;
 pub mod answers;
 pub mod backends;
 pub mod bm25;
+pub mod clusters;
 mod chunk_delta;
 mod chunk_refs;
 mod claims;
