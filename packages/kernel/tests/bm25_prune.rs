@@ -195,3 +195,45 @@ fn pruning_names_round_trip() {
     assert_eq!(Pruning::from_name("wand"), None);
     assert_eq!(Pruning::default(), Pruning::None);
 }
+
+/// E530 in a search spec (E501): a spec's pruning gives the spec's own
+/// search, to the bit, with its weights, split terms and df cut.
+#[test]
+fn a_spec_with_pruning_searches_as_without() {
+    use ikam_kernel::bm25::{Bm25Spec, Split};
+    let vocab = 200;
+    let mut rng = Lcg(5302);
+    let mut repo = Repo::new(MemStore::default());
+    let empty = repo.db_empty().unwrap();
+    let events: Vec<Event> = (0..700)
+        .map(|i| {
+            let k = format!("doc/{i:04}");
+            let t = format!("{} fy{}", text(&mut rng, vocab), 1990 + i % 30);
+            Event::upsert(&k, t.as_bytes(), &k)
+        })
+        .collect();
+    let db = repo.db_append(&empty, &events).unwrap();
+    let spec = Bm25Spec {
+        k1: 1.2,
+        b: 0.75,
+        split: vec![Split::LetterDigit],
+        max_df: Some(0.5),
+        ..Bm25Spec::default()
+    };
+    let live = repo.bm25_live_build_spec(&db, "doc/", 100, &spec).unwrap();
+    let mut qs = queries(&mut rng, vocab);
+    qs.push("fy2001 w3 w40".into());
+    for q in &qs {
+        for k in [1, 10, 100] {
+            let want = repo.bm25_live_search_spec(&live, q, k, &spec).unwrap();
+            for p in [Pruning::MaxScore, Pruning::BlockMax] {
+                let s = Bm25Spec {
+                    pruning: p,
+                    ..spec.clone()
+                };
+                let got = repo.bm25_live_search_spec(&live, q, k, &s).unwrap();
+                assert_eq!(bits(&got), bits(&want), "{p:?} {q:?} k={k}");
+            }
+        }
+    }
+}

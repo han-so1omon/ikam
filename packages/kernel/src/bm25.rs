@@ -136,6 +136,10 @@ pub struct Bm25Spec {
     /// entry with the longest prefix of its key (none if no entry is one).
     /// Its terms count in the row's length.
     pub context: BTreeMap<String, String>,
+    /// How a query finds its best rows (E530): the same rows and score
+    /// bits either way, `None` scoring every posting. Query time only, so
+    /// it is not part of the view.
+    pub pruning: Pruning,
 }
 
 /// Where a term is split (E501).
@@ -156,6 +160,7 @@ impl Default for Bm25Spec {
             drop: Default::default(),
             max_df: None,
             context: BTreeMap::new(),
+            pruning: Pruning::None,
         }
     }
 }
@@ -1235,6 +1240,9 @@ impl<S: Store> Repo<S> {
         k: usize,
         spec: &Bm25Spec,
     ) -> Result<Vec<(String, f32)>, Error> {
+        if spec.pruning != Pruning::None {
+            return Ok(self.bm25_live_pruned(v, query, k, spec)?.0);
+        }
         let (rows, total) = self.bm25_stats(&v.delta)?;
         let (n, avg) = (rows as f32, total as f32 / rows.max(1) as f32);
         let q = spec.query_terms(query);
@@ -1280,9 +1288,24 @@ impl<S: Store> Repo<S> {
         if pruning == Pruning::None {
             return Ok((self.bm25_live_search(v, query, k)?, Counts::default()));
         }
+        let spec = Bm25Spec {
+            pruning,
+            ..Bm25Spec::default()
+        };
+        self.bm25_live_pruned(v, query, k, &spec)
+    }
+
+    /// `bm25_live_search_spec` by `spec.pruning`, and what it scored.
+    fn bm25_live_pruned(
+        &self,
+        v: &Bm25Live,
+        query: &str,
+        k: usize,
+        spec: &Bm25Spec,
+    ) -> Result<(Vec<(String, f32)>, Counts), Error> {
         let (rows, total) = self.bm25_stats(&v.delta)?;
         let (n, avg) = (rows as f32, total as f32 / rows.max(1) as f32);
-        let q: std::collections::BTreeSet<String> = terms(query).collect();
+        let q = spec.query_terms(query);
         let base = self.bm25_encoded(&v.base.root, q.iter())?;
         let delta = self.bm25_encoded(&v.delta, q.iter())?;
         let marked: std::collections::HashSet<String> = if base.is_empty() {
@@ -1313,7 +1336,7 @@ impl<S: Store> Repo<S> {
                 all.extend(b);
                 p = all;
             }
-            if !p.is_empty() {
+            if !p.is_empty() && spec.df_ok(p.len(), n) {
                 lists.push(p);
             }
         }
@@ -1328,13 +1351,23 @@ impl<S: Store> Repo<S> {
             })
             .collect();
         let w = prune::Weights {
-            k1: K1,
-            b: B,
+            k1: spec.k1,
+            b: spec.b,
             avg: avg.max(1.0),
         };
         let mut counts = Counts::default();
-        let top = prune::top_k(&terms, &w, k, pruning, |a, b| a.cmp(b), &mut counts)
-            .ok_or(Error::Decode("bm25 weights"))?;
+        let order = |a: &str, b: &str| a.cmp(b);
+        let top = match prune::top_k(&terms, &w, k, spec.pruning, order, &mut counts) {
+            Some(top) => top,
+            // Weights no bound holds for: every posting, as without pruning.
+            None => {
+                let plain = Bm25Spec {
+                    pruning: Pruning::None,
+                    ..spec.clone()
+                };
+                return Ok((self.bm25_live_search_spec(v, query, k, &plain)?, counts));
+            }
+        };
         let top = top
             .into_iter()
             .map(|(key, s)| (key.to_string(), s))

@@ -63,7 +63,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ikam_kernel::bm25::{Analyzer, Bm25Spec, Split};
+use ikam_kernel::bm25::{Analyzer, Bm25Spec, Pruning, Split};
 use ikam_kernel::spec::{self, Key, Loc, Local, RefKind, Spec, SpecKind, Ty, Value};
 use ikam_kernel::{Id, Object, Repo, Store};
 
@@ -83,6 +83,13 @@ pub const SEARCH_KEYS: &[Key] = &[
         default: "0.4",
         doc: "BM25 length normalization (0 to 1; Anserini's 0.4)",
         since: "E501",
+    },
+    Key {
+        name: "search.bm25.pruning",
+        ty: Ty::Word(&["none", "maxscore", "block-max"]),
+        default: "none",
+        doc: "how a query finds its best rows: none scores every posting, maxscore and block-max skip those that cannot reach the top k (the same rows and scores)",
+        since: "E530",
     },
     Key {
         name: "search.terms.stem",
@@ -266,6 +273,9 @@ fn build<S: Store>(
         return Err("search.bm25.b is 0 to 1".into());
     }
     s.b = b as f32;
+    let pruning = word("search.bm25.pruning")?;
+    s.pruning =
+        Pruning::from_name(&pruning).ok_or("search.bm25.pruning is none, maxscore or block-max")?;
     let stem = word("search.terms.stem")?;
     s.stem = Analyzer::named(&stem).ok_or("search.terms.stem is plain, plural or porter")?;
     let Value::List(rules) = get("search.terms.split")? else {
@@ -558,6 +568,7 @@ mod tests {
                 "camel is not one of letter-digit",
             ),
             ("search.terms.stem: snowball", "snowball is not one of"),
+            ("search.bm25.pruning: wand", "wand is not one of"),
             ("search.query.max_df: 0", "max_df"),
             ("search.query.drop: file:local:missing.txt", "missing.txt"),
             (
@@ -638,6 +649,51 @@ mod tests {
         repo.commit(&spec_ref("y"), tree, "bad").unwrap();
         let e = load(&repo, "y").unwrap_err();
         assert!(e.contains("unknown keys: search.bm25.k9"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// E530: pruning is a query-time key: the plain view, the setting read
+    /// back from the lock, and a lock kept before the key searches as it
+    /// did.
+    #[test]
+    fn a_pruning_spec_searches_the_plain_view() {
+        let d = temp("pruning");
+        let mut repo = Repo::new(MemStore::default());
+        for (name, want) in [
+            ("none", Pruning::None),
+            ("maxscore", Pruning::MaxScore),
+            ("block-max", Pruning::BlockMax),
+        ] {
+            let text = build_yaml(&format!("search.bm25.pruning: {name}"));
+            let l = put_text(&mut repo, &d, name, &text).unwrap();
+            assert_eq!(l.spec.pruning, want);
+            assert!(l.view.is_none());
+            assert_eq!(load(&repo, name).unwrap().unwrap().spec, l.spec);
+        }
+        // A lock with every key but pruning, as one kept before E530: the
+        // key's default fills in.
+        let l = put_text(&mut repo, &d, "old", &build_yaml("search.bm25.k1: 1.2")).unwrap();
+        let text = String::from_utf8(repo.read_content(&l.id).unwrap()).unwrap();
+        let old: String = text
+            .lines()
+            .filter(|l| !l.contains("search.bm25.pruning"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_ne!(old, text);
+        let id = repo.put_content(old.as_bytes()).unwrap().id;
+        let tree = repo
+            .put(
+                &Object::tree(vec![ikam_kernel::TreeEntry {
+                    name: "lock".into(),
+                    kind: ikam_kernel::Kind::File,
+                    id,
+                }])
+                .unwrap(),
+            )
+            .unwrap();
+        repo.commit(&spec_ref("kept"), tree, "kept").unwrap();
+        let back = load(&repo, "kept").unwrap().unwrap();
+        assert_eq!((back.spec.k1, back.spec.pruning), (1.2, Pruning::None));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
