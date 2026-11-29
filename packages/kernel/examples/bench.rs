@@ -862,6 +862,10 @@ struct Counting;
 static SHORT_RECORDS: AtomicBool = AtomicBool::new(false);
 /// `--markup-layers` (E112): `Repo::markup_layers` on every store.
 static MARKUP_LAYERS: AtomicBool = AtomicBool::new(false);
+/// `--write-frames` (E460, an option, off): every store frames new
+/// contents on write (`content_contexts`), finds the base by sketch
+/// (`sketch_bases`) and writes frames at zstd level 9 (`frame_level`).
+static WRITE_FRAMES: AtomicBool = AtomicBool::new(false);
 /// `--planner FILE` (E425, an option, off): a learned planner's model.
 static PLANNER: std::sync::OnceLock<Option<std::sync::Arc<ikam_kernel::planner::Planner>>> =
     std::sync::OnceLock::new();
@@ -875,6 +879,9 @@ static PLAN_LOG: std::sync::OnceLock<
 /// Set the learned planner's options on a new store (E425).
 fn planner_options(repo: &mut Repo<MemStore>, log: bool) {
     repo.planner = PLANNER.get().cloned().flatten();
+    if WRITE_FRAMES.load(Relaxed) {
+        (repo.content_contexts, repo.sketch_bases, repo.frame_level) = (true, true, 9);
+    }
     if log {
         repo.plan_log = PLAN_LOG.get().and_then(|l| l.as_ref()).map(|l| l.1.clone());
     }
@@ -1742,6 +1749,7 @@ fn main() {
     let json = args.iter().any(|a| a == "--json");
     SHORT_RECORDS.store(args.iter().any(|a| a == "--short-records"), Relaxed);
     MARKUP_LAYERS.store(args.iter().any(|a| a == "--markup-layers"), Relaxed);
+    WRITE_FRAMES.store(args.iter().any(|a| a == "--write-frames"), Relaxed);
     let value = |flag: &str| args.iter().position(|a| a == flag).map(|i| &args[i + 1]);
     PLANNER
         .set(value("--planner").map(|f| {

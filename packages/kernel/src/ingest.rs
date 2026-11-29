@@ -104,8 +104,11 @@ impl<S: Store> Repo<S> {
             if self.object_templates || !self.writing_object {
                 candidates.extend(self.template_candidates(bytes)?);
             }
-            // E448: a tree or chunk version as a frame against its base.
-            if self.object_contexts && self.writing_object {
+            // E448: a tree or chunk version as a frame against its base;
+            // E460: any other content too.
+            if (self.object_contexts && self.writing_object)
+                || (self.content_contexts && !self.writing_object)
+            {
                 frame = self.object_context_frame(bytes)?;
             }
         }
@@ -119,6 +122,7 @@ impl<S: Store> Repo<S> {
             && best.as_ref().is_none_or(|b| score < b.0)
         {
             self.materialize(id, &q, bytes)?;
+            self.note_frame(bytes, Id::from_bytes(q[1..33].try_into().unwrap()));
             return Ok(Put {
                 id,
                 form: Form::Blob,

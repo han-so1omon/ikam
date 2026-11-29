@@ -25,8 +25,14 @@
 //! whole itself and becomes the next base. gc keeps a frame's base (`needs`
 //! names it), the drop of a stored copy at ingest checks it (`is_needed`),
 //! and repack re-plans frames like any other encoding.
+//!
+//! E460: with `Repo::content_contexts` any new content may be framed the
+//! same way, not only an object's; with `Repo::sketch_bases` the bases are
+//! found by a resemblance sketch (`sketch.rs`) in place of the seed index's
+//! shared-seed counts; `Repo::frame_level` sets the frames' zstd level.
 
 use crate::dict::{contexts, zstd_frame};
+use crate::sketch::{self, SketchIndex};
 use crate::{Error, Id, Repo, Store, matcher};
 
 /// Related contents tried as a base, most related first.
@@ -45,6 +51,35 @@ impl<S: Store> Repo<S> {
         if bytes.len() < FRAME_MIN {
             return Ok(None);
         }
+        let bases = match self.sketch_bases && self.seed_scope.is_none() {
+            true => self.sketch_shortlist(bytes)?,
+            false => self.seed_shortlist(bytes)?,
+        };
+        let mut best: Option<(Vec<u8>, f64)> = None;
+        for base in bases {
+            let Ok(context) = self.related_base(&base) else {
+                continue;
+            };
+            // Decode work: the frame's output and its base, both zstd.
+            let work = (bytes.len() + context.len()) as f64;
+            if self.read_weight * work >= best.as_ref().map_or(f64::MAX, |b| b.1) {
+                continue;
+            }
+            let Some(z) = zstd_frame(bytes, &context, self.frame_level) else {
+                continue;
+            };
+            let q = [&b"Q"[..], base.as_bytes(), &z].concat();
+            let score = q.len() as f64 + self.read_weight * work;
+            if best.as_ref().is_none_or(|b| score < b.1) {
+                best = Some((q, score));
+            }
+        }
+        Ok(best)
+    }
+
+    /// E448: the stored blobs sharing the most seeds with `bytes`, a
+    /// frame's own base in its place.
+    fn seed_shortlist(&mut self, bytes: &[u8]) -> Result<Vec<Id>, Error> {
         self.ensure_index()?;
         let (near, _) = matcher::neighbors(bytes, self.index.as_ref().unwrap(), BASES);
         let mut bases: Vec<Id> = Vec::new();
@@ -67,25 +102,65 @@ impl<S: Store> Repo<S> {
                 bases.push(b);
             }
         }
-        let mut best: Option<(Vec<u8>, f64)> = None;
-        for base in bases {
-            let Ok(context) = self.related_base(&base) else {
+        Ok(bases)
+    }
+
+    /// E460: the bases the sketch index holds for contents resembling
+    /// `bytes`, newest first among equals.
+    fn sketch_shortlist(&mut self, bytes: &[u8]) -> Result<Vec<Id>, Error> {
+        self.ensure_sketches()?;
+        Ok(match sketch::sketch(bytes) {
+            Some(s) => self.sketches.as_ref().unwrap().bases(&s, BASES),
+            None => Vec::new(),
+        })
+    }
+
+    /// Entries the sketch index holds now; 0 when none is built (E460).
+    pub fn sketch_index_entries(&self) -> usize {
+        self.sketches.as_ref().map_or(0, |i| i.entries())
+    }
+
+    /// Note that `bytes`, just stored as a frame against `base`, resembles
+    /// it: its later versions find `base` (a frame is never a base).
+    pub(crate) fn note_frame(&mut self, bytes: &[u8], base: Id) {
+        if let Some(index) = &mut self.sketches
+            && let Some(s) = sketch::sketch(bytes)
+        {
+            index.add(&s, base);
+        }
+    }
+
+    /// Build the sketch index from the store, in id order, if it is not
+    /// built: every content stored plain is its own base, every frame
+    /// names its base.
+    pub(crate) fn ensure_sketches(&mut self) -> Result<(), Error> {
+        if self.sketches.is_some() {
+            return Ok(());
+        }
+        let mut index = SketchIndex::default();
+        let mut ids = self.store.ids()?;
+        ids.sort();
+        for id in ids {
+            let stored = self.store.read(&id)?;
+            let base = match stored.first() {
+                Some(b'Q') => match contexts(&stored).first() {
+                    Some(c) => Id::from_bytes((*c).try_into().unwrap()),
+                    None => continue,
+                },
+                Some(b'M' | b'S') => continue,
+                _ if crate::dict::is_plain(&stored) => id,
+                _ => continue, // objects, records
+            };
+            let Ok(bytes) = self.decode_plain(&id, &stored) else {
                 continue;
             };
-            // Decode work: the frame's output and its base, both zstd.
-            let work = (bytes.len() + context.len()) as f64;
-            if self.read_weight * work >= best.as_ref().map_or(f64::MAX, |b| b.1) {
-                continue;
-            }
-            let Some(z) = zstd_frame(bytes, &context, self.level) else {
-                continue;
-            };
-            let q = [&b"Q"[..], base.as_bytes(), &z].concat();
-            let score = q.len() as f64 + self.read_weight * work;
-            if best.as_ref().is_none_or(|b| score < b.1) {
-                best = Some((q, score));
+            if bytes.len() >= FRAME_MIN
+                && let Some(s) = sketch::sketch(&bytes)
+            {
+                index.add(&s, base);
             }
         }
-        Ok(best)
+        self.sketches = Some(index);
+        Ok(())
     }
 }

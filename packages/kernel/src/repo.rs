@@ -370,6 +370,22 @@ pub struct Repo<S: Store> {
     /// slice, template and plain plans (E448, `chunk_delta.rs`). Off by
     /// default, when only repack writes "Q". Reads accept it either way.
     pub object_contexts: bool,
+    /// Also store a new file content (not only a tree or graph chunk) as a
+    /// "Q" frame against the most related stored content when that scores
+    /// below every other plan (E460). Off by default.
+    pub content_contexts: bool,
+    /// Find the bases `object_contexts` and `content_contexts` frame
+    /// against through a resemblance sketch index (E460, `sketch.rs`:
+    /// super-features, the newest bases kept per feature) instead of the
+    /// seed index's shared-seed counts. Off by default. With a
+    /// `seed_scope` the seed index is used either way.
+    pub sketch_bases: bool,
+    /// The zstd level of the frames `object_contexts` and
+    /// `content_contexts` write (E460). The default is ingest's own fast
+    /// level (`dict::MEASURE_LEVEL`, 3), as E448 wrote them; higher levels
+    /// give smaller frames for more write CPU. Reads are the same.
+    pub frame_level: i32,
+    pub(crate) sketches: Option<crate::sketch::SketchIndex>,
     /// Bounds on the chunk sizes of the prolly trees `put_graph` and the
     /// graph edits cut (E448; E447's `(min, max)` is
     /// `ChunkSizes::uniform(min, max)`, E451). The default is the fixed
@@ -505,6 +521,10 @@ impl<S: Store> Repo<S> {
             seed_index_max: 0,
             lean_ledger: false,
             object_contexts: false,
+            content_contexts: false,
+            sketch_bases: false,
+            frame_level: crate::dict::MEASURE_LEVEL,
+            sketches: None,
             graph_chunks: Default::default(),
             writing_object: false,
             hints: Default::default(),
@@ -907,6 +927,9 @@ impl<S: Store> Repo<S> {
         r.float_planes = self.float_planes;
         r.tensor_cuts = self.tensor_cuts;
         r.object_contexts = self.object_contexts;
+        r.content_contexts = self.content_contexts;
+        r.sketch_bases = self.sketch_bases;
+        r.frame_level = self.frame_level;
         r.graph_chunks = self.graph_chunks;
         r.net_chunk_policy = self.net_chunk_policy.clone();
         r.net_bounds = self.net_bounds.clone();
@@ -924,11 +947,13 @@ impl<S: Store> Repo<S> {
     pub fn set_seed_scope(&mut self, scope: Option<Vec<Id>>) {
         self.seed_scope = scope;
         self.index = None;
+        self.sketches = None;
     }
 
     pub(crate) fn reset_projections(&mut self) {
         self.index = None;
         self.chunk_index = None;
+        self.sketches = None;
         *self.ledger.write().unwrap_or_else(|e| e.into_inner()) = None;
         self.dict = OnceLock::new();
         *self.needed.lock().unwrap() = None;
@@ -1068,10 +1093,18 @@ impl<S: Store> Repo<S> {
         encoded: &[u8],
         bytes: &[u8],
     ) -> Result<(), Error> {
-        if self.write(id, encoded)?
-            && let Some(index) = &mut self.index
-        {
-            index.add(id, bytes);
+        if self.write(id, encoded)? {
+            if let Some(index) = &mut self.index {
+                index.add(id, bytes);
+            }
+            // E460: a content stored plain may be a base; a frame names
+            // its own base (`note_frame`).
+            if let Some(sketches) = &mut self.sketches
+                && !matches!(encoded.first(), Some(b'Q' | b'M' | b'S'))
+                && let Some(s) = crate::sketch::sketch(bytes)
+            {
+                sketches.add(&s, id);
+            }
         }
         Ok(())
     }

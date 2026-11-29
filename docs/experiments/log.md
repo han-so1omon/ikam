@@ -9812,3 +9812,78 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - `cargo test --release` in `packages/compute`: 45 pass (39 before and 6 new), 0 fail; clippy `--release --all-targets -D warnings` clean there. The kernel is unchanged by E458 (no file under `packages/kernel` differs from E457's commit), so its checks ran on that same tree in E457's worktree, sharing its build: `cargo test --release --features embed --no-fail-fast` 552 pass, 0 fail, 6 ignored; clippy `--release --features embed --all-targets -D warnings` clean. Fixed bench: north_score 0.3060, sharing_kernel 0.9496, all 14 corpora exact and fsck clean. Privacy scan exit 0. Formatting: rustfmt `--edition 2024` with the compute crate's own width (`max_width=120`, `use_small_heuristics=Max`) on the changed files only.
 - Not done / Next: choosing between whole-graph records and traces automatically (above); caching `depends` and the cut per graph id, which is most of a traced run's fixed cost on large graphs; a planner path for hot computed values (finding 4); traces for `Plan` and the solvers (a Newton-CG run stored as one trace per accepted step); a records share carrying the values a trace needs; garbage collection of old traces (each run's trace and kept values stay reachable from its exact key); `FsStore` for the chain workloads and three `FsStore` runs; graphs with more than 63 inputs share the last dependence bit (conservative, as in E457).
 - Run: `cargo run --release --example e458_traced -- 3` and `-- 3 mem hot` in `packages/compute`, three times each; `-- 3 fs DIR` and `-- 3 fs DIR hot` once, with `E458_ONLY` naming the workloads (a substring of their names).
+
+### E460 write-frames (new contents framed against a related stored content on write, with the base found by a resemblance sketch)
+
+- Branch / parent: `exp/460-sketch-index` / `trial/merge-order` f5478c8 (every open PR merged in order).
+- Question: a full repack stores the bench's north corpora in 0.43 to 0.46x of what ingest leaves (north-cases 880,430 B after ingest, 379,432 after repack), at 10 to 33 s of CPU each, and a store an agent writes all day grows to twice its repacked size between repacks (E397). Write-time dedup today is exact ids, slices of 32 bytes or more found by the seed index, templates, and (E448, option) zstd frames for tree and graph chunks only. If every new content may be stored as a "Q" frame against the most related stored content when that scores best, how much of the gap between ingest and repack closes at write, at what write and read cost? Is the base found as well, with a smaller index, by a resemblance sketch (min-hashes) as by the seed index's shared-seed counts, which keeps only the first four blobs a seed? Win line: bytes after ingest cut 15% or more on at least half the corpora, ingest CPU under 1.5x, every file read back byte-exact and fsck clean, the fixed bench equal with the options off.
+- Change (all options, off by default; with them off ingest takes the same path, and the fixed bench is byte-equal):
+  - `Repo::content_contexts`: ingest also offers a "Q" frame (E448's `object_context_frame`) for a file content, not only for a tree or graph chunk. It competes on the planner's score (bytes plus `read_weight` times decode work, the content and its base) against the plain, slice, template and container plans. E448's rules hold unchanged: a base is stored plain (never "Q", "M" or "S"), so a read decodes at most one base; when the most related content is a frame, its base is tried in its place; gc keeps a frame's base and ingest's drop of a stored copy checks it. At a heavy read weight (the bench's 48.8) no frame can win (E092's gate), so the bench's file corpora are unaffected.
+  - `Repo::sketch_bases`: the bases are found by a sketch index (new `src/sketch.rs`) instead of `matcher::neighbors`. A sketch is 16 min-hashes over the 16-byte windows at about 1 in 16 positions (a gear hash shifting 4 bits a byte, so a window is chosen by its own bytes). The index maps each min-hash to the newest 4 bases that have it; a content stored plain is its own base, a frame names its base, so later versions of a family find the version its frames share. The shortlist is the 3 bases sharing the most min-hashes, newest first among equals; each is built and the cheapest frame kept, so a wrong match costs bytes, never a read. With a `seed_scope` the seed index is used either way. A fresh handle builds the index from the store in id order; gc, repack and a scope change drop it.
+  - `Repo::frame_level` (default 3, ingest's level, as E448 wrote frames): the zstd level of write-time frames.
+  - `examples/bench.rs --write-frames` turns the three on (level 9) for every store, to report the bench with them.
+- Method (`examples/e460_write_dedup.rs`; Linux cloud, 4 CPUs shared with three or four other experiments' builds and runs (load 8 to 22), MemStore): the bench's own corpora, built as the bench builds them. The north corpora (cases, multiformat, tables) are one commit of every file at the archive weight (0.000966), as the bench's north stores; the histories (synthetic-history, repo-history, structured, transcripts) one commit a snapshot with nested trees, at the default weight (0.001; the bench ingests them at the heavy weight, where nothing derived wins). Bytes are the store after ingest and after one `repack`; the repacked north stores match the bench's (379,432, 332,388, 135,551). Times are medians of 3 runs. "Read all" reads every distinct file once after ingest. Rows: base (options off), seeds (`content_contexts`, bases from the seed index), sketch (`content_contexts` and `sketch_bases`), both at `frame_level` 9 unless said.
+- Results, bytes and cost (level 9; exact and fsck clean in every row and run):
+
+  | corpus | row | after ingest (x base) | frames | index entries, seed / sketch | ingest CPU ms (x base) | read all ms | after repack | repack CPU ms |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | north-cases | base | 880,430 (1.00x) | 0 | 31,799 / – | 1,315 (1.00x) | 435 | 379,432 | 26,242 |
+  | north-cases | seeds | 654,014 (0.74x) | 755 | 32,798 / – | 1,844 (1.40x) | 502 | 379,432 | 26,738 |
+  | north-cases | sketch | 658,469 (0.75x) | 814 | 32,391 / 6,131 | 2,114 (1.61x) | 494 | 379,432 | 26,344 |
+  | north-multiformat | base | 725,728 (1.00x) | 0 | 37,837 / – | 1,012 (1.00x) | 180 | 332,388 | 21,730 |
+  | north-multiformat | seeds | 487,262 (0.67x) | 260 | 36,462 / – | 1,422 (1.41x) | 189 | 332,388 | 22,243 |
+  | north-multiformat | sketch | 448,758 (0.62x) | 275 | 38,106 / 2,132 | 1,395 (1.38x) | 165 | 332,388 | 21,248 |
+  | north-tables | base | 336,441 (1.00x) | 0 | 10,148 / – | 481 (1.00x) | 103 | 135,551 | 10,163 |
+  | north-tables | seeds | 227,727 (0.68x) | 293 | 10,944 / – | 852 (1.77x) | 82 | 135,551 | 10,925 |
+  | north-tables | sketch | 223,084 (0.66x) | 343 | 11,961 / 3,026 | 811 (1.69x) | 109 | 135,551 | 10,605 |
+  | synthetic-history | base | 20,873 (1.00x) | 0 | 932 / – | 29 (1.00x) | 2 | 15,671 | 433 |
+  | synthetic-history | seeds | 17,455 (0.84x) | 20 | 1,896 / – | 45 (1.56x) | 1 | 15,671 | 342 |
+  | synthetic-history | sketch | 17,455 (0.84x) | 20 | 1,896 / 16 | 49 (1.71x) | 1 | 15,671 | 345 |
+  | repo-history | base | 1,342,921 (1.00x) | 0 | 71,019 / – | 617 (1.00x) | 17 | 905,406 | 32,643 |
+  | repo-history | seeds | 1,218,192 (0.91x) | 362 | 72,818 / – | 1,104 (1.79x) | 26 | 905,406 | 33,896 |
+  | repo-history | sketch | 1,207,669 (0.90x) | 559 | 71,548 / 11,468 | 1,678 (2.72x) | 36 | 905,406 | 32,135 |
+  | structured | base | 143,037 (1.00x) | 0 | 14,349 / – | 238 (1.00x) | 16 | 101,100 | 6,597 |
+  | structured | seeds | 125,263 (0.88x) | 11 | 11,779 / – | 441 (1.86x) | 25 | 101,100 | 6,716 |
+  | structured | sketch | 125,263 (0.88x) | 11 | 11,779 / 452 | 459 (1.93x) | 25 | 101,100 | 6,361 |
+  | transcripts | base | 171,864 (1.00x) | 0 | 7,929 / – | 68 (1.00x) | 4 | 111,653 | 3,419 |
+  | transcripts | seeds | 152,203 (0.89x) | 5 | 10,383 / – | 149 (2.18x) | 8 | 111,653 | 3,983 |
+  | transcripts | sketch | 137,873 (0.80x) | 15 | 10,383 / 408 | 165 (2.41x) | 14 | 111,653 | 3,791 |
+
+  Share of the ingest-to-repack gap closed at write, sketch row: north-cases 44%, multiformat 70%, tables 57%, synthetic-history 66%, repo-history 31%, structured 42%, transcripts 56%.
+
+- Results, what was tried on the way (bytes after ingest, one run each; bytes are deterministic):
+  - Frame level (3 bases tried): level 3 to 9 cuts multiformat 552,776 to 487,262 (seeds) and 505,033 to 448,758 (sketch), repo-history 1,285,632 to 1,218,192 and 1,289,160 to 1,207,669, tables 237,133 to 227,727 and 234,324 to 223,084; north-cases moves under 0.5%. Level 19 on multiformat and tables (seeds): 459,229 and 224,623, at about twice level 9's ingest CPU.
+  - One base tried instead of 3 (level 9): within 1% except sketch on multiformat (+3.5%) and repo-history (+4.8%), at fewer frame builds (the sketch builds 1,973 frames on north-cases with 3 tries and 1,250 with seeds, since it shortlists more bases).
+  - The sketch's shape (level 3, 3 bases; tables / cases / multiformat / repo-history; seeds give 237,133 / 656,942 / 552,776 / 1,285,632):
+
+    | windows | min-hashes | folded into super-features | tables | cases | multiformat | repo-history |
+    | --- | --- | --- | --- | --- | --- | --- |
+    | 64 B | 12 | 3 each (4) | 295,327 | 800,862 | – | – |
+    | 16 B | 12 | 3 each (4) | 248,897 | 716,404 | – | – |
+    | 16 B | 16 | 2 each (8) | 225,049 | 656,191 | 569,896 | 1,304,493 |
+    | 64 B | 16 | none | 243,206 | 637,808 | 554,595 | 1,295,000 |
+    | 16 B | 16 | none (kept) | 234,324 | 660,326 | 505,033 | 1,289,160 |
+    | 16 B, 1 in 8 sampled | 16 | none | 246,101 | 654,339 | – | – |
+
+    Slots of 8 in place of 4 changed nothing measurable (multiformat and repo-history equal).
+  - A minimum of shared min-hashes before a base is tried (level 9): 2 cuts north-cases to 616,059 (-6%) and tables to 212,091 (-5%) but raises multiformat to 499,814 (+11%), repo-history to 1,230,540 (+2%) and transcripts to 154,405 (+12%); 3 and 4 are worse still on the histories. Left at 1.
+  - Every plain stored content tried as a base (tables only, level 3): 257,889, worse than the seed and sketch shortlists. Framing a content against its single best base greedily takes it out of the bases that later contents could use (a frame is never a base), so the best frame now is not the best store.
+- Results, the fixed bench (`cargo run --release --example bench -- --json`): options off, every byte field of all 16 lines equal to the parent's (north 0.3060, sharing 0.9496, bytes 5.7493, proxy 3.8185, read 5.7140). With `--write-frames`: every byte field of all 16 lines equal too (north 0.3060, sharing 0.9496): the bench ingests its file corpora at the heavy weight, where no frame can win, and scores north and sharing after repack, which re-plans every content.
+- Findings:
+  1. Frames on write close a third to two thirds of the gap to a full repack with nothing else changed: the store after ingest is 0.62 to 0.75x on the north corpora and 0.80 to 0.90x on the histories (sketch, level 9), and the 15% line is met on 5 of 7 corpora (all but repo-history at 10% and structured at 12%). At level 9 the extra ingest CPU on north-cases is 0.8 s against the repack's 26 s, which still stores 42% less.
+  2. The write-CPU line (1.5x) is missed: 1.38 to 2.72x, from building up to three zstd frames a content against bases of up to its own size. Reads of every file stay within noise on the north corpora (frames decode one base) and cost up to 3.5x on the small history reads (4 to 14 ms for transcripts), since a frame decodes its base whole where a slice reads ranges.
+  3. Repack re-plans every content, so frames written on the way in change nothing it stores (every corpus equal after repack) nor its CPU. Write-time frames are worth what they save between repacks, or where no full repack runs.
+  4. The sketch finds bases as good as the seed index's or better on 6 of 7 corpora (multiformat -8%, transcripts -9%, cases +0.7%) with 5 to 30x fewer entries (16 per content against one per 64 stored bytes). It is not cheaper to run: it shortlists more bases, so more frames are built (north-cases 1,973 against 1,250), and slices still build the seed index. The seed index's four-blob cap was not what limited it here: an edit's own seeds name only the versions after it, so the newest version is found either way (test below).
+  5. Super-features, which delta-compressing backup stores use to find near copies, are the wrong shape for zstd frames: a frame pays against a base of low resemblance (shared words and layout), which three min-hashes folded together almost never match. Single min-hashes over short windows find those bases.
+- Verdict: **partial** (options, off by default). The bytes line is met (5 of 7 corpora 15% or more smaller after ingest, every file exact, fsck clean, the fixed bench equal with the options off); the write-CPU line is missed (1.4 to 2.7x).
+- Owner's choices raised:
+  - Whether `content_contexts` (with `frame_level` 9) should be on for the stores that are written all day and repacked rarely (`ikam live`, `ikam mcp`): it is what those stores gain between repacks, for 1.4 to 2.7x write CPU. E461 measures the agent workload.
+  - Seed index or sketch for the bases: the sketch is as good or better on bytes and 5 to 30x smaller, but builds more frames.
+  - Whether the frame decision should look ahead (a content worth more as a base than as a frame): a minimum resemblance helps some corpora and hurts others.
+- Checks: `tests/write_frames.rs`, 7 tests: off by default; frames shrink a family under 0.8x with both finders, read back, fsck and fsck_deep clean, and level 19 stores less than level 3; a content frame's base is never a frame (both finders); the heavy weight writes no frame; a fresh handle's sketch index maps a frame to its base, so the next version is framed against version 0; gc keeps a content frame's base when only the frame is live; repack after frames reads back exactly and stores what it stores without them; both finders frame a drifted version against one of its four latest bases. `src/sketch.rs`, 2 unit tests (near copies share a min-hash and strangers do not; the index returns the newest of a family first). Mutations caught: content frames never offered (5 of 7 fail), a frame indexed as its own base on rebuild (the fresh-handle test fails), `frame_level` ignored (the level assertion fails). `cargo test --release --features embed --no-fail-fast`: 561 passed, 0 failed (6 ignored). clippy `--release --features embed --all-targets -D warnings` clean. Privacy scan (`scan.py --all`) exits 0.
+- Not done / Next:
+  - Cheaper frame decisions: one build with an estimate for the others, or a frame tried only when the sketch's resemblance passes a bound per corpus kind.
+  - A persisted sketch index (16 min-hashes and a base id a content) so a fresh handle finds bases without decoding the store.
+  - Two-base ("M") frames on write, as repack's E084, for the cross-format corpora.
+  - FsStore; the Mac.
+- Run: `cargo run --release --example e460_write_dedup -- north-cases,north-multiformat,north-tables,synthetic-history,repo-history,structured,transcripts base,frames,sketch level=9 runs=3 repack`; `cargo run --release --example bench -- --json [--write-frames]`; `cargo test --release --features embed --test write_frames`.
