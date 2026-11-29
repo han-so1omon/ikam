@@ -104,7 +104,7 @@ pub fn terms(text: &str) -> impl Iterator<Item = String> + '_ {
 /// is data, so the kernel keeps only the machinery each one drives.
 ///
 /// A caller keeps the spec, and any data it was given (word lists, a
-/// context table), in the store (`bm25_spec_save`), and names the view
+/// context table), in the store (a `spec::Lock` commit), and names the view
 /// of a prefix by the spec's id, so views built with different specs are
 /// never mixed. A spec changes how rows become terms (`stem`, `split`,
 /// `keep_whole`, `context`), so a view must be built and searched with the
@@ -1078,58 +1078,6 @@ impl<S: Store> Repo<S> {
         self.bm25_stats(&v.base.root)?;
         self.bm25_stats(&v.delta)?;
         Ok(Some((at, v)))
-    }
-
-    /// E501: keep a spec on the ref `name`: a commit with no parent whose
-    /// tree holds `spec` (the caller's text of it) and each content in
-    /// `data` (what the spec names: word lists, tables), so `gc` keeps them
-    /// while the ref stands. Gives the spec's id (the content id of
-    /// `spec`), by which a caller names the views built with it. Each save
-    /// replaces the last.
-    pub fn bm25_spec_save(&mut self, name: &str, spec: &[u8], data: &[Id]) -> Result<Id, Error> {
-        use crate::{Commit, Kind, Object, TreeEntry};
-        let id = self.put_content(spec)?.id;
-        let mut entries = vec![TreeEntry {
-            name: "spec".into(),
-            kind: Kind::File,
-            id,
-        }];
-        let data: std::collections::BTreeSet<Id> = data.iter().copied().collect();
-        for d in data {
-            entries.push(TreeEntry {
-                name: format!("d_{}", d.to_hex()),
-                kind: Kind::File,
-                id: d,
-            });
-        }
-        let tree = self.put(&Object::tree(entries)?)?;
-        let commit = self.put(&Object::Commit(Commit {
-            tree,
-            parents: Vec::new(),
-            message: "bm25 spec".into(),
-        }))?;
-        let old = self.store.get_ref(name)?;
-        self.store.set_ref(name, old, commit)?;
-        Ok(id)
-    }
-
-    /// The spec `bm25_spec_save` kept on `name`: its id and text; none
-    /// without the ref.
-    pub fn bm25_spec_load(&self, name: &str) -> Result<Option<(Id, Vec<u8>)>, Error> {
-        use crate::Object;
-        let Some(c) = self.store.get_ref(name)? else {
-            return Ok(None);
-        };
-        let tree = self.commit_tree(&c)?;
-        let Object::Tree(entries) = self.get(&tree)? else {
-            return Err(Error::WrongKind(tree));
-        };
-        let id = entries
-            .iter()
-            .find(|e| e.name == "spec")
-            .map(|e| e.id)
-            .ok_or(Error::Decode("kept bm25 spec"))?;
-        Ok(Some((id, self.read_content(&id)?)))
     }
 
     /// `bm25_view_search` over a live view: the same scores as a view

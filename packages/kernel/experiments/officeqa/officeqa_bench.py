@@ -23,8 +23,9 @@ query, as an agent would first send it. Rankings of the top 100 pages:
   is served again with `--hnsw` (E332's graph) for `vectors NAME hnsw` and
   `fused NAME alpha=0.7 hnsw`.
 E501 OPTIONS, taken out before FLAGS go to `db serve`:
-- `--spec NAME=FILE`, repeated: a search build spec (`db serve
-  --search-spec`, searchspec.rs) and the arm `ikam-bm25 spec=NAME`
+- `--spec NAME=FILE`, repeated: a search build spec in line text
+  (`db serve --search-spec`, searchspec.rs; `specs/*.spec`) and the arm
+  `ikam-bm25 spec=NAME`
   (`search&spec=NAME`); the spec's settings are data, nothing in this
   script or the kernel changes with it;
 - `--fuse-spec-with SET`: for each spec also `fused SET alpha=0.7

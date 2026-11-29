@@ -1,7 +1,0 @@
-{
-  "about": "E501: lucene, split, drop and context together",
-  "bm25": {"k1": 1.2, "b": 0.75},
-  "terms": {"split": ["letter-digit"]},
-  "query": {"drop": {"file": "question-words.txt"}},
-  "rows": {"context": {"file": "doc-context.tsv"}}
-}

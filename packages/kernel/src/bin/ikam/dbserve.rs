@@ -1307,19 +1307,23 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("ctx.tsv"), "t/c\tbulletin\n").unwrap();
         std::fs::write(
-            dir.join("split.json"),
-            r#"{"terms":{"split":["letter-digit"]},"bm25":{"k1":1.2,"b":0.75},
-                "rows":{"context":{"file":"ctx.tsv"}}}"#,
+            dir.join("split.spec"),
+            "search.terms.split = [letter-digit]\nsearch.bm25.k1 = 1.2\n\
+             search.bm25.b = 0.75\nsearch.rows.context = file:local:ctx.tsv\n",
         )
         .unwrap();
-        std::fs::write(dir.join("lucene.json"), r#"{"bm25":{"k1":1.2,"b":0.75}}"#).unwrap();
-        let src = crate::searchspec::read(&format!("split={}", dir.join("split.json").display()))
+        std::fs::write(
+            dir.join("lucene.spec"),
+            "search.bm25.k1 = 1.2\nsearch.bm25.b = 0.75\n",
+        )
+        .unwrap();
+        let src = crate::searchspec::read(&format!("split={}", dir.join("split.spec").display()))
             .unwrap();
         let store = ikam_kernel::SharedStore::new(MemStore::default());
         let loaded = crate::searchspec::put(&mut Repo::new(store.clone()), &src).unwrap();
         let id = loaded.id;
         let lucene =
-            crate::searchspec::read(&format!("lucene={}", dir.join("lucene.json").display()))
+            crate::searchspec::read(&format!("lucene={}", dir.join("lucene.spec").display()))
                 .unwrap();
         let lucene = crate::searchspec::put(&mut Repo::new(store.clone()), &lucene).unwrap();
         assert!(lucene.view.is_none());

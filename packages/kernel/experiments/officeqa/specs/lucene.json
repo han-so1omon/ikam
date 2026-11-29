@@ -1,4 +1,0 @@
-{
-  "about": "E501: Lucene's BM25 weights (k1 1.2, b 0.75), the weights of the bench's plain-bm25; everything else as the plain view",
-  "bm25": {"k1": 1.2, "b": 0.75}
-}

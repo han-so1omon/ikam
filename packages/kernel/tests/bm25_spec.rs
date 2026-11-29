@@ -266,28 +266,3 @@ fn views_built_and_kept_with_a_spec_equal_the_formula() {
         db = next;
     }
 }
-
-#[test]
-fn a_kept_spec_comes_back_with_its_data() {
-    let mut repo = Repo::new(MemStore::default());
-    assert!(repo.bm25_spec_load("specs/search/x").unwrap().is_none());
-    let words = repo.put_content(b"the a of").unwrap().id;
-    let table = repo.put_content(b"p/d1/\tbulletin 1941\n").unwrap().id;
-    let text = format!(
-        "{{\"drop\":\"{}\",\"context\":\"{}\"}}",
-        words.to_hex(),
-        table.to_hex()
-    );
-    let id = repo
-        .bm25_spec_save("specs/search/x", text.as_bytes(), &[words, table, words])
-        .unwrap();
-    let (got, bytes) = repo.bm25_spec_load("specs/search/x").unwrap().unwrap();
-    assert_eq!((got, bytes.as_slice()), (id, text.as_bytes()));
-    // Saving again replaces the spec on the ref.
-    let id2 = repo.bm25_spec_save("specs/search/x", b"{}", &[]).unwrap();
-    assert_ne!(id, id2);
-    assert_eq!(
-        repo.bm25_spec_load("specs/search/x").unwrap().unwrap().0,
-        id2
-    );
-}

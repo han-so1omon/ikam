@@ -1,4 +1,0 @@
-{
-  "about": "E501: each page indexed with its document's context (doc-context.tsv, made from the data by doc_context.py, never committed)",
-  "rows": {"context": {"file": "doc-context.tsv"}}
-}

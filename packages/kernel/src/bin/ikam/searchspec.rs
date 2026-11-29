@@ -1,75 +1,120 @@
 //! Search build specs for `db serve` (E501): how a BM25 view is built and
 //! searched, given at run time as data instead of compiled in. A spec is a
-//! JSON file named on the command line (`--search-spec NAME=FILE`), and a
-//! query picks one with `spec=NAME`; without `spec=` a query is served as
-//! before (the kernel's `Bm25Spec::default()`).
+//! line-text file in the build-spec format (`ikam_kernel::spec`, E510)
+//! named on the command line (`--search-spec NAME=FILE`), and a query
+//! picks one with `spec=NAME`; without `spec=` a query is served as before
+//! (the kernel's `Bm25Spec::default()`).
 //!
-//! ```json
-//! {
-//!   "about": "free text, kept with the spec",
-//!   "bm25": {"k1": 1.2, "b": 0.75},
-//!   "terms": {"split": ["letter-digit"], "keep_whole": false, "stem": "plain"},
-//!   "query": {"drop": {"file": "words.txt"}, "max_df": 0.5},
-//!   "rows": {"context": {"file": "context.tsv"}}
-//! }
+//! ```text
+//! # Lucene's BM25 weights, letter-digit splits, question words dropped.
+//! search.bm25.k1 = 1.2
+//! search.bm25.b = 0.75
+//! search.terms.split = [letter-digit]
+//! search.query.drop = file:local:question-words.txt
+//! search.query.max_df = 0.2
+//! search.rows.context = file:local:doc-context.tsv
 //! ```
 //!
-//! Every field is optional, and one left out keeps today's behaviour; an
-//! unknown field is refused, so a misspelt one cannot be silently ignored.
-//! `stem` is `plain`, `plural` or `porter`; `split` names rules the kernel
-//! knows (`letter-digit`). `drop` is a word list (whitespace separated, `#`
-//! to the end of a line a comment), analyzed as the spec analyzes queries;
-//! `max_df` leaves out query terms more than that fraction of rows hold.
-//! `context` is a table, one `KEY_PREFIX<TAB>TEXT` a line: a row indexes
-//! the text of the entry with the longest prefix of its key with its own.
+//! The keys are [`SEARCH_KEYS`]; a key left out keeps today's behaviour,
+//! and an unknown key is refused, so a misspelt one cannot be silently
+//! ignored. `stem` is `plain`, `plural` or `porter`; `split` names rules the
+//! kernel knows (`letter-digit`). `drop` is a word list (whitespace
+//! separated, `#` to the end of a line a comment), analyzed as the spec
+//! analyzes queries; `max_df` leaves out query terms more than that
+//! fraction of rows hold (1 keeps them all). `context` is a table, one
+//! `KEY_PREFIX<TAB>TEXT` a line: a row indexes the text of the entry with
+//! the longest prefix of its key with its own.
 //!
-//! Data (`drop`, `context`) is `{"file": PATH}` (relative to the spec's
-//! folder), `{"content": ID}` (a content already in the store) or the text
-//! itself as a string. On start the server stores each file's bytes as an
-//! ikam content and the spec with `{"content": ID}` in place of each file,
-//! keys in a fixed order, on the ref `specs/search/NAME`
-//! (`Repo::bm25_spec_save`, which keeps the data through `gc`). The
-//! spec's id is that text's content id. A view is built and kept per
-//! *index* a spec gives: the fields that change how rows become terms
-//! (`terms`, `rows.context` by its content id), hashed (`Loaded::view`,
-//! `dbsearch::bm25_spec_ref`). A spec that only scores or cuts queries
-//! (`bm25`, `query`) searches the plain view; changed terms or context data
-//! give a new view, never a mix. A spec kept by an earlier run is served by
-//! name without its file.
+//! Data (`drop`, `context`) is a `file:` reference: `file:local:PATH`
+//! (relative to the spec's folder, read only from a spec on disk),
+//! `file:id:HEX` (a content already in the store) or `file:PATH@REV` (a
+//! file in the repository). Before it serves, the server locks each spec
+//! (`spec::lock`): every key with its value, defaults filled, each file
+//! stored as a content and named by its id, in a fixed order. The lock and
+//! its inputs are committed on `specs/search/NAME` (`Lock::commit`, so the
+//! data lives as long as the ref), and the spec's id is the lock's.
+//!
+//! A view is built and kept per *index* a spec gives: the keys that change
+//! how rows become terms (`search.terms.*`, `search.rows.context` by its
+//! content id), hashed (`Loaded::view`, `dbsearch::bm25_spec_ref`). A spec
+//! that only scores or cuts queries (`search.bm25.*`, `search.query.*`)
+//! searches the plain view; changed terms or context data give a new view,
+//! never a mix. A spec kept by an earlier run is served by name without its
+//! file.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use ikam_kernel::bm25::{Analyzer, Bm25Spec, Split};
-use ikam_kernel::{Id, Repo, Store};
+use ikam_kernel::spec::{self, Key, Loc, Local, RefKind, Spec, Ty, Value};
+use ikam_kernel::{Id, Object, Repo, Store};
 
-use crate::json::{self, Json};
-
-/// Data a spec names: bytes read from a file or given inline, not yet
-/// stored, or a content already in the store.
-#[derive(Clone, Debug)]
-enum Data {
-    Bytes(Vec<u8>),
-    Stored(Id),
-}
-
-/// A spec's fields as written.
-#[derive(Clone, Debug, Default)]
-pub struct Fields {
-    about: Option<String>,
-    k1: Option<f64>,
-    b: Option<f64>,
-    stem: Option<String>,
-    split: Option<Vec<String>>,
-    keep_whole: Option<bool>,
-    drop: Option<Data>,
-    max_df: Option<f64>,
-    context: Option<Data>,
-}
+/// The keys a search spec may set, each with today's behaviour as its
+/// default.
+pub const SEARCH_KEYS: &[Key] = &[
+    Key {
+        name: "search.bm25.k1",
+        ty: Ty::Float,
+        default: "0.9",
+        doc: "BM25 term-frequency saturation (0 or more; Anserini's 0.9)",
+        since: "E501",
+    },
+    Key {
+        name: "search.bm25.b",
+        ty: Ty::Float,
+        default: "0.4",
+        doc: "BM25 length normalization (0 to 1; Anserini's 0.4)",
+        since: "E501",
+    },
+    Key {
+        name: "search.terms.stem",
+        ty: Ty::Word(&["plain", "plural", "porter"]),
+        default: "plain",
+        doc: "how words are stemmed in rows and queries",
+        since: "E501",
+    },
+    Key {
+        name: "search.terms.split",
+        ty: Ty::List(&Ty::Word(&["letter-digit"])),
+        default: "[]",
+        doc: "rules that split terms further (letter-digit: FY1941 gives fy, 1941)",
+        since: "E501",
+    },
+    Key {
+        name: "search.terms.keep_whole",
+        ty: Ty::Bool,
+        default: "false",
+        doc: "with split rules, keep the unsplit term as well",
+        since: "E501",
+    },
+    Key {
+        name: "search.query.drop",
+        ty: Ty::Ref(RefKind::File),
+        default: "none",
+        doc: "words left out of queries (whitespace separated, # comments)",
+        since: "E501",
+    },
+    Key {
+        name: "search.query.max_df",
+        ty: Ty::Float,
+        default: "1",
+        doc: "leave out query terms more than this fraction of rows hold (over 0, at most 1)",
+        since: "E501",
+    },
+    Key {
+        name: "search.rows.context",
+        ty: Ty::Ref(RefKind::File),
+        default: "none",
+        doc: "text indexed with each row by key prefix (KEY_PREFIX<TAB>TEXT a line)",
+        since: "E501",
+    },
+];
 
 /// A spec ready to serve: its name, id and what it says.
 #[derive(Clone, Debug)]
 pub struct Loaded {
     pub name: String,
+    /// The lock's id: the content id of its text.
     pub id: Id,
     pub spec: Bm25Spec,
     /// The index the spec's terms and context give, in hex; none when they
@@ -77,39 +122,21 @@ pub struct Loaded {
     pub view: Option<String>,
 }
 
-/// The index `f` gives (its stored context `context`): none when rows
-/// become terms as in the plain view.
-fn view_of(f: &Fields, context: Option<Id>) -> Option<String> {
-    let stem = f.stem.as_deref().filter(|s| *s != "plain");
-    let split = f.split.as_ref().filter(|s| !s.is_empty());
-    let whole = f.keep_whole == Some(true) && split.is_some();
-    if stem.is_none() && split.is_none() && context.is_none() {
-        return None;
-    }
-    let mut h = blake3::Hasher::new();
-    h.update(b"ikam-bm25-index/1\0");
-    h.update(stem.unwrap_or("plain").as_bytes());
-    h.update(b"\0");
-    for r in split.into_iter().flatten() {
-        h.update(r.as_bytes());
-        h.update(b"\0");
-    }
-    h.update(if whole { b"w\0" } else { b"-\0" });
-    if let Some(c) = context {
-        h.update(c.to_hex().as_bytes());
-    }
-    Some(h.finalize().to_hex().to_string())
-}
-
-/// A spec read from a file, its files read too, waiting to be stored.
+/// A spec read from a file, waiting to be locked into the store.
 pub struct Source {
     pub name: String,
-    fields: Fields,
+    text: String,
+    dir: PathBuf,
+}
+
+/// The name a spec is kept under (`specs/<it>`).
+fn lock_name(name: &str) -> String {
+    format!("search/{name}")
 }
 
 /// The ref a spec named `name` is kept on.
 pub fn spec_ref(name: &str) -> String {
-    format!("specs/search/{name}")
+    format!("{}/{}", spec::SPECS_REF, lock_name(name))
 }
 
 /// A spec's name is one ref segment: `[A-Za-z0-9._-]`, not starting `.`.
@@ -129,182 +156,130 @@ pub fn check_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// `--search-spec NAME=FILE`: the file read and checked, and every file it
-/// names read (relative to its folder).
+/// `--search-spec NAME=FILE`: the file read, parsed and its own keys
+/// checked; `put` locks it (reading its data) before the server serves.
 pub fn read(arg: &str) -> Result<Source, String> {
     let (name, path) = arg
         .split_once('=')
-        .ok_or("--search-spec NAME=FILE (a JSON search spec)")?;
+        .ok_or("--search-spec NAME=FILE (a search spec in line text)")?;
     check_name(name)?;
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let j = json::parse(&text).map_err(|e| format!("{path}: {e}"))?;
+    let parsed = Spec::parse(&text).map_err(|e| format!("{path}: {e}"))?;
+    let unknown: Vec<&str> = parsed
+        .entries
+        .keys()
+        .filter(|k| !SEARCH_KEYS.iter().any(|s| s.name == k.as_str()))
+        .map(String::as_str)
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!("{path}: unknown keys: {}", unknown.join(", ")));
+    }
     let dir = Path::new(path).parent().unwrap_or(Path::new("."));
-    let fields = fields(&j, Some(dir)).map_err(|e| format!("{path}: {e}"))?;
-    // Checked now, so a bad spec stops the server before it serves.
-    build(&fields, |_| Ok(Vec::new()), true).map_err(|e| format!("{path}: {e}"))?;
+    // A missing file is named now; the lock reads it.
+    for (k, v) in &parsed.entries {
+        if let Value::Ref(r) = v
+            && let Loc::Local(p) = &r.loc
+            && !dir.join(p).exists()
+        {
+            return Err(format!("{path}: {k}: no file {}", dir.join(p).display()));
+        }
+    }
     Ok(Source {
         name: name.to_string(),
-        fields,
+        text,
+        dir: dir.to_path_buf(),
     })
 }
 
-fn keys(j: &Json, allowed: &[&str], at: &str) -> Result<(), String> {
-    let Json::Obj(f) = j else {
-        return Err(format!("{at} is an object"));
+/// Every key at its default.
+fn defaults() -> BTreeMap<String, Value> {
+    Spec::parse(&spec::defaults(SEARCH_KEYS))
+        .expect("search key defaults parse")
+        .entries
+}
+
+/// The spec and view `entries` (a lock's, every key set) give, data read
+/// from `repo`.
+fn build<S: Store>(
+    repo: &Repo<S>,
+    entries: &BTreeMap<String, Value>,
+) -> Result<(Bm25Spec, Option<String>), String> {
+    let get = |k: &str| entries.get(k).ok_or(format!("lock has no {k}"));
+    let num = |k: &str| match get(k)? {
+        Value::Num(n) => Ok(*n),
+        v => Err(format!("{k}: {v} is not a number")),
     };
-    for (k, _) in f {
-        if !allowed.contains(&k.as_str()) {
-            return Err(format!(
-                "unknown field {at}.{k} (known: {})",
-                allowed.join(", ")
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn num(j: Option<&Json>, at: &str) -> Result<Option<f64>, String> {
-    match j {
-        None => Ok(None),
-        Some(Json::Num(n)) if n.is_finite() => Ok(Some(*n)),
-        Some(_) => Err(format!("{at} is a number")),
-    }
-}
-
-fn data(j: Option<&Json>, dir: Option<&Path>, at: &str) -> Result<Option<Data>, String> {
-    match j {
-        None => Ok(None),
-        Some(Json::Str(s)) => Ok(Some(Data::Bytes(s.as_bytes().to_vec()))),
-        Some(o @ Json::Obj(_)) => {
-            if let Some(hex) = o.get("content") {
-                keys(o, &["content"], at)?;
-                let id: Id = hex
-                    .as_str()
-                    .and_then(|h| h.parse().ok())
-                    .ok_or(format!("{at}.content is a content id in hex"))?;
-                return Ok(Some(Data::Stored(id)));
+    let word = |k: &str| match get(k)? {
+        Value::Word(w) => Ok(w.clone()),
+        v => Err(format!("{k}: {v} is not a word")),
+    };
+    // A file the lock names by id, or none.
+    let data = |k: &str| -> Result<Option<(Id, String)>, String> {
+        match get(k)? {
+            Value::Word(w) if w == "none" => Ok(None),
+            Value::Ref(r) => {
+                let Loc::Id(id) = r.loc else {
+                    return Err(format!("{k}: a lock names data by id"));
+                };
+                let bytes = repo
+                    .read_content(&id)
+                    .map_err(|e| format!("{k} {}: {e}", id.to_hex()))?;
+                let text = String::from_utf8(bytes).map_err(|_| format!("{k} is UTF-8 text"))?;
+                Ok(Some((id, text)))
             }
-            keys(o, &["file"], at)?;
-            let file = o.get("file").and_then(Json::as_str).ok_or(format!(
-                "{at} is {{\"file\": PATH}}, {{\"content\": ID}} or text"
-            ))?;
-            let Some(dir) = dir else {
-                return Err(format!("{at}: a kept spec names contents, not files"));
-            };
-            let path = dir.join(file);
-            let bytes =
-                std::fs::read(&path).map_err(|e| format!("{at}: {}: {e}", path.display()))?;
-            Ok(Some(Data::Bytes(bytes)))
+            v => Err(format!("{k}: {v} is not a file")),
         }
-        Some(_) => Err(format!(
-            "{at} is {{\"file\": PATH}}, {{\"content\": ID}} or text"
-        )),
-    }
-}
-
-/// The fields of a spec's JSON; files are read from `dir`, and refused
-/// without one (a kept spec names contents only).
-fn fields(j: &Json, dir: Option<&Path>) -> Result<Fields, String> {
-    keys(j, &["about", "bm25", "terms", "query", "rows"], "spec")?;
-    let mut f = Fields {
-        about: match j.get("about") {
-            None => None,
-            Some(Json::Str(s)) => Some(s.clone()),
-            Some(_) => return Err("about is text".into()),
-        },
-        ..Fields::default()
     };
-    if let Some(b) = j.get("bm25") {
-        keys(b, &["k1", "b"], "bm25")?;
-        f.k1 = num(b.get("k1"), "bm25.k1")?;
-        f.b = num(b.get("b"), "bm25.b")?;
-    }
-    if let Some(t) = j.get("terms") {
-        keys(t, &["stem", "split", "keep_whole"], "terms")?;
-        f.stem = match t.get("stem") {
-            None => None,
-            Some(Json::Str(s)) => Some(s.clone()),
-            Some(_) => return Err("terms.stem is plain, plural or porter".into()),
-        };
-        f.split = match t.get("split") {
-            None => None,
-            Some(Json::Arr(a)) => Some(
-                a.iter()
-                    .map(|x| x.as_str().map(str::to_string))
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or("terms.split is a list of rule names")?,
-            ),
-            Some(_) => return Err("terms.split is a list of rule names".into()),
-        };
-        f.keep_whole = match t.get("keep_whole") {
-            None => None,
-            Some(Json::Bool(b)) => Some(*b),
-            Some(_) => return Err("terms.keep_whole is true or false".into()),
-        };
-    }
-    if let Some(q) = j.get("query") {
-        keys(q, &["drop", "max_df"], "query")?;
-        f.drop = data(q.get("drop"), dir, "query.drop")?;
-        f.max_df = num(q.get("max_df"), "query.max_df")?;
-    }
-    if let Some(r) = j.get("rows") {
-        keys(r, &["context"], "rows")?;
-        f.context = data(r.get("context"), dir, "rows.context")?;
-    }
-    Ok(f)
-}
 
-/// The spec `f` describes, its data read by `read`; with `check_only`,
-/// data is not read (only the fields are checked).
-fn build(
-    f: &Fields,
-    read: impl Fn(&Data) -> Result<Vec<u8>, String>,
-    check_only: bool,
-) -> Result<Bm25Spec, String> {
     let mut s = Bm25Spec::default();
-    if let Some(k1) = f.k1 {
-        if k1 < 0.0 {
-            return Err("bm25.k1 is 0 or more".into());
-        }
-        s.k1 = k1 as f32;
+    let k1 = num("search.bm25.k1")?;
+    if k1.is_nan() || k1 < 0.0 {
+        return Err("search.bm25.k1 is 0 or more".into());
     }
-    if let Some(b) = f.b {
-        if !(0.0..=1.0).contains(&b) {
-            return Err("bm25.b is 0 to 1".into());
-        }
-        s.b = b as f32;
+    s.k1 = k1 as f32;
+    let b = num("search.bm25.b")?;
+    if !(0.0..=1.0).contains(&b) {
+        return Err("search.bm25.b is 0 to 1".into());
     }
-    if let Some(stem) = &f.stem {
-        s.stem = Analyzer::named(stem).ok_or("terms.stem is plain, plural or porter")?;
-    }
-    for rule in f.split.iter().flatten() {
+    s.b = b as f32;
+    let stem = word("search.terms.stem")?;
+    s.stem = Analyzer::named(&stem).ok_or("search.terms.stem is plain, plural or porter")?;
+    let Value::List(rules) = get("search.terms.split")? else {
+        return Err("search.terms.split is a list of rule names".into());
+    };
+    let mut split = Vec::new();
+    for r in rules {
+        let Value::Word(rule) = r else {
+            return Err("search.terms.split is a list of rule names".into());
+        };
         s.split.push(Split::named(rule).ok_or(format!(
-            "terms.split: no rule {rule:?} (known: letter-digit)"
+            "search.terms.split: no rule {rule:?} (known: letter-digit)"
         ))?);
+        split.push(rule.clone());
     }
-    s.keep_whole = f.keep_whole.unwrap_or(false);
-    if let Some(m) = f.max_df {
-        if !(m > 0.0 && m <= 1.0) {
-            return Err("query.max_df is more than 0, at most 1".into());
-        }
-        s.max_df = Some(m as f32);
+    s.keep_whole = match get("search.terms.keep_whole")? {
+        Value::Bool(b) => *b,
+        v => return Err(format!("search.terms.keep_whole: {v} is not true or false")),
+    };
+    let max_df = num("search.query.max_df")?;
+    if !(max_df > 0.0 && max_df <= 1.0) {
+        return Err("search.query.max_df is more than 0, at most 1".into());
     }
-    if check_only {
-        return Ok(s);
-    }
-    if let Some(d) = &f.drop {
-        let text = String::from_utf8(read(d)?).map_err(|_| "query.drop is UTF-8 text")?;
+    // 1 keeps every term, as with no cut.
+    s.max_df = (max_df < 1.0).then_some(max_df as f32);
+    if let Some((_, text)) = data("search.query.drop")? {
         s.drop_words(&text);
     }
-    if let Some(d) = &f.context {
-        let text = String::from_utf8(read(d)?).map_err(|_| "rows.context is UTF-8 text")?;
+    let context = data("search.rows.context")?;
+    if let Some((_, text)) = &context {
         for (i, line) in text.lines().enumerate() {
             if line.is_empty() {
                 continue;
             }
-            let (prefix, t) = line
-                .split_once('\t')
-                .ok_or(format!("rows.context line {}: KEY_PREFIX<TAB>TEXT", i + 1))?;
+            let (prefix, t) = line.split_once('\t').ok_or(format!(
+                "search.rows.context line {}: KEY_PREFIX<TAB>TEXT",
+                i + 1
+            ))?;
             let e = s.context.entry(prefix.to_string()).or_default();
             if !e.is_empty() {
                 e.push(' ');
@@ -312,123 +287,100 @@ fn build(
             e.push_str(t);
         }
     }
-    Ok(s)
+    let view = view_of(&stem, &split, s.keep_whole, context.map(|(id, _)| id));
+    Ok((s, view))
 }
 
-/// The kept text of `f` with its data stored as `ids`: keys in a fixed
-/// order, numbers as JSON writes them.
-fn kept_text(f: &Fields, drop: Option<Id>, context: Option<Id>) -> String {
-    let content = |id: Id| Json::Obj(vec![("content".into(), Json::Str(id.to_hex()))]);
-    let mut top = Vec::new();
-    if let Some(a) = &f.about {
-        top.push(("about".into(), Json::Str(a.clone())));
+/// The index the terms keys and context give: none when rows become terms
+/// as in the plain view.
+fn view_of(stem: &str, split: &[String], keep_whole: bool, context: Option<Id>) -> Option<String> {
+    let stem = Some(stem).filter(|s| *s != "plain");
+    let whole = keep_whole && !split.is_empty();
+    if stem.is_none() && split.is_empty() && context.is_none() {
+        return None;
     }
-    let mut bm25 = Vec::new();
-    if let Some(k1) = f.k1 {
-        bm25.push(("k1".into(), Json::Num(k1)));
+    let mut h = blake3::Hasher::new();
+    h.update(b"ikam-bm25-index/1\0");
+    h.update(stem.unwrap_or("plain").as_bytes());
+    h.update(b"\0");
+    for r in split {
+        h.update(r.as_bytes());
+        h.update(b"\0");
     }
-    if let Some(b) = f.b {
-        bm25.push(("b".into(), Json::Num(b)));
+    h.update(if whole { b"w\0" } else { b"-\0" });
+    if let Some(c) = context {
+        h.update(c.to_hex().as_bytes());
     }
-    if !bm25.is_empty() {
-        top.push(("bm25".into(), Json::Obj(bm25)));
-    }
-    let mut terms = Vec::new();
-    if let Some(s) = &f.stem {
-        terms.push(("stem".into(), Json::Str(s.clone())));
-    }
-    if let Some(s) = &f.split {
-        terms.push((
-            "split".into(),
-            Json::Arr(s.iter().map(|x| Json::Str(x.clone())).collect()),
-        ));
-    }
-    if let Some(k) = f.keep_whole {
-        terms.push(("keep_whole".into(), Json::Bool(k)));
-    }
-    if !terms.is_empty() {
-        top.push(("terms".into(), Json::Obj(terms)));
-    }
-    let mut query = Vec::new();
-    if let Some(id) = drop {
-        query.push(("drop".into(), content(id)));
-    }
-    if let Some(m) = f.max_df {
-        query.push(("max_df".into(), Json::Num(m)));
-    }
-    if !query.is_empty() {
-        top.push(("query".into(), Json::Obj(query)));
-    }
-    if let Some(id) = context {
-        top.push((
-            "rows".into(),
-            Json::Obj(vec![("context".into(), content(id))]),
-        ));
-    }
-    Json::Obj(top).encode()
+    Some(h.finalize().to_hex().to_string())
 }
 
-fn stored<S: Store>(r: &Repo<S>, d: &Data) -> Result<Vec<u8>, String> {
-    match d {
-        Data::Bytes(b) => Ok(b.clone()),
-        Data::Stored(id) => r
-            .read_content(id)
-            .map_err(|e| format!("spec data {}: {e}", id.to_hex())),
-    }
+/// A lock's entries by key, from its text.
+fn lock_entries(text: &str) -> Result<BTreeMap<String, Value>, String> {
+    let body = text
+        .strip_prefix(spec::HEADER)
+        .ok_or("a lock starts with its header")?;
+    Ok(Spec::parse(body).map_err(|e| e.to_string())?.entries)
 }
 
-/// Store `src`: each file's bytes as a content, then the spec naming them,
-/// on its ref. The spec as it will be served.
+/// Lock `src` into `w` (its files stored), check what it says, and commit
+/// the lock with its inputs on its ref. The spec as it will be served.
 pub fn put<S: Store>(w: &mut Repo<S>, src: &Source) -> Result<Loaded, String> {
-    let mut put_data = |d: &Option<Data>| -> Result<Option<Id>, String> {
-        match d {
-            None => Ok(None),
-            Some(Data::Stored(id)) => {
-                w.read_content(id)
-                    .map_err(|e| format!("spec data {}: {e}", id.to_hex()))?;
-                Ok(Some(*id))
-            }
-            Some(Data::Bytes(b)) => Ok(Some(w.put_content(b).map_err(|e| e.to_string())?.id)),
-        }
-    };
-    let drop = put_data(&src.fields.drop)?;
-    let context = put_data(&src.fields.context)?;
-    let spec = build(&src.fields, |d| stored(w, d), false)?;
-    let text = kept_text(&src.fields, drop, context);
-    let data: Vec<Id> = drop.into_iter().chain(context).collect();
-    let id = w
-        .bm25_spec_save(&spec_ref(&src.name), text.as_bytes(), &data)
+    let lock = spec::lock(
+        w,
+        &src.text,
+        spec::Origin::Disk(src.dir.clone()),
+        SEARCH_KEYS,
+        &mut Local,
+    )
+    .map_err(|e| e.to_string())?;
+    let (spec, view) = build(w, &lock_entries(&lock.text)?)?;
+    lock.commit(w, &lock_name(&src.name))
         .map_err(|e| e.to_string())?;
     Ok(Loaded {
         name: src.name.clone(),
-        id,
+        id: lock.id,
         spec,
-        view: view_of(&src.fields, context),
+        view,
     })
 }
 
-/// The spec kept on `name`'s ref; none without it.
+/// The spec kept on `name`'s ref; none without it. A key added since the
+/// lock was made takes its default; a key no longer known is refused.
 pub fn load<S: Store>(r: &Repo<S>, name: &str) -> Result<Option<Loaded>, String> {
     check_name(name)?;
-    let Some((id, bytes)) = r
-        .bm25_spec_load(&spec_ref(name))
-        .map_err(|e| e.to_string())?
-    else {
+    let rf = spec_ref(name);
+    let Ok(head) = r.resolve(&rf) else {
         return Ok(None);
     };
-    let text = String::from_utf8(bytes).map_err(|_| "kept spec is not UTF-8")?;
-    let j = json::parse(&text)?;
-    let f = fields(&j, None)?;
-    let spec = build(&f, |d| stored(r, d), false)?;
-    let context = match &f.context {
-        Some(Data::Stored(id)) => Some(*id),
-        _ => None,
+    let Object::Commit(c) = r.get(&head).map_err(|e| e.to_string())? else {
+        return Err(format!("{rf}: not a kept spec"));
     };
+    let Object::Tree(items) = r.get(&c.tree).map_err(|e| e.to_string())? else {
+        return Err(format!("{rf}: not a kept spec"));
+    };
+    let lock = items
+        .iter()
+        .find(|e| e.name == "lock")
+        .ok_or(format!("{rf}: no lock"))?;
+    let text = String::from_utf8(r.read_content(&lock.id).map_err(|e| e.to_string())?)
+        .map_err(|_| format!("{rf}: the lock is not text"))?;
+    let kept = lock_entries(&text).map_err(|e| format!("{rf}: {e}"))?;
+    let mut entries = defaults();
+    let unknown: Vec<&str> = kept
+        .keys()
+        .filter(|k| !entries.contains_key(k.as_str()))
+        .map(String::as_str)
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!("{rf}: unknown keys: {}", unknown.join(", ")));
+    }
+    entries.extend(kept);
+    let (spec, view) = build(r, &entries).map_err(|e| format!("{rf}: {e}"))?;
     Ok(Some(Loaded {
         name: name.to_string(),
-        id,
+        id: lock.id,
         spec,
-        view: view_of(&f, context),
+        view,
     }))
 }
 
@@ -437,67 +389,118 @@ mod tests {
     use super::*;
     use ikam_kernel::MemStore;
 
-    fn temp(name: &str) -> std::path::PathBuf {
+    fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ikam-searchspec-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
     }
 
+    fn source(d: &Path, name: &str, text: &str) -> Result<Source, String> {
+        std::fs::write(d.join("s.spec"), text).unwrap();
+        read(&format!("{name}={}", d.join("s.spec").display()))
+    }
+
+    fn put_text(
+        repo: &mut Repo<MemStore>,
+        d: &Path,
+        name: &str,
+        text: &str,
+    ) -> Result<Loaded, String> {
+        put(repo, &source(d, name, text)?)
+    }
+
+    const LUCENE: &str = "# a test spec\n\
+        search.bm25.k1 = 1.2\n\
+        search.bm25.b = 0.75\n\
+        search.terms.split = [letter-digit]\n\
+        search.query.drop = file:local:words.txt\n\
+        search.query.max_df = 0.5\n\
+        search.rows.context = file:local:ctx.tsv # by page\n";
+
     #[test]
-    fn a_spec_file_and_its_data_are_stored_and_come_back() {
+    fn a_spec_file_and_its_data_are_locked_and_come_back() {
         let d = temp("roundtrip");
         std::fs::write(d.join("words.txt"), "# words\nthe What\n").unwrap();
         std::fs::write(d.join("ctx.tsv"), "p/a/\tbulletin 1941\n\np/b/\tFY1950\n").unwrap();
-        let spec = r#"{"about":"test","bm25":{"k1":1.2,"b":0.75},
-            "terms":{"split":["letter-digit"]},
-            "query":{"drop":{"file":"words.txt"},"max_df":0.5},
-            "rows":{"context":{"file":"ctx.tsv"}}}"#;
-        std::fs::write(d.join("s.json"), spec).unwrap();
-        let src = read(&format!("lucene={}", d.join("s.json").display())).unwrap();
         let mut repo = Repo::new(MemStore::default());
-        let put = put(&mut repo, &src).unwrap();
+        let put = put_text(&mut repo, &d, "lucene", LUCENE).unwrap();
         assert_eq!((put.spec.k1, put.spec.b), (1.2, 0.75));
         assert_eq!(put.spec.split, vec![Split::LetterDigit]);
         assert_eq!(put.spec.max_df, Some(0.5));
         assert!(put.spec.drop.contains("what") && put.spec.drop.contains("the"));
         assert_eq!(put.spec.context_of("p/b/3"), Some("FY1950"));
+        // The lock lists every key, in order, its data by content id.
+        let text = String::from_utf8(repo.read_content(&put.id).unwrap()).unwrap();
+        let keys: Vec<&str> = text
+            .lines()
+            .skip(1)
+            .map(|l| l.split_once('=').unwrap().0)
+            .collect();
+        let mut want: Vec<&str> = SEARCH_KEYS.iter().map(|k| k.name).collect();
+        want.sort();
+        assert_eq!(keys, want);
+        assert!(text.contains("\nsearch.terms.stem=plain\n"), "{text}");
+        assert!(text.contains("\nsearch.query.drop=file:id:"), "{text}");
         let back = load(&repo, "lucene").unwrap().unwrap();
         assert_eq!((back.id, &back.spec), (put.id, &put.spec));
         assert!(put.view.is_some());
         assert_eq!(back.view, put.view);
         assert!(load(&repo, "other").unwrap().is_none());
-        // The same spec and data give the same id; other data another.
-        let again = put_again(&mut repo, &d, spec);
-        assert_eq!(again, put.id);
+        // The same spec and data give the same id, and keeping it again
+        // changes nothing; other data gives another.
+        let head = repo.resolve(&spec_ref("lucene")).unwrap();
+        assert_eq!(
+            put_text(&mut repo, &d, "lucene", LUCENE).unwrap().id,
+            put.id
+        );
+        assert_eq!(repo.resolve(&spec_ref("lucene")).unwrap(), head);
         std::fs::write(d.join("ctx.tsv"), "p/a/\tbulletin 1942\n").unwrap();
-        assert_ne!(put_again(&mut repo, &d, spec), put.id);
+        assert_ne!(
+            put_text(&mut repo, &d, "lucene", LUCENE).unwrap().id,
+            put.id
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    fn put_again(repo: &mut Repo<MemStore>, d: &Path, spec: &str) -> Id {
-        std::fs::write(d.join("s.json"), spec).unwrap();
-        let src = read(&format!("lucene={}", d.join("s.json").display())).unwrap();
-        put(repo, &src).unwrap().id
+    #[test]
+    fn an_empty_spec_is_todays_search() {
+        let d = temp("empty");
+        let mut repo = Repo::new(MemStore::default());
+        let l = put_text(&mut repo, &d, "plain", "# nothing set\n").unwrap();
+        assert_eq!(l.spec, Bm25Spec::default());
+        assert!(l.view.is_none());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn bad_specs_are_refused_before_serving() {
         let d = temp("bad");
+        std::fs::write(d.join("ctx.tsv"), "no tab here\n").unwrap();
+        let mut repo = Repo::new(MemStore::default());
         for (spec, want) in [
-            (r#"{"bm25":{"k":1}}"#, "unknown field bm25.k"),
-            (r#"{"bm25":{"b":2}}"#, "bm25.b is 0 to 1"),
-            (r#"{"terms":{"split":["camel"]}}"#, "no rule"),
-            (r#"{"terms":{"stem":"snowball"}}"#, "terms.stem"),
-            (r#"{"query":{"max_df":0}}"#, "max_df"),
+            ("search.bm25.k = 1", "unknown keys: search.bm25.k"),
+            ("search.bm25.b = 2", "search.bm25.b is 0 to 1"),
+            ("search.bm25.k1 = -1", "search.bm25.k1 is 0 or more"),
             (
-                r#"{"query":{"drop":{"file":"missing.txt"}}}"#,
-                "missing.txt",
+                "search.terms.split = [camel]",
+                "camel is not one of letter-digit",
             ),
-            (r#"{"rows":{}, "extra":1}"#, "unknown field spec.extra"),
+            ("search.terms.stem = snowball", "snowball is not one of"),
+            ("search.query.max_df = 0", "max_df"),
+            ("search.query.drop = file:local:missing.txt", "missing.txt"),
+            (
+                "search.query.drop = corpus:local:ctx.tsv",
+                "takes a file reference",
+            ),
+            (
+                "search.rows.context = file:local:ctx.tsv",
+                "rows.context line 1",
+            ),
+            ("search.bm25.k1 = ?", "not filled in"),
+            ("{\"bm25\": {\"k1\": 1.2}}", "expected key = value"),
         ] {
-            std::fs::write(d.join("s.json"), spec).unwrap();
-            let e = read(&format!("x={}", d.join("s.json").display()))
+            let e = put_text(&mut repo, &d, "x", spec)
                 .err()
                 .unwrap_or_else(|| panic!("{spec} was taken"));
             assert!(e.contains(want), "{spec}: {e}");
@@ -508,29 +511,31 @@ mod tests {
     }
 
     #[test]
-    fn inline_text_and_a_bad_context_line() {
+    fn a_query_only_spec_searches_the_plain_view() {
+        let d = temp("query-only");
         let mut repo = Repo::new(MemStore::default());
-        let j =
-            json::parse(r#"{"query":{"drop":"the a"},"rows":{"context":"no tab here"}}"#).unwrap();
-        let f = fields(&j, None).unwrap();
-        let src = Source {
-            name: "x".into(),
-            fields: f,
-        };
-        let e = put(&mut repo, &src).err().unwrap();
-        assert!(e.contains("rows.context line 1"), "{e}");
-        let j = json::parse(r#"{"query":{"drop":"the a"}}"#).unwrap();
-        let src = Source {
-            name: "x".into(),
-            fields: fields(&j, None).unwrap(),
-        };
-        let l = put(&mut repo, &src).unwrap();
+        let words = repo.put_content(b"the a").unwrap().id;
+        let text = format!("search.query.drop = file:id:{}\n", words.to_hex());
+        let l = put_text(&mut repo, &d, "x", &text).unwrap();
         assert_eq!(l.spec.drop.len(), 2);
-        // Only query terms change: the plain view serves it.
         assert!(l.view.is_none());
         assert_eq!(load(&repo, "x").unwrap().unwrap().spec, l.spec);
-        // A kept spec names contents; a file is refused there.
-        let j = json::parse(r#"{"query":{"drop":{"file":"w.txt"}}}"#).unwrap();
-        assert!(fields(&j, None).is_err());
+        // A kept lock with a key no list knows is refused.
+        let bad = format!("{}\nsearch.bm25.k9=1\n", spec::HEADER);
+        let id = repo.put_content(bad.as_bytes()).unwrap().id;
+        let tree = repo
+            .put(
+                &Object::tree(vec![ikam_kernel::TreeEntry {
+                    name: "lock".into(),
+                    kind: ikam_kernel::Kind::File,
+                    id,
+                }])
+                .unwrap(),
+            )
+            .unwrap();
+        repo.commit(&spec_ref("y"), tree, "bad").unwrap();
+        let e = load(&repo, "y").unwrap_err();
+        assert!(e.contains("unknown keys: search.bm25.k9"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
