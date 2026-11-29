@@ -1150,6 +1150,17 @@ pub const WORDLLAMA_ORDERS: [&str; 7] = [
     "binned",
 ];
 
+/// The order as a build-spec key (E511's [`crate::spec::Key`]), so a lock
+/// lists it and its word is part of the build's identity (the lock's id).
+/// Its default is [`WORDLLAMA_ORDER`]'s name, `f64`.
+pub const WORDLLAMA_ORDER_KEY: crate::spec::Key = crate::spec::Key {
+    name: "embed.wordllama.order",
+    ty: crate::spec::Ty::Word(&WORDLLAMA_ORDERS),
+    default: "f64",
+    doc: "the order of a WordLlama embedder's mean and norm sums: candle's own, or a built order",
+    since: "E469",
+};
+
 impl Default for WordLlamaOptions {
     fn default() -> Self {
         WordLlamaOptions {
@@ -1165,6 +1176,19 @@ impl WordLlamaOptions {
     /// The order's word in [`WORDLLAMA_ORDERS`].
     pub fn order_word(&self) -> &'static str {
         self.order.map_or(WORDLLAMA_ORDERS[0], SumOrder::name)
+    }
+
+    /// Set the order from a lock made with [`WORDLLAMA_ORDER_KEY`] among
+    /// its keys: the word the lock lists under that key.
+    pub fn set_order_from_lock(&mut self, lock: &crate::spec::Lock) -> Result<(), EmbedError> {
+        let s = crate::spec::Spec::parse(&lock.text).map_err(|e| bad(format!("lock: {e}")))?;
+        match s.entries.get(WORDLLAMA_ORDER_KEY.name) {
+            Some(crate::spec::Value::Word(w)) => self.set_order(w),
+            v => Err(bad(format!(
+                "lock: {} is {v:?}, not a word",
+                WORDLLAMA_ORDER_KEY.name
+            ))),
+        }
     }
 
     /// Set the order by its word in [`WORDLLAMA_ORDERS`]; any other word
