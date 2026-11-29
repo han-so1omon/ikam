@@ -1,0 +1,21 @@
+# E467: the embedder chain lookup -> pool(mean) -> truncate -> l2 (E464)
+# lowered to MLIR as one fused kernel, against the graph's stages and a
+# plain loop: are the vectors the same bits, and how fast? A separate crate
+# so the kernel's builds never depend on MLIR; it runs MLIR's and LLVM's
+# tools (MLIR_BIN, or PATH) and adds no library dependency on them.
+[package]
+name = "mlir-subgraph"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+ikam-kernel = { path = "../..", features = ["embed"] }
+candle-core = { version = "0.11.1", default-features = false }
+libc = "=0.2.189"
+tempfile = "3.27.0"
+
+[profile.release]
+debug = false
