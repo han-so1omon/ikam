@@ -356,13 +356,17 @@ impl Stage for Lookup {
         }
         Ok(Value::States { x, tokens: t })
     }
-    /// A plain table only: a gather of its rows.
+    /// A plain table held whole only: a gather of its rows.
     #[cfg(feature = "lower")]
     fn lower(&self, seg: &mut crate::lower::embed::Segment) -> bool {
         if self.position.is_some() || self.types.is_some() || self.norm.is_some() {
             return false;
         }
-        seg.lookup(self.word.embeddings())
+        // E466's rows read on demand stay with `run`.
+        match &self.word {
+            Table::Tensor(table) => seg.lookup(table),
+            Table::Rows(_) => false,
+        }
     }
 }
 

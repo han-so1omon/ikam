@@ -57,6 +57,7 @@ fn main() {
                 dims,
                 max_tokens: n,
                 special: false,
+                ..WordLlamaOptions::default()
             };
             TextEmbedder {
                 graph: wordllama(model, &o).expect("open WordLlama folder"),
