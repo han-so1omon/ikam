@@ -10622,3 +10622,65 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   5. Vectors: one mean of static word vectors over a 1,344-token page finds little (0.03-0.04 alone). Embed pages in chunks and keep the best chunk, or a contextual embedder (E387's BERT, as an E464 graph from a model folder). The 512 cut beat uncut slightly (0.041 against 0.034 alone, 0.122 against 0.117 fused), within noise at 90 questions; the cut keeps a page's headings.
 - Verdict: measured. On OfficeQA Pro V2, ikam's served BM25 finds fewer gold pages than a plain BM25 (page recall@100 0.108 against 0.147, -0.039, se 0.015), about twice as fast (106 against 219 ms, the plain one in Python); fused with ikam's own WordLlama it reaches 0.122 and equals plain BM25's hit@100 (0.273), still below on recall, MRR and recall@10 (-0.025, se 0.016, inconclusive at 90 questions). Vectors alone find almost nothing. HNSW answers in 0.25 ms against 2.3 ms with slightly lower recall. ikam's E464 WordLlama gives Python's vectors exactly when uncut; its entry point's 512-token cut changes 92% of these pages.
 - Run (a machine with the dataset; nothing goes into the repo): `hf download databricks/officeqa-pro-v2 --repo-type dataset --include "officeqa_pro_v2.csv" --include "parsed_corpus/jsons/*.json" --local-dir DATA` (one `--include` a pattern); `cargo build --release --bin ikam` and `cargo build --release --features embed --example e500_officeqa_embed`; `WORDLLAMA_CACHE=CACHE python3 -I experiments/officeqa/prepare.py DATA/officeqa_pro_v2.csv DATA/parsed_corpus/jsons PREP --embed wordllama-l2,wordllama-l3`; a folder `M` with `CACHE/weights/l3_supercat_256.safetensors` and `CACHE/tokenizers/l3_supercat_tokenizer_config.json` as `tokenizer.json`; `target/release/examples/e500_officeqa_embed M PREP ikam-wordllama-l3` and `... M PREP ikam-wordllama-l3-full --max-tokens 1000000`; `python3 -I experiments/officeqa/officeqa_bench.py target/release/ikam WORK PREP`. Checked first on a synthetic fixture in the dataset's shape (the Rust tool equal to a numpy reference, cosine 1.0, at both cuts). Raw outputs are not committed.
+
+### E529 search-systems (what search engines on object storage do that ikam's search could borrow)
+- Branch / parent: exp/529-search-systems / main (437aef6, E389 merged)
+- Question: the owner asked to look into Kosha, turbopuffer, OpenSearch and similar engines. Against the gaps the log leaves in ikam's search (BM25 scores every posting, E324 and E338; vectors held in memory, 1.7-1.9 GB at 1M rows, E389; scopes by prefix only; fusion settings that move with the task, E259; whole-content reads on a cold query, E124), which of their designs should ikam try, and in what order?
+- Change: none in the kernel. `docs/research/search-systems.md`: seven sources read (Kosha's repository at a08a4fb; turbopuffer's architecture, vector, query and full-text docs and its ANN v3, filtering and full-text v2 posts; OpenSearch's neural sparse post and Geng et al., arXiv 2411.04403; Qdrant's hybrid and filtering docs and Vespa's phased ranking; Milvus's sparse index and Zilliz's BM25 docs; Tantivy 0.26.1's skip data and Dimopoulos et al., WSDM 2013; the Lance paper and README and Quickwit's architecture docs), what ikam already does the same way, nine hypotheses, and what not to borrow. It builds on the earlier note on exp/259-fusion-tune and does not repeat it.
+- Result: six hypotheses become planned experiments, each a search-spec field off by default: E530 exact BM25 pruning (MaxScore and block-max WAND with bounds valid for any k1 and b), E531 blocked bitpacked postings, E532 a cluster vector index kept balanced as rows change and read list by list, E533 RaBitQ 1-bit codes, E534 filters planned per query, E535 DBSF, weighted RRF and a rescore window. Three stay open in the note: cold-query round trips (waits on ranged reads, store-backends S9), document-only learned sparse terms (needs a model on the Mac), and row reordering. Kosha (Apache-2.0) and turbopuffer (closed) solve the same three problems the same way: block-max bounds over blocked postings, SPFresh-style clusters with 1-bit codes and exact rescoring, and filters folded into the cluster or list walk.
+- Verdict: **measured** (reading, no change).
+- Not measured: none of the vendors' numbers is reproduced here; OpenSearch's disk-based vector, binary quantization, normalization and RRF pages returned navigation only; the SPFresh and RaBitQ papers were not read.
+
+### E530 bm25-pruning (exact top-k BM25 that skips postings that cannot reach it)
+- Branch / parent: exp/530-bm25-pruning / main
+- Question: BM25 scores every posting of every query term (E324; E338's dense sum). That costs 0.15 ms at 11,384 READMEs, but it grows with the total length of the query's lists, and agents' and benchmarks' questions are long. How much can exact dynamic pruning skip, and from what row count does it pay?
+- Hypothesis: for k 10 to 100, MaxScore skips most postings of common terms on long queries and block-max WAND skips more on short ones, both returning today's top k, keys and score bits. Because E349 and E501 set k1 and b per query, a block keeps the Pareto frontier of (max tf, min row length) over its postings and the bound is computed at query time, as Kosha does. Expected: nothing at 11k rows; several times fewer postings scored, and a lower p99, at 1M rows and on long queries. (Source: search-systems.md sources 1, 2, 5, 6: Kosha's DESIGN.md; turbopuffer's full-text v2 posts; Milvus's `inverted_index_algo`; Tantivy's skip data; Dimopoulos et al.: MaxScore 34.17 ms against WAND 75.43 ms, block-max WAND 27.44 ms on GOV2.)
+- Change (planned): `search.bm25.pruning: none | maxscore | block-max-wand` (default none, today's code) and `search.bm25.block` (128) in the search spec. Lists are sorted by key in every term, so traversal can go document at a time on today's layout. A test: every mode returns `none`'s top k for k from 1 to every row, on random rows with random k1 and b.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: postings scored, blocks skipped, p50 and p99 a query, index bytes, at k 10 and 100 by query length; E326's READMEs, OfficeQA's pages (E500) and synthetic sets of 1M and 10M rows; `cmp` of keys and score bits against `none`.
+
+### E531 bm25-blocks (postings as bitpacked blocks of row numbers, read group by group)
+- Branch / parent: exp/531-bm25-blocks / E530
+- Question: `Bm25View` keeps a term's postings as one content of `{ key tf dl }` records, and a query reads each list whole (a content is read whole to check its id). How much smaller, and how much cheaper to read, are lists stored as blocks of row numbers?
+- Hypothesis: blocks of 128 bitpacked row-number deltas and tf, with row lengths in a column (E252's fast fields) and a skip entry per block (last row, bit widths, E530's frontier), are several times smaller than records. Grouped into contents of a set size, a pruned query reads only the groups it needs. E251 found that turning numbers back into keys dominated word-index queries; a ranked query needs only k keys, so that cost should not carry over [inf]. (Source: search-systems.md sources 2 and 6; exp/259's note, hypothesis 1, E251: 2.5x smaller.)
+- Change (planned): `search.postings.layout: records | blocks` (default records), `search.postings.block` (128) and `search.postings.group_bytes`; a row-number map kept by the view, with removed rows marked until the fold (as `Bm25Live` merges).
+- Result: not yet run.
+- Verdict: planned.
+- Measure: index bytes, store reads and bytes a query with the counting store (E124), cold and warm p50 and p99, update cost per changed row against E329's, same top k as records.
+
+### E532 vector-clusters (a cluster index kept balanced as rows change, read list by list)
+- Branch / parent: exp/532-vector-clusters / main
+- Question: the IVF view (E253, E325) keeps its centroids as trained, so data that drifts needs a rebuild, and `db serve` holds every vector or code in memory (E389: 1.7 GB exact, 1.9 GB HNSW at 1M rows of 384 dimensions; HNSW built in 400-797 s). Can a cluster index whose lists are contents, kept balanced by SPFresh's split, merge and reassign, answer from its centroids and the lists a query probes, at HNSW's recall with a small resident set?
+- Hypothesis: lists of a set size with boundary rows in two lists, centroids in memory and lists read when probed bring resident memory an order of magnitude under E389's at 1M rows, at recall@10 of 0.9 or more, and keep recall after half the rows are new and drawn from a shifted distribution. (Source: search-systems.md sources 1 and 2: Kosha's `kosha-vector-spfresh`, turbopuffer's ANN v3 post; the SPFresh abstract in exp/259's note.)
+- Change (planned): `search.vectors.index: exact | ivf | hnsw | clusters`, with `list_rows`, `replicas` and `probes`; splits by balanced 2-means past twice `list_rows`, merges under a quarter of it, and reassignment of a split list's neighbours, as edits of the IVF view's graph.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: recall@10 against exact, p50 and p99 cold and warm, resident MB, build time, cost of 1,000 inserts, recall after drift; E389's 1M rows and OfficeQA's page vectors (E500).
+
+### E533 rabitq-codes (1-bit codes with exact rescoring)
+- Branch / parent: exp/533-rabitq-codes / main
+- Question: int8 codes take one byte a dimension (384 bytes a row at 384 dimensions). Do RaBitQ's 1-bit codes with exact rescoring of the best candidates keep int8's recall?
+- Hypothesis: after a randomized Hadamard rotation, 1-bit codes (about 56 bytes a row at 384 dimensions) with the top 1-5% rescored in f32 reach int8's recall@10 at a similar rescore count and score faster (popcount). Low-dimension vectors (WordLlama's 256) may lose more [inf]. (Source: search-systems.md sources 1 and 2: Kosha's `rabitq.rs`; turbopuffer's ANN v3 post, under 1% rescored. The RaBitQ paper was not read.)
+- Change (planned): `search.vectors.codes: f32 | int8 | rabitq` and `search.vectors.rescore`; the rotation's seed stored with the view so builds are repeatable.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: bytes a row, recall@10 at rescore 20, 50, 100 and 200, scoring time, under exact, IVF and E532's clusters; 256- and 384-dimension sets.
+
+### E534 filtered-vectors (vector search inside a filter, not after it)
+- Branch / parent: exp/534-filtered-vectors / main
+- Question: `db serve` scopes a vector search by key prefix only, so any other condition is applied to its results, which loses rows when few pass (E254, synthetic). What keeps recall@10 near exact for filters from 50% down to 0.1% of rows?
+- Hypothesis: a plan per query keeps recall near exact at every selectivity: exact scoring of the passing rows when few pass (Kosha: at most 50,000, or 1% of a segment), else probing more lists by 1/selectivity (capped at 8x), or visiting only lists that hold a passing row (turbopuffer's index keyed by value and cluster). Post-filtering falls toward zero below 1%. (Source: search-systems.md sources 1, 2 and 4; exp/259's note, hypothesis 6, E254.)
+- Change (planned): `search.filter.plan: post | auto | exact` (default post), with `exact_below` and `widen_cap`; a bitmap of rows per filter value and list; conditions in the served query beside the prefix.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: recall@10 against the exact filtered top 10, p50 and p99, extra index bytes; 50, 10, 1 and 0.1% passing, with filters correlated and uncorrelated with the vectors.
+
+### E535 fusion-methods (DBSF, weighted RRF and a rescore window as spec fields)
+- Branch / parent: exp/535-fusion-methods / main
+- Question: fusion is convex min-max with an alpha or RRF with a k (`fusion.rs`); E259 found the best alpha moves with the kind of query, and OfficeQA's best fused list (alpha 0.7) reached R@100 0.122 against plain BM25's 0.147 (E500). Do other fusion functions need less tuning?
+- Hypothesis: DBSF (each list's scores mapped by (s − (μ − 3σ)) / 6σ over its top results) is less moved by one outlying score than min-max, so one setting carries across tasks better than alpha did in E259; weighted RRF lets a weak list count less without comparing score scales. Expected: one setting within 0.01 of each task's tuned convex nDCG@10 or R@100. (Source: search-systems.md sources 1, 2 and 4: Qdrant's DBSF and weighted RRF, Vespa's phases, RRF k 60 in Kosha and Vespa; exp/259's note, hypothesis 5, Bruch et al.: tuned convex beats RRF.)
+- Change (planned): `search.fusion.method: convex | rrf | dbsf | weighted-rrf`, with `weights`, `rrf_k` and `depth` (today the fixed 100 of `FUSE_DEPTH`), and `search.rank.rescore_window` (rescore the fused top N with exact vectors).
+- Result: not yet run.
+- Verdict: planned.
+- Measure: E258's PyPI tasks (known items, topics) and OfficeQA (E500) R@100 and hit@100, with one fixed setting and with each task's tuned one.
