@@ -1,0 +1,21 @@
+# E468: ikam graphs lowered to MLIR by the kernel's `lower` feature, compiled
+# at run time, against the graph's stages, the evaluator, a plain loop and
+# E467's hand-written kernel: same bits, and how fast? A separate crate so
+# the kernel's builds never depend on MLIR; the kernel runs MLIR's and
+# LLVM's tools (MLIR_BIN, or PATH) and links no library of theirs.
+[package]
+name = "mlir-lowering"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+ikam-kernel = { path = "../..", features = ["embed", "lower"] }
+candle-core = { version = "0.11.1", default-features = false }
+libc = "=0.2.189"
+tempfile = "3.27.0"
+
+[profile.release]
+debug = false
