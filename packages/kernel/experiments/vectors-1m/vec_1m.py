@@ -14,6 +14,11 @@ the rest are timed one by one. A MODE is `LABEL[@N,N]=BIN:FLAGS`; with
 `@N,N` it runs only at those CHECKs. Recall@10 is against the exact top
 10 computed here with numpy, independently of the server.
 
+E532: a MODE whose FLAGS hold `--search-spec NAME=FILE` (as
+`clusters.yaml` here, `search.vectors.index: clusters`) is asked with
+`&spec=NAME`, so the spec's cluster index answers in place of the
+server's own; the first query builds it.
+
 Prints and appends one JSON line per CHECK and MODE: server start, first
 query (the build), memory after it (VmRSS) and at its peak (VmHWM), query
 p50/p99 and recall@10. Synthetic rows only; WORK is scratch; 127.0.0.1.
@@ -61,6 +66,9 @@ class Server:
                               text=True, check=True).stdout.strip()
         self.hdr = {"Authorization": "Basic " + base64.b64encode(("u:" + PW).encode()).decode()}
         self.log = open(log, "ab")
+        # E532: a spec given at start is named on every query.
+        self.spec = next((flags[i + 1].split("=", 1)[0] for i, f in enumerate(flags[:-1])
+                          if f == "--search-spec"), None)
         t = time.time()
         self.p = subprocess.Popen([binary, "--store", store, "db", "serve", *flags, str(self.port)],
                                   env=dict(os.environ, IKAM_AUTH=line.split("=", 1)[1]),
@@ -93,7 +101,8 @@ class Server:
         self.call("POST", "/db/v/append", b"".join(out), "application/x-ikam-events")
 
     def vsearch(self, q):
-        b = self.call("POST", "/db/v/vsearch?prefix=v/&k=10", q.tobytes())
+        spec = "&spec=" + self.spec if self.spec else ""
+        b = self.call("POST", "/db/v/vsearch?prefix=v/&k=10" + spec, q.tobytes())
         return [int(h["key"][2:]) for h in json.loads(b)]
 
     def stop(self):

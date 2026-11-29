@@ -1048,7 +1048,7 @@ impl<S: Store> Repo<S> {
     /// own settings back after. `Planned` changes nothing, so a repository
     /// that already plans without templates (`db serve --live`) keeps
     /// doing so.
-    fn bm25_writes<T>(
+    pub(crate) fn bm25_writes<T>(
         &mut self,
         w: Writes,
         f: impl FnOnce(&mut Self) -> Result<T, Error>,

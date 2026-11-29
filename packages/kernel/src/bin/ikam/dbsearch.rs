@@ -37,11 +37,24 @@
 //! says (weights, how text becomes terms, query terms dropped, context
 //! indexed with rows), one view per spec, kept under the spec's id
 //! (`bm25_spec_ref`). Without `spec=`, nothing changes.
+//!
+//! E532: `vsearch` takes `spec=NAME` too, and a spec with
+//! `search.vectors.index: clusters` has `vsearch` and fused `search` read a
+//! cluster index (`ikam_kernel::clusters`) in place of the server's own:
+//! lists kept balanced as rows change, the few nearest a query read from
+//! the store, their best candidates rescored with the rows' vectors. Only
+//! its centroids and table of lists are kept in memory; it is built on the
+//! first such query of its database and prefix and brought to the head
+//! from the rows that changed, under the writer's lock (it writes lists),
+//! one per database, prefix and the keys that change it. It is not kept
+//! across restarts (one is built again). A spec that leaves vectors to the
+//! server's index, or no spec, searches vectors as before.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use ikam_kernel::bm25::{Bm25Live, Bm25Spec};
+use ikam_kernel::clusters::{ClusterIndex, ClusterSpec, Clusters};
 use ikam_kernel::hnsw::HnswIndex;
 use ikam_kernel::{Db, Error, Repo, Store, fusion, vectors};
 
@@ -96,6 +109,9 @@ type Key = (String, String);
 /// A BM25 view's database, prefix and index (`Loaded::view`; empty: plain).
 type ViewKey = (String, String, String);
 
+/// E532: a cluster index's database it is at, its contents and it loaded.
+type KeptClusters = (Db, Clusters, Arc<ClusterIndex>);
+
 /// The indexes a server keeps, by database name and prefix.
 #[derive(Default)]
 pub struct Kept {
@@ -104,6 +120,9 @@ pub struct Kept {
     /// Search specs (E501) by name, as stored at start or loaded on use.
     specs: Mutex<HashMap<String, Arc<Loaded>>>,
     vecs: Mutex<HashMap<Key, Arc<Mutex<KeptVecs>>>>,
+    /// E532: cluster indexes by database, prefix and the keys that change
+    /// them (`cluster_key`).
+    clusters: Mutex<HashMap<ViewKey, KeptClusters>>,
     pub index: VectorIndex,
     /// Keep BM25 views on refs across restarts (E369).
     pub keep: bool,
@@ -150,6 +169,19 @@ pub fn bm25_spec_ref(name: &str, prefix: &str, spec: Option<&Loaded>) -> String 
 
 fn fail(e: Error) -> Response {
     Response::text(500, e.to_string())
+}
+
+/// E532: the keys of a cluster spec that change its index; `probes`,
+/// `rescore`, `writes` and `threads` do not.
+fn cluster_key(s: &ClusterSpec) -> String {
+    format!(
+        "clusters/{}/{}/{:08x}/{}/{:08x}",
+        s.list_rows,
+        s.replicas,
+        s.slack.to_bits(),
+        s.reassign,
+        s.fold.to_bits()
+    )
 }
 
 fn f32s(b: &[u8]) -> Option<Vec<f32>> {
@@ -375,6 +407,45 @@ impl Kept {
         Ok(v)
     }
 
+    /// E532: the cluster index of `prefix` in `name` that `spec` asks for
+    /// (`search.vectors.index: clusters`), brought to `db` under the
+    /// writer's lock, which the caller holds as `w`; none when the spec
+    /// leaves vectors to the server's own index. Rows that are not vectors
+    /// of one length are a 422, as for the server's index.
+    pub fn clusters_at<S: Store>(
+        &self,
+        w: &mut Repo<S>,
+        name: &str,
+        prefix: &str,
+        db: &Db,
+        spec: Option<&Loaded>,
+    ) -> Result<Option<Arc<ClusterIndex>>, Response> {
+        let Some(s) = spec.and_then(|l| l.vectors) else {
+            return Ok(None);
+        };
+        let s = ClusterSpec {
+            threads: self.threads.max(1),
+            ..s
+        };
+        let key = (name.to_string(), prefix.to_string(), cluster_key(&s));
+        let mut kept = self.clusters.lock().unwrap();
+        let c = match kept.get(&key) {
+            Some((at, _, idx)) if at == db => return Ok(Some(idx.clone())),
+            Some((at, c, _)) => w.clusters_update(c, at, db, prefix, &s),
+            None => w.clusters_build(db, prefix, &s),
+        };
+        let c = c.map_err(|e| match e {
+            Error::Decode(why) if why.starts_with("rows ") => Response::text(
+                422,
+                format!("the rows under {prefix:?} are not vectors of one length"),
+            ),
+            e => fail(e),
+        })?;
+        let idx = Arc::new(w.clusters_load(&c).map_err(fail)?);
+        kept.insert(key, (*db, c, idx.clone()));
+        Ok(Some(idx))
+    }
+
     /// The vector index of `prefix` in `name`, brought to `db`.
     fn vecs_at<S: Store>(
         &self,
@@ -507,12 +578,6 @@ impl Query {
             None => None,
         };
         let spec = req.param("spec");
-        if vsearch && spec.is_some() {
-            return Err(Response::text(
-                400,
-                "spec= is for keyword search (search), not vsearch",
-            ));
-        }
         Ok(Query {
             k,
             prefix,
@@ -532,11 +597,18 @@ impl Query {
     pub fn keyword_prefix(&self) -> Option<&str> {
         (!self.vsearch).then_some(self.prefix.as_str())
     }
+
+    /// The vector rows' prefix, when the query ranks by vectors.
+    pub fn vector_prefix(&self) -> Option<&str> {
+        self.vectors.as_ref().map(|(vp, _)| vp.as_str())
+    }
 }
 
 impl Kept {
     /// The answer to `q` at `db`; `bm25` is the keyword view at `db` when
-    /// `q` has keywords, built with `spec` when given (E501).
+    /// `q` has keywords, built with `spec` when given (E501), and
+    /// `clusters` the cluster index at `db` when `q` has a vector and
+    /// `spec` asks for one (E532).
     #[allow(clippy::too_many_arguments)]
     pub fn answer<S: Store>(
         &self,
@@ -544,6 +616,7 @@ impl Kept {
         name: &str,
         db: &Db,
         bm25: Option<Bm25Live>,
+        clusters: Option<&ClusterIndex>,
         spec: Option<&Loaded>,
         q: &Query,
         req: &Request,
@@ -562,9 +635,23 @@ impl Kept {
         let Some((vp, qv)) = &q.vectors else {
             return hits(&keyword, q.k);
         };
-        let near = match self.vector_top(r, name, vp, db, qv, depth) {
-            Ok(l) => l,
-            Err(resp) => return resp,
+        let near = match (clusters, spec.and_then(|l| l.vectors.as_ref())) {
+            (Some(idx), Some(cs)) => {
+                if idx.dim() > 0 && qv.len() != idx.dim() {
+                    return Response::text(
+                        400,
+                        format!("the query has {} numbers, rows {}", qv.len(), idx.dim()),
+                    );
+                }
+                match idx.search(r, db, qv, depth, cs) {
+                    Ok(l) => l,
+                    Err(e) => return fail(e),
+                }
+            }
+            _ => match self.vector_top(r, name, vp, db, qv, depth) {
+                Ok(l) => l,
+                Err(resp) => return resp,
+            },
         };
         if q.vsearch {
             return hits(&near, q.k);

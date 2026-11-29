@@ -61,11 +61,21 @@
 //! either way), searches the plain view; changed terms or context data give
 //! a new view, never a mix. A spec kept by an earlier run is served by name
 //! without its file.
+//!
+//! E532: `search.vectors.*` say how `vsearch` and fused `search` find the
+//! nearest vectors for a query that names the spec. `index: server`, the
+//! default, leaves it to the server's own index (exact, or `--hnsw`), as
+//! without `spec=`; `index: clusters` searches a cluster index
+//! (`ikam_kernel::clusters`) kept per database, prefix and the keys that
+//! change it (`list_rows`, `replicas`, `slack`, `reassign`, `fold`).
+//! `probes` and `rescore` change only how a query reads it, and `writes`
+//! only how its chunks are stored.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ikam_kernel::bm25::{Analyzer, Blocks, Bm25Spec, Layout, Pruning, Split, Writes};
+use ikam_kernel::clusters::ClusterSpec;
 use ikam_kernel::spec::{self, Key, Loc, Local, RefKind, Spec, SpecKind, Ty, Value};
 use ikam_kernel::{Id, Object, Repo, Store};
 
@@ -170,6 +180,69 @@ pub const SEARCH_KEYS: &[Key] = &[
         doc: "text indexed with each row by key prefix (KEY_PREFIX<TAB>TEXT a line)",
         since: "E501",
     },
+    Key {
+        name: "search.vectors.index",
+        ty: Ty::Word(&["server", "clusters"]),
+        default: "server",
+        doc: "how vsearch and fused search find the nearest vectors: server (the server's own index, exact or --hnsw) or clusters (lists kept balanced as rows change, a few of them read a query)",
+        since: "E532",
+    },
+    Key {
+        name: "search.vectors.list_rows",
+        ty: Ty::Int,
+        default: "1000",
+        doc: "with clusters, rows a list aims at: it splits past twice this and is merged under a quarter of it (16 to 1000000)",
+        since: "E532",
+    },
+    Key {
+        name: "search.vectors.replicas",
+        ty: Ty::Int,
+        default: "2",
+        doc: "with clusters, lists a row may be kept in (1 to 8; 1: only its nearest)",
+        since: "E532",
+    },
+    Key {
+        name: "search.vectors.slack",
+        ty: Ty::Float,
+        default: "0.1",
+        doc: "with clusters, a row is kept in a further list too when that list is at most this much farther than its nearest (0 to 1)",
+        since: "E532",
+    },
+    Key {
+        name: "search.vectors.probes",
+        ty: Ty::Int,
+        default: "16",
+        doc: "with clusters, lists a query reads, nearest first (1 to 1000000)",
+        since: "E532",
+    },
+    Key {
+        name: "search.vectors.rescore",
+        ty: Ty::Int,
+        default: "100",
+        doc: "with clusters, candidates rescored with their exact vectors (1 to 100000, at least k)",
+        since: "E532",
+    },
+    Key {
+        name: "search.vectors.reassign",
+        ty: Ty::Int,
+        default: "8",
+        doc: "with clusters, lists nearest a split whose rows are checked against its new centroids (0 to 1024)",
+        since: "E532",
+    },
+    Key {
+        name: "search.vectors.fold",
+        ty: Ty::Float,
+        default: "0.1",
+        doc: "with clusters, a list is written again once its changes pass this times list_rows (0: at every change; 0 to 1000000)",
+        since: "E532",
+    },
+    Key {
+        name: "search.vectors.writes",
+        ty: Ty::Word(&["planned", "slices", "plain"]),
+        default: "plain",
+        doc: "with clusters, how the index's chunks are stored, as search.view.writes (the same index either way)",
+        since: "E532",
+    },
 ];
 
 /// A spec ready to serve: its name, id and what it says.
@@ -182,6 +255,9 @@ pub struct Loaded {
     /// The index the spec's terms and context give, in hex; none when they
     /// are the plain view's.
     pub view: Option<String>,
+    /// E532: the cluster index vector searches use; none when they use the
+    /// server's own index.
+    pub vectors: Option<ClusterSpec>,
 }
 
 /// A spec read from a file, waiting to be locked into the store.
@@ -266,12 +342,13 @@ fn defaults() -> BTreeMap<String, Value> {
         .entries
 }
 
-/// The spec and view `entries` (a lock's, every key set) give, data read
-/// from `repo`.
-fn build<S: Store>(
-    repo: &Repo<S>,
-    entries: &BTreeMap<String, Value>,
-) -> Result<(Bm25Spec, Option<String>), String> {
+/// What a lock says: the BM25 spec, the view it gives, and the cluster
+/// index vector searches use (E532).
+type Built = (Bm25Spec, Option<String>, Option<ClusterSpec>);
+
+/// The spec, view and cluster index `entries` (a lock's, every key set)
+/// give, data read from `repo`.
+fn build<S: Store>(repo: &Repo<S>, entries: &BTreeMap<String, Value>) -> Result<Built, String> {
     let get = |k: &str| entries.get(k).ok_or(format!("lock has no {k}"));
     let num = |k: &str| match get(k)? {
         Value::Num(n) => Ok(*n),
@@ -384,7 +461,48 @@ fn build<S: Store>(
         context.map(|(id, _)| id),
         s.layout,
     );
-    Ok((s, view))
+    Ok((s, view, vectors(&num, &word)?))
+}
+
+/// E532: the cluster index the `search.vectors.*` keys give; none for the
+/// server's own index (the other keys are then unused, though still
+/// checked).
+fn vectors(
+    num: &dyn Fn(&str) -> Result<f64, String>,
+    word: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<Option<ClusterSpec>, String> {
+    let int = |k: &str, lo: f64, hi: f64| -> Result<usize, String> {
+        let n = num(k)?;
+        if n.fract() != 0.0 || !(lo..=hi).contains(&n) {
+            return Err(format!("{k} is a whole number, {lo} to {hi}"));
+        }
+        Ok(n as usize)
+    };
+    let float = |k: &str, lo: f64, hi: f64| -> Result<f32, String> {
+        let n = num(k)?;
+        if !(lo..=hi).contains(&n) {
+            return Err(format!("{k} is {lo} to {hi}"));
+        }
+        Ok(n as f32)
+    };
+    let writes = word("search.vectors.writes")?;
+    let c = ClusterSpec {
+        list_rows: int("search.vectors.list_rows", 16.0, 1e6)?,
+        replicas: int("search.vectors.replicas", 1.0, 8.0)?,
+        slack: float("search.vectors.slack", 0.0, 1.0)?,
+        probes: int("search.vectors.probes", 1.0, 1e6)?,
+        rescore: int("search.vectors.rescore", 1.0, 1e5)?,
+        reassign: int("search.vectors.reassign", 0.0, 1024.0)?,
+        fold: float("search.vectors.fold", 0.0, 1e6)?,
+        writes: Writes::from_name(&writes)
+            .ok_or("search.vectors.writes is planned, slices or plain")?,
+        threads: 1,
+    };
+    match word("search.vectors.index")?.as_str() {
+        "server" => Ok(None),
+        "clusters" => Ok(Some(c)),
+        _ => Err("search.vectors.index is server or clusters".into()),
+    }
 }
 
 /// The index the terms keys, context and postings layout give: none when
@@ -451,7 +569,7 @@ pub fn put<S: Store>(w: &mut Repo<S>, src: &Source) -> Result<Loaded, String> {
         &mut Local,
     )
     .map_err(|e| e.to_string())?;
-    let (spec, view) = build(w, &lock_entries(&lock.text)?)?;
+    let (spec, view, vectors) = build(w, &lock_entries(&lock.text)?)?;
     lock.commit(w, &lock_name(&src.name))
         .map_err(|e| e.to_string())?;
     Ok(Loaded {
@@ -459,6 +577,7 @@ pub fn put<S: Store>(w: &mut Repo<S>, src: &Source) -> Result<Loaded, String> {
         id: lock.id,
         spec,
         view,
+        vectors,
     })
 }
 
@@ -493,12 +612,13 @@ pub fn load<S: Store>(r: &Repo<S>, name: &str) -> Result<Option<Loaded>, String>
         return Err(format!("{rf}: unknown keys: {}", unknown.join(", ")));
     }
     entries.extend(kept);
-    let (spec, view) = build(r, &entries).map_err(|e| format!("{rf}: {e}"))?;
+    let (spec, view, vectors) = build(r, &entries).map_err(|e| format!("{rf}: {e}"))?;
     Ok(Some(Loaded {
         name: name.to_string(),
         id: lock.id,
         spec,
         view,
+        vectors,
     }))
 }
 
@@ -634,6 +754,57 @@ mod tests {
         .unwrap();
         assert_eq!(l.spec, Bm25Spec::default());
         assert!(l.view.is_none());
+        assert!(l.vectors.is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_clusters_spec_gives_its_index_and_the_kernels_defaults() {
+        // E532: the keys left out are the kernel's defaults, so a spec that
+        // only names the index searches as `ClusterSpec::default()` does;
+        // the BM25 side is untouched.
+        let d = temp("clusters");
+        let mut repo = Repo::new(MemStore::default());
+        let l = put_text(
+            &mut repo,
+            &d,
+            "c",
+            &build_yaml("search.vectors.index: clusters"),
+        )
+        .unwrap();
+        assert_eq!(l.vectors, Some(ClusterSpec::default()));
+        assert_eq!(l.spec, Bm25Spec::default());
+        assert!(l.view.is_none());
+        let l = put_text(
+            &mut repo,
+            &d,
+            "c",
+            &build_yaml(
+                "search.vectors:\n  index: clusters\n  list_rows: 64\n  replicas: 1\n\
+                 \x20 slack: 0\n  probes: 3\n  rescore: 40\n  reassign: 0\n  fold: 0\n\
+                 \x20 writes: planned",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            l.vectors,
+            Some(ClusterSpec {
+                list_rows: 64,
+                replicas: 1,
+                slack: 0.0,
+                probes: 3,
+                rescore: 40,
+                reassign: 0,
+                fold: 0.0,
+                writes: Writes::Planned,
+                threads: 1,
+            })
+        );
+        let back = load(&repo, "c").unwrap().unwrap();
+        assert_eq!(back.vectors, l.vectors);
+        // The other keys alone leave vectors to the server's index.
+        let l = put_text(&mut repo, &d, "s", &build_yaml("search.vectors.probes: 3")).unwrap();
+        assert!(l.vectors.is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -654,6 +825,23 @@ mod tests {
             ("search.bm25.pruning: wand", "wand is not one of"),
             ("search.postings.layout: columns", "columns is not one of"),
             ("search.view.writes: fast", "fast is not one of"),
+            ("search.vectors.index: hnsw", "hnsw is not one of"),
+            ("search.vectors.writes: fast", "fast is not one of"),
+            (
+                "search.vectors.list_rows: 8",
+                "search.vectors.list_rows is a whole number, 16 to 1000000",
+            ),
+            (
+                "search.vectors.replicas: 0",
+                "search.vectors.replicas is a whole number, 1 to 8",
+            ),
+            ("search.vectors.slack: 2", "search.vectors.slack is 0 to 1"),
+            (
+                "search.vectors.probes: 0",
+                "search.vectors.probes is a whole number",
+            ),
+            ("search.vectors.rescore: 1.5", "search.vectors.rescore"),
+            ("search.vectors.fold: -1", "search.vectors.fold is 0 to"),
             (
                 "search.postings.layout: blocks\nsearch.postings.block: 0",
                 "search.postings.block is a whole number, 1 to 65536",
