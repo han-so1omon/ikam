@@ -10826,3 +10826,22 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept as an option** (planned by default): `search.view.writes: slices` for a search spec on a server not started with `--live` or `--no-object-templates`; nothing to change under `--live`. Plain only where store size does not matter.
 - Not measured: an Apple silicon run; a store on disk or a pack store (`--live`'s `--packs`); a server's many views at once; why a template search costs 47 ms a chunk here (E229 measured it on appends), which may matter to other graphs a server rewrites with templates on.
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `cargo run --release --example bm25_fold -- readmes DIR` and `cargo run --release --example bm25_fold -- zipf 100000` (`REPOS`, `LAYOUTS` and `WRITES` as its comment says); `cargo test --release --test bm25_writes`.
+
+### E537 needed-index-default (keep the needed index by default for a one-off `ingest` or `commit`)
+- Branch / parent: exp/537-needed-index-default / main (E390, E129)
+- Question: E390 found enwik9's load spent 6.6 h re-reading the whole store each time a new page superseded a stored copy (`is_needed`), and that `--needed-index` (E129) took it to 924.8 s on the Mac with an exact rebuild. Can a one-off `ingest` or `commit` keep that index by default, safely?
+- Hypothesis: a one-off command is the store's only writer while it runs, so the index gives the same store in less time; and the one case it can get wrong, another process writing an encoding that names a copy this run then drops, can be found by one pass at the end.
+- Change: in the CLI, `ingest` and `commit` turn `Repo::needed_index` on unless `--no-needed-index` is given (the old full scan per drop); `--needed-index` still turns it on for any command, and `db serve`, `live` and the library keep their defaults (off). `Repo::dropped` records each copy dropped with the index on, shared by siblings. `Repo::lost_drops` reads every object's header once, fresh, and returns the dropped ids that a stored encoding names and the store no longer holds; after `ingest` or `commit` the CLI fails with the count and the first id if there are any, and says to run `ikam fsck` and use `--no-needed-index` while other writers are open.
+- Result (cloud, one run each, `towns.py` census-stub pages as in E390):
+
+  | run | default (index on) | `--no-needed-index` |
+  | --- | --- | --- |
+  | `commit`, 20,000 pages | 38.0 s (user 11.2, sys 4.1), 34 MB | 63.9 s (user 29.8, sys 22.9), 34 MB |
+  | `ingest`, 5,000 pages | 82.2 s, ingest 18.9 s, repack 62.4 s | 93.8 s, ingest 29.8 s, repack 63.1 s |
+
+  Both stores are identical file for file in each pair; new bytes 19,020,311 at 20,000 pages; the ingest stored 856,375 bytes with fsck clean. The end check is inside the default's times. The ingest pair ran beside the test suite, so its times are good to about a fifth.
+- Checks: `lost_drops_names_a_dropped_copy_another_writer_still_needs` (nothing named: none lost; a "Q" encoding written by another handle naming a dropped copy: that copy lost; stored again: none lost). `cargo test --release`: 671 pass, 0 fail; clippy `-D warnings` clean. The fixed benchmark drives the library, whose default is unchanged, so it was not rerun.
+- Trade-off: the run trusts that nothing else writes the store while it is open, as `db serve` with the index does. If something does, a needed copy can be deleted before the end check sees it: the check reports it rather than prevents it. `--no-needed-index` keeps the old behaviour.
+- Verdict: **kept** (default for a one-off `ingest` and `commit`; `--no-needed-index` off).
+- Not measured: the Mac on this branch (E390 measured the same index there: 924.8 s for enwik9's load); a second writer during a run in practice; making the drop itself safe under another writer (deferring drops to the end would change what later pages can be planned against).
+- Run: `python3 -I experiments/enwik-speed/towns.py PAGES 20000`; `ikam [--no-needed-index] --store S commit PAGES -m t`; `ikam [--no-needed-index] --store S ingest PAGES -m t`; `cargo test --release --lib lost_drops`.
