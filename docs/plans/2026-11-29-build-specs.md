@@ -154,8 +154,8 @@ search.terms.stem=porter
   (tested). Setting a key to its default is the same build.
 - **The lock lists every key.** A code version that adds a key changes every
   lock id, which is honest (the code changed) and keeps a lock readable on
-  its own after a default moves. The alternative, only non-default keys, is
-  a choice below.
+  its own after a default moves. The alternative, only non-default keys, was
+  choice 2; the owner chose every key.
 - **Origins are kept beside the lock, not in it:** one `key=ref` line per
   reference and `use` line as written, so `ikam spec update` knows where to
   look again (DVC's `rev`/`rev_lock`, Nix's `original`/`locked`).
@@ -415,8 +415,9 @@ transfer, and its caution about cross-tenant dedup.
    `query.max_df`, `rows.context`), its `{"file": PATH}` is `local:`, its
    `{"content": ID}` is `id:`, and its ref `specs/search/NAME` is
    `specs/<name>` with the name `search/NAME`. It already refuses unknown
-   fields and files in a kept spec, as here. Moving it onto this format is
-   a parser swap once choices 2 and 3 are made.
+   fields and files in a kept spec, as here. With choices 2 and 3 decided
+   (every key, line text), it moves onto this format: a parser swap and a
+   lock of every key.
 2. Sources: `ikam load SPEC` over `Lock::load`, with built-in loaders that
    wrap today's readers (`files`, `zip`, `pdf`, `safetensors`, `net`), then
    `csv`, `sql` and `jsonl`. `ingest`, `put`, `commit` and `apply` take
@@ -432,18 +433,21 @@ transfer, and its caution about cross-tenant dedup.
 8. Workbooks as trees with formula shapes (the Univer note's E-U1 to E-U5).
 9. Loaders as function artifacts (`as = fn:id:<hex>`).
 
-## Choices for the owner
+## Choices, decided
 
-1. **Decided Nov 29: every load of data reads a spec**, not only the
-   benchmarks. `docs/experiments/README.md` says "Tunables live in code"
+All five are decided. The owner, Nov 29: "Not just benchmarks but general
+data loaded into ikam" (choice 1), then "Go with your picks" (choices 2 to
+5).
+
+1. **Every load of data reads a spec**, not only the benchmarks. `docs/experiments/README.md` says "Tunables live in code"
    and "never pass extra flags or environment variables"; it changes so the
    bench reads one committed spec, `experiments/bench.spec`, and prints its
    lock id, and an experiment edits that file instead of constants. The same
    holds for every load and build (Sources, above).
-2. **Lock lists every key, or only non-default keys** (proposed: every key;
-   E501 keeps only the fields given).
-3. **Line text, or TOML/YAML/JSON** for authored specs (proposed: line text;
-   E501 uses JSON).
-4. **Flags kept as aliases, or retired** after a release (proposed: kept).
-5. **A shared dedup pool** for public corpora on a host, or strictly per
-   project (proposed: per project until a case needs the pool).
+2. **The lock lists every key**, not only non-default keys. E501, which
+   keeps only the fields given, moves to every key.
+3. **Authored specs are line text**, not TOML, YAML or JSON. E501's JSON
+   moves to line text.
+4. **Today's flags stay as aliases** for keys; none is retired.
+5. **Dedup stays per project** on a shared host; a shared pool for public
+   corpora waits until a case needs it.
