@@ -158,6 +158,7 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
   rm PATH | mkdir PATH             remove a file or folder / make a folder in REF
   mv FROM TO | cp FROM TO          rename or copy a file or folder in REF
   mcp [--passage-index] [--rank-files] [--file-vectors PREFIX] [--skills [PATH]]
+      [--write-frames[=seeds]]
                                    the store as tools for an AI agent: a Model
                                    Context Protocol server on stdin/stdout (list,
                                    read, search, write, edit, commit with a
@@ -175,6 +176,11 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    --skills serves the built-in ikam-store skill
                                    and, with PATH, each folder under PATH with a
                                    SKILL.md at REF's head (E407, off)
+                                   --write-frames may store a written file as a
+                                   zstd frame against a related stored file,
+                                   found by a sketch index (=seeds: the seed
+                                   index); smaller between repacks, slower
+                                   writes (E460, E461, off)
   search TEXT                      files of REF whose text contains TEXT (also the
                                    text inside docx, xlsx, pdf and tar members)
   ask QUESTION [--llm]             the passages of REF that answer QUESTION best;
@@ -947,12 +953,14 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
             let mut rest = args.to_vec();
             let rank = mcp::RankFlags::take(&mut rest)?;
             let skills = mcp::take_skills(&mut rest);
+            let frames = mcp::take_write_frames(&mut rest)?;
             mcp::run(
                 store_dir,
                 &refname,
                 passage_index,
                 &rank,
                 skills,
+                frames,
                 stdin.lock(),
                 std::io::stdout().lock(),
             )?;

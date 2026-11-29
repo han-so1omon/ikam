@@ -9887,3 +9887,52 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   - Two-base ("M") frames on write, as repack's E084, for the cross-format corpora.
   - FsStore; the Mac.
 - Run: `cargo run --release --example e460_write_dedup -- north-cases,north-multiformat,north-tables,synthetic-history,repo-history,structured,transcripts base,frames,sketch level=9 runs=3 repack`; `cargo run --release --example bench -- --json [--write-frames]`; `cargo test --release --features embed --test write_frames`.
+
+### E461 agent-write-frames (E460's write-time frames under the agent workload, `ikam mcp --write-frames`)
+
+- Branch / parent: `exp/461-agent-write-frames` / `exp/460-sketch-index` ea67fc2 (E460).
+- Question: E397's agent workload (200 sessions through `ikam mcp`) grows the store to 1.5 MB between repacks, twice what one `repack` and `gc` leave (0.65 to 0.73 MB). E460's write-time frames closed 31 to 70% of the ingest-to-repack gap on the bench's corpora. Do they do the same for the store an agent writes all day, at what cost per tool call, and with the sketch or the seed index finding the bases? Win line: the store's growth over the sessions cut 25% or more, server CPU under 1.5x, every commit read back byte-exact and fsck clean.
+- Change (option, off by default):
+  - `ikam mcp --write-frames[=seeds]` turns on E460's `content_contexts` at `frame_level` 9 for the session's repo, with bases from the sketch index (`sketch_bases`, the default) or the seed index (`=seeds`). Usage text added. Off, `ikam mcp` is unchanged.
+  - `experiments/agent-workload/agent_workload.py`: `IKAM_MCP_FLAGS` adds flags to `ikam mcp`; the JSON line adds the flags, the server's CPU time over the sessions (`server_cpu_s`, from the reaped child's rusage) and each tool's slowest call (`max`).
+- Method: E397's workload unchanged (seeded project of notes, code, tables, Word documents and a tar of logs, ingested with `ikam ingest`, which repacks; then 200 sessions over one `ikam mcp` process through the MCP Python SDK's client; every commit checked out against a model, `repack`, `gc`, `fsck`, git replay). Seeds 397 and 398, options off, `--write-frames` (sketch) and `--write-frames=seeds`, three runs each, interleaved; medians. FsStore on Linux cloud, 4 CPUs shared with other experiments' builds and tests: wall time ranged 9.5 to 53 s for the same run, so per-call latencies are noisy and server CPU is the steadier cost figure. Bytes vary by about 0.2% between runs (commit times change ids). The store's make-up after the sessions comes from a short script, not committed, that runs the same sessions and tallies each stored object's first byte.
+- Results (medians of 3; every run: 200 of 200 reads at an earlier commit equal to the model, 241 of 241 checkouts equal byte for byte, fsck ok):
+
+  | seed | row | store after sessions | growth over the sessions (x off) | ingest-to-repack gap closed | store after repack and gc | server CPU s (x off) | edit ms p50 / p99 | write ms p50 / p99 | commit ms p50 | read ms p50 |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 397 | off | 1,566,474 | 1,365,108 (1.00x) | 0% | 731,572 | 7.25 (1.00x) | 31.9 / 114 | 28.3 / 109 | 8.2 | 0.47 |
+  | 397 | seeds | 1,471,439 | 1,270,073 (0.93x) | 11% | 730,716 | 7.80 (1.08x) | 34.2 / 92 | 31.9 / 116 | 11.1 | 0.51 |
+  | 397 | sketch | 1,475,378 | 1,274,012 (0.93x) | 11% | 731,109 | 8.46 (1.17x) | 36.0 / 90 | 36.0 / 112 | 14.6 | 0.48 |
+  | 398 | off | 1,533,300 | 1,358,737 (1.00x) | 0% | 652,377 | 6.70 (1.00x) | 13.4 / 71 | 12.8 / 191 | 2.9 | 0.49 |
+  | 398 | seeds | 1,442,809 | 1,268,241 (0.93x) | 10% | 650,936 | 6.88 (1.03x) | 31.8 / 82 | 31.9 / 100 | 7.9 | 0.47 |
+  | 398 | sketch | 1,444,131 | 1,269,583 (0.93x) | 10% | 650,657 | 7.55 (1.13x) | 35.8 / 88 | 32.1 / 108 | 11.0 | 0.43 |
+
+  One sketch run (seed 397) repacked to 759,997 B, 4% above the others; two more runs gave 729,769 and 730,950, so it is left as an unexplained outlier, not a property of the option (repack applies a plan only if it is smaller and verified, and E460 found repack's bytes independent of write-time frames).
+
+- Results, what the store holds after the sessions (seed 397, one run, bytes by stored tag; the ingest's own objects included):
+
+  | stored as | off: objects | off: bytes | sketch: objects | sketch: bytes |
+  | --- | --- | --- | --- | --- |
+  | slice records (derivations) | 1,578 | 499,390 | 1,267 | 429,903 |
+  | raw ("B") | 1,890 | 270,518 | 1,806 | 268,632 |
+  | zstd ("Z") | 686 | 230,573 | 682 | 229,212 |
+  | zstd with a dictionary ("Y") | 838 | 214,781 | 365 | 133,958 |
+  | zstd frame against a base ("Q") | 1 | 907 | 630 | 77,898 |
+  | brotli ("R", the ingest's office files) | 14 | 132,789 | 15 | 133,582 |
+  | trees | 2,467 | 85,091 | 2,467 | 85,092 |
+  | `cache` (sizes) | 1 | 76,815 | 1 | 76,815 |
+  | commits, other objects, refs | 430 | 55,867 | 373 | 47,887 |
+  | total | | 1,566,731 | | 1,482,979 |
+
+- Findings:
+  1. Under the agent workload, write-time frames cut the store's growth between repacks by 7% (both seeds, both finders) and close 10 to 11% of the gap to a repack, against E460's 31 to 70% on the bench's corpora. The 25% line is missed. Server CPU rises 3 to 17%, under the 1.5x line; the per-call latencies move within this machine's noise. Repack and gc store the same as without the option.
+  2. Why so little: a frame's base must be stored plain (E448's one-step rule; `related_base` refuses any other). An agent's file is ingested once (plain) and then rewritten a few lines at a time; each new version is stored as a slice record over pieces already stored (the plain version and the raw pieces of earlier edits), so its newest versions, the best bases, are slices and cannot be bases. A frame is then built against the ingest version or another plain content, which drifts further each session, and the slice wins most writes. Frames replaced 473 of the 838 dictionary-compressed new contents and 311 of the 1,578 slice records (630 frames, 78 KB, about 124 B each), saving 84 KB.
+  3. What the store grows by between repacks is slice records (430 to 500 KB, a third of the store) and the raw and zstd pieces they point into (500 KB): the bytes a repack turns into frames and groups. That, not finding bases, is where the rest of the gap is.
+  4. Sketch and seed index find bases equally well here (0.93x both); the seed index costs less CPU (1.03 to 1.08x against 1.13 to 1.17x), since the sketch index is built from every stored content on the first write and shortlists more bases. With no repeat of 32 bytes (a table with a cell changed in every 20-byte row, the unit test below) only the sketch finds a base at all.
+- Verdict: **dropped** as a default for `ikam mcp` (kept as an off-by-default option): 7% less growth between repacks for 3 to 17% more CPU does not meet the line; the bench and E460's corpora are unaffected.
+- Owner's choices raised:
+  - Whether a frame's base may be a content stored as a slice record whose pieces are all stored plain (a two-step read, and a format change: today's readers refuse it). That is what would let each new version be framed against the version before it.
+  - Whether `ikam mcp` and `ikam live` should run a size- or count-triggered repack (E268's incremental repack, or a family-scoped one) instead: E397's and this entry's numbers say the growth between repacks is what an agent's store pays for.
+- Checks: `src/bin/ikam/mcp.rs` test `write_frames_store_an_edited_file_as_a_frame_and_read_it_back` (flag parsing, `=seeds`, a bad value refused; a table rewritten six times reads back exactly in every row; with the sketch it is stored in under half the bytes with frames; off and with seeds, where no 32 bytes repeat, no frame is written). Mutations caught: `write_frames` ignoring the sketch (the sketch row writes no frame), `=seeds` parsed as the sketch (the parse assertion fails). `cargo test --release --features embed --no-fail-fast`: 562 passed, 0 failed (6 ignored). clippy `--release --features embed --all-targets -D warnings` clean. Fixed bench: unchanged by this entry (no kernel change; E460's bench lines equal with its options off and on). Privacy scan (`scan.py --all`) exits 0.
+- Not done / Next: frame bases stored as slices (format change, above); an incremental repack on a trigger in `mcp` and `live`; `ikam live --write-frames`; the Mac; a quiet machine for latencies.
+- Run: `IKAM_MCP_FLAGS="--write-frames" python3 -I experiments/agent-workload/agent_workload.py IKAM_BIN WORK 200 397` (also `--write-frames=seeds`, none, and seed 398).
