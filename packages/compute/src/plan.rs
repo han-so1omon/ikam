@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::incr;
 use crate::ir::{Graph, Op};
 use crate::pinned::{self, canon};
 use crate::{Error, Tensor};
@@ -17,6 +18,18 @@ pub struct Plan {
     bufs: Vec<Vec<f64>>,
     inputs: Vec<(String, usize)>,
     outputs: Vec<usize>,
+    // E457, used only once `incremental` is called: each input entry's
+    // bit, each node's input dependence and the outputs that need it,
+    // which nodes hold the value for the inputs set, and the inputs set
+    // to other bits since the last run.
+    track: bool,
+    input_bits: Vec<u64>,
+    deps: Vec<u64>,
+    need: Vec<u64>,
+    valid: Vec<bool>,
+    dirty: u64,
+    /// Nodes run by `run_for` and `run_changed` (E457).
+    pub ran: usize,
 }
 
 impl Plan {
@@ -31,25 +44,85 @@ impl Plan {
                 _ => {}
             }
         }
+        let (names, deps) = incr::depends(g);
+        let input_bits = inputs.iter().map(|(n, _)| incr::bit(names.iter().position(|m| m == n).unwrap())).collect();
         Ok(Plan {
             ops: g.nodes.iter().map(|n| (n.op.clone(), n.args.clone())).collect(),
             shapes: sh,
             bufs,
             inputs,
             outputs: g.outputs.clone(),
+            track: false,
+            input_bits,
+            need: incr::needed(g),
+            valid: vec![false; deps.len()],
+            deps,
+            dirty: 0,
+            ran: 0,
         })
+    }
+
+    /// Track which inputs change (E457; opt-in here, and what
+    /// `PlanMode::{Staged, Fused}` use): `set` then compares the new values
+    /// with the old bits and marks the input changed only when they differ,
+    /// and `run_for` and `run_changed` run only the nodes that
+    /// depend on a changed input (or were never run) and that the asked-for
+    /// outputs need. Their outputs have the bits `run` gives: a node not
+    /// run holds its value for the same arguments.
+    pub fn incremental(mut self) -> Plan {
+        self.track = true;
+        self
+    }
+
+    /// Run what outputs `which` need and is not current (E457; needs
+    /// `incremental`, else runs every node as `run` does).
+    pub fn run_for(&mut self, which: &[usize]) {
+        if !self.track {
+            self.run();
+            return;
+        }
+        if self.dirty != 0 {
+            for (v, d) in self.valid.iter_mut().zip(&self.deps) {
+                if d & self.dirty != 0 {
+                    *v = false;
+                }
+            }
+            self.dirty = 0;
+        }
+        let want = which.iter().fold(0u64, |m, k| m | incr::bit(*k));
+        for i in 0..self.ops.len() {
+            if self.valid[i] || self.need[i] & want == 0 {
+                continue;
+            }
+            self.exec(i);
+            self.valid[i] = true;
+            self.ran += 1;
+        }
+    }
+
+    /// Run what any output needs and is not current (E457).
+    pub fn run_changed(&mut self) {
+        let all: Vec<usize> = (0..self.outputs.len()).collect();
+        self.run_for(&all);
     }
 
     /// Copy an input's values in (its length is fixed by the plan).
     pub fn set(&mut self, name: &str, values: &[f64]) -> Result<(), Error> {
         // A graph may read one input from several nodes; all take the value.
         let mut found = false;
-        for &(ref n, i) in &self.inputs {
+        for (k, &(ref n, i)) in self.inputs.iter().enumerate() {
             if n != name {
                 continue;
             }
             if values.len() != self.bufs[i].len() {
                 return Err(Error::Shape(format!("{name}: {} values for {:?}", values.len(), self.shapes[i])));
+            }
+            if self.track {
+                if self.bufs[i].iter().zip(values).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                    found = true;
+                    continue;
+                }
+                self.dirty |= self.input_bits[k];
             }
             self.bufs[i].copy_from_slice(values);
             found = true;
@@ -72,6 +145,17 @@ impl Plan {
     /// Run every node in order.
     pub fn run(&mut self) {
         for i in 0..self.ops.len() {
+            self.exec(i);
+        }
+        if self.track {
+            self.valid.iter_mut().for_each(|v| *v = true);
+            self.dirty = 0;
+        }
+    }
+
+    #[inline]
+    fn exec(&mut self, i: usize) {
+        {
             let (lo, hi) = self.bufs.split_at_mut(i);
             let out = &mut hi[0];
             let (op, args) = &self.ops[i];

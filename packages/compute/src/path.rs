@@ -18,8 +18,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::eval::{Env, eval};
+use crate::eval::{Arith, Env, eval};
 use crate::grad::{grad, hvp};
+use crate::incr::{Incremental, Passes, optimize};
 use crate::ir::{Graph, V};
 use crate::solve::{Minimizer, Options, Report};
 use crate::{Error, Tensor};
@@ -379,12 +380,29 @@ pub struct Continuation {
     pub var: String,
     pub load: String,
     shape: Vec<usize>,
+    /// E457, on by default: build `K` with an incremental evaluator, so
+    /// its `n` columns at one point run the second graph's nodes that read
+    /// `v` and its other nodes once.
+    incremental: bool,
 }
 
 impl Continuation {
     /// `energy` returns a scalar at `of`; `var` is varied, `load` is a
-    /// scalar input.
+    /// scalar input. Optimized and incremental (the default since E457):
+    /// the same points with the same bits as `plain`.
     pub fn new(
+        energy: &Graph,
+        of: V,
+        var: &str,
+        load: &str,
+        shapes: &BTreeMap<String, Vec<usize>>,
+    ) -> Result<Continuation, Error> {
+        Ok(Continuation::plain(energy, of, var, load, shapes)?.optimized()?.incremental())
+    }
+
+    /// The graphs as `grad` and `hvp` build them, evaluated whole (the
+    /// continuation before E457, and the comparison baseline).
+    pub fn plain(
         energy: &Graph,
         of: V,
         var: &str,
@@ -401,6 +419,28 @@ impl Continuation {
             var: var.into(),
             load: load.into(),
             shape,
+            incremental: false,
+        })
+    }
+
+    /// The same continuation with `K` built incrementally (E457; `new`
+    /// sets it): the same points with the same bits.
+    pub fn incremental(mut self) -> Continuation {
+        self.incremental = true;
+        self
+    }
+
+    /// The same continuation with both graphs optimized (E457:
+    /// `incr::optimize` with all passes; `new` applies them): the same
+    /// points with the same bits.
+    pub fn optimized(&self) -> Result<Continuation, Error> {
+        Ok(Continuation {
+            gradient: optimize(&self.gradient, Passes::ALL)?.0,
+            second: optimize(&self.second, Passes::ALL)?.0,
+            var: self.var.clone(),
+            load: self.load.clone(),
+            shape: self.shape.clone(),
+            incremental: self.incremental,
         })
     }
 
@@ -429,12 +469,17 @@ impl Continuation {
         let vl = format!("v:{}", self.load);
         let mut k = vec![0.0; n * n];
         let mut e = vec![0.0; n];
+        let mut inc = self.incremental.then(|| Incremental::new(&self.second));
+        let mut second = |env: &Env| match inc.as_mut() {
+            Some(i) => i.eval_with(env, Arith::Pinned),
+            None => eval(&self.second, env),
+        };
         env.insert(vl.clone(), Tensor::scalar(0.0));
         for j in 0..n {
             e.fill(0.0);
             e[j] = 1.0;
             env.insert(vx.clone(), Tensor { shape: self.shape.clone(), data: e.clone() });
-            let col = eval(&self.second, &env)?.remove(0).data;
+            let col = second(&env)?.remove(0).data;
             *evals += 1;
             for i in 0..n {
                 k[i * n + j] = col[i];
@@ -450,7 +495,7 @@ impl Continuation {
         }
         env.insert(vx, Tensor::zeros(&self.shape));
         env.insert(vl, Tensor::scalar(1.0));
-        let q = eval(&self.second, &env)?.remove(0).data;
+        let q = second(&env)?.remove(0).data;
         *evals += 1;
         Ok((k, q))
     }

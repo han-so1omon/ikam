@@ -9639,3 +9639,80 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   - E448's repack with deferred deletes stopped part-way (integration, control): a separate fix in E448's code.
 
 - Run: `cargo run --release --example e456_chunk_refs -- nets 1000,10000 5` (3 runs, median), `-- breakdown 1000,10000`, `-- drift 10000`, `-- long 1000,10000 100`, `-- par 1000,10000 21`, `-- repack 1000,10000`, `-- fire 300`, `-- graphs 1.0`; `E450_E451=1 cargo run --release --example e450_graph_compute -- link,net10k 1 fast` and the same with `E450_E456=1` (3 runs each, alternating), both again with the default store options (`net10k,prop,net1k 1`); `IKAM_NET_OPTIONS=fast,delta,cache=4096,threads=2,inline,direct cargo test --release --features embed,test-net-options --tests --no-fail-fast`.
+
+### E457 incremental-graphs (compute graphs pruned, merged and folded, and evaluated incrementally: only the nodes a changed input reaches and an asked-for output needs)
+
+- Branch / parent: `exp/457-incremental-graphs` / `trial/merge-order` f5478c8 (every open PR, 80 to 134 but 97, merged in order).
+- Question: the compute crate's Newton-CG (E430, E432) evaluates the whole Hessian-vector graph on every CG step although only `v` changes, evaluates the gradient again at the point whose energy the line search just computed, and runs nodes no output reads (`grad` makes adjoints for constant arguments). E439's continuation builds `K` from `n` Hessian-vector products at one point. If evaluation runs only what changed and what is asked for, and the graphs are pruned, how much faster are the solves, the fixed-period loop and the continuation, with the same bits?
+- Change (every behaviour an option, off by default; `eval`, `Plan::run`, `Minimizer::minimize` and `Minimizer::plan` run as before; compute crate only, no kernel change):
+  1. `src/incr.rs`: `depends` (each node's input dependence as a bit per input name; names past the 63rd share the last bit, so a graph with more names is treated conservatively), `needed` (which outputs need each node), `optimize` with `Passes { dead, merge, fold }` (dead nodes removed; equal op-over-arguments merged, `Add` and `Mul` in either argument order, which IEEE arithmetic gives the same bits for; nodes that read no input folded to constants with the pinned kernels; input nodes kept one per name; `Within` nodes kept and never folded), and `Incremental`, the interpreter keeping the last evaluation's values: an evaluation compares each input with the last (shape and bits), drops the values that depend on one that changed, and runs only what the asked-for outputs need (`outputs_with`). Another arithmetic starts again; a missing input fails only if an asked-for output reads it.
+  2. `Plan::incremental()`: `set` compares the new values with the old bits and marks the input changed only when they differ; `run_for(outputs)` and `run_changed()` run the nodes that are not current and that the asked-for outputs need. `run` is unchanged (and, when tracking, marks everything current).
+  3. `Minimizer`: a `fused` graph (the Hessian-vector graph's nodes, which begin with the gradient's, with outputs energy, gradient and `Hv`); `optimized()` (all passes on every graph); `Options::incremental` (one `Incremental` per graph: a CG step runs the HVP nodes that read `v`) and `Options::fused` (one `Incremental` over the fused graph: the gradient at an accepted trial point reuses the trial's forward pass, CG steps the backward pass); `Report::nodes` counts nodes run and kept. `plan_with(shapes, PlanMode::{Full, Staged, Fused})` for `PlannedMinimizer` (Full is E432's).
+  4. `path::Continuation::incremental()` (K's `n` columns at one point share the second graph's nodes that do not read `v`) and `Continuation::optimized()`.
+- Method (`examples/e457_incremental.rs`; Linux cloud, 4 CPUs shared with other experiments' builds and runs, load average 11 to 22 through the runs, so times are noisy; three runs of the example, 5 repetitions each, the table gives the median over the three runs of each run's median; the interpreted and planned variants are interleaved within each repetition). Every variant is checked against the baseline before it is timed: the same iterate bits, the same Newton steps, CG steps, evaluations and energy bits; the tick loop's 3,000 tip values bit for bit; every continuation point's load and `x` bit for bit. Workloads, all in the crate already: E430's elastica (end moment 120 degrees; end load PL^2/EI = 1), E432's planned rod with the load as an input, a fixed-period loop in E432's pattern (24 segments, a PI controller on the tip deflection sets the load each tick, two warm-started Newton steps a tick with a step budget), E439's softening rod through its plateau by arc length, and tests/engine.rs's mixed graph (every differentiable op).
+- Results, graph sizes (nodes before -> after all passes; dead, merged, folded). The elastica graphs have the same structure for every `n` (ops are over whole vectors):
+
+| graph | energy | gradient | HVP | fused | HVP nodes reading v |
+| --- | --- | --- | --- | --- | --- |
+| elastica (n = 24, 100, 400) | 19 -> 19 (0, 0, 0) | 44 -> 31 (8, 5, 9) | 86 -> 21 (61, 4, 6) | 86 -> 48 (29, 9, 10) | 38 of 86 (44%); optimized 16 of 21 |
+| mixed (w) | 37 -> 37 (0, 0, 0) | 101 -> 51 (48, 2, 1) | 144 -> 34 (106, 4, 2) | 144 -> 72 (66, 6, 2) | 34 of 144 (24%); optimized 19 of 34 |
+
+- Results, interpreted Newton-CG, ms:
+
+| case | Newton / CG / evals | baseline | incremental | fused | optimized | optimized + incremental | optimized + fused | nodes run, baseline / optimized + fused |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| end moment 120 deg, n=100 | 1 / 100 / 103 | 1.01 | 0.28 (3.56x) | 0.25 (4.07x) | 0.27 (3.68x) | 0.24 (4.23x) | 0.23 (4.45x) | 8707 / 1657 |
+| end moment 120 deg, n=200 | 1 / 200 / 203 | 2.63 | 0.82 (3.12x) | 0.89 (2.95x) | 0.86 (2.97x) | 0.76 (3.39x) | 0.77 (3.40x) | 17307 / 3257 |
+| end moment 120 deg, n=400 | 1 / 400 / 403 | 17.36 | 3.75 (6.82x) | 2.21 (7.86x) | 3.67 (6.96x) | 2.13 (8.17x) | 2 (8.65x) | 34507 / 6457 |
+| end load PL^2/EI=1, n=200 | 4 / 731 / 740 | 13.82 | 2.8 (4.96x) | 2.95 (3.37x) | 3.3 (3.02x) | 2.56 (5.39x) | 2.78 (5.03x) | 63162 / 11828 |
+
+- Results, planned Newton-CG, a solve from zero at load 1.0, us:
+
+| n | Newton / CG | Full | Staged | Fused | optimized Full | optimized Staged | optimized Fused |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 24 | 6 / 115 | 116 | 47 (2.50x) | 45 (2.62x) | 47 (2.48x) | 41 (2.91x) | 38 (3.03x) |
+| 64 | 5 / 277 | 771 | 174 (4.42x) | 176 (4.41x) | 205 (3.72x) | 148 (5.20x) | 159 (4.86x) |
+| 200 | 4 / 731 | 5829 | 1484 (3.82x) | 1507 (3.86x) | 1776 (3.22x) | 1395 (4.21x) | 1263 (4.61x) |
+
+- Results, the tick loop (us of compute a tick; the over-200-us ticks and the max are scheduler stalls on the shared machine, present in every mode):
+
+| mode | p50 | p99 | max | ticks over 200 us | speedup at p50 |
+| --- | --- | --- | --- | --- | --- |
+| Full (E432) | 47.6 | 99.6 | 4098 | 12 | 1.00x |
+| Staged | 18.3 | 39 | 4064 | 6 | 2.61x |
+| Fused | 18.5 | 34.5 | 4056 | 5 | 2.61x |
+| optimized Full | 18.9 | 36.1 | 4069 | 1 | 2.52x |
+| optimized Fused | 15.5 | 32.6 | 4076 | 5 | 3.07x |
+
+- Results, arc-length continuation (E439's softening rod, hard 0.05, from rest to tip curvature 20), ms:
+
+| n | points / evals | baseline | incremental | optimized | optimized + incremental |
+| --- | --- | --- | --- | --- | --- |
+| 16 | 20 / 854 | 21.8 | 6.12 (3.57x) | 8.88 (2.46x) | 4.08 (4.19x) |
+| 40 | 26 / 2443 | 70.8 | 19.87 (3.19x) | 25.76 (2.78x) | 14.37 (4.92x) |
+
+- Results, one graph evaluated (us an evaluation):
+
+| graph | nodes before / after | eval | eval optimized | plan | plan optimized |
+| --- | --- | --- | --- | --- | --- |
+| elastica n=50 gradient | 44 / 31 | 6.33 | 5.18 (1.23x) | 1.06 | 0.92 (1.18x) |
+| mixed gradient (4 inputs) | 101 / 90 | 14.35 | 13.54 (1.04x) | 1.41 | 1.14 (1.25x) |
+
+  The mixed gradient with only `k` changing (one input of four): eval 15.88 us, incremental 4.44 us (3.58x), nodes run 31.0 of 101 an evaluation.
+
+- Findings:
+  1. Most of a Hessian-vector graph is dead: reverse over reverse keeps the energy's own value, the first gradient's output wiring and the adjoints `grad` makes for constant arguments, which no output reads. For the elastica 61 of 86 nodes (71%), for the mixed graph 106 of 144; the gradient graphs have fewer (8 of 44, 48 of 101 when differentiating by one input of four). E432's plan and the interpreter ran all of them on every CG step. After the passes the elastica's HVP is 21 nodes, 16 of which read `v`.
+  2. Incremental evaluation gets most of the gain without the passes: running only what an asked-for output needs skips the dead nodes, and only 38 of 86 HVP nodes read `v`, so a CG step after the first at a point runs at most those. The passes then trim what is left (merged and folded nodes) and help most where nothing is reused (the single-graph rows: 1.04-1.25x).
+  3. Every win line met, with the same bits and steps in every case: interpreted solves 3.0-8.7x (larger at larger `n`: the interpreter allocates a tensor per node, so nodes not run save allocation too), planned solves 2.5-5.2x, the tick loop's p50 47.6 to 15.5 us (3.1x) and p99 99.6 to 32.6 us, continuation 3.2-4.9x. The fused graph adds little over staged graphs except in the tick loop (2.61x to 3.07x with the passes), where each tick's line-search energy and next gradient share the forward pass.
+  4. Nothing changes bits because nothing rewrites arithmetic: dead nodes are not run, merged nodes are the same op over the same arguments (and `Add`/`Mul` commute exactly in IEEE), folded nodes are computed by the same pinned kernels, and a node not re-run holds its value for the same argument bits. Algebraic rewrites such as `x*1 -> x` or `x+0 -> x` were left out because they change `-0` and NaN results.
+  5. For the use cases: a solve inside a fixed-period loop (E432's 1 kHz pattern) has three times the headroom; continuation and stiffness assembly, which evaluate one graph many times at one point, gain most from incremental evaluation; sensitivity and constrained solves would gain the same way but are not wired yet.
+- Verdict: **kept** (options, off by default; every win line met with bit-identical iterates, steps and reports; no kernel change).
+- Integration should take `src/incr.rs`, the `Plan` tracking (`incremental`, `run_for`, `run_changed`), `Minimizer::fused`, `optimized`, `plan_with` and `PlanMode`, `Options::{incremental, fused}`, `Report::nodes`, and `Continuation::{incremental, optimized}`; with the options off every call runs as before.
+- Owner's choices raised: whether `optimized()` with `fused` should become the default for `Minimizer` and `PlannedMinimizer` (the same bits and stored forms; costs: the kept values, one tensor per node of the fused graph, a bit comparison of each input at each evaluation, and a slower first evaluation); `Options`, `Report` and `Minimizer` gained public fields, so a struct literal outside the crate needs `..Default::default()` (none in the repo); whether the passes should ever apply when a graph is stored (`Graph::put`): not done, since they would change graph ids and what a share carries.
+
+- Checks: `tests/incremental.rs`, 9 tests (optimized gradient and HVP graphs of the mixed graph give the same bits, each pass alone too, inputs kept, and plan to the same bits; `Within` nodes kept and never folded; the incremental interpreter equals `eval` over 40 input changes running under half the nodes, starts again under another arithmetic, and handles an input missing and coming back; incremental plans equal full runs over the same changes for one output and for all, `run_for` without `incremental` runs everything; 70 inputs share the last bit and stay right; interpreted solves with each option and their combinations take the same steps to the same bits, pinned and host arithmetic; planned modes take the same steps on 200 warm-started ticks with a moving load and on full solves at three loads; continuation with each option follows the same path bit for bit; inputs no output reads are kept, so a plan of the optimized graph still takes them).
+- Mutations (outputs `mutation1.txt` to `mutation6.txt` in the run folder), each caught: the incremental interpreter ignoring changed inputs (4 tests fail); `Sub` merged as if it commuted (2 fail); `Plan::set` marking no input changed (3 fail); `Within` folded (1 fails); the dead pass dropping unread input nodes (1 fails, after adding `inputs_no_output_reads_are_kept`, which the first five mutations did not need); the fused plan asking for the gradient on a CG step (1 fails).
+- `cargo test --release` in `packages/compute`: 39 pass (30 before and 9 new), 0 fail; clippy `--release --all-targets -D warnings` clean there. `cargo test --release --features embed --no-fail-fast` in `packages/kernel`: 551 pass and 1 fail, 6 ignored: the failure, `http::tests::limits_refuse_large_bodies_long_headers_and_extra_connections` (a connection-limit test in the `ikam` binary, "closed early" on a 5 s read on a machine at load 12-20), passed 3 of 3 alone; the kernel is unchanged by E457, so 552 as on the parent. Kernel clippy `--release --features embed --all-targets -D warnings` clean. Fixed bench: north_score 0.3060, sharing_kernel 0.9496, all 14 corpora exact and fsck clean. Privacy scan exit 0. Formatting: rustfmt `--edition 2024` with the compute crate's own width (`max_width=120`, `use_small_heuristics=Max`, which leaves its existing files unchanged) on the changed files only.
+- Not done / Next: algebraic rewrites that change bits (x*1, x+0 change -0 and NaN payloads; a bounded option would need E442's bounds); fusing elementwise chains into one kernel (the interpreter allocates a tensor a node: the largest remaining cost in `eval`); `minimize_constrained`, `dynamics`, `sensitivity`'s Hessian solve and the solve inside `path` not wired (they call `eval` directly); a planned continuation; a second machine and an idle one. The stored evaluation (`memo`) is E458.
+- Run: `cargo run --release --example e457_incremental -- 5` in `packages/compute`, three times; each table cell is the median of the three runs' cells.
+- Nov 28: owner chose optimized()+fused as the solver default; `Minimizer::new` now returns the optimized minimizer, `Options::default()` has `fused: true`, `PlanMode::default()` (and so `Minimizer::plan`) is `Fused`, and `Continuation::new` is optimized and incremental. The plain path stays reachable as the baseline: `Minimizer::plain`, `Options { fused: false, .. }`, `PlanMode::Full`, `Continuation::plain`; every comparison in `tests/incremental.rs` and the example sets that side explicitly, and E442's `examples/float_bounds.rs` uses `Minimizer::plain` (host arithmetic should not see constants folded with the pinned kernels). New test `the_default_solver_is_optimized_and_fused_with_the_plain_bits` (default graphs are the optimized ones; default interpreted and planned solves take the plain path's steps to its bits and run incrementally); `adjoint_sensitivities_match_resolving` also checks `sensitivity` gives the plain minimizer's bits. Mutations, each caught by the new test only (the others cannot see it, as the bits are the same): default `fused: false`; `new` returning the plain minimizer; `plan` in `Full` mode. Compute tests 40 pass, clippy clean. One rerun (`-- 5`, load average about 3.5): the default interpreted solve 3.6-5.4x the baseline, planned 3.2-4.5x, tick loop p50 35.7 to 14.8 us (2.41x, the same as optimized Fused), continuation in line with optimized + incremental; the same bits and steps as the baseline in every row.
