@@ -19,7 +19,24 @@
 //! root) and `template` (a spec to start from). Locators are `id:<hex>`, a
 //! store path with an optional `@rev` (default `main`), `local:<path>`
 //! (read from disk next to the spec and ingested; only in a spec read from
-//! disk), or `share:<alias>/<share>/<path>` (resolved by a host).
+//! disk), `share:<alias>/<share>/<path>` (resolved by a host), or
+//! `url:<https url>#id=<hex>` (a download pinned by content id; it resolves
+//! here once those bytes are stored, and a fetching resolver gets them).
+//!
+//! Sources say "load from here like this". `source.<name>.from` is a
+//! reference of any kind, `source.<name>.as` names a loader, and that
+//! loader's own keys follow under the same prefix:
+//!
+//! ```text
+//! source.invoices.from = file:local:invoices.csv
+//! source.invoices.as = csv
+//! source.invoices.delimiter = ";"
+//! ```
+//!
+//! Loaders are a run-time list given to [`lock_with`]; a template can say
+//! how (`as` and its keys) and leave `from` as a hole. [`Lock::load`] runs
+//! the loaders and commits what they make with a `spec: <lock id>` trailer,
+//! so loaded data names the lock that loaded it ([`built_with`]).
 //!
 //! `use` lines apply in order and the spec's own entries last; a later value
 //! replaces an earlier one. Locking checks every key against the
@@ -93,6 +110,12 @@ pub enum Loc {
         share: String,
         path: String,
     },
+    /// A web address, with the content id it must have (`#id=<hex>`), if
+    /// pinned.
+    Url {
+        url: String,
+        pin: Option<Id>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +133,8 @@ impl std::fmt::Display for Ref {
             Loc::Path { path, rev: Some(r) } => write!(f, "{path}@{r}"),
             Loc::Local(p) => write!(f, "local:{p}"),
             Loc::Share { alias, share, path } => write!(f, "share:{alias}/{share}/{path}"),
+            Loc::Url { url, pin: None } => write!(f, "url:{url}"),
+            Loc::Url { url, pin: Some(id) } => write!(f, "url:{url}#id={id}"),
         }
     }
 }
@@ -171,7 +196,27 @@ pub enum Ty {
     /// A reference of this kind, or `none`.
     Ref(RefKind),
     List(&'static Ty),
+    /// A reference of any kind (a source's `from`).
+    AnyRef,
+    /// The name of a loader (a source's `as`), checked against the loaders
+    /// given to [`lock_with`].
+    Loader,
 }
+
+/// How one kind of source becomes ikam content: the word a source's `as`
+/// names, and the keys it reads, named relative to the source (`header`,
+/// read from `source.<name>.header`). Loaders are a run-time list, so a
+/// component adds one without changing the spec format.
+#[derive(Clone, Copy, Debug)]
+pub struct Loader {
+    pub name: &'static str,
+    pub doc: &'static str,
+    pub keys: &'static [Key],
+}
+
+/// Keys under `source.<name>.` describe one input: `from` (where it is),
+/// `as` (the loader that reads it) and that loader's own keys.
+pub const SOURCE: &str = "source";
 
 /// One parameter a component reads. `default` is a value in spec syntax and
 /// must give today's behaviour, so an empty spec builds what the code built
@@ -366,6 +411,23 @@ fn locator(s: &str) -> Result<Loc, String> {
         }
         return Ok(Loc::Local(p.into()));
     }
+    if let Some(rest) = s.strip_prefix("url:") {
+        let (url, pin) = match rest.rsplit_once("#id=") {
+            Some((u, hex)) => (u, Some(hex.parse().map_err(|_| format!("bad id {hex:?}"))?)),
+            None => (rest, None),
+        };
+        let host = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .ok_or("a url starts with https:// or http://")?;
+        if host.is_empty() || host.starts_with('/') {
+            return Err("a url names a host".into());
+        }
+        return Ok(Loc::Url {
+            url: url.into(),
+            pin,
+        });
+    }
     if let Some(rest) = s.strip_prefix("share:") {
         let mut parts = rest.splitn(3, '/');
         let (a, sh, p) = (parts.next(), parts.next(), parts.next());
@@ -421,6 +483,7 @@ fn check(ty: Ty, v: &Value) -> Result<(), String> {
             }
             true
         }
+        (Ty::AnyRef, Value::Ref(_)) | (Ty::Loader, Value::Word(_)) => true,
         _ => false,
     };
     if ok {
@@ -474,6 +537,15 @@ impl<S: Store> Resolve<S> for Local {
                 ingest(repo, &dir.join(p))
             }
             Loc::Share { .. } => Err(Error::Spec(format!("{r}: share refs resolve on a host"))),
+            // No network here: a pinned url whose content is already stored
+            // resolves to it; anything else needs a resolver that fetches.
+            Loc::Url { pin: Some(id), .. } if repo.read_content(id).is_ok() => {
+                Ok((Kind::File, *id))
+            }
+            Loc::Url { .. } => Err(Error::Spec(format!(
+                "{r}: urls are fetched by a resolver that fetches; \
+                 a pinned url resolves here once its content is stored"
+            ))),
         }
     }
 }
@@ -535,9 +607,24 @@ pub struct Lock {
     /// Where each reference and `use` line pointed before resolving, one
     /// `key=ref` line each. Kept beside the lock; not part of its identity.
     pub origins: String,
+    /// The spec's sources by name: what to load and how.
+    pub sources: BTreeMap<String, Source>,
 }
 
-/// Resolve and check the spec in `text` against `keys` (see the module doc).
+/// One input a lock loads: "load from here like this".
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    /// The loader that reads it (its `as`).
+    pub loader: String,
+    /// Its content, stored (its `from`, resolved).
+    pub input: (Kind, Id),
+    /// The loader's keys with their values, defaults filled, by the key's
+    /// name relative to the source.
+    pub params: BTreeMap<String, Value>,
+}
+
+/// Resolve and check the spec in `text` against `keys` (see the module doc),
+/// with no loaders: a spec with sources is refused.
 pub fn lock<S: Store>(
     repo: &mut Repo<S>,
     text: &str,
@@ -545,11 +632,67 @@ pub fn lock<S: Store>(
     keys: &[Key],
     resolver: &mut impl Resolve<S>,
 ) -> Result<Lock, Error> {
+    lock_with(repo, text, from, keys, &[], resolver)
+}
+
+/// [`lock`], with `loaders` for the spec's `source.<name>.` entries: each
+/// source's `as` must name one of them, and the keys it may set are that
+/// loader's.
+pub fn lock_with<S: Store>(
+    repo: &mut Repo<S>,
+    text: &str,
+    from: Origin,
+    keys: &[Key],
+    loaders: &[Loader],
+    resolver: &mut impl Resolve<S>,
+) -> Result<Lock, Error> {
     let mut origins = String::new();
     let mut seen = BTreeSet::new();
     let merged = compose(repo, text, &from, resolver, &mut seen, &mut origins, 0)?;
 
-    let registry: BTreeMap<&str, &Key> = keys.iter().map(|k| (k.name, k)).collect();
+    let mut registry: BTreeMap<String, Key> =
+        keys.iter().map(|k| (k.name.to_string(), *k)).collect();
+    let source_key = |doc, ty| Key {
+        name: "",
+        ty,
+        default: "?",
+        doc,
+        since: "",
+    };
+    let names: BTreeSet<&str> = merged
+        .keys()
+        .filter_map(|k| k.strip_prefix(SOURCE)?.strip_prefix('.')?.split_once('.'))
+        .map(|(name, _)| name)
+        .collect();
+    let mut chosen = BTreeMap::new();
+    for name in &names {
+        let base = format!("{SOURCE}.{name}");
+        registry.insert(
+            format!("{base}.from"),
+            source_key("where the source is", Ty::AnyRef),
+        );
+        registry.insert(
+            format!("{base}.as"),
+            source_key("the loader that reads it", Ty::Loader),
+        );
+        if let Some((Value::Word(w), _)) = merged.get(&format!("{base}.as")) {
+            let Some(l) = loaders.iter().find(|l| l.name == w) else {
+                let known: Vec<&str> = loaders.iter().map(|l| l.name).collect();
+                return Err(Error::Spec(format!(
+                    "{base}.as: no loader {w} (loaders: {})",
+                    if known.is_empty() {
+                        "none".to_string()
+                    } else {
+                        known.join(", ")
+                    }
+                )));
+            };
+            for k in l.keys {
+                registry.insert(format!("{base}.{}", k.name), *k);
+            }
+            chosen.insert(name.to_string(), l.name);
+        }
+    }
     let unknown: Vec<&str> = merged
         .keys()
         .filter(|k| !registry.contains_key(k.as_str()))
@@ -560,8 +703,10 @@ pub fn lock<S: Store>(
     }
     let mut out = format!("{HEADER}\n");
     let (mut inputs, mut unset) = (BTreeMap::new(), Vec::new());
+    let mut values = BTreeMap::new();
     for (name, key) in &registry {
-        let (mut value, src) = match merged.get(*name) {
+        let name = name.as_str();
+        let (mut value, src) = match merged.get(name) {
             Some((v, src)) => (v.clone(), src.clone()),
             None => {
                 let v = parse_value(key.default)
@@ -571,7 +716,7 @@ pub fn lock<S: Store>(
         };
         check(key.ty, &value).map_err(|e| Error::Spec(format!("{name}: {e}")))?;
         if value == Value::Unset {
-            unset.push(*name);
+            unset.push(name);
             continue;
         }
         let refs: Vec<(String, &mut Value)> = match &mut value {
@@ -591,9 +736,29 @@ pub fn lock<S: Store>(
             }
         }
         writeln!(out, "{name}={value}").unwrap();
+        values.insert(name, value);
     }
     if !unset.is_empty() {
         return Err(Error::Spec(format!("not filled in: {}", unset.join(", "))));
+    }
+    let mut sources = BTreeMap::new();
+    for (name, loader) in chosen {
+        let base = format!("{SOURCE}.{name}.");
+        let params = values
+            .iter()
+            .filter_map(|(k, v)| Some((k.strip_prefix(&base)?, v)))
+            .filter(|(k, _)| *k != "from" && *k != "as")
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        let input = inputs[&format!("{base}from")];
+        sources.insert(
+            name,
+            Source {
+                loader: loader.into(),
+                input,
+                params,
+            },
+        );
     }
     let id = Id::of_content(out.as_bytes());
     Ok(Lock {
@@ -601,6 +766,7 @@ pub fn lock<S: Store>(
         id,
         inputs,
         origins,
+        sources,
     })
 }
 
@@ -719,6 +885,60 @@ impl Lock {
         }
         repo.commit(&rf, tree, &format!("lock {}", self.id))
     }
+
+    /// Load every source the way the lock says and commit what the loaders
+    /// make onto `into`, one entry per source name, with a `spec: <lock id>`
+    /// trailer in the message; the lock and its inputs are kept on
+    /// `specs/<into>`. `run` reads one source with its loader and stores
+    /// what it makes. Each commit a load makes names the lock that made it
+    /// ([`built_with`]), so loaded data says how it was loaded.
+    pub fn load<S: Store>(
+        &self,
+        repo: &mut Repo<S>,
+        into: &str,
+        message: &str,
+        mut run: impl FnMut(&mut Repo<S>, &str, &Source) -> Result<(Kind, Id), Error>,
+    ) -> Result<Id, Error> {
+        if self.sources.is_empty() {
+            return Err(Error::Spec(
+                "nothing to load: the spec has no sources".into(),
+            ));
+        }
+        let mut entries = Vec::new();
+        for (name, src) in &self.sources {
+            let (kind, id) = run(repo, name, src)?;
+            entries.push(TreeEntry {
+                name: name.clone(),
+                kind,
+                id,
+            });
+        }
+        let tree = repo.put(&Object::tree(entries)?)?;
+        self.commit(repo, into)?;
+        let trailer = format!("{SPEC_TRAILER}{}", self.id);
+        let message = if message.is_empty() {
+            trailer
+        } else {
+            format!("{message}\n\n{trailer}")
+        };
+        repo.commit(into, tree, &message)
+    }
+}
+
+/// The trailer a load writes as the last line of each commit's message.
+pub const SPEC_TRAILER: &str = "spec: ";
+
+/// The lock a load commit was made with: the id in its `spec:` trailer, if
+/// it has one.
+pub fn built_with<S: Store>(repo: &Repo<S>, commit: &Id) -> Result<Option<Id>, Error> {
+    let Object::Commit(c) = repo.get(commit)? else {
+        return Err(Error::WrongKind(*commit));
+    };
+    Ok(c.message
+        .lines()
+        .next_back()
+        .and_then(|l| l.strip_prefix(SPEC_TRAILER))
+        .and_then(|h| h.trim().parse().ok()))
 }
 
 /// Every key with its type, default and doc, as a spec with no values set:

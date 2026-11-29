@@ -1,4 +1,4 @@
-# Build specs (E510 to E512)
+# Build specs (E510 to E513)
 
 - `inventory.tsv` (E510): every compiled-in choice found on main 437aef6
   and in open PRs 80 to 149, with its class (PARAM, METHOD, DATA, OPS, KEEP),
@@ -8,6 +8,10 @@
   resolution, library only.
 - `examples/e512_chunk_dedup.rs` and `ckpt.py` (E512): chunk dedup in the
   style of Xet against ikam's stored bytes.
+- `src/spec.rs` and `tests/spec.rs` (E513): sources ("load from here like
+  this"): where an input is, the loader that reads it and that loader's keys.
+- `load-sources.tsv` (E510): every place code loads data from a fixed path
+  or location, with the source entry that replaces it.
 
 E512's corpora, each a list of version folders:
 

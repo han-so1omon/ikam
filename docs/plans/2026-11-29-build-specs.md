@@ -6,6 +6,12 @@ referencing other data files and having that sort into ikam format, rather
 than a hardcoded option that can be turned on or off but is in the git
 history." The same applies across the repo, and a shared host is the place to
 keep specs and the files, corpora, business cases and templates they name.
+Nov 29: "Not just benchmarks but general data loaded into ikam", and "Like
+'load from here like this' instead of 'here's the hardcoded path of what to
+load'. Like a weights file or csv file or sql file or computational graph or
+word doc or whatever really." So every load of data into ikam reads a spec,
+and a spec names each input as a source: where it is and the loader that
+reads it.
 
 This note is the design (E510). `packages/kernel/src/spec.rs` is a small
 library prototype of the format, the lock and local resolution (E511).
@@ -113,6 +119,8 @@ search.corpora = [corpus:officeqa/pages@main]
   - `share:<alias>/<share>/<path>`: a path inside a share on a host. The
     alias maps to a host in local run configuration, so specs carry no host
     names.
+  - `url:https://...#id=<hex>`: a download pinned by the content id it
+    must have (Sources, below).
 - **`use` lines** apply bases in order; later values replace earlier ones
   and the spec's own entries come last. A template is a spec with `?` holes;
   a lock fails until every hole is filled, naming the keys.
@@ -170,6 +178,140 @@ search.terms.stem=porter
 - **Shared and merged like any content.** A spec is a file, so a share of
   `specs/` or `templates/` carries it; a lock carries only ids, and a
   receiver resolves an id only within what it was granted.
+
+## Sources: load from here like this
+
+Every load or build of data into ikam reads a spec, not only the bench. A
+spec names each input as a **source**: `from` (where it is, any reference),
+`as` (the loader that reads it) and that loader's own keys, all under
+`source.<name>.`:
+
+```text
+source.weights.from = file:url:https://example.com/models/model.safetensors#id=6f1e...
+source.weights.as = safetensors
+source.weights.dtype = f32
+source.invoices.from = file:local:invoices.csv
+source.invoices.as = csv
+source.invoices.delimiter = ";"
+source.ledger.from = file:share:lib/cases/hotel/ledger.sql
+source.ledger.as = sql
+source.ledger.dialect = sqlite
+source.plan.from = file:local:plan.docx
+source.plan.as = docx
+source.assembly.from = file:nets/assembly.net@main
+source.assembly.as = net
+```
+
+- **Loaders are a run-time list, not code paths per type.** A loader
+  (`spec::Loader`) is a name, a doc line and its keys. A source's `as` must
+  name one, and only that loader's keys may follow; unknown loaders and keys
+  are refused, naming them and the loaders known (tested). The built-ins
+  wrap readers the kernel already has (below). Later, `as` may name a
+  function artifact (`fn:id:<hex>`, WASM by content id, run under the
+  existing fuel and memory limits), so a new format is a stored artifact,
+  not a release. (Proposed; the prototype takes words.)
+- **The lock covers how, not only what.** The lock lists `as` and every
+  loader key with defaults filled, and `from` by content id, so the same
+  bytes read the same way are the same build wherever they came from, and
+  the same bytes read another way are another build (tested). A template
+  can say how (`as` and its keys) and leave `from = ?`: a load profile that
+  a library shares and a project fills with its own data (tested).
+- **A load commit names its lock.** `Lock::load` runs each source's loader,
+  commits what they make onto a ref with a `spec: <lock id>` trailer, and
+  keeps the lock with its inputs on `specs/<ref>`; `built_with(commit)`
+  reads the trailer back (tested). Long-running writers (`live`, `mcp`,
+  `db serve` appends, WebDAV `PUT`, host share imports) read their spec when
+  they start and stamp every commit with it, so `ikam log` says how any
+  stored data was loaded, and a changed spec shows as a new id.
+- **A loader's output is a derivation.** It is memoized in the ledger on the
+  source's slice of the lock (loader, its keys, the input id), so loading
+  the same bytes the same way twice stores nothing new, and a key that
+  changes only how data is queried never reloads it (the stage idea above).
+- **URLs are pinned.** `url:https://...#id=<hex>` names a download by the
+  content id it must have. It resolves once those bytes are stored; a
+  fetching resolver downloads, checks the bytes against the pin and stores
+  them, and runs only for a spec read from disk or given on the command line,
+  never for one that arrives in a share or a store (the `local:` rule), so a
+  shared spec cannot make its reader download anything. An unpinned url is
+  pinned by `ikam spec lock --fetch`, which writes the pin into the origins
+  (Nix's `locked`). The prototype resolves pinned and stored urls only and
+  refuses the rest (tested).
+- **Plain commands become sources.** `ikam ingest DIR` is
+  `source.dir.from = corpus:local:DIR` with `as = files` and today's
+  snapshot settings as that loader's keys; the flag form stays as an alias
+  (choice 4).
+
+Built-in loaders, first cut:
+
+| loader | reads | keys (sketch) | today's code |
+| --- | --- | --- | --- |
+| `files` | a file or folder as it is | skip rules, rename | `snapshot.rs`, `ikam ingest`, `commit`, `put` |
+| `zip` (`docx`, `xlsx`, `pptx`) | an office file as its members | none | `container.rs` (put already stores them this way) |
+| `pdf` | pages and their text layer | text layer on or off | `pdftext.rs` |
+| `markup` | XML or HTML as tags and words | none | `markup.rs` |
+| `csv`, `tsv` | rows of fields | header, delimiter, column types | none yet |
+| `jsonl` | records | schema | `ir.rs` (an opt-in compression form) |
+| `sql` | a dump, or a database's tables, as rows | dialect, tables | none yet |
+| `events` | appended records | stream name | `db serve` appends |
+| `safetensors` | tensors by name | dtype, tile shape | `embed.rs` (reads a model folder from a path), PR 148 tables |
+| `tokenizer` | a `tokenizer.json` | none | `embed.rs` |
+| `net` | a Petri net in net text | none | `net` |
+| `graph` | a computation graph | none | PR 132's compute text, PR 138's embedder spec |
+| `json`, `yaml` | a document | none | the CLI's `json.rs`; PR 106's YAML |
+| `xml` | records in an XML document, such as a wiki dump | record element | `markup.rs` (tags and words) |
+| `onnx` | a model graph | none | `semantic/embed.py` |
+| `git` | a repository's commits as trees | revisions | the bench's history corpora |
+| `generator` | data a deterministic function makes | fn, seed, size | 33 generators in the bench and examples |
+
+### What loads from a fixed place today
+
+`packages/kernel/experiments/build-specs/load-sources.tsv` lists 161 places
+on main 437aef6 (84) and in PRs 80 to 149 (77) where code loads data from a
+place fixed in code, one row each with its file and line, what it loads, its
+format, how it is found and the source entries that replace it. How each is
+found: compiled into the code 52, a hard-coded path 37, generated in code
+33, a fixed file name inside a folder the caller passes 24, a commit named
+by hash 7, an environment variable 3, and 5 others. What stands out:
+
+1. **Model folders are read by fixed names.** `embed.rs` opens
+   `model.safetensors`, `config.json` and `tokenizer.json` inside the folder
+   it is given and pins only the weights' BLAKE3. PR 138's and PR 148's
+   embedders do the same and compile in the tensor names and the query
+   prefix; PR 149 downloads WordLlama weights at run time, pinned by
+   nothing. As sources each file is its own entry by content id, so the
+   tokenizer is pinned as surely as the weights.
+2. **Bench corpora are paths and lists in code.** The north corpora
+   (`tests/fixtures/cases` with 10 extensions, `fixtures/multiformat`,
+   `fixtures/tables`) are walked again, with copied filters, in other
+   examples; `tests/fixtures/cases` is walked in 14 places with at least 7
+   different filters. The corpus list, the heavy workload table and the
+   query seeds are constants, and the history corpora name commits by hash.
+3. **Folders carry an unwritten schema.** The real-text folder (`docs.tsv`,
+   `queries.tsv`, `doc_whole.f32`, `frags.*`, dimension 256 fixed) is read
+   by name in 9 examples and a script; OfficeQA and the enwik datasets are
+   found by an environment variable or a fixed relative path. Each becomes
+   one typed source whose loader keys carry its columns and dimension.
+4. **External data is rarely pinned.** Only the MiniLM model (a Hugging
+   Face revision and an ONNX hash) and the BGE weights are. enwik, OfficeQA,
+   an outside clone used by a semantic-layer experiment and the real-text
+   folder are not; a `url:` source with its `#id=` pin fixes that.
+5. **Copies drift.** The night loop's net is compiled in 17 times (9 on
+   main, 8 in PRs), and PR 105 cuts it out of a source file with `sed`; the
+   score corpus lists appear 3 times and the 20 ask questions twice. One
+   stored source replaces every copy.
+6. **A trained model lives in git.** PR 120's planner `model.txt` and its
+   training records are committed and passed by flag; as sources the model
+   is an artifact by id and its records a corpus.
+7. **Prompts and word lists are in the binary:** the ask and MCP
+   instructions, PR 88's `SKILL.md` through `include_bytes`, the BGE query
+   prefix, the junk file names `live` never stores.
+8. **Generated data is deterministic.** One `generator` loader with `fn`
+   and `seed` keys covers all 33 generated inputs, so a generated corpus is
+   named by its generator's content id and seed.
+
+Left out of the list: required arguments with no default, store paths,
+ports and users (run configuration), tool and library paths, and test-only
+code.
 
 ## Mapping today's options
 
@@ -245,7 +387,10 @@ separate, with scoped shares and merges. For specs it needs:
 4. **Resolution never widens access.** Reads are authorized by reachability
    from a granted scope, never by knowing an id; a lock from another project
    names ids the receiver can only use if its own grants reach them.
-5. **Dedup stays per project.** Shares never serve storage objects (E126).
+5. **Each project keeps a load spec.** A project's `load.spec` says where
+   its data comes from and how it is read; the library shares load profiles
+   (templates that set `as` and its keys and leave `from` as a hole).
+6. **Dedup stays per project.** Shares never serve storage objects (E126).
    Xet's global chunk dedup admits it leaks whether a chunk exists (draft
    §14.4.4); a shared pool of public corpora, if wanted, is an opt-in domain
    whose dictionaries and delta bases stay inside it.
@@ -272,21 +417,29 @@ transfer, and its caution about cross-tenant dedup.
    `specs/<name>` with the name `search/NAME`. It already refuses unknown
    fields and files in a kept spec, as here. Moving it onto this format is
    a parser swap once choices 2 and 3 are made.
-2. `Repo` settings as one struct from a lock; flags as aliases; `ikam spec`.
-3. `--live` and options.md's profiles as stored specs.
-4. Host project lines take a spec.
-5. The bench reads `experiments/bench.spec`; the self-loop's catalog becomes
+2. Sources: `ikam load SPEC` over `Lock::load`, with built-in loaders that
+   wrap today's readers (`files`, `zip`, `pdf`, `safetensors`, `net`), then
+   `csv`, `sql` and `jsonl`. `ingest`, `put`, `commit` and `apply` take
+   `--spec`; the long-running writers read one at start and stamp commits.
+   The fixed load paths in `load-sources.tsv` move onto source entries in
+   that order.
+3. `Repo` settings as one struct from a lock; flags as aliases; `ikam spec`.
+4. `--live` and options.md's profiles as stored specs.
+5. Host project lines take a spec; projects keep a `load.spec`.
+6. The bench reads `experiments/bench.spec`; the self-loop's catalog becomes
    spec candidates.
-6. Cases as `case:` trees with `case.spec`; templates in a library project.
-7. Workbooks as trees with formula shapes (the Univer note's E-U1 to E-U5).
+7. Cases as `case:` trees with `case.spec`; templates in a library project.
+8. Workbooks as trees with formula shapes (the Univer note's E-U1 to E-U5).
+9. Loaders as function artifacts (`as = fn:id:<hex>`).
 
 ## Choices for the owner
 
-1. **Amend the experiments contract.** `docs/experiments/README.md` says
-   "Tunables live in code" and "never pass extra flags or environment
-   variables". Proposed: the bench reads one committed spec,
-   `experiments/bench.spec`, and prints its lock id; an experiment edits that
-   file instead of constants.
+1. **Decided Nov 29: every load of data reads a spec**, not only the
+   benchmarks. `docs/experiments/README.md` says "Tunables live in code"
+   and "never pass extra flags or environment variables"; it changes so the
+   bench reads one committed spec, `experiments/bench.spec`, and prints its
+   lock id, and an experiment edits that file instead of constants. The same
+   holds for every load and build (Sources, above).
 2. **Lock lists every key, or only non-default keys** (proposed: every key;
    E501 keeps only the fields given).
 3. **Line text, or TOML/YAML/JSON** for authored specs (proposed: line text;

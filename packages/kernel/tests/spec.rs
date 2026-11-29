@@ -1,7 +1,7 @@
 //! Build specs (E511): parsing, composing, locking and storing.
 
-use ikam_kernel::spec::{self, Key, Local, Origin, RefKind, Spec, Ty, Value};
-use ikam_kernel::{Edit, Id, Kind, MemStore, Object, Repo};
+use ikam_kernel::spec::{self, Key, Loader, Local, Origin, RefKind, Spec, Ty, Value};
+use ikam_kernel::{Edit, Error, Id, Kind, MemStore, Object, Repo, TreeEntry};
 
 /// A registry in the shape search would declare (E510): defaults are
 /// today's compiled-in values.
@@ -316,4 +316,277 @@ fn defaults_lists_every_key() {
     // The printed defaults are themselves a spec that locks to the defaults.
     let mut r = repo();
     assert_eq!(lock(&mut r, &d).unwrap().id, lock(&mut r, "").unwrap().id);
+}
+
+/// Loaders in the shape a component would declare: each names the keys it
+/// reads under `source.<name>.`.
+const LOADERS: &[Loader] = &[
+    Loader {
+        name: "csv",
+        doc: "rows of delimited fields",
+        keys: &[
+            Key {
+                name: "header",
+                ty: Ty::Bool,
+                default: "true",
+                doc: "the first row names the columns",
+                since: "",
+            },
+            Key {
+                name: "delimiter",
+                ty: Ty::Str,
+                default: "\",\"",
+                doc: "field separator",
+                since: "",
+            },
+        ],
+    },
+    Loader {
+        name: "lines",
+        doc: "one entry per line",
+        keys: &[Key {
+            name: "lower",
+            ty: Ty::Bool,
+            default: "false",
+            doc: "lower-case each line",
+            since: "",
+        }],
+    },
+];
+
+fn lock_sources(
+    repo: &mut Repo<MemStore>,
+    text: &str,
+    from: Origin,
+) -> Result<spec::Lock, ikam_kernel::Error> {
+    spec::lock_with(repo, text, from, KEYS, LOADERS, &mut Local)
+}
+
+#[test]
+fn a_source_says_where_and_how_and_its_keys_are_the_loaders() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("invoices.csv"), "invoice;total\n1;10\n").unwrap();
+    let text = "source.invoices.from = file:local:invoices.csv\n\
+                source.invoices.as = csv\n\
+                source.invoices.delimiter = \";\"\n";
+    let mut r = repo();
+    let l = lock_sources(&mut r, text, Origin::Disk(dir.path().into())).unwrap();
+    let s = &l.sources["invoices"];
+    assert_eq!(s.loader, "csv");
+    assert_eq!(s.input.0, Kind::File);
+    assert_eq!(
+        r.read_content(&s.input.1).unwrap(),
+        b"invoice;total\n1;10\n"
+    );
+    // The loader's keys are filled with its defaults.
+    assert_eq!(s.params["header"], Value::Bool(true));
+    assert_eq!(s.params["delimiter"], Value::Str(";".into()));
+    assert_eq!(s.params.len(), 2);
+    for line in [
+        "source.invoices.as=csv\n".to_string(),
+        "source.invoices.delimiter=\";\"\n".to_string(),
+        format!("source.invoices.from=file:id:{}\n", s.input.1),
+        "source.invoices.header=true\n".to_string(),
+    ] {
+        assert!(l.text.contains(&line), "{line} in {}", l.text);
+    }
+    assert!(
+        l.origins
+            .contains("source.invoices.from=file:local:invoices.csv\n")
+    );
+    // The same bytes named in the store load the same build; the same
+    // bytes read another way are another build.
+    let by_id = format!(
+        "source.invoices.from = file:id:{}\nsource.invoices.as = csv\n\
+         source.invoices.delimiter = \";\"\n",
+        s.input.1
+    );
+    assert_eq!(
+        lock_sources(&mut r, &by_id, Origin::Store).unwrap().id,
+        l.id
+    );
+    let as_lines = format!(
+        "source.invoices.from = file:id:{}\nsource.invoices.as = lines\n",
+        s.input.1
+    );
+    assert_ne!(
+        lock_sources(&mut r, &as_lines, Origin::Store).unwrap().id,
+        l.id
+    );
+}
+
+#[test]
+fn a_template_can_say_how_and_the_spec_where() {
+    let mut r = repo();
+    let stop = r.put_content(b"The\nOf\n").unwrap().id;
+    let profile = r
+        .put_content(b"source.stop.as = lines\nsource.stop.lower = true\n")
+        .unwrap()
+        .id;
+    let l = lock_sources(
+        &mut r,
+        &format!("use template:id:{profile}\nsource.stop.from = file:id:{stop}\n"),
+        Origin::Store,
+    )
+    .unwrap();
+    assert_eq!(l.sources["stop"].loader, "lines");
+    assert_eq!(l.sources["stop"].params["lower"], Value::Bool(true));
+    let e = lock_sources(
+        &mut r,
+        &format!("use template:id:{profile}\n"),
+        Origin::Store,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("not filled in: source.stop.from"), "{e}");
+}
+
+#[test]
+fn unknown_loaders_and_their_keys_are_refused() {
+    let mut r = repo();
+    let f = r.put_content(b"x\n").unwrap().id;
+    let err = |r: &mut Repo<MemStore>, text: String| {
+        lock_sources(r, &text, Origin::Store)
+            .unwrap_err()
+            .to_string()
+    };
+    let e = err(
+        &mut r,
+        format!("source.x.from = file:id:{f}\nsource.x.as = parquet\n"),
+    );
+    assert!(e.contains("no loader parquet (loaders: csv, lines)"), "{e}");
+    let e = err(
+        &mut r,
+        format!("source.x.from = file:id:{f}\nsource.x.as = lines\nsource.x.delimiter = \",\"\n"),
+    );
+    assert!(e.contains("unknown keys: source.x.delimiter"), "{e}");
+    let e = err(&mut r, format!("source.x.from = file:id:{f}\n"));
+    assert!(e.contains("not filled in: source.x.as"), "{e}");
+    let e = err(&mut r, "source.x.as = csv\n".into());
+    assert!(e.contains("not filled in: source.x.from"), "{e}");
+    let e = err(
+        &mut r,
+        format!("source.x.from = file:id:{f}\nsource.x.as = \"csv\"\n"),
+    );
+    assert!(e.contains("source.x.as"), "{e}");
+    // With no loaders given, a spec with sources is refused.
+    let e = lock(
+        &mut r,
+        &format!("source.x.from = file:id:{f}\nsource.x.as = csv\n"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("no loader csv (loaders: none)"), "{e}");
+}
+
+#[test]
+fn a_url_resolves_here_only_pinned_and_stored() {
+    let body: &[u8] = b"a,b\n1,2\n";
+    let id = repo().put_content(body).unwrap().id;
+    let pinned =
+        format!("source.w.from = file:url:https://example.com/w.csv#id={id}\nsource.w.as = csv\n");
+    let mut r = repo();
+    let e = lock_sources(&mut r, &pinned, Origin::Store)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("urls are fetched"), "{e}");
+    r.put_content(body).unwrap();
+    let l = lock_sources(&mut r, &pinned, Origin::Store).unwrap();
+    assert_eq!(l.sources["w"].input, (Kind::File, id));
+    assert!(l.origins.contains(&format!(
+        "source.w.from=file:url:https://example.com/w.csv#id={id}\n"
+    )));
+    // Downloaded or read from disk, the same bytes are the same build.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("w.csv"), body).unwrap();
+    let local = "source.w.from = file:local:w.csv\nsource.w.as = csv\n";
+    assert_eq!(
+        lock_sources(&mut r, local, Origin::Disk(dir.path().into()))
+            .unwrap()
+            .id,
+        l.id
+    );
+    // An unpinned url never resolves here, and a url names a web host.
+    let e = lock_sources(
+        &mut r,
+        "source.w.from = file:url:https://example.com/w.csv\nsource.w.as = csv\n",
+        Origin::Store,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("urls are fetched"), "{e}");
+    for bad in ["url:ftp://example.com/w", "url:https://", "url:https:///w"] {
+        assert!(
+            Spec::parse(&format!("search.query.drop = file:{bad}\n")).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn a_load_commits_what_the_loaders_make_and_names_its_lock() {
+    let mut r = repo();
+    let stop = r.put_content(b"The\nOf\n").unwrap().id;
+    let text = format!(
+        "source.stop.from = file:id:{stop}\nsource.stop.as = lines\nsource.stop.lower = true\n"
+    );
+    let l = lock_sources(&mut r, &text, Origin::Store).unwrap();
+    // A toy `lines` loader: one file per line.
+    let c = l
+        .load(&mut r, "data/stop", "load stop words", |repo, name, src| {
+            assert_eq!((name, src.loader.as_str()), ("stop", "lines"));
+            let bytes = repo.read_content(&src.input.1)?;
+            let lower = src.params["lower"] == Value::Bool(true);
+            let entries = String::from_utf8_lossy(&bytes)
+                .lines()
+                .enumerate()
+                .map(|(i, line)| {
+                    let line = if lower {
+                        line.to_lowercase()
+                    } else {
+                        line.to_string()
+                    };
+                    Ok(TreeEntry {
+                        name: format!("{i:04}"),
+                        kind: Kind::File,
+                        id: repo.put_content(line.as_bytes())?.id,
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            Ok((Kind::Tree, repo.put(&Object::tree(entries)?)?))
+        })
+        .unwrap();
+    assert_eq!(spec::built_with(&r, &c).unwrap(), Some(l.id));
+    let Object::Commit(commit) = r.get(&c).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        commit.message,
+        format!("load stop words\n\n{}{}", spec::SPEC_TRAILER, l.id)
+    );
+    let (_, first) = spec::at_path(&r, commit.tree, "stop/0000").unwrap();
+    assert_eq!(r.read_content(&first).unwrap(), b"the");
+    // The lock and what it read are kept beside the data.
+    let specs = r.resolve("specs/data/stop").unwrap();
+    let Object::Commit(kept) = r.get(&specs).unwrap() else {
+        panic!()
+    };
+    assert_eq!(spec::at_path(&r, kept.tree, "lock").unwrap().1, l.id);
+    assert_eq!(
+        spec::at_path(&r, kept.tree, "inputs/source.stop.from")
+            .unwrap()
+            .1,
+        stop
+    );
+    // A commit made by hand names no lock; a spec with no sources loads
+    // nothing.
+    let by_hand = r.commit("main", commit.tree, "by hand").unwrap();
+    assert_eq!(spec::built_with(&r, &by_hand).unwrap(), None);
+    let none = lock(&mut r, "").unwrap();
+    assert!(
+        none.load(&mut r, "x", "", |_, _, _| unreachable!())
+            .is_err()
+    );
+    r.gc().unwrap();
+    assert!(r.fsck().unwrap().is_empty());
 }
