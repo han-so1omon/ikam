@@ -14,7 +14,9 @@
 //! otherwise). Nothing is downloaded and nothing is written outside a
 //! temporary directory, unless `IKAM_E466_STORE=DIR` names an empty folder
 //! to hold an on-disk store in place of the in-memory one.
-//! `IKAM_E466_QUICK=1` runs the sharing measures at one block size.
+//! `IKAM_E466_QUICK=1` runs the sharing measures at one block size and one
+//! pattern; `IKAM_E466_PATTERNS=scattered,appended` (any of scattered,
+//! zipf, contiguous, appended) runs only the sharing measures, for those.
 //! One JSON line per measure on stdout.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -567,12 +569,19 @@ fn version(m: &Model, frac: f64, pattern: &str, z: &Zipf) -> (Vec<u8>, usize) {
     let size = m.dtype.size_in_bytes();
     if pattern == "appended" {
         let extra = ((m.rows as f64 * frac).round() as usize).max(1);
+        // New rows drawn like the synthetic table's (normal, in its type).
+        let t = Tensor::randn(0f32, 1.0, (extra, m.dims), &Device::Cpu)
+            .unwrap()
+            .to_dtype(m.dtype)
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rows.safetensors");
+        candle_core::safetensors::save(&std::collections::HashMap::from([("x", t)]), &path)
+            .unwrap();
+        let (rows, ..) = safetensors_table(&std::fs::read(&path).unwrap(), "x").unwrap();
+        assert_eq!(rows.len(), extra * row);
         let mut v = m.bytes.clone();
-        let mut s: u8 = 7;
-        for _ in 0..extra * row {
-            s = s.wrapping_mul(31).wrapping_add(11);
-            v.push(s);
-        }
+        v.extend_from_slice(&rows);
         return (v, m.rows + extra);
     }
     let mut v = m.bytes.clone();
@@ -602,13 +611,18 @@ fn safetensors_file(bytes: &[u8], dtype: DType, rows: usize, dims: usize, name: 
 fn sharing<T: Fresh>(m: &Model, quick: bool) {
     let z = Zipf::new(m.rows);
     let blocks: &[usize] = if quick { &[256] } else { &[64, 256, 1024] };
-    let patterns: &[&str] = if quick {
-        &["scattered"]
-    } else {
-        &["scattered", "zipf", "contiguous", "appended"]
+    let all = ["scattered", "zipf", "contiguous", "appended"];
+    let only = std::env::var("IKAM_E466_PATTERNS").ok();
+    let patterns: Vec<&str> = match &only {
+        Some(p) => all
+            .into_iter()
+            .filter(|a| p.split(',').any(|x| x == *a))
+            .collect(),
+        None if quick => vec!["scattered"],
+        None => all.to_vec(),
     };
     for &frac in &[0.01, 0.10] {
-        for &pattern in patterns {
+        for &pattern in &patterns {
             let (v2, rows2) = version(m, frac, pattern, &z);
             for &block in blocks {
                 let l = TableLayout {
@@ -670,9 +684,13 @@ fn sharing<T: Fresh>(m: &Model, quick: bool) {
 }
 
 fn run<T: Fresh>(m: &Model, kinds: &[Texts], quick: bool) {
-    loads::<T>(m, kinds);
-    bands::<T>(m, kinds);
-    types::<T>(m);
+    // `IKAM_E466_PATTERNS=a,b` runs only the sharing measures, for those
+    // patterns.
+    if std::env::var_os("IKAM_E466_PATTERNS").is_none() {
+        loads::<T>(m, kinds);
+        bands::<T>(m, kinds);
+        types::<T>(m);
+    }
     sharing::<T>(m, quick);
 }
 
