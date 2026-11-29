@@ -53,6 +53,10 @@ embed = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tok
 # cache=N, threads=N, inline) turns the fragment-net options on in every
 # `Repo::new`, so the whole suite runs under them. Never on by default.
 test-net-options = []
+# E468: lowering of pure subgraphs to MLIR, compiled at run time with the
+# MLIR tools found on PATH (or MLIR_BIN). Adds no dependency; off by
+# default.
+lower = []
 stores = ["store-fjall", "store-lmdb", "store-redb", "store-rocksdb", "store-sqlite"]
 
 [dev-dependencies]

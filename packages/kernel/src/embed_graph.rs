@@ -118,6 +118,13 @@ pub trait Stage: Send + Sync {
     /// The width of vectors or states it gives, from the width it takes.
     fn width(&self, input: Option<usize>) -> Result<Option<usize>, EmbedError>;
     fn run(&self, v: Value) -> Result<Value, EmbedError>;
+    /// E468: add this stage to a lowered segment (its ops on the segment's
+    /// current value), if it can be lowered with the same bits as `run`.
+    /// False (the default) leaves it to `run`.
+    #[cfg(feature = "lower")]
+    fn lower(&self, _seg: &mut crate::lower::embed::Segment) -> bool {
+        false
+    }
 }
 
 fn bad(msg: impl Into<String>) -> EmbedError {
@@ -305,6 +312,14 @@ impl Stage for Lookup {
         }
         Ok(Value::States { x, tokens: t })
     }
+    /// A plain table only: a gather of its rows.
+    #[cfg(feature = "lower")]
+    fn lower(&self, seg: &mut crate::lower::embed::Segment) -> bool {
+        if self.position.is_some() || self.types.is_some() || self.norm.is_some() {
+            return false;
+        }
+        seg.lookup(self.word.embeddings())
+    }
 }
 
 /// `bert-encoder`: candle's BERT layers, masked as candle's `BertModel`
@@ -447,6 +462,10 @@ impl Stage for Truncate {
         };
         Ok(Value::Vectors(x.narrow(1, 0, self.0)?.contiguous()?))
     }
+    #[cfg(feature = "lower")]
+    fn lower(&self, seg: &mut crate::lower::embed::Segment) -> bool {
+        seg.truncate(self.0)
+    }
 }
 
 /// `l2`: unit length.
@@ -476,6 +495,141 @@ impl Stage for L2 {
     }
 }
 
+/// Call `f` with a tensor's values as f32, row-major: borrowed when it is a
+/// contiguous f32 tensor on the CPU, else converted.
+pub(crate) fn with_f32<R>(t: &Tensor, f: impl FnOnce(&[f32]) -> R) -> Result<R, EmbedError> {
+    {
+        let (s, l) = t.storage_and_layout();
+        if let (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(v)), Some((a, b))) =
+            (&*s, l.contiguous_offsets())
+        {
+            return Ok(f(&v[a..b]));
+        }
+    }
+    let v = t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    Ok(f(&v))
+}
+
+/// E468: `pool` by mean in E464's plain-loop order: each text's unmasked
+/// tokens added in order from `+0.0`, divided by their count (at least 1).
+/// [`Pool`]'s mean is a batched matrix product, whose order is the
+/// library's; this one's is fixed, so its vectors equal the plain loop's
+/// and a kernel lowered from it ([`crate::lower`]) gives the same bits.
+/// Parameters `by=mean`, `order=sequential`.
+pub struct SeqMean;
+
+impl Stage for SeqMean {
+    fn kind(&self) -> &str {
+        "pool"
+    }
+    fn params(&self) -> String {
+        params_text(&[("by", "mean".into()), ("order", "sequential".into())])
+    }
+    fn flow(&self) -> (Flow, Flow) {
+        (Flow::States, Flow::Vectors)
+    }
+    fn width(&self, input: Option<usize>) -> Result<Option<usize>, EmbedError> {
+        Ok(input)
+    }
+    fn run(&self, v: Value) -> Result<Value, EmbedError> {
+        let Value::States { x, tokens } = v else {
+            return Err(wrong("pool", &v));
+        };
+        let (n, len, d) = x.dims3()?;
+        let mask = tokens.mask.flatten_all()?.to_vec1::<u32>()?;
+        if mask.len() != n * len {
+            return Err(bad("pool: mask and states differ"));
+        }
+        let out = with_f32(&x, |x| {
+            let mut out = vec![0f32; n * d];
+            for (i, v) in out.chunks_mut(d.max(1)).enumerate().take(n) {
+                let mut count = 0f32;
+                for j in 0..len {
+                    if mask[i * len + j] != 0 {
+                        let row = &x[(i * len + j) * d..][..d];
+                        v.iter_mut().zip(row).for_each(|(a, b)| *a += b);
+                        count += 1.0;
+                    }
+                }
+                let c = if count > 1.0 { count } else { 1.0 };
+                v.iter_mut().for_each(|a| *a /= c);
+            }
+            out
+        })?;
+        Ok(Value::Vectors(Tensor::from_vec(out, (n, d), &Device::Cpu)?))
+    }
+    #[cfg(feature = "lower")]
+    fn lower(&self, seg: &mut crate::lower::embed::Segment) -> bool {
+        seg.mean()
+    }
+}
+
+/// E468: `l2` in E464's plain-loop order: the squares added in order from
+/// `+0.0`, a square root, and each number divided by it when it is above
+/// zero (a zero vector stays as it is). Parameters `order=sequential`.
+pub struct SeqL2;
+
+impl Stage for SeqL2 {
+    fn kind(&self) -> &str {
+        "l2"
+    }
+    fn params(&self) -> String {
+        params_text(&[("order", "sequential".into())])
+    }
+    fn flow(&self) -> (Flow, Flow) {
+        (Flow::Vectors, Flow::Vectors)
+    }
+    fn width(&self, input: Option<usize>) -> Result<Option<usize>, EmbedError> {
+        Ok(input)
+    }
+    fn run(&self, v: Value) -> Result<Value, EmbedError> {
+        let Value::Vectors(x) = v else {
+            return Err(wrong("l2", &v));
+        };
+        let (n, d) = x.dims2()?;
+        let out = with_f32(&x, |x| {
+            let mut out = x.to_vec();
+            for v in out.chunks_mut(d.max(1)).take(n) {
+                let norm = v.iter().fold(0f32, |a, x| a + x * x).sqrt();
+                if norm > 0.0 {
+                    v.iter_mut().for_each(|x| *x /= norm);
+                }
+            }
+            out
+        })?;
+        Ok(Value::Vectors(Tensor::from_vec(out, (n, d), &Device::Cpu)?))
+    }
+    #[cfg(feature = "lower")]
+    fn lower(&self, seg: &mut crate::lower::embed::Segment) -> bool {
+        seg.l2()
+    }
+}
+
+/// A spec with its `pool` by mean and its `l2` in the plain loop's order
+/// ([`SeqMean`], [`SeqL2`]): another embedder (another id), whose vectors
+/// are E464's plain loop's, bit for bit, and which can be lowered.
+pub fn sequential(spec: &[Node]) -> Vec<Node> {
+    spec.iter()
+        .map(|n| {
+            let kind = n.label.split_once(' ').map(|x| x.1).unwrap_or_default();
+            let text = match &n.target {
+                Target::Inline(b) => b.as_slice(),
+                _ => &[],
+            };
+            let seq = match kind {
+                "pool" if text == Pool(Pooling::Mean).params().as_bytes() => SeqMean.params(),
+                "l2" if text == L2.params().as_bytes() => SeqL2.params(),
+                _ => return n.clone(),
+            };
+            Node {
+                label: n.label.clone(),
+                target: Target::Inline(seq.into_bytes()),
+                edges: n.edges.clone(),
+            }
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------- graphs
 
 /// An embedder: a chain of stages from texts to vectors.
@@ -485,6 +639,9 @@ pub struct EmbedGraph {
     /// empty chain).
     ids: Vec<String>,
     widths: Vec<Option<usize>>,
+    /// E468: compiled kernels for lowerable runs of stages (None: off).
+    #[cfg(all(feature = "lower", any(target_os = "linux", target_vendor = "apple")))]
+    lowering: Option<crate::lower::embed::Lowering>,
 }
 
 fn chain(prev: &str, kind: &str, params: &str) -> String {
@@ -522,6 +679,8 @@ impl EmbedGraph {
             stages,
             ids,
             widths,
+            #[cfg(all(feature = "lower", any(target_os = "linux", target_vendor = "apple")))]
+            lowering: None,
         })
     }
 
@@ -587,12 +746,43 @@ impl EmbedGraph {
         self.spec_prefix(self.stages.len())
     }
 
-    /// Run stages `from..to` on a batch.
-    pub fn run_range(&self, from: usize, to: usize, mut v: Value) -> Result<Value, EmbedError> {
+    /// Run stages `from..to` on a batch: each stage's `run`, or, with
+    /// lowering on ([`Self::set_lowering`]), a compiled kernel for each run
+    /// of stages that lowers (the same bits, checked on its first batch).
+    pub fn run_range(&self, from: usize, to: usize, v: Value) -> Result<Value, EmbedError> {
+        #[cfg(all(feature = "lower", any(target_os = "linux", target_vendor = "apple")))]
+        if let Some(l) = &self.lowering {
+            return l.run(self, from, to, v);
+        }
+        self.run_stages(from, to, v)
+    }
+
+    /// Run stages `from..to` with their own `run`.
+    pub fn run_stages(&self, from: usize, to: usize, mut v: Value) -> Result<Value, EmbedError> {
         for s in &self.stages[from..to] {
             v = s.run(v)?;
         }
         Ok(v)
+    }
+
+    /// E468: run lowerable stages as compiled kernels (None: off, the
+    /// default). Ids do not change: a lowered run gives the stages' bits,
+    /// so the vectors share every memo and store.
+    #[cfg(all(feature = "lower", any(target_os = "linux", target_vendor = "apple")))]
+    pub fn set_lowering(&mut self, lowering: Option<crate::lower::embed::Lowering>) {
+        self.lowering = lowering;
+    }
+
+    /// What lowering did so far, when it is on.
+    #[cfg(all(feature = "lower", any(target_os = "linux", target_vendor = "apple")))]
+    pub fn lowering(&self) -> Option<&crate::lower::embed::Lowering> {
+        self.lowering.as_ref()
+    }
+
+    /// The width after the first `n` stages (states or vectors).
+    pub fn width_at(&self, n: usize) -> Option<usize> {
+        n.checked_sub(1)
+            .and_then(|i| self.widths.get(i).copied().flatten())
     }
 
     /// One vector a text, in batches of `batch` texts (0: one batch).
@@ -681,9 +871,17 @@ impl EmbedGraph {
                 }
                 "lookup" => Box::new(files.lookup(&p, text.clone())?),
                 "bert-encoder" => Box::new(files.bert_layers(&p, text.clone())?),
-                "pool" => Box::new(Pool(Pooling::parse(&get("by")?)?)),
+                "pool" => match p.get("order").map(String::as_str) {
+                    None => Box::new(Pool(Pooling::parse(&get("by")?)?)),
+                    Some("sequential") if get("by")? == "mean" => Box::new(SeqMean),
+                    Some(o) => return Err(bad(format!("pool: order {o:?} by {:?}", p.get("by")))),
+                },
                 "truncate" => Box::new(Truncate(num("dims")?)),
-                "l2" => Box::new(L2),
+                "l2" => match p.get("order").map(String::as_str) {
+                    None => Box::new(L2),
+                    Some("sequential") => Box::new(SeqL2),
+                    Some(o) => return Err(bad(format!("l2: order {o:?}"))),
+                },
                 k => return Err(bad(format!("unknown stage kind {k:?}"))),
             };
             if stage.params() != text {

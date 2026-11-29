@@ -44,6 +44,8 @@ pub mod join;
 pub mod joinkeys;
 mod library;
 pub mod lineage;
+#[cfg(feature = "lower")]
+pub mod lower;
 mod markup;
 pub mod matcher;
 pub mod merge;
