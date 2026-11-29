@@ -314,14 +314,12 @@ spec:
   the same bytes the same way twice stores nothing new, and a key that
   changes only how data is queried never reloads it (the stage idea above).
 - **URLs are pinned.** `url:https://...#id=<hex>` names a download by the
-  content id it must have. It resolves once those bytes are stored; a
-  fetching resolver downloads, checks the bytes against the pin and stores
-  them, and runs only for a spec read from disk or given on the command line,
-  never for one that arrives in a share or a store (the `local:` rule), so a
-  shared spec cannot make its reader download anything. An unpinned url is
-  pinned by `ikam spec lock --fetch`, which writes the pin into the origins
-  (Nix's `locked`). The prototype resolves pinned and stored urls only and
-  refuses the rest (tested).
+  content id it must have. It resolves once those bytes are stored; the
+  fetching resolver (E516, Links and lowering below) downloads, checks the
+  bytes against the pin and stores them. The lock always names the bytes
+  by id, so an unpinned url is pinned by locking, and the origins keep the
+  link (Nix's `original` and `locked`). Which specs may make the reader
+  download is the host's call (choice 7).
 - **Plain commands become sources.** `ikam ingest DIR` is
   `source.dir.from: corpus:local:DIR` with `as: files` and today's
   snapshot settings as that loader's keys; the flag form stays as an alias
@@ -398,6 +396,102 @@ by hash 7, an environment variable 3, and 5 others. What stands out:
 Left out of the list: required arguments with no default, store paths,
 ports and users (run configuration), tool and library paths, and test-only
 code.
+
+## Links and lowering
+
+The owner, Nov 29: "I think there should be some feature for like 'spec
+points to this behavior/feature/corpus with a link and perhaps some other
+parameters, and then the process of lowering brings that into ikam format
+integrated with the rest of the graph it is configured to sit within'",
+then "Yes, add it" (E516).
+
+This is a source with two more things said about it: what it links to can
+be anywhere a link reaches, and where its lowered form sits in the content
+it loads into. No new kind: it goes in a `Load` or a `Case`.
+
+```yaml
+apiVersion: ikam/v1
+kind: Load
+metadata:
+  name: wordllama-embedder
+spec:
+  source:
+    tokenizer:
+      from: file:url:https://example.com/models/tokenizer.json
+      as: tokenizer
+      graph: pipeline
+    table:
+      from: file:url:https://example.com/models/l2_supercat_256.safetensors
+      as: safetensors
+      dtype: f32
+      graph: pipeline
+      label: embedder
+      edges:
+        tokenizes_with: tokenizer
+      needs: [tokenizer]
+    stopwords:
+      from: file:share:lib/search/stopwords.txt
+      as: lines
+      at: search/stopwords
+```
+
+- **A link is any reference.** `from` was already any reference; a link is
+  one that points outside the store: `url:` (fetched), `share:` (resolved by
+  a host within the reader's grants) or a store path at a revision. What it
+  points to is a corpus, a feature (weights, a tokenizer, a table) or a
+  behavior: code in a form a loader reads, such as a computation graph in
+  compute text (PR 132) or, later, a function artifact (`as: fn:id:<hex>`,
+  order of work 9). The loader's own keys are the "other parameters".
+- **The lock pins what a link resolved to.** `spec::Fetch` is a resolver
+  that fetches `url:` references with the host's downloader and resolves
+  everything else as `Local` does. The lock names the fetched bytes by
+  content id (`file:id:<hex>`) and the origins keep the link, so: locking a
+  lock again needs no network; the same bytes are the same build whether
+  they were fetched, read from disk or named by id; new bytes at the same
+  link are a new build; a pinned link whose bytes are stored is not fetched
+  again; and bytes that differ from a pin are refused (tested). The
+  downloader is given the link and where the spec came from (`Origin`), so
+  the host decides which hosts may be reached and whether a spec from a
+  share may make it download at all.
+- **Lowering is the loader, run where the spec places it.** `Lock::lower`
+  runs each source's loader (after the sources it `needs`, given their
+  outputs), then puts what it makes into the tree on the target ref,
+  **on top of what that ref already holds**, so lowered sources join the
+  content and graphs there rather than replace them (tested). `Lock::load`
+  is `lower` for loaders that read no other source.
+- **Placement keys**, under `source.<name>.`, are part of the lock, so
+  where a source sits is part of the build's identity:
+  - `at`: a path in the tree; by default the source's name, or nowhere
+    (`""`) when it is a graph node. A file in the way is refused, not
+    replaced, and two sources that land on each other are refused when
+    locking (tested).
+  - `graph`: the path of a graph in the tree; the source becomes a node of
+    it, made if the graph is missing (tested). The node stands for a file's
+    content (`Target::Content`) or a tree or graph object
+    (`Target::Object`), so gc keeps what it stands for (tested).
+  - `label`: the node's label, by default the source's name. Two sources
+    with one label in one graph are refused when locking (tested).
+  - `edges.<edge label>`: the labels of nodes in the same graph that the
+    node has edges to, one or a list. An edge to a label the graph does not
+    have refuses the whole lowering before anything is committed (tested).
+  - `needs`: the sources lowered first, whose output this source's loader
+    reads; a need that is not another source and a cycle are refused
+    (tested).
+
+  No loader may declare one of these keys (tested).
+- **Plugging into a graph that is there.** Edges in ikam name a label, not
+  an object, so a spec that places a node at a label other nodes already
+  point at plugs into them: a search step whose `embeds_with` edge points
+  at `embedder` picks up the embedding table a spec places at that label
+  (tested). A spec only adds edges from the nodes it places (choice 8).
+- **A graph reference.** `graph:` is a reference kind for a stored graph,
+  so a source or a key can name one (tested).
+- **What lowering does not do yet.** It does not remove what an earlier
+  lock placed and this one no longer names (a removed source's old output
+  stays until it is removed by hand); it does not memoize a loader's output
+  in the ledger (Sources, above); and no command runs it (`ikam load` is
+  order of work 2). The loaders in the example are names from the table
+  above; the prototype's tests use toy ones.
 
 ## Mapping today's options
 
@@ -520,6 +614,19 @@ transfer, and its caution about cross-tenant dedup.
 7. Cases as `case:` trees with `case.yaml`; templates in a library project.
 8. Workbooks as trees with formula shapes (the Univer note's E-U1 to E-U5).
 9. Loaders as function artifacts (`as: fn:id:<hex>`).
+
+## Choices, open
+
+7. **May a spec that arrives in a share or a store make its reader
+   download?** Pick: no, as with `local:` files. A shared spec's link
+   resolves once its bytes are stored (a shared lock carries them in its
+   inputs), and a link in a spec read from disk or given on the command
+   line is fetched. The other way: fetch for any spec, from hosts on an
+   allow list the reader sets.
+8. **May a spec add edges onto nodes it did not place?** Pick: no; it adds
+   edges only from its own nodes, and plugs into a graph by filling a label
+   other nodes already point at. The other way: `edges_in` keys that edit
+   nodes the spec did not make.
 
 ## Choices, decided
 

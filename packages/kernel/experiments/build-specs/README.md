@@ -1,4 +1,4 @@
-# Build specs (E510 to E515)
+# Build specs (E510 to E516)
 
 - `inventory.tsv` (E510): every compiled-in choice found on main 437aef6
   and in open PRs 80 to 149, with its class (PARAM, METHOD, DATA, OPS, KEEP),
@@ -15,6 +15,9 @@
 - `src/spec.rs` and `tests/spec.rs` (E515): specs laid out like Kubernetes
   resources, `apiVersion`, `kind`, `metadata` and `spec`, with each kind
   held to its use.
+- `src/spec.rs` and `tests/spec.rs` (E516): a source links to a corpus,
+  feature or behavior, the lock pins what the link resolved to, and
+  lowering places the result in the tree and as a node of a graph.
 - `load-sources.tsv` (E510): every place code loads data from a fixed path
   or location, with the source entry that replaces it.
 

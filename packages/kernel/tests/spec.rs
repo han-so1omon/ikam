@@ -1,7 +1,11 @@
 //! Build specs (E511): parsing, composing, locking and storing.
 
-use ikam_kernel::spec::{self, Key, Loader, Local, Origin, RefKind, Spec, SpecKind, Ty, Value};
-use ikam_kernel::{Edit, Error, Id, Kind, MemStore, Object, Repo, TreeEntry};
+use ikam_kernel::spec::{
+    self, Fetch, Key, Loader, Local, Origin, RefKind, Spec, SpecKind, Ty, Value,
+};
+use ikam_kernel::{
+    Arg, Edge, Edit, Error, Id, Kind, MemStore, Node, Object, Repo, Target, TreeEntry, node_key,
+};
 
 /// A registry in the shape search would declare (E510): defaults are
 /// today's compiled-in values.
@@ -908,4 +912,385 @@ fn a_load_commits_what_the_loaders_make_and_names_its_lock() {
     );
     r.gc().unwrap();
     assert!(r.fsck().unwrap().is_empty());
+}
+
+// E516: a spec links to a behavior, feature or corpus, and lowering brings
+// it into ikam format where the spec places it in the tree and its graphs.
+
+/// A loader that keeps what it reads as it is.
+fn as_is(
+    _: &mut Repo<MemStore>,
+    _: &str,
+    src: &spec::Source,
+    _: &std::collections::BTreeMap<String, (Kind, Id)>,
+) -> Result<(Kind, Id), Error> {
+    Ok(src.input)
+}
+
+fn lock_fetch(
+    repo: &mut Repo<MemStore>,
+    text: &str,
+    fetch: impl FnMut(&str, &Origin) -> Result<Vec<u8>, Error>,
+) -> Result<spec::Lock, Error> {
+    spec::lock_with(
+        repo,
+        &whole(text, "Load"),
+        Origin::Store,
+        KEYS,
+        LOADERS,
+        &mut Fetch(fetch),
+    )
+}
+
+fn head_tree(repo: &Repo<MemStore>, rf: &str) -> Id {
+    let Object::Commit(c) = repo.get(&repo.resolve(rf).unwrap()).unwrap() else {
+        panic!()
+    };
+    c.tree
+}
+
+#[test]
+fn a_link_is_fetched_once_and_pinned_by_its_lock() {
+    let body: &[u8] = b"a,b\n1,2\n";
+    let link = "source.w.from: file:url:https://example.com/w.csv\nsource.w.as: csv\n";
+    let mut r = repo();
+    let mut calls = Vec::new();
+    let l = lock_fetch(&mut r, link, |url, _| {
+        calls.push(url.to_string());
+        Ok(body.to_vec())
+    })
+    .unwrap();
+    assert_eq!(calls, ["https://example.com/w.csv"]);
+    let id = l.sources["w"].input.1;
+    assert_eq!(r.read_content(&id).unwrap(), body);
+    // The lock names the bytes; the origins keep the link.
+    assert!(
+        l.text.contains(&format!("source.w.from: file:id:{id}\n")),
+        "{}",
+        l.text
+    );
+    assert!(
+        l.origins
+            .contains("source.w.from=file:url:https://example.com/w.csv\n")
+    );
+    // Locking the lock again needs no network.
+    let again = spec::lock_with(&mut r, &l.text, Origin::Store, KEYS, LOADERS, &mut Local).unwrap();
+    assert_eq!(again.id, l.id);
+    // A pinned link whose bytes are stored is not fetched again.
+    let pinned =
+        format!("source.w.from: file:url:https://example.com/w.csv#id={id}\nsource.w.as: csv\n");
+    let p = lock_fetch(&mut r, &pinned, |_, _| unreachable!()).unwrap();
+    assert_eq!(p.id, l.id);
+    // New bytes at the link are a new build, and bytes that are not the
+    // pinned ones are refused.
+    let changed = lock_fetch(&mut repo(), link, |_, _| Ok(b"a,b\n3,4\n".to_vec())).unwrap();
+    assert_ne!(changed.id, l.id);
+    let e = lock_fetch(&mut repo(), &pinned, |_, _| Ok(b"other".to_vec()))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("not the pinned"), "{e}");
+    // The host decides what may be fetched, knowing where the spec came
+    // from; its refusal names the link.
+    let e = lock_fetch(&mut repo(), link, |_, from| match from {
+        Origin::Store => Err(Error::Spec("not fetched for a shared spec".into())),
+        Origin::Disk(_) => Ok(body.to_vec()),
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        e.contains("https://example.com/w.csv") && e.contains("not fetched"),
+        "{e}"
+    );
+    // Other references resolve as they do without fetching.
+    let f = r.put_content(b"x\n").unwrap().id;
+    let by_id = format!("source.w.from: file:id:{f}\nsource.w.as: lines\n");
+    assert!(lock_fetch(&mut r, &by_id, |_, _| unreachable!()).is_ok());
+}
+
+#[test]
+fn lowering_places_sources_beside_what_the_tree_holds() {
+    let mut r = repo();
+    let keep = r.put_content(b"kept\n").unwrap().id;
+    let tree = r
+        .edit_tree(
+            None,
+            &[Edit::Put {
+                path: "keep.txt".into(),
+                id: keep,
+            }],
+        )
+        .unwrap();
+    r.commit("data", tree, "by hand").unwrap();
+    let (a, b) = (
+        r.put_content(b"a\n").unwrap().id,
+        r.put_content(b"b\n").unwrap().id,
+    );
+    let text = format!(
+        "source.a.from: file:id:{a}\nsource.a.as: lines\n\
+         source.b.from: file:id:{b}\nsource.b.as: lines\nsource.b.at: nested/dir/b\n"
+    );
+    let l = lock_sources(&mut r, &text, Origin::Store).unwrap();
+    assert_eq!(l.sources["a"].at.as_deref(), Some("a"));
+    assert!(l.text.contains("  source.a.at: \"a\"\n"), "{}", l.text);
+    l.lower(&mut r, "data", "", as_is).unwrap();
+    let t = head_tree(&r, "data");
+    assert_eq!(spec::at_path(&r, t, "keep.txt").unwrap().1, keep);
+    assert_eq!(spec::at_path(&r, t, "a").unwrap().1, a);
+    assert_eq!(spec::at_path(&r, t, "nested/dir/b").unwrap().1, b);
+    // Placing a source at its own name is the default, the same build.
+    let explicit = format!("{text}source.a.at: a\n");
+    assert_eq!(
+        lock_sources(&mut r, &explicit, Origin::Store).unwrap().id,
+        l.id
+    );
+    // Somewhere else is another build; "" places it nowhere.
+    let moved = format!("{text}source.a.at: \"\"\n");
+    let m = lock_sources(&mut r, &moved, Origin::Store).unwrap();
+    assert_ne!(m.id, l.id);
+    assert_eq!(m.sources["a"].at, None);
+    // A file in the way is refused, and so are sources that land on each
+    // other.
+    let through =
+        format!("source.a.from: file:id:{a}\nsource.a.as: lines\nsource.a.at: keep.txt/a\n");
+    let e = lock_sources(&mut r, &through, Origin::Store)
+        .unwrap()
+        .lower(&mut r, "data", "", as_is)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("keep.txt is a File, not a folder"), "{e}");
+    for clash in ["source.b.at: a\n", "source.b.at: a/b\n"] {
+        let clashing = text.replace("source.b.at: nested/dir/b\n", clash);
+        let e = lock_sources(&mut r, &clashing, Origin::Store)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("overlap"), "{clash}: {e}");
+    }
+    r.gc().unwrap();
+    assert!(r.fsck().unwrap().is_empty());
+}
+
+#[test]
+fn a_source_becomes_a_node_of_the_graph_it_is_placed_in() {
+    let mut r = repo();
+    // A graph already there: a tokenizer, and a search step whose
+    // embedder slot points at a label nothing fills yet.
+    let tok = r.put_content(b"tokenizer\n").unwrap().id;
+    let graph = r
+        .put_graph(vec![
+            Node {
+                label: "tokenizer".into(),
+                target: Target::Content(Arg::Whole(tok)),
+                edges: vec![],
+            },
+            Node {
+                label: "search".into(),
+                target: Target::None,
+                edges: vec![Edge {
+                    to: node_key("embedder"),
+                    label: "embeds_with".into(),
+                }],
+            },
+        ])
+        .unwrap();
+    let tree = r
+        .put(
+            &Object::tree(vec![TreeEntry {
+                name: "pipeline".into(),
+                kind: Kind::Graph,
+                id: graph,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+    r.commit("kb", tree, "by hand").unwrap();
+    let table = r.put_content(b"embedding table\n").unwrap().id;
+    let text = format!(
+        "source.table.from: file:id:{table}\nsource.table.as: lines\n\
+         source.table.graph: pipeline\nsource.table.label: embedder\n\
+         source.table.edges.tokenizes_with: tokenizer\n"
+    );
+    let l = lock_sources(&mut r, &text, Origin::Store).unwrap();
+    // A node sits in the graph, not also in the tree; one edge target is a
+    // list of one.
+    let s = &l.sources["table"];
+    assert_eq!(s.at, None);
+    let p = s.node.as_ref().unwrap();
+    assert_eq!(
+        (p.graph.as_str(), p.label.as_str()),
+        ("pipeline", "embedder")
+    );
+    assert_eq!(p.edges["tokenizes_with"], ["tokenizer"]);
+    let listed = text.replace("tokenizes_with: tokenizer", "tokenizes_with: [tokenizer]");
+    assert_eq!(
+        lock_sources(&mut r, &listed, Origin::Store).unwrap().id,
+        l.id
+    );
+    l.lower(&mut r, "kb", "add the embedder", as_is).unwrap();
+    let g = spec::at_path(&r, head_tree(&r, "kb"), "pipeline").unwrap();
+    assert_eq!(g.0, Kind::Graph);
+    let n = r.graph_node(&g.1, "embedder").unwrap().unwrap();
+    assert_eq!(n.target, Target::Content(Arg::Whole(table)));
+    assert_eq!(
+        n.edges,
+        [Edge {
+            to: node_key("tokenizer"),
+            label: "tokenizes_with".into()
+        }]
+    );
+    // What was there stays, and the edge into the filled label now lands.
+    assert!(r.graph_node(&g.1, "tokenizer").unwrap().is_some());
+    let search = r.graph_node(&g.1, "search").unwrap().unwrap();
+    assert_eq!(search.edges[0].to, node_key("embedder"));
+    // An edge to a label the graph does not have refuses the lowering
+    // and commits nothing.
+    let before = r.resolve("kb").unwrap();
+    let dangling = format!("{text}source.table.edges.scores_with: ranker\n");
+    let e = lock_sources(&mut r, &dangling, Origin::Store)
+        .unwrap()
+        .lower(&mut r, "kb", "", as_is)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("pipeline: embedder -scores_with-> ranker"),
+        "{e}"
+    );
+    assert_eq!(r.resolve("kb").unwrap(), before);
+    // A graph that is not there yet is made.
+    let fresh = text
+        .replace("graph: pipeline", "graph: graphs/new")
+        .replace("source.table.edges.tokenizes_with: tokenizer\n", "");
+    lock_sources(&mut r, &fresh, Origin::Store)
+        .unwrap()
+        .lower(&mut r, "kb", "", as_is)
+        .unwrap();
+    let g2 = spec::at_path(&r, head_tree(&r, "kb"), "graphs/new").unwrap();
+    assert_eq!(g2.0, Kind::Graph);
+    assert!(r.graph_node(&g2.1, "embedder").unwrap().is_some());
+    // A label or edges with no graph, and two nodes with one label, are
+    // refused when locking.
+    let e = lock_sources(
+        &mut r,
+        &format!("source.t.from: file:id:{table}\nsource.t.as: lines\nsource.t.edges.x: y\n"),
+        Origin::Store,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("name it in source.t.graph"), "{e}");
+    let twice = format!(
+        "{text}source.other.from: file:id:{table}\nsource.other.as: lines\n\
+         source.other.graph: pipeline\nsource.other.label: embedder\n"
+    );
+    let e = lock_sources(&mut r, &twice, Origin::Store)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("both make node \"embedder\" of pipeline"), "{e}");
+    r.gc().unwrap();
+    assert!(r.fsck().unwrap().is_empty());
+    assert_eq!(r.read_content(&table).unwrap(), b"embedding table\n");
+}
+
+#[test]
+fn a_source_lowers_after_the_sources_it_needs_and_reads_their_output() {
+    let mut r = repo();
+    let (t, e) = (
+        r.put_content(b"t\n").unwrap().id,
+        r.put_content(b"e\n").unwrap().id,
+    );
+    let text = format!(
+        "source.zeta.from: file:id:{t}\nsource.zeta.as: lines\n\
+         source.alpha.from: file:id:{e}\nsource.alpha.as: lines\nsource.alpha.needs: [zeta]\n"
+    );
+    let l = lock_sources(&mut r, &text, Origin::Store).unwrap();
+    let mut order = Vec::new();
+    l.lower(&mut r, "out", "", |repo, name, src, needs| {
+        order.push(name.to_string());
+        if name == "alpha" {
+            assert_eq!(needs.keys().collect::<Vec<_>>(), ["zeta"]);
+            let made = repo.read_content(&needs["zeta"].1)?;
+            assert_eq!(made, b"made from t\n");
+        }
+        let bytes = [b"made from ".as_slice(), &repo.read_content(&src.input.1)?].concat();
+        Ok((Kind::File, repo.put_content(&bytes)?.id))
+    })
+    .unwrap();
+    assert_eq!(order, ["zeta", "alpha"]);
+    for (bad, says) in [
+        ("source.alpha.needs: [beta]\n", "beta is not another source"),
+        (
+            "source.alpha.needs: [alpha]\n",
+            "alpha is not another source",
+        ),
+        ("source.zeta.needs: [alpha]\n", "in a cycle: alpha, zeta"),
+    ] {
+        let text = format!(
+            "source.zeta.from: file:id:{t}\nsource.zeta.as: lines\n\
+             source.alpha.from: file:id:{e}\nsource.alpha.as: lines\n{bad}"
+        );
+        let text = if bad.starts_with("source.zeta") {
+            format!("{text}source.alpha.needs: [zeta]\n")
+        } else {
+            text
+        };
+        let err = lock_sources(&mut r, &text, Origin::Store)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(says), "{bad}: {err}");
+    }
+}
+
+#[test]
+fn a_graph_reference_names_a_stored_graph() {
+    let mut r = repo();
+    let g = r
+        .put_graph(vec![Node {
+            label: "x".into(),
+            target: Target::None,
+            edges: vec![],
+        }])
+        .unwrap();
+    let text = format!("source.g.from: graph:id:{g}\nsource.g.as: lines\n");
+    let l = lock_sources(&mut r, &text, Origin::Store).unwrap();
+    assert_eq!(l.sources["g"].input, (Kind::Graph, g));
+    let e = lock_sources(
+        &mut r,
+        &text.replace("graph:id", "corpus:id"),
+        Origin::Store,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("is a Graph, not a corpus"), "{e}");
+}
+
+#[test]
+fn a_loader_cannot_take_a_placement_key() {
+    const BAD: &[Loader] = &[Loader {
+        name: "odd",
+        doc: "",
+        keys: &[Key {
+            name: "at",
+            ty: Ty::Str,
+            default: "\"\"",
+            doc: "",
+            since: "",
+        }],
+    }];
+    let mut r = repo();
+    let f = r.put_content(b"x\n").unwrap().id;
+    let e = spec::lock_with(
+        &mut r,
+        &doc(
+            "Load",
+            &format!("source.x.from: file:id:{f}\nsource.x.as: odd\n"),
+        ),
+        Origin::Store,
+        KEYS,
+        BAD,
+        &mut Local,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        e.contains("loader odd: at names where a source goes"),
+        "{e}"
+    );
 }

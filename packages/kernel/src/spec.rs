@@ -36,13 +36,13 @@
 //! (quoted, or plain text that is none of the others), a list `[a, b]`, a
 //! reference `<kind>:<locator>`, `none` (no reference), or `~` (to be
 //! filled in: a template's holes). Reference kinds are `file`, `corpus` (a
-//! tree), `case` (a tree with `case.yaml` at its root) and `template` (a
-//! spec to start from). Locators are `id:<hex>`, a store path with an
+//! tree), `case` (a tree with `case.yaml` at its root), `template` (a
+//! spec to start from) and `graph` (a stored graph). Locators are `id:<hex>`, a store path with an
 //! optional `@rev` (default `main`), `local:<path>` (read from disk next to
 //! the spec and ingested; only in a spec read from disk),
 //! `share:<alias>/<share>/<path>` (resolved by a host), or
-//! `url:<https url>#id=<hex>` (a download pinned by content id; it resolves
-//! here once those bytes are stored, and a fetching resolver gets them).
+//! `url:<https url>`, optionally pinned by content id with `#id=<hex>` (it
+//! resolves here once those bytes are stored; [`Fetch`] downloads it).
 //!
 //! Only plain YAML is read: one document, no anchors, aliases or tags, so
 //! a spec means the same in any YAML reader and no part of it stands for
@@ -70,6 +70,16 @@
 //! the loaders and commits what they make with a `spec: <lock id>` trailer,
 //! so loaded data names the lock that loaded it ([`built_with`]).
 //!
+//! A source can link to a corpus, feature or behavior anywhere a reference
+//! reaches and say where its lowered form sits (E516): `at` (a path in the
+//! tree; by default its name), `graph` and `label` (a node of the graph at
+//! that path), `edges.<edge label>` (labels of other nodes of that graph)
+//! and `needs` (sources lowered first, whose output its loader reads).
+//! [`Lock::lower`] runs the loaders in that order and puts what they make
+//! where the lock says, on top of what the target ref already holds. The
+//! lock names a fetched link by content id, so a lock never needs the
+//! network.
+//!
 //! `use` specs apply in order and the spec's own entries last; a later value
 //! replaces an earlier one. Locking checks every key against the
 //! component's registry ([`Key`]), fills the defaults (today's behaviour),
@@ -90,7 +100,9 @@ use yaml_rust2::parser::{Event, Parser, Tag};
 use yaml_rust2::scanner::TScalarStyle;
 
 use crate::worktree::split_path;
-use crate::{Error, Id, Kind, Object, Repo, Store, TreeEntry};
+use crate::{
+    Arg, Edge, Error, Id, Kind, Node as GraphNode, Object, Repo, Store, Target, TreeEntry, node_key,
+};
 
 /// How a lock's canonical text starts; its keys follow, indented.
 pub const HEADER: &str = "apiVersion: ikam/v1\nkind: Lock\nspec:\n";
@@ -107,14 +119,18 @@ pub enum RefKind {
     Corpus,
     Case,
     Template,
+    /// A stored graph (E516): a lowering step's own output, or one to place
+    /// nodes into.
+    Graph,
 }
 
 impl RefKind {
-    const ALL: [(RefKind, &'static str); 4] = [
+    const ALL: [(RefKind, &'static str); 5] = [
         (RefKind::File, "file"),
         (RefKind::Corpus, "corpus"),
         (RefKind::Case, "case"),
         (RefKind::Template, "template"),
+        (RefKind::Graph, "graph"),
     ];
 
     pub fn name(self) -> &'static str {
@@ -130,6 +146,7 @@ impl RefKind {
         match self {
             RefKind::File | RefKind::Template => Kind::File,
             RefKind::Corpus | RefKind::Case => Kind::Tree,
+            RefKind::Graph => Kind::Graph,
         }
     }
 }
@@ -939,6 +956,7 @@ impl<S: Store> Resolve<S> for Local {
         match &r.loc {
             Loc::Id(id) => match repo.get(id) {
                 Ok(Object::Tree(_)) => Ok((Kind::Tree, *id)),
+                Ok(Object::Graph(_)) => Ok((Kind::Graph, *id)),
                 _ => repo.read_content(id).map(|_| (Kind::File, *id)),
             },
             Loc::Path { path, rev } => {
@@ -971,6 +989,43 @@ impl<S: Store> Resolve<S> for Local {
                  a pinned url resolves here once its content is stored"
             ))),
         }
+    }
+}
+
+/// Resolves `url:` references by fetching them (E516) and every other
+/// reference as [`Local`] does. `fetch` is the host's downloader: it gets
+/// the url and the origin of the spec that names it, so the host decides
+/// which hosts may be reached and whether a spec from a share may make it
+/// download at all. A pinned url whose bytes are already stored is not
+/// fetched again; fetched bytes that differ from the pin are refused. The
+/// lock names what was fetched by content id (`file:id:<hex>`) and the
+/// origins keep the link, so locking a lock again needs no network and a
+/// link whose content changes gives a new lock id.
+pub struct Fetch<F>(pub F);
+
+impl<S: Store, F> Resolve<S> for Fetch<F>
+where
+    F: FnMut(&str, &Origin) -> Result<Vec<u8>, Error>,
+{
+    fn resolve(&mut self, repo: &mut Repo<S>, r: &Ref, from: &Origin) -> Result<(Kind, Id), Error> {
+        let Loc::Url { url, pin } = &r.loc else {
+            return Local.resolve(repo, r, from);
+        };
+        if let Some(id) = pin
+            && repo.read_content(id).is_ok()
+        {
+            return Ok((Kind::File, *id));
+        }
+        let bytes = (self.0)(url, from).map_err(|e| Error::Spec(format!("{r}: {e}")))?;
+        let id = Id::of_content(&bytes);
+        if let Some(p) = pin
+            && *p != id
+        {
+            return Err(Error::Spec(format!(
+                "{r}: fetched content is id:{id}, not the pinned id:{p}"
+            )));
+        }
+        Ok((Kind::File, repo.put_content(&bytes)?.id))
     }
 }
 
@@ -1052,7 +1107,30 @@ pub struct Source {
     /// The loader's keys with their values, defaults filled, by the key's
     /// name relative to the source.
     pub params: BTreeMap<String, Value>,
+    /// Where lowering puts what the loader makes in the tree it loads
+    /// into (its `at`), if anywhere.
+    pub at: Option<String>,
+    /// The graph node lowering makes for it (its `graph`, `label` and
+    /// `edges`), if any.
+    pub node: Option<Place>,
+    /// The sources whose lowered output its loader reads (its `needs`),
+    /// lowered first.
+    pub needs: Vec<String>,
 }
+
+/// A source's place in a graph of the tree it loads into: the node
+/// labelled `label` in the graph at path `graph`, standing for what the
+/// loader makes, with edges, by edge label, to other nodes of that graph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub graph: String,
+    pub label: String,
+    pub edges: BTreeMap<String, Vec<String>>,
+}
+
+/// The keys under `source.<name>.` that say where a source goes and what
+/// it needs rather than how its loader reads it; no loader may declare one.
+const PLACEMENT: [&str; 7] = ["from", "as", "at", "graph", "label", "edges", "needs"];
 
 /// Resolve and check the spec in `text` against `keys` (see the module doc),
 /// with no loaders: a spec with sources is refused.
@@ -1079,7 +1157,7 @@ pub fn lock_with<S: Store>(
 ) -> Result<Lock, Error> {
     let mut origins = String::new();
     let mut seen = BTreeSet::new();
-    let (head, merged) = compose(repo, text, &from, resolver, &mut seen, &mut origins, 0)?;
+    let (head, mut merged) = compose(repo, text, &from, resolver, &mut seen, &mut origins, 0)?;
     if head.kind == SpecKind::Template {
         return Err(Error::Spec(
             "a Template is filled in by a spec that uses it, not locked itself".into(),
@@ -1088,6 +1166,8 @@ pub fn lock_with<S: Store>(
 
     let mut registry: BTreeMap<String, Key> =
         keys.iter().map(|k| (k.name.to_string(), *k)).collect();
+    // Defaults that depend on the source (a source sits at its own name).
+    let mut source_defaults: BTreeMap<String, String> = BTreeMap::new();
     let source_key = |doc, ty| Key {
         name: "",
         ty,
@@ -1095,16 +1175,16 @@ pub fn lock_with<S: Store>(
         doc,
         since: "",
     };
-    let names: BTreeSet<&str> = merged
+    let names: BTreeSet<String> = merged
         .keys()
         .filter_map(|k| k.strip_prefix(SOURCE)?.strip_prefix('.')?.split_once('.'))
-        .map(|(name, _)| name)
+        .map(|(name, _)| name.to_string())
         .collect();
     match head.kind {
         SpecKind::Build if !names.is_empty() => {
             return Err(Error::Spec(format!(
                 "a Build names its inputs as references; sources ({}) go in a Load or a Case",
-                names.iter().copied().collect::<Vec<_>>().join(", ")
+                names.iter().cloned().collect::<Vec<_>>().join(", ")
             )));
         }
         SpecKind::Load if names.is_empty() => {
@@ -1125,6 +1205,65 @@ pub fn lock_with<S: Store>(
             format!("{base}.as"),
             source_key("the loader that reads it", Ty::Loader),
         );
+        // Where lowering puts it (E516): in the tree at `at`, which is its
+        // name unless it is a graph node, and as the node `label` of the
+        // graph at `graph`, with `edges` to other nodes.
+        let in_graph = matches!(
+            merged.get(&format!("{base}.graph")),
+            Some((Value::Str(g) | Value::Word(g), _)) if !g.is_empty()
+        );
+        let (named, empty) = (format!("\"{name}\""), "\"\"".to_string());
+        for (k, doc, ty, default) in [
+            (
+                "at",
+                "where in the tree lowering puts it (\"\": nowhere)",
+                Ty::Str,
+                if in_graph {
+                    empty.clone()
+                } else {
+                    named.clone()
+                },
+            ),
+            (
+                "graph",
+                "the graph lowering makes it a node of (\"\": none)",
+                Ty::Str,
+                empty.clone(),
+            ),
+            (
+                "label",
+                "its node's label in that graph",
+                Ty::Str,
+                if in_graph { named } else { empty },
+            ),
+            (
+                "needs",
+                "the sources lowered before it, whose output its loader reads",
+                Ty::List(&Ty::Str),
+                "[]".to_string(),
+            ),
+        ] {
+            registry.insert(format!("{base}.{k}"), source_key(doc, ty));
+            source_defaults.insert(format!("{base}.{k}"), default);
+        }
+        let edges = format!("{base}.edges.");
+        let edge_keys: Vec<String> = merged
+            .keys()
+            .filter(|k| k.starts_with(&edges))
+            .cloned()
+            .collect();
+        for k in edge_keys {
+            // One node is a list of one, so both spellings lock the same.
+            if let Some((v, _)) = merged.get_mut(&k)
+                && !matches!(v, Value::List(_) | Value::Unset)
+            {
+                *v = Value::List(vec![v.clone()]);
+            }
+            registry.insert(
+                k,
+                source_key("the nodes its node has edges to", Ty::List(&Ty::Str)),
+            );
+        }
         if let Some((Value::Word(w) | Value::Str(w), _)) = merged.get(&format!("{base}.as")) {
             let Some(l) = loaders.iter().find(|l| l.name == w) else {
                 let known: Vec<&str> = loaders.iter().map(|l| l.name).collect();
@@ -1138,6 +1277,12 @@ pub fn lock_with<S: Store>(
                 )));
             };
             for k in l.keys {
+                if PLACEMENT.contains(&k.name.split('.').next().unwrap_or("")) {
+                    return Err(Error::Spec(format!(
+                        "loader {}: {} names where a source goes, not how it is read",
+                        l.name, k.name
+                    )));
+                }
                 registry.insert(format!("{base}.{}", k.name), *k);
             }
             chosen.insert(name.to_string(), l.name);
@@ -1159,7 +1304,10 @@ pub fn lock_with<S: Store>(
         let (mut value, src) = match merged.get(name) {
             Some((v, src)) => (v.clone(), src.clone()),
             None => {
-                let v = parse_value(key.default)
+                let default = source_defaults
+                    .get(name)
+                    .map_or(key.default, String::as_str);
+                let v = parse_value(default)
                     .map_err(|e| Error::Spec(format!("{name}: bad default: {e}")))?;
                 (v, Origin::Store)
             }
@@ -1194,22 +1342,69 @@ pub fn lock_with<S: Store>(
     let mut sources = BTreeMap::new();
     for (name, loader) in chosen {
         let base = format!("{SOURCE}.{name}.");
-        let params = values
+        let own: BTreeMap<&str, &Value> = values
             .iter()
             .filter_map(|(k, v)| Some((k.strip_prefix(&base)?, v)))
-            .filter(|(k, _)| *k != "from" && *k != "as")
-            .map(|(k, v)| (k.to_string(), v.clone()))
             .collect();
-        let input = inputs[&format!("{base}from")];
-        sources.insert(
-            name,
-            Source {
-                loader: loader.into(),
-                input,
-                params,
-            },
-        );
+        let params = own
+            .iter()
+            .filter(|(k, _)| !PLACEMENT.contains(&k.split('.').next().unwrap_or("")))
+            .map(|(k, v)| (k.to_string(), (*v).clone()))
+            .collect();
+        let text = |k: &str| match own.get(k) {
+            Some(Value::Str(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let words = |v: &Value| match v {
+            Value::List(vs) => vs
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Str(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let edges: BTreeMap<String, Vec<String>> = own
+            .iter()
+            .filter_map(|(k, v)| Some((k.strip_prefix("edges.")?.to_string(), words(v))))
+            .collect();
+        let (at, graph, label) = (text("at"), text("graph"), text("label"));
+        for (k, path) in [("at", &at), ("graph", &graph)] {
+            if !path.is_empty() {
+                split_path(path)
+                    .map_err(|_| Error::Spec(format!("{base}{k}: bad path {path:?}")))?;
+            }
+        }
+        let node = if graph.is_empty() {
+            if !label.is_empty() || !edges.is_empty() {
+                return Err(Error::Spec(format!(
+                    "{base}label and {base}edges place a node in a graph; name it in {base}graph"
+                )));
+            }
+            None
+        } else {
+            if label.is_empty() || edges.values().flatten().any(String::is_empty) {
+                return Err(Error::Spec(format!("{base}: a node's label is not empty")));
+            }
+            Some(Place {
+                graph,
+                label,
+                edges,
+            })
+        };
+        let source = Source {
+            loader: loader.into(),
+            input: inputs[&format!("{base}from")],
+            params,
+            at: (!at.is_empty()).then_some(at),
+            node,
+            needs: own.get("needs").map(|v| words(v)).unwrap_or_default(),
+        };
+        sources.insert(name, source);
     }
+    check_places(&sources)?;
+    lower_order(&sources)?;
     let id = Id::of_content(out.as_bytes());
     Ok(Lock {
         text: out,
@@ -1220,6 +1415,85 @@ pub fn lock_with<S: Store>(
         kind: head.kind,
         meta: head.meta,
     })
+}
+
+/// Refuse sources that would land on each other: two at one path, one
+/// inside another, a source where a graph is, or two nodes with one label.
+fn check_places(sources: &BTreeMap<String, Source>) -> Result<(), Error> {
+    let mut paths: Vec<(&str, String)> = Vec::new();
+    let mut graphs: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut labels = BTreeMap::new();
+    for (name, s) in sources {
+        if let Some(at) = &s.at {
+            paths.push((at, format!("{SOURCE}.{name}.at")));
+        }
+        if let Some(p) = &s.node {
+            if graphs.insert(&p.graph, name).is_none() {
+                paths.push((&p.graph, format!("the graph {}", p.graph)));
+            }
+            if let Some(other) = labels.insert((&p.graph, &p.label), name) {
+                return Err(Error::Spec(format!(
+                    "{SOURCE}.{other} and {SOURCE}.{name} both make node {:?} of {}",
+                    p.label, p.graph
+                )));
+            }
+        }
+    }
+    let parts = |p: &str| {
+        p.split('/')
+            .filter(|p| !p.is_empty())
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    for (i, (a, wa)) in paths.iter().enumerate() {
+        for (b, wb) in &paths[i + 1..] {
+            let (pa, pb) = (parts(a), parts(b));
+            if pa.starts_with(&pb) || pb.starts_with(&pa) {
+                return Err(Error::Spec(format!("{wa} ({a}) and {wb} ({b}) overlap")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The order lowering runs sources in: each after the sources it needs,
+/// otherwise by name. Refuses a need that is not a source, a source that
+/// needs itself and a cycle.
+fn lower_order(sources: &BTreeMap<String, Source>) -> Result<Vec<String>, Error> {
+    for (name, s) in sources {
+        for n in &s.needs {
+            if n == name || !sources.contains_key(n) {
+                return Err(Error::Spec(format!(
+                    "{SOURCE}.{name}.needs: {n} is not another source"
+                )));
+            }
+        }
+    }
+    let mut order = Vec::new();
+    let mut done = BTreeSet::new();
+    while done.len() < sources.len() {
+        let ready: Vec<&String> = sources
+            .iter()
+            .filter(|(n, s)| !done.contains(*n) && s.needs.iter().all(|d| done.contains(d)))
+            .map(|(n, _)| n)
+            .collect();
+        if ready.is_empty() {
+            let left: Vec<&str> = sources
+                .keys()
+                .filter(|n| !done.contains(*n))
+                .map(String::as_str)
+                .collect();
+            return Err(Error::Spec(format!(
+                "sources need each other in a cycle: {}",
+                left.join(", ")
+            )));
+        }
+        for n in ready {
+            done.insert(n.clone());
+            order.push(n.clone());
+        }
+    }
+    Ok(order)
 }
 
 /// Resolve `r` and check it is the kind of content its kind names.
@@ -1362,11 +1636,12 @@ impl Lock {
     }
 
     /// Load every source the way the lock says and commit what the loaders
-    /// make onto `into`, one entry per source name, with a `spec: <lock id>`
-    /// trailer in the message; the lock and its inputs are kept on
-    /// `specs/<into>`. `run` reads one source with its loader and stores
-    /// what it makes. Each commit a load makes names the lock that made it
-    /// ([`built_with`]), so loaded data says how it was loaded.
+    /// make onto `into`, with a `spec: <lock id>` trailer in the message;
+    /// the lock and its inputs are kept on `specs/<into>`. `run` reads one
+    /// source with its loader and stores what it makes. Each commit a load
+    /// makes names the lock that made it ([`built_with`]), so loaded data
+    /// says how it was loaded. [`Lock::lower`], for loaders that read no
+    /// other source's output.
     pub fn load<S: Store>(
         &self,
         repo: &mut Repo<S>,
@@ -1374,21 +1649,115 @@ impl Lock {
         message: &str,
         mut run: impl FnMut(&mut Repo<S>, &str, &Source) -> Result<(Kind, Id), Error>,
     ) -> Result<Id, Error> {
+        self.lower(repo, into, message, |repo, name, src, _| {
+            run(repo, name, src)
+        })
+    }
+
+    /// Lower every source into the tree on `into` (E516): run each source's
+    /// loader, after the sources it `needs`, with their outputs, then put
+    /// what it makes where the lock places it, in the tree at its `at` and
+    /// as its node of its `graph` (made if missing), and commit the result
+    /// on top of what `into` holds, so lowered sources join the content
+    /// and graphs already there rather than replace them. A node stands for
+    /// a file's content or for a tree or graph object; its edges go to
+    /// labels of the same graph, and an edge to a label the graph does not
+    /// have refuses the whole lowering before anything is committed.
+    pub fn lower<S: Store>(
+        &self,
+        repo: &mut Repo<S>,
+        into: &str,
+        message: &str,
+        mut run: impl FnMut(
+            &mut Repo<S>,
+            &str,
+            &Source,
+            &BTreeMap<String, (Kind, Id)>,
+        ) -> Result<(Kind, Id), Error>,
+    ) -> Result<Id, Error> {
         if self.sources.is_empty() {
             return Err(Error::Spec(
                 "nothing to load: the spec has no sources".into(),
             ));
         }
-        let mut entries = Vec::new();
-        for (name, src) in &self.sources {
-            let (kind, id) = run(repo, name, src)?;
-            entries.push(TreeEntry {
-                name: name.clone(),
-                kind,
-                id,
-            });
+        let mut made: BTreeMap<String, (Kind, Id)> = BTreeMap::new();
+        for name in lower_order(&self.sources)? {
+            let src = &self.sources[&name];
+            let needs = src.needs.iter().map(|n| (n.clone(), made[n])).collect();
+            let out = run(repo, &name, src, &needs)?;
+            made.insert(name, out);
         }
-        let tree = repo.put(&Object::tree(entries)?)?;
+        let mut root = match repo.resolve(into) {
+            Ok(head) => match repo.get(&head)? {
+                Object::Commit(c) => Some(c.tree),
+                _ => return Err(Error::WrongKind(head)),
+            },
+            Err(Error::InvalidName(_)) => None,
+            Err(e) => return Err(e),
+        };
+        type Edits = BTreeMap<String, Option<GraphNode>>;
+        let mut nodes: BTreeMap<&str, (Edits, Vec<&Place>)> = BTreeMap::new();
+        for (name, src) in &self.sources {
+            let (kind, id) = made[name];
+            if let Some(at) = &src.at {
+                root = Some(put_at(repo, root, at, kind, id)?);
+            }
+            if let Some(p) = &src.node {
+                let target = match kind {
+                    Kind::File => Target::Content(Arg::Whole(id)),
+                    _ => Target::Object(id),
+                };
+                let edges = p
+                    .edges
+                    .iter()
+                    .flat_map(|(label, tos)| {
+                        tos.iter().map(|to| Edge {
+                            to: node_key(to),
+                            label: label.clone(),
+                        })
+                    })
+                    .collect();
+                let node = GraphNode {
+                    label: p.label.clone(),
+                    target,
+                    edges,
+                };
+                let (edits, places) = nodes.entry(&p.graph).or_default();
+                edits.insert(p.label.clone(), Some(node));
+                places.push(p);
+            }
+        }
+        let mut dangling = Vec::new();
+        for (path, (edits, places)) in nodes {
+            let graph = match root.map(|r| at_path(repo, r, path)) {
+                Some(Ok((Kind::Graph, g))) => g,
+                Some(Ok((kind, _))) => {
+                    return Err(Error::Spec(format!("{path}: is a {kind:?}, not a graph")));
+                }
+                _ => repo.put_graph(Vec::new())?,
+            };
+            let graph = repo.graph_edit(&graph, edits)?;
+            for p in places {
+                for (label, tos) in &p.edges {
+                    for to in tos {
+                        if repo.graph_node(&graph, to)?.is_none() {
+                            dangling.push(format!("{path}: {} -{label}-> {to}", p.label));
+                        }
+                    }
+                }
+            }
+            root = Some(put_at(repo, root, path, Kind::Graph, graph)?);
+        }
+        if !dangling.is_empty() {
+            return Err(Error::Spec(format!(
+                "edges to nodes the graph does not have: {}",
+                dangling.join("; ")
+            )));
+        }
+        let tree = match root {
+            Some(r) => r,
+            None => repo.put(&Object::tree(Vec::new())?)?,
+        };
         self.commit(repo, into)?;
         let trailer = format!("{SPEC_TRAILER}{}", self.id);
         let message = if message.is_empty() {
@@ -1398,6 +1767,57 @@ impl Lock {
         };
         repo.commit(into, tree, &message)
     }
+}
+
+/// Tree `root` (`None`: empty) with `kind`/`id` at `path`, making the
+/// folders on the way; a file on the way is refused, not replaced.
+fn put_at<S: Store>(
+    repo: &mut Repo<S>,
+    root: Option<Id>,
+    path: &str,
+    kind: Kind,
+    id: Id,
+) -> Result<Id, Error> {
+    fn go<S: Store>(
+        repo: &mut Repo<S>,
+        root: Option<Id>,
+        parts: &[&str],
+        path: &str,
+        kind: Kind,
+        id: Id,
+    ) -> Result<Id, Error> {
+        let mut entries = match root {
+            Some(r) => match repo.get(&r)? {
+                Object::Tree(es) => es,
+                _ => return Err(Error::WrongKind(r)),
+            },
+            None => Vec::new(),
+        };
+        let (name, rest) = (parts[0], &parts[1..]);
+        let (kind, id) = if rest.is_empty() {
+            (kind, id)
+        } else {
+            let sub = match entries.iter().find(|e| e.name == name) {
+                Some(e) if e.kind == Kind::Tree => Some(e.id),
+                Some(e) => {
+                    return Err(Error::Spec(format!(
+                        "{path}: {name} is a {:?}, not a folder",
+                        e.kind
+                    )));
+                }
+                None => None,
+            };
+            (Kind::Tree, go(repo, sub, rest, path, kind, id)?)
+        };
+        entries.retain(|e| e.name != name);
+        entries.push(TreeEntry {
+            name: name.to_string(),
+            kind,
+            id,
+        });
+        repo.put(&Object::tree(entries)?)
+    }
+    go(repo, root, &split_path(path)?, path, kind, id)
 }
 
 /// The trailer a load writes as the last line of each commit's message.
