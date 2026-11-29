@@ -23,6 +23,9 @@ pub mod drafts;
 pub mod embed;
 #[cfg(feature = "embed")]
 pub mod embed_graph;
+/// E466: embedding tables stored as graphs of fragments (opt-in).
+#[cfg(feature = "embed")]
+pub mod embed_table;
 pub mod embeds;
 mod exec;
 mod fragment;
