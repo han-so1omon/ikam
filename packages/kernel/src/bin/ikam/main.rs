@@ -62,7 +62,7 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    deferred catch-up's view every N events (E392, off); --lean-ledger keeps
                                    record ids in memory, not derivations (E391, off);
                                    --search-spec NAME=FILE locks a search build spec
-                                   (line text, and the files it names) for search?spec=NAME
+                                   (YAML, and the files it names) for search?spec=NAME
                                    (E501, searchspec.rs; none: search as before)
   db squash [--cold [--group]]     on a stopped pack store: drop each database's
                                    history before its head and what only that

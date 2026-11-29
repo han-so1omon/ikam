@@ -1,19 +1,26 @@
 //! Search build specs for `db serve` (E501): how a BM25 view is built and
 //! searched, given at run time as data instead of compiled in. A spec is a
-//! line-text file in the build-spec format (`ikam_kernel::spec`, E510)
+//! YAML file in the build-spec format (`ikam_kernel::spec`, E510, E514)
 //! named on the command line (`--search-spec NAME=FILE`), and a query
 //! picks one with `spec=NAME`; without `spec=` a query is served as before
 //! (the kernel's `Bm25Spec::default()`).
 //!
-//! ```text
+//! ```yaml
 //! # Lucene's BM25 weights, letter-digit splits, question words dropped.
-//! search.bm25.k1 = 1.2
-//! search.bm25.b = 0.75
-//! search.terms.split = [letter-digit]
-//! search.query.drop = file:local:question-words.txt
-//! search.query.max_df = 0.2
-//! search.rows.context = file:local:doc-context.tsv
+//! search:
+//!   bm25:
+//!     k1: 1.2
+//!     b: 0.75
+//!   terms:
+//!     split: [letter-digit]
+//!   query:
+//!     drop: file:local:question-words.txt
+//!     max_df: 0.2
+//!   rows:
+//!     context: file:local:doc-context.tsv
 //! ```
+//!
+//! Nested and dotted keys are the same key (`search.bm25.k1: 1.2`).
 //!
 //! The keys are [`SEARCH_KEYS`]; a key left out keeps today's behaviour,
 //! and an unknown key is refused, so a misspelt one cannot be silently
@@ -161,7 +168,7 @@ pub fn check_name(name: &str) -> Result<(), String> {
 pub fn read(arg: &str) -> Result<Source, String> {
     let (name, path) = arg
         .split_once('=')
-        .ok_or("--search-spec NAME=FILE (a search spec in line text)")?;
+        .ok_or("--search-spec NAME=FILE (a search spec in YAML)")?;
     check_name(name)?;
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let parsed = Spec::parse(&text).map_err(|e| format!("{path}: {e}"))?;
@@ -314,12 +321,12 @@ fn view_of(stem: &str, split: &[String], keep_whole: bool, context: Option<Id>) 
     Some(h.finalize().to_hex().to_string())
 }
 
-/// A lock's entries by key, from its text.
+/// A lock's entries by key, from its text (itself a spec).
 fn lock_entries(text: &str) -> Result<BTreeMap<String, Value>, String> {
-    let body = text
-        .strip_prefix(spec::HEADER)
-        .ok_or("a lock starts with its header")?;
-    Ok(Spec::parse(body).map_err(|e| e.to_string())?.entries)
+    if !text.starts_with(spec::HEADER) {
+        return Err("a lock starts with its header".into());
+    }
+    Ok(Spec::parse(text).map_err(|e| e.to_string())?.entries)
 }
 
 /// Lock `src` into `w` (its files stored), check what it says, and commit
@@ -397,8 +404,8 @@ mod tests {
     }
 
     fn source(d: &Path, name: &str, text: &str) -> Result<Source, String> {
-        std::fs::write(d.join("s.spec"), text).unwrap();
-        read(&format!("{name}={}", d.join("s.spec").display()))
+        std::fs::write(d.join("s.yaml"), text).unwrap();
+        read(&format!("{name}={}", d.join("s.yaml").display()))
     }
 
     fn put_text(
@@ -411,12 +418,24 @@ mod tests {
     }
 
     const LUCENE: &str = "# a test spec\n\
-        search.bm25.k1 = 1.2\n\
-        search.bm25.b = 0.75\n\
-        search.terms.split = [letter-digit]\n\
-        search.query.drop = file:local:words.txt\n\
-        search.query.max_df = 0.5\n\
-        search.rows.context = file:local:ctx.tsv # by page\n";
+        search:\n  \
+          bm25:\n    \
+            k1: 1.2\n    \
+            b: 0.75\n  \
+          terms:\n    \
+            split: [letter-digit]\n  \
+          query:\n    \
+            drop: file:local:words.txt\n    \
+            max_df: 0.5\n  \
+          rows:\n    \
+            context: file:local:ctx.tsv # by page\n";
+
+    /// LUCENE with dotted keys, in another order.
+    const LUCENE_DOTTED: &str = "search.rows.context: file:local:ctx.tsv\n\
+        search.query.max_df: 0.5\n\
+        search.query.drop: file:local:words.txt\n\
+        search.terms.split: [letter-digit]\n\
+        search.bm25: {b: 0.75, k1: 1.2}\n";
 
     #[test]
     fn a_spec_file_and_its_data_are_locked_and_come_back() {
@@ -435,13 +454,14 @@ mod tests {
         let keys: Vec<&str> = text
             .lines()
             .skip(1)
-            .map(|l| l.split_once('=').unwrap().0)
+            .map(|l| l.split_once(": ").unwrap().0)
             .collect();
         let mut want: Vec<&str> = SEARCH_KEYS.iter().map(|k| k.name).collect();
         want.sort();
         assert_eq!(keys, want);
-        assert!(text.contains("\nsearch.terms.stem=plain\n"), "{text}");
-        assert!(text.contains("\nsearch.query.drop=file:id:"), "{text}");
+        assert!(text.starts_with(spec::HEADER), "{text}");
+        assert!(text.contains("\nsearch.terms.stem: plain\n"), "{text}");
+        assert!(text.contains("\nsearch.query.drop: file:id:"), "{text}");
         let back = load(&repo, "lucene").unwrap().unwrap();
         assert_eq!((back.id, &back.spec), (put.id, &put.spec));
         assert!(put.view.is_some());
@@ -455,6 +475,11 @@ mod tests {
             put.id
         );
         assert_eq!(repo.resolve(&spec_ref("lucene")).unwrap(), head);
+        // Nested and dotted keys are the same keys, so the same lock.
+        assert_eq!(
+            put_text(&mut repo, &d, "lucene", LUCENE_DOTTED).unwrap().id,
+            put.id
+        );
         std::fs::write(d.join("ctx.tsv"), "p/a/\tbulletin 1942\n").unwrap();
         assert_ne!(
             put_text(&mut repo, &d, "lucene", LUCENE).unwrap().id,
@@ -479,26 +504,31 @@ mod tests {
         std::fs::write(d.join("ctx.tsv"), "no tab here\n").unwrap();
         let mut repo = Repo::new(MemStore::default());
         for (spec, want) in [
-            ("search.bm25.k = 1", "unknown keys: search.bm25.k"),
-            ("search.bm25.b = 2", "search.bm25.b is 0 to 1"),
-            ("search.bm25.k1 = -1", "search.bm25.k1 is 0 or more"),
+            ("search.bm25.k: 1", "unknown keys: search.bm25.k"),
+            ("search.bm25.b: 2", "search.bm25.b is 0 to 1"),
+            ("search.bm25.k1: -1", "search.bm25.k1 is 0 or more"),
             (
-                "search.terms.split = [camel]",
+                "search.terms.split: [camel]",
                 "camel is not one of letter-digit",
             ),
-            ("search.terms.stem = snowball", "snowball is not one of"),
-            ("search.query.max_df = 0", "max_df"),
-            ("search.query.drop = file:local:missing.txt", "missing.txt"),
+            ("search.terms.stem: snowball", "snowball is not one of"),
+            ("search.query.max_df: 0", "max_df"),
+            ("search.query.drop: file:local:missing.txt", "missing.txt"),
             (
-                "search.query.drop = corpus:local:ctx.tsv",
+                "search.query.drop: corpus:local:ctx.tsv",
                 "takes a file reference",
             ),
             (
-                "search.rows.context = file:local:ctx.tsv",
+                "search.rows.context: file:local:ctx.tsv",
                 "rows.context line 1",
             ),
-            ("search.bm25.k1 = ?", "not filled in"),
-            ("{\"bm25\": {\"k1\": 1.2}}", "expected key = value"),
+            ("search.bm25.k1: ~", "not filled in"),
+            (
+                "search:\n  bm25:\n    k1: 1\nsearch.bm25.k1: 2",
+                "search.bm25.k1 is set twice",
+            ),
+            ("{\"bm25\": {\"k1\": 1.2}}", "unknown keys: bm25.k1"),
+            ("- search.bm25.k1", "mapping"),
         ] {
             let e = put_text(&mut repo, &d, "x", spec)
                 .err()
@@ -515,13 +545,13 @@ mod tests {
         let d = temp("query-only");
         let mut repo = Repo::new(MemStore::default());
         let words = repo.put_content(b"the a").unwrap().id;
-        let text = format!("search.query.drop = file:id:{}\n", words.to_hex());
+        let text = format!("search.query.drop: file:id:{}\n", words.to_hex());
         let l = put_text(&mut repo, &d, "x", &text).unwrap();
         assert_eq!(l.spec.drop.len(), 2);
         assert!(l.view.is_none());
         assert_eq!(load(&repo, "x").unwrap().unwrap().spec, l.spec);
         // A kept lock with a key no list knows is refused.
-        let bad = format!("{}\nsearch.bm25.k9=1\n", spec::HEADER);
+        let bad = format!("{}\nsearch.bm25.k9: 1\n", spec::HEADER);
         let id = repo.put_content(bad.as_bytes()).unwrap().id;
         let tree = repo
             .put(
