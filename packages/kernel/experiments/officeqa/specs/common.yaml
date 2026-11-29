@@ -1,0 +1,12 @@
+# E501: query terms held by more than a fifth of the pages left out.
+apiVersion: ikam/v1
+kind: Build
+metadata:
+  name: common
+  labels:
+    experiment: E501
+    benchmark: officeqa
+spec:
+  search:
+    query:
+      max_df: 0.2

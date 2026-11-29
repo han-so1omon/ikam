@@ -2,7 +2,7 @@
 """E500: does ikam's served search find the pages OfficeQA Pro V2's questions
 are answered from, against a plain retriever on the same questions?
 
-    python3 -I officeqa_bench.py IKAM_BIN WORK_DIR DATA_DIR [FLAGS...]
+    python3 -I officeqa_bench.py IKAM_BIN WORK_DIR DATA_DIR [OPTIONS] [FLAGS...]
 
 DATA_DIR comes from prepare.py. Every page is stored as a row `p/STEM/PAGE`
 in `db serve` (FLAGS, default `--live`), in 2,000-row batches, and its vector
@@ -22,6 +22,16 @@ query, as an agent would first send it. Rankings of the top 100 pages:
   (`search&vectors=`, convex at 0.5 and 0.7, and RRF); then the same store
   is served again with `--hnsw` (E332's graph) for `vectors NAME hnsw` and
   `fused NAME alpha=0.7 hnsw`.
+E501 OPTIONS, taken out before FLAGS go to `db serve`:
+- `--spec NAME=FILE`, repeated: a search build spec in YAML
+  (`db serve --search-spec`, searchspec.rs; `specs/*.yaml`) and the arm
+  `ikam-bm25 spec=NAME`
+  (`search&spec=NAME`); the spec's settings are data, nothing in this
+  script or the kernel changes with it;
+- `--fuse-spec-with SET`: for each spec also `fused SET alpha=0.7
+  spec=NAME`;
+- `--vectors NAME[,NAME...]`: load only these vector sets (default all);
+- `--no-hnsw`: skip the second serve with `--hnsw`.
 Two sets of one model (the same `parity` group in vectors.json: one model
 embedded by two programs) are compared first, page by page and question by
 question: mean, minimum and 1st-percentile cosine, and the share at 0.999
@@ -51,7 +61,30 @@ import time
 import urllib.parse
 
 BIN, WORK, DATA = sys.argv[1], sys.argv[2], sys.argv[3]
-FLAGS = sys.argv[4:] or ["--live"]
+
+
+def options(argv):
+    """E501's options out of argv; the rest are db serve's flags."""
+    specs, fuse, only, hnsw, flags = [], None, None, True, []
+    it = iter(argv)
+    for a in it:
+        if a == "--spec":
+            name, _, path = next(it).partition("=")
+            if not name or not path:
+                raise SystemExit("--spec NAME=FILE")
+            specs.append((name, os.path.abspath(path)))
+        elif a == "--fuse-spec-with":
+            fuse = next(it)
+        elif a == "--vectors":
+            only = set(next(it).split(","))
+        elif a == "--no-hnsw":
+            hnsw = False
+        else:
+            flags.append(a)
+    return specs, fuse, only, hnsw, flags or ["--live"]
+
+
+SPECS, FUSE_SPEC, ONLY_SETS, HNSW, FLAGS = options(sys.argv[4:])
 BATCH, DEPTH, KS, RS = 2000, 100, (1, 5, 10, 20, 50, 100), "\x1e"
 
 
@@ -212,7 +245,13 @@ def du(p):
 def vector_sets(n_pages, n_queries):
     """{name: (dim, page vectors, query vectors, parity group)} from DATA/vectors/NAME/."""
     root, sets = os.path.join(DATA, "vectors"), {}
-    for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+    names = sorted(os.listdir(root)) if os.path.isdir(root) else []
+    missing = (ONLY_SETS or set()) - set(names)
+    if missing:
+        raise SystemExit(f"no vector sets {sorted(missing)} under {root} (there: {names})")
+    for name in names:
+        if ONLY_SETS is not None and name not in ONLY_SETS:
+            continue
         d = os.path.join(root, name)
         meta = json.load(open(os.path.join(d, "vectors.json")))
         dim = meta["dim"]
@@ -269,7 +308,8 @@ def main():
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(WORK)
     store = os.path.join(WORK, "store")
-    srv = Server(store, FLAGS)
+    spec_flags = [f for name, path in SPECS for f in ("--search-spec", f"{name}={path}")]
+    srv = Server(store, FLAGS + spec_flags)
     srv.start()
     t = time.perf_counter()
     for s in range(0, len(keys), BATCH):
@@ -282,8 +322,11 @@ def main():
     out(step="load", s=round(time.perf_counter() - t, 1), store_mb=round(du(store) / 1e6, 1),
         rss_mb=srv.rss_mb())
 
-    def search(q):
-        return "/db/q/search?" + urllib.parse.urlencode({"q": q, "prefix": "p/", "k": DEPTH})
+    def search(q, spec=None):
+        p = {"q": q, "prefix": "p/", "k": DEPTH}
+        if spec:
+            p["spec"] = spec
+        return "/db/q/search?" + urllib.parse.urlencode(p)
 
     def hits(body, pre):
         return [h["key"][len(pre):] for h in json.loads(body)]
@@ -314,6 +357,14 @@ def main():
         view_written_mb=round((du(store) - before) / 1e6, 1), rss_mb=srv.rss_mb())
     if sets:
         first_vector_queries("first-vector-query")
+    for name, path in SPECS:
+        # A spec that changes how rows become terms builds its own view;
+        # one that only scores or cuts queries otherwise shares the plain one.
+        before, t = du(store), time.perf_counter()
+        srv.req("GET", search(queries[0]["text"], name))
+        out(step=f"first-query spec={name}", spec=os.path.basename(path),
+            bm25_build_s=round(time.perf_counter() - t, 2),
+            view_written_mb=round((du(store) - before) / 1e6, 1), rss_mb=srv.rss_mb())
 
     t = time.perf_counter()
     plain = PlainBm25(texts)
@@ -327,6 +378,17 @@ def main():
             keys[d] for d in plain.top(q["text"], DEPTH, (0.9, 0.4))],
         **vector_arms("", ("alpha=0.5", "alpha=0.7", "fuse=rrf")),
     }
+    for name, _ in SPECS:
+        rankings[f"ikam-bm25 spec={name}"] = (lambda name: lambda i, q: hits(
+            srv.req("GET", search(q["text"], name)), "p/"))(name)
+        if FUSE_SPEC:
+            if FUSE_SPEC not in sets:
+                raise SystemExit(f"--fuse-spec-with {FUSE_SPEC}: no such vector set loaded")
+            qv, pre = sets[FUSE_SPEC][2], f"v/{FUSE_SPEC}/"
+            rankings[f"fused {FUSE_SPEC} alpha=0.7 spec={name}"] = (
+                lambda name: lambda i, q: hits(srv.req(
+                    "POST", search(q["text"], name) + f"&vectors={pre}&alpha=0.7", qv[i]),
+                    "p/"))(name)
     runs = {}
     perq = open(os.path.join(WORK, "perq.jsonl"), "w")
 
@@ -344,7 +406,7 @@ def main():
                 **summary(runs[name], base))
 
     run(rankings)
-    if sets:
+    if sets and HNSW:
         # The same store served with E332's graph in place of the exact scan.
         srv.stop()
         srv = Server(store, FLAGS + ["--hnsw"])

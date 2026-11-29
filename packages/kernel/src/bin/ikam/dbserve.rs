@@ -730,21 +730,28 @@ fn search<S: Store>(srv: &Server<S>, name: &str, req: &Request) -> Response {
         Ok(q) => q,
         Err(r) => return r,
     };
-    let (db, bm25) = {
+    let (db, bm25, spec) = {
         let mut w = srv.writer.lock().unwrap();
         let db = match open(&srv.heads, &mut w, name) {
             Ok((_, db)) => db,
             Err(e) => return fail(e),
         };
+        let spec = match srv.search.spec(&w, q.spec_name()) {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
         match q.keyword_prefix() {
-            None => (db, None),
-            Some(p) => match srv.search.bm25_at(&mut w, name, p, &db) {
-                Ok(v) => (db, Some(v)),
+            None => (db, None, spec),
+            Some(p) => match srv.search.bm25_at(&mut w, name, p, &db, spec.as_deref()) {
+                Ok(v) => (db, Some(v), spec),
                 Err(e) => return fail(e),
             },
         }
     };
-    srv.read(|r| srv.search.answer(r, name, &db, bm25, &q, req))
+    srv.read(|r| {
+        srv.search
+            .answer(r, name, &db, bm25, spec.as_deref(), &q, req)
+    })
 }
 
 /// `GET views` and `GET view` (E361): the views are brought to the head
@@ -923,7 +930,11 @@ pub fn serve<S: Store + Send + 'static>(
     repo: Repo<S>,
     readers: Option<ReaderFactory<S>>,
     (keep_counts, defer_kv, skip_unchanged, fold_idle): (u32, u64, bool, u64),
-    (search, views): (crate::dbsearch::SearchOpts, Option<crate::dbviews::Served>),
+    (search, views, specs): (
+        crate::dbsearch::SearchOpts,
+        Option<crate::dbviews::Served>,
+        Vec<crate::searchspec::Loaded>,
+    ),
     port: u16,
     allowed: Vec<String>,
     log_requests: bool,
@@ -951,6 +962,9 @@ pub fn serve<S: Store + Send + 'static>(
             .views(views)
             .shared_store(shared),
     );
+    for l in specs {
+        state.search.add_spec(l);
+    }
     if fold_idle > 0 {
         // E413: look a few times per idle period, at most every 250 ms.
         let (st, every) = (state.clone(), fold_idle.clamp(10, 1000) / 4);
@@ -1281,6 +1295,105 @@ pub(crate) mod tests {
         assert_eq!(h(&st, "/db/m/view?name=by_status&eq=x").status, 400);
         let plain = Server::new(Repo::new(store.clone()), make());
         assert_eq!(h(&plain, "/db/m/view?name=by_status").status, 404);
+    }
+
+    #[test]
+    fn search_specs_build_views_of_their_own() {
+        // E501: `spec=NAME` builds, keeps and searches a view as the spec
+        // says; the plain query is served as before; a restarted server
+        // reads the spec and its view back by name.
+        let dir = std::env::temp_dir().join(format!("ikam-e501-serve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ctx.tsv"), "t/c\tbulletin\n").unwrap();
+        std::fs::write(
+            dir.join("split.yaml"),
+            "apiVersion: ikam/v1\nkind: Build\nspec:\n  search:\n    terms:\n\
+             \x20     split: [letter-digit]\n    bm25: {k1: 1.2, b: 0.75}\n\
+             \x20   rows:\n      context: file:local:ctx.tsv\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("lucene.yaml"),
+            "apiVersion: ikam/v1\nkind: Build\nspec:\n  search.bm25.k1: 1.2\n  search.bm25.b: 0.75\n",
+        )
+        .unwrap();
+        let src = crate::searchspec::read(&format!("split={}", dir.join("split.yaml").display()))
+            .unwrap();
+        let store = ikam_kernel::SharedStore::new(MemStore::default());
+        let loaded = crate::searchspec::put(&mut Repo::new(store.clone()), &src).unwrap();
+        let id = loaded.id;
+        let lucene =
+            crate::searchspec::read(&format!("lucene={}", dir.join("lucene.yaml").display()))
+                .unwrap();
+        let lucene = crate::searchspec::put(&mut Repo::new(store.clone()), &lucene).unwrap();
+        assert!(lucene.view.is_none());
+        let st = Server::new(Repo::new(store.clone()), None).keep_search(true);
+        st.search.add_spec(loaded);
+        st.search.add_spec(lucene);
+        let ct = [("content-type", EVENTS)];
+        let body = encode_events(&[
+            Event::upsert("t/a", b"FY2020 revenue", "1"),
+            Event::upsert("t/b", b"revenue 2020 2020", "2"),
+            Event::upsert("t/c", b"fy 2020", "3"),
+        ]);
+        assert_eq!(
+            handle(&st, &req("POST", "/db/s/append", &body, &ct)).status,
+            200
+        );
+        let get = |st: &Server<_>, q: &str| keys_of(&handle(st, &req("GET", q, b"", &[])));
+        assert_eq!(get(&st, "/db/s/search?q=2020&prefix=t/"), ["t/b", "t/c"]);
+        let with = get(&st, "/db/s/search?q=2020&prefix=t/&spec=split");
+        assert_eq!(with.len(), 3, "{with:?}");
+        assert_eq!(
+            get(&st, "/db/s/search?q=bulletin&prefix=t/&spec=split"),
+            ["t/c"]
+        );
+        assert!(get(&st, "/db/s/search?q=bulletin&prefix=t/").is_empty());
+        // Weights alone: the plain view, other scores.
+        assert_eq!(
+            get(&st, "/db/s/search?q=2020&prefix=t/&spec=lucene"),
+            ["t/b", "t/c"]
+        );
+        let status = |st: &Server<_>, m: &str, q: &str| handle(st, &req(m, q, b"[0]", &[])).status;
+        assert_eq!(
+            status(&st, "GET", "/db/s/search?q=x&prefix=t/&spec=nope"),
+            404
+        );
+        assert_eq!(
+            status(&st, "GET", "/db/s/search?q=x&prefix=t/&spec=bad%20name"),
+            400
+        );
+        assert_eq!(
+            status(&st, "POST", "/db/s/vsearch?prefix=v/&spec=split"),
+            400
+        );
+        // Each view on a ref of its own.
+        let plain = crate::dbsearch::bm25_ref("s", "t/");
+        let l = crate::searchspec::load(&Repo::new(store.clone()), "split")
+            .unwrap()
+            .unwrap();
+        assert_eq!(l.id, id);
+        let spec_ref = crate::dbsearch::bm25_spec_ref("s", "t/", Some(&l));
+        assert_ne!(plain, spec_ref);
+        assert!(store.get_ref(&plain).unwrap().is_some());
+        assert!(store.get_ref(&spec_ref).unwrap().is_some());
+        let views: Vec<String> = store
+            .refs()
+            .unwrap()
+            .into_iter()
+            .map(|(r, _)| r)
+            .filter(|r| r.starts_with("search/s/"))
+            .collect();
+        assert_eq!(views.len(), 2, "{views:?}");
+        // A restart serves the kept spec by name, with the same answer.
+        drop(st);
+        let again = Server::new(Repo::new(store.clone()), None).keep_search(true);
+        assert_eq!(
+            get(&again, "/db/s/search?q=2020&prefix=t/&spec=split"),
+            with
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

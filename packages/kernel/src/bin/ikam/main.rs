@@ -18,14 +18,15 @@ mod dav;
 mod dbsearch;
 mod dbserve;
 mod dbviews;
-mod explorer;
 mod diskguard;
+mod explorer;
 mod host;
 mod http;
 mod json;
 mod live;
 mod mcp;
 mod netcmd;
+mod searchspec;
 mod serve;
 mod text;
 mod tokens;
@@ -46,7 +47,7 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
   ls [REV[:PATH]] [-r]             list a directory of REV (default main)
   grep TEXT [REV]                  files of REV containing TEXT, with lines
   stats [REV]                      objects and bytes the store holds
-  db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--keep-on-hangup] [PORT]
+  db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]... [--keep-on-hangup] [PORT]
                                    the store's databases over HTTP, for programs
                                    (default port 8740, 127.0.0.1 only; dbserve.rs);
                                    --live turns on the options a live database
@@ -63,7 +64,10 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    --vector-rescore N (100) from the database
                                    (E462, off); --fold-flush N writes a
                                    deferred catch-up's view every N events (E392, off); --lean-ledger keeps
-                                   record ids in memory, not derivations (E391, off)
+                                   record ids in memory, not derivations (E391, off);
+                                   --search-spec NAME=FILE locks a search build spec
+                                   (YAML, and the files it names) for search?spec=NAME
+                                   (E501, searchspec.rs; none: search as before)
   db squash [--cold [--group]]     on a stopped pack store: drop each database's
                                    history before its head and what only that
                                    reached (earlier view versions), then clean
@@ -300,7 +304,7 @@ fn main() -> ExitCode {
 
 /// `ikam db serve [--live] [--packs] [--plain-events] [--no-object-templates]
 /// [--concurrent-reads] [--edit-index] [--seed-index-max N] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--lean-ledger] [--bm25-pack BYTES] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N]
-/// [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views]
+/// [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]...
 /// [--allow-host NAME]...
 /// [--log-requests] [--keep-on-hangup] [PORT]`:
 /// the store's databases over HTTP (`dbserve.rs`), on 127.0.0.1:PORT (default
@@ -407,7 +411,7 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
         return db_squash(store_dir, &args[1..]);
     }
     if args.first().map(String::as_str) != Some("serve") {
-        return Err("usage: ikam [--store DIR] db squash [--cold [--group]] | db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--allow-host NAME]... [--log-requests] [--keep-on-hangup] [PORT]".into());
+        return Err("usage: ikam [--store DIR] db squash [--cold [--group]] | db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]... [--allow-host NAME]... [--log-requests] [--keep-on-hangup] [PORT]".into());
     }
     args.remove(0);
     let keep_on_hangup = take_switch(&mut args, "--keep-on-hangup");
@@ -440,6 +444,10 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
         },
         None => None,
     };
+    let mut specs = Vec::new();
+    while let Some(arg) = take_flag(&mut args, "--search-spec") {
+        specs.push(searchspec::read(&arg)?);
+    }
     let views = match take_flag(&mut args, "--views") {
         Some(path) => {
             let text = std::fs::read_to_string(&path).map_err(err)?;
@@ -538,7 +546,14 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
             filters: true,
         };
         let store = ikam_kernel::backends::PackStore::open_with(store_dir, opts).map_err(err)?;
-        serve_db(store, serve_opts, views, port, allowed, log_requests)
+        serve_db(
+            store,
+            serve_opts,
+            (views, specs),
+            port,
+            allowed,
+            log_requests,
+        )
     } else {
         if is_pack_store(store_dir) {
             return Err(format!(
@@ -546,7 +561,14 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
             ));
         }
         let store = FsStore::open(store_dir).map_err(err)?;
-        serve_db(store, serve_opts, views, port, allowed, log_requests)
+        serve_db(
+            store,
+            serve_opts,
+            (views, specs),
+            port,
+            allowed,
+            log_requests,
+        )
     }
 }
 
@@ -672,10 +694,14 @@ fn search(o: DbServeOpts) -> dbsearch::SearchOpts {
     }
 }
 
+/// `--views FILE`'s rules, `--keep-views`, `--plain-view-writes` and
+/// `--view-chunk`.
+type ViewsOpts = (Vec<dbviews::Rule>, bool, bool, Option<usize>);
+
 fn serve_db<S: ikam_kernel::Store + Send + Sync + 'static>(
     store: S,
     o: DbServeOpts,
-    views: Option<(Vec<dbviews::Rule>, bool, bool, Option<usize>)>,
+    (views, specs): (Option<ViewsOpts>, Vec<searchspec::Source>),
     port: u16,
     allowed: Vec<String>,
     log_requests: bool,
@@ -703,24 +729,42 @@ fn serve_db<S: ikam_kernel::Store + Send + Sync + 'static>(
         }
         r
     }
+    // E501: each spec and its data stored before serving, so a bad one
+    // stops the server here.
+    fn specs_in<T: ikam_kernel::Store>(
+        r: &mut Repo<T>,
+        specs: &[searchspec::Source],
+    ) -> Result<Vec<searchspec::Loaded>, String> {
+        let mut out = Vec::new();
+        for s in specs {
+            let l = searchspec::put(r, s)?;
+            say!("search spec {} {}", l.name, l.id.to_hex());
+            out.push(l);
+        }
+        Ok(out)
+    }
     if o.concurrent_reads {
         let shared = ikam_kernel::SharedStore::new(store);
         let make: dbserve::ReaderFactory<_> = Box::new(|w: &Repo<_>| w.sibling());
+        let mut repo = tune(Repo::new(shared), o);
+        let specs = specs_in(&mut repo, &specs)?;
         dbserve::serve(
-            tune(Repo::new(shared), o),
+            repo,
             Some(make),
             (o.keep_counts, o.defer_kv, o.skip_unchanged, o.fold_idle),
-            (search(o), views),
+            (search(o), views, specs),
             port,
             allowed,
             log_requests,
         )
     } else {
+        let mut repo = tune(Repo::new(store), o);
+        let specs = specs_in(&mut repo, &specs)?;
         dbserve::serve(
-            tune(Repo::new(store), o),
+            repo,
             None,
             (o.keep_counts, o.defer_kv, o.skip_unchanged, o.fold_idle),
-            (search(o), views),
+            (search(o), views, specs),
             port,
             allowed,
             log_requests,
