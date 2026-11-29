@@ -54,16 +54,18 @@
 //!
 //! A view is built and kept per *index* a spec gives: the keys that change
 //! how rows become terms (`search.terms.*`, `search.rows.context` by its
-//! content id), hashed (`Loaded::view`, `dbsearch::bm25_spec_ref`). A spec
-//! that only scores or cuts queries (`search.bm25.*`, `search.query.*`)
-//! searches the plain view; changed terms or context data give a new view,
-//! never a mix. A spec kept by an earlier run is served by name without its
-//! file.
+//! content id) or how postings are kept (`search.postings.*`, E531),
+//! hashed (`Loaded::view`, `dbsearch::bm25_spec_ref`). A spec that only
+//! scores or cuts queries (`search.bm25.*`, `search.query.*`), or sets how
+//! the view's chunks are stored (`search.view.writes`, E536: the same graph
+//! either way), searches the plain view; changed terms or context data give
+//! a new view, never a mix. A spec kept by an earlier run is served by name
+//! without its file.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ikam_kernel::bm25::{Analyzer, Blocks, Bm25Spec, Layout, Pruning, Split};
+use ikam_kernel::bm25::{Analyzer, Blocks, Bm25Spec, Layout, Pruning, Split, Writes};
 use ikam_kernel::spec::{self, Key, Loc, Local, RefKind, Spec, SpecKind, Ty, Value};
 use ikam_kernel::{Id, Object, Repo, Store};
 
@@ -118,6 +120,13 @@ pub const SEARCH_KEYS: &[Key] = &[
         default: "512",
         doc: "with blocks, row keys a stored part of the row map holds (1 to 65536)",
         since: "E531",
+    },
+    Key {
+        name: "search.view.writes",
+        ty: Ty::Word(&["planned", "slices", "plain"]),
+        default: "planned",
+        doc: "how the view's chunks are stored when it is built, updated or folded: planned (as the server plans every write), slices (no template search) or plain (as they are; the same view and results)",
+        since: "E536",
     },
     Key {
         name: "search.terms.stem",
@@ -320,6 +329,9 @@ fn build<S: Store>(
         }),
         _ => return Err("search.postings.layout is records or blocks".into()),
     };
+    let writes = word("search.view.writes")?;
+    s.writes =
+        Writes::from_name(&writes).ok_or("search.view.writes is planned, slices or plain")?;
     let stem = word("search.terms.stem")?;
     s.stem = Analyzer::named(&stem).ok_or("search.terms.stem is plain, plural or porter")?;
     let Value::List(rules) = get("search.terms.split")? else {
@@ -641,6 +653,7 @@ mod tests {
             ("search.terms.stem: snowball", "snowball is not one of"),
             ("search.bm25.pruning: wand", "wand is not one of"),
             ("search.postings.layout: columns", "columns is not one of"),
+            ("search.view.writes: fast", "fast is not one of"),
             (
                 "search.postings.layout: blocks\nsearch.postings.block: 0",
                 "search.postings.block is a whole number, 1 to 65536",
@@ -778,6 +791,55 @@ mod tests {
         repo.commit(&spec_ref("kept"), tree, "kept").unwrap();
         let back = load(&repo, "kept").unwrap().unwrap();
         assert_eq!((back.spec.k1, back.spec.pruning), (1.2, Pruning::None));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// E536: how a view's chunks are stored is not part of the view: each
+    /// setting searches the plain view (or the view its other keys give),
+    /// and a lock kept before the key reads as planned.
+    #[test]
+    fn a_writes_spec_keeps_the_view_it_has() {
+        let d = temp("writes");
+        let mut repo = Repo::new(MemStore::default());
+        for (name, want) in [
+            ("planned", Writes::Planned),
+            ("slices", Writes::Slices),
+            ("plain", Writes::Plain),
+        ] {
+            let text = build_yaml(&format!("search.view.writes: {name}"));
+            let l = put_text(&mut repo, &d, name, &text).unwrap();
+            assert_eq!(l.spec.writes, want);
+            assert!(l.view.is_none());
+            assert_eq!(load(&repo, name).unwrap().unwrap().spec, l.spec);
+        }
+        let blocks = |w: &str| format!("search.postings.layout: blocks\nsearch.view.writes: {w}");
+        let a = put_text(&mut repo, &d, "b1", &build_yaml(&blocks("planned"))).unwrap();
+        let b = put_text(&mut repo, &d, "b2", &build_yaml(&blocks("slices"))).unwrap();
+        assert!(a.view.is_some());
+        assert_eq!(a.view, b.view);
+        // A lock with every key but writes, as one kept before E536.
+        let l = put_text(&mut repo, &d, "old", &build_yaml("search.bm25.k1: 1.2")).unwrap();
+        let text = String::from_utf8(repo.read_content(&l.id).unwrap()).unwrap();
+        let old: String = text
+            .lines()
+            .filter(|l| !l.contains("search.view.writes"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_ne!(old, text);
+        let id = repo.put_content(old.as_bytes()).unwrap().id;
+        let tree = repo
+            .put(
+                &Object::tree(vec![ikam_kernel::TreeEntry {
+                    name: "lock".into(),
+                    kind: ikam_kernel::Kind::File,
+                    id,
+                }])
+                .unwrap(),
+            )
+            .unwrap();
+        repo.commit(&spec_ref("kept"), tree, "kept").unwrap();
+        let back = load(&repo, "kept").unwrap().unwrap();
+        assert_eq!((back.spec.k1, back.spec.writes), (1.2, Writes::Planned));
         let _ = std::fs::remove_dir_all(&d);
     }
 
