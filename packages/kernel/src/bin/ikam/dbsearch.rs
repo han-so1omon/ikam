@@ -54,7 +54,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use ikam_kernel::bm25::{Bm25Live, Bm25Spec};
-use ikam_kernel::clusters::{ClusterIndex, ClusterSpec, Clusters};
+use ikam_kernel::clusters::{ClusterIndex, ClusterSpec, Clusters, Codes};
 use ikam_kernel::hnsw::HnswIndex;
 use ikam_kernel::rotq::RotqIndex;
 use ikam_kernel::{Db, Error, Repo, Store, fusion, vectors};
@@ -191,10 +191,15 @@ fn fail(e: Error) -> Response {
 }
 
 /// E532: the keys of a cluster spec that change its index; `probes`,
-/// `rescore`, `writes` and `threads` do not.
+/// `rescore`, `writes` and `threads` do not. E533: nor do int8 codes, and
+/// 1-bit codes give another index for each seed.
 fn cluster_key(s: &ClusterSpec) -> String {
+    let codes = match s.codes {
+        Codes::Int8 => String::new(),
+        Codes::Rabitq { seed } => format!("/rabitq-{seed:x}"),
+    };
     format!(
-        "clusters/{}/{}/{:08x}/{}/{:08x}",
+        "clusters/{}/{}/{:08x}/{}/{:08x}{codes}",
         s.list_rows,
         s.replicas,
         s.slack.to_bits(),
