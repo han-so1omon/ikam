@@ -247,11 +247,27 @@ impl<S: Store + Sync> Repo<S> {
         // durable, and only then replacements, which may name them: a
         // replacement written before what it names leaves the store
         // unreadable if the repack stops there (E310).
+        //
+        // Readers allow no chains, so a new frame whose context this store
+        // still holds as a frame or a member (E448's frames: a content
+        // framed at ingest that the plan stores plain and frames another
+        // content against) cannot be read until that context is replaced
+        // (E465). It goes in stored as is, names nothing, and takes its
+        // planned encoding with the replacements, once its contexts are.
+        let chained = |e: &[u8]| matches!(e.first(), Some(b'S' | b'Q' | b'M' | b'F'));
         let (mut new, mut replace) = (Vec::new(), Vec::new());
         for id in fresh.store.ids()? {
             let encoded = fresh.store.read(&id)?;
             if !self.store.has(&id) {
-                new.push((id, encoded));
+                let waits = (crate::dict::contexts(&encoded).iter())
+                    .filter_map(|c| <[u8; 32]>::try_from(*c).ok().map(Id::from_bytes))
+                    .any(|c| self.store.read_head(&c, 1).is_ok_and(|h| chained(&h)));
+                if waits {
+                    new.push((id, [&b"B"[..], &fresh.read_content(&id)?].concat()));
+                    replace.push(id);
+                } else {
+                    new.push((id, encoded));
+                }
             } else if self.store.read(&id)? != encoded {
                 replace.push(id);
             } else {
@@ -311,7 +327,6 @@ impl<S: Store + Sync> Repo<S> {
         let mut replace = (replace.into_iter())
             .map(|id| Ok((id, fresh.store.read(&id)?)))
             .collect::<Result<Vec<_>, Error>>()?;
-        let chained = |e: &[u8]| matches!(e.first(), Some(b'S' | b'Q' | b'M' | b'F'));
         while !replace.is_empty() || !garbage.is_empty() {
             let (mut named, mut contexts, mut frames) = (
                 crate::dict::Needed::default(),

@@ -135,9 +135,15 @@ fn row(i: u64, step: u64) -> Vec<u8> {
 }
 
 /// `rows` rows, a first cold pass, then `batches` batches of `batch` upserts.
-fn store(rows: u64, batches: u64, batch: u64) -> (MemStore, Db, Vec<(String, Vec<u8>)>) {
+fn store(
+    rows: u64,
+    batches: u64,
+    batch: u64,
+    contexts: bool,
+) -> (MemStore, Db, Vec<(String, Vec<u8>)>) {
     let mut repo = Repo::new(MemStore::default());
     repo.plain_db_events = true;
+    repo.object_contexts |= contexts;
     let empty = repo.db_empty().unwrap();
     let events: Vec<Event> = (0..rows)
         .map(|i| Event::upsert(&format!("t/{i:05}"), &row(i, 0), &format!("load-{i}")))
@@ -163,13 +169,21 @@ fn store(rows: u64, batches: u64, batch: u64) -> (MemStore, Db, Vec<(String, Vec
 /// Stops a recorded full repack of `store(rows, batches, batch)` after
 /// every `step`-th write (and after the last) and returns the stopping
 /// points whose store does not scan the same or is not fsck clean.
-fn unclean(rows: u64, batches: u64, batch: u64, step: usize, held: bool) -> (Vec<usize>, usize) {
-    let (base, db, scan) = store(rows, batches, batch);
+fn unclean(
+    rows: u64,
+    batches: u64,
+    batch: u64,
+    step: usize,
+    held: bool,
+    contexts: bool,
+) -> (Vec<usize>, usize) {
+    let (base, db, scan) = store(rows, batches, batch, contexts);
     let mut repo = Repo::new(Recorder {
         inner: copy(&base),
         ops: Mutex::new(Vec::new()),
     });
     repo.plain_db_events = true;
+    repo.object_contexts |= contexts;
     assert!(
         repo.repack().unwrap().applied,
         "the repack changes the store"
@@ -188,7 +202,8 @@ fn unclean(rows: u64, batches: u64, batch: u64, step: usize, held: bool) -> (Vec
         .filter(|&&k| {
             let mut store = copy(&base);
             replay(&mut store, &ops[..k], held);
-            let repo = Repo::new(store);
+            let mut repo = Repo::new(store);
+            repo.object_contexts |= contexts;
             !(repo.db_scan(&db).ok().as_ref() == Some(&scan)
                 && repo.fsck_deep().map(|b| b.is_empty()).unwrap_or(false))
         })
@@ -199,7 +214,7 @@ fn unclean(rows: u64, batches: u64, batch: u64, step: usize, held: bool) -> (Vec
 
 #[test]
 fn a_full_repack_stopped_after_any_write_reads_the_same() {
-    let (bad, points) = unclean(400, 5, 40, 1, false);
+    let (bad, points) = unclean(400, 5, 40, 1, false, false);
     assert!(
         bad.is_empty(),
         "{} of {points} stopping points unclean, first after {}",
@@ -212,7 +227,7 @@ fn a_full_repack_stopped_after_any_write_reads_the_same() {
 /// still read as a context by a frame it has yet to rewrite.
 #[test]
 fn a_larger_full_repack_stopped_part_way_reads_the_same() {
-    let (bad, points) = unclean(3000, 10, 100, 75, false);
+    let (bad, points) = unclean(3000, 10, 100, 75, false, false);
     assert!(
         bad.is_empty(),
         "{} of {points} stopping points unclean, first after {}",
@@ -226,7 +241,65 @@ fn a_larger_full_repack_stopped_part_way_reads_the_same() {
 /// of the repack's deletes is made durable before the next one starts.
 #[test]
 fn a_full_repack_with_deferred_deletes_stopped_after_any_write_reads_the_same() {
-    let (bad, points) = unclean(1000, 10, 100, 100, true);
+    let (bad, points) = unclean(1000, 10, 100, 100, true, false);
+    assert!(
+        bad.is_empty(),
+        "{} of {points} stopping points unclean, first after {}",
+        bad.len(),
+        bad[0]
+    );
+}
+
+/// E465: the same with E448's frames (`object_contexts`), set on every
+/// handle here rather than by the test-only switch. Chunk contents are
+/// stored as frames at ingest, and the re-plan stores some of those
+/// contexts plain and frames new contents against them: a new frame
+/// written before its context is replaced is unreadable until then (15 of
+/// 48 stopping points unclean before the fix, the first after 200 writes).
+#[test]
+fn with_frames_a_full_repack_with_deferred_deletes_stopped_after_any_write_reads_the_same() {
+    let (base, _, _) = store(1000, 10, 100, true);
+    let frames = (base.ids().unwrap().iter())
+        .filter(|id| base.read(id).unwrap().first() == Some(&b'Q'))
+        .count();
+    assert!(frames > 0, "the store holds frames written at ingest");
+    let (bad, points) = unclean(1000, 10, 100, 100, true, true);
+    assert_eq!(points, 48);
+    assert!(
+        bad.is_empty(),
+        "{} of {points} stopping points unclean, first after {}",
+        bad.len(),
+        bad[0]
+    );
+    // Such a frame first goes in stored as is and later takes its planned
+    // encoding (a frame), once its context is no longer one.
+    let mut repo = Repo::new(Recorder {
+        inner: copy(&base),
+        ops: Mutex::new(Vec::new()),
+    });
+    (repo.plain_db_events, repo.object_contexts) = (true, true);
+    repo.repack().unwrap();
+    let ops = std::mem::take(&mut *repo.store().ops.lock().unwrap());
+    let raw: Vec<Id> = (ops.iter())
+        .filter_map(|op| match op {
+            Op::Write(id, e) if e.first() == Some(&b'B') && !base.has(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let framed = (raw.iter())
+        .filter(|id| {
+            (ops.iter())
+                .any(|op| matches!(op, Op::Replace(r, e) if r == *id && e.first() == Some(&b'Q')))
+        })
+        .count();
+    assert!(framed > 0, "a new frame waited for its context");
+}
+
+/// And with deletes applied as they come: the failure is not one of held
+/// deletes (14 of 31 unclean before the fix).
+#[test]
+fn with_frames_a_full_repack_stopped_part_way_reads_the_same() {
+    let (bad, points) = unclean(1000, 10, 100, 100, false, true);
     assert!(
         bad.is_empty(),
         "{} of {points} stopping points unclean, first after {}",
