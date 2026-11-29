@@ -97,6 +97,195 @@ pub fn terms(text: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::to_lowercase)
 }
 
+/// E501: how a BM25 view is built and searched, given by the caller at run
+/// time (a build spec) instead of compiled in. `Bm25Spec::default()` is
+/// what the views have always done (`terms`, `K1`, `B`, nothing dropped or
+/// added), and gives the same views and the same score bits; every field
+/// is data, so the kernel keeps only the machinery each one drives.
+///
+/// A caller keeps the spec, and any data it was given (word lists, a
+/// context table), in the store (`bm25_spec_save`), and names the view
+/// of a prefix by the spec's id, so views built with different specs are
+/// never mixed. A spec changes how rows become terms (`stem`, `split`,
+/// `keep_whole`, `context`), so a view must be built and searched with the
+/// same one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bm25Spec {
+    /// BM25's `k1` and `b` (default `K1`, `B`: Anserini's).
+    pub k1: f32,
+    pub b: f32,
+    /// How each term is cut (E344's analyzers).
+    pub stem: Analyzer,
+    /// Where a term is also split, before stemming.
+    pub split: Vec<Split>,
+    /// When a term is split, keep the whole term as well.
+    pub keep_whole: bool,
+    /// Query terms left out, as the spec's own analysis gives them.
+    pub drop: std::collections::BTreeSet<String>,
+    /// Query terms left out when more than this fraction of rows hold
+    /// them (none: no limit).
+    pub max_df: Option<f32>,
+    /// Text indexed with a row, by key prefix: a row takes the text of the
+    /// entry with the longest prefix of its key (none if no entry is one).
+    /// Its terms count in the row's length.
+    pub context: BTreeMap<String, String>,
+}
+
+/// Where a term is split (E501).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Split {
+    /// Where letters meet digits: `fy2020` gives `fy` and `2020`.
+    LetterDigit,
+}
+
+impl Default for Bm25Spec {
+    fn default() -> Self {
+        Bm25Spec {
+            k1: K1,
+            b: B,
+            stem: Analyzer::Plain,
+            split: Vec::new(),
+            keep_whole: false,
+            drop: Default::default(),
+            max_df: None,
+            context: BTreeMap::new(),
+        }
+    }
+}
+
+impl Analyzer {
+    /// The analyzer named `plain`, `plural` or `porter`.
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "plain" => Analyzer::Plain,
+            "plural" => Analyzer::Plural,
+            "porter" => Analyzer::Porter,
+            _ => return None,
+        })
+    }
+}
+
+impl Split {
+    /// The rule named `letter-digit`.
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "letter-digit" => Some(Split::LetterDigit),
+            _ => None,
+        }
+    }
+
+    /// `t` cut at this rule's boundaries (`t` itself when it has none).
+    fn parts(self, t: &str) -> Vec<&str> {
+        match self {
+            Split::LetterDigit => {
+                let mut out = Vec::new();
+                let mut start = 0;
+                let mut last: Option<bool> = None;
+                for (i, c) in t.char_indices() {
+                    let digit = c.is_numeric();
+                    if last.is_some_and(|d| d != digit) {
+                        out.push(&t[start..i]);
+                        start = i;
+                    }
+                    last = Some(digit);
+                }
+                out.push(&t[start..]);
+                out
+            }
+        }
+    }
+}
+
+impl Bm25Spec {
+    /// Whether this is the default spec (the views as they have always been).
+    pub fn is_default(&self) -> bool {
+        *self == Bm25Spec::default()
+    }
+
+    fn cut(&self, t: String) -> String {
+        match self.stem {
+            Analyzer::Plain => t,
+            Analyzer::Plural => crate::stem::plural(&t),
+            Analyzer::Porter => crate::stem::porter(&t),
+        }
+    }
+
+    /// The terms of `text` under this spec, appended to `out`.
+    pub fn terms_into(&self, text: &str, out: &mut Vec<String>) {
+        if self.split.is_empty() && self.stem == Analyzer::Plain {
+            out.extend(terms(text));
+            return;
+        }
+        for t in terms(text) {
+            let mut parts = vec![t.as_str()];
+            for rule in &self.split {
+                parts = parts.into_iter().flat_map(|p| rule.parts(p)).collect();
+            }
+            if parts.len() == 1 {
+                out.push(self.cut(t));
+                continue;
+            }
+            let parts: Vec<String> = parts.into_iter().map(str::to_string).collect();
+            if self.keep_whole {
+                out.push(self.cut(t));
+            }
+            out.extend(parts.into_iter().map(|p| self.cut(p)));
+        }
+    }
+
+    /// The context text for the row `key`, if any.
+    pub fn context_of(&self, key: &str) -> Option<&str> {
+        if self.context.is_empty() {
+            return None;
+        }
+        let mut end = key.len();
+        loop {
+            if let Some(v) = self.context.get(&key[..end]) {
+                return Some(v);
+            }
+            if end == 0 {
+                return None;
+            }
+            end -= 1;
+            while !key.is_char_boundary(end) {
+                end -= 1;
+            }
+        }
+    }
+
+    /// The terms a row indexes: its context's, then its value's.
+    fn row_terms_into(&self, key: &str, value: &[u8], out: &mut Vec<String>) {
+        if let Some(c) = self.context_of(key) {
+            self.terms_into(c, out);
+        }
+        self.terms_into(&String::from_utf8_lossy(value), out);
+    }
+
+    /// A query's distinct terms, less those the spec drops by name.
+    pub fn query_terms(&self, query: &str) -> std::collections::BTreeSet<String> {
+        let mut v = Vec::new();
+        self.terms_into(query, &mut v);
+        v.into_iter().filter(|t| !self.drop.contains(t)).collect()
+    }
+
+    /// Add the words of `text` (whitespace separated; `#` to the end of a
+    /// line is a comment) to the drop list, as this spec analyzes them, so
+    /// set `stem` and `split` first.
+    pub fn drop_words(&mut self, text: &str) {
+        let mut v = Vec::new();
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("");
+            self.terms_into(line, &mut v);
+        }
+        self.drop.extend(v);
+    }
+
+    /// Whether a query term held by `df` of `n` rows is kept.
+    fn df_ok(&self, df: usize, n: f32) -> bool {
+        self.max_df.is_none_or(|f| df as f32 <= f * n)
+    }
+}
+
 fn encode(rows: &[(String, Vec<u8>)], analyzer: Analyzer) -> Vec<u8> {
     let mut post: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
     let mut out = Vec::new();
@@ -338,13 +527,14 @@ fn decode_postings(mut b: &[u8]) -> Option<Postings> {
     Some(out)
 }
 
-/// Term frequencies and length of a row's value.
-fn row_terms(value: &[u8]) -> (BTreeMap<String, usize>, usize) {
+/// Term frequencies and length of a row (`key`, `value`) under `spec`.
+fn row_terms(spec: &Bm25Spec, key: &str, value: &[u8]) -> (BTreeMap<String, usize>, usize) {
+    let mut v = Vec::new();
+    spec.row_terms_into(key, value, &mut v);
+    let len = v.len();
     let mut tf = BTreeMap::new();
-    let mut len = 0;
-    for t in terms(&String::from_utf8_lossy(value)) {
+    for t in v {
         *tf.entry(t).or_default() += 1;
-        len += 1;
     }
     (tf, len)
 }
@@ -379,16 +569,16 @@ fn postings_in(mut b: &[u8]) -> Option<Vec<(&str, usize, usize)>> {
 
 fn bm25_score<'a>(
     p: &[(&'a str, usize, usize)],
-    n: f32,
-    avg: f32,
+    (n, avg): (f32, f32),
+    (k1, b): (f32, f32),
     score: &mut HashMap<&'a str, f32>,
 ) {
     let df = p.len() as f32;
     let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
     for (key, tf, dl) in p {
         let (tf, dl) = (*tf as f32, *dl as f32);
-        let norm = K1 * (1.0 - B + B * dl / avg.max(1.0));
-        *score.entry(key).or_default() += idf * tf * (K1 + 1.0) / (tf + norm);
+        let norm = k1 * (1.0 - b + b * dl / avg.max(1.0));
+        *score.entry(key).or_default() += idf * tf * (k1 + 1.0) / (tf + norm);
     }
 }
 
@@ -459,20 +649,26 @@ impl<S: Store> Repo<S> {
         Ok(out)
     }
 
-    fn bm25_change(&self, old: &Db, new: &Db, prefix: &str) -> Result<Change, Error> {
+    fn bm25_change(
+        &self,
+        old: &Db,
+        new: &Db,
+        prefix: &str,
+        spec: &Bm25Spec,
+    ) -> Result<Change, Error> {
         let mut c = Change::default();
         for (row, before, after) in self.graph_diff(&old.kv, &new.kv)? {
             if !row.starts_with(prefix) {
                 continue;
             }
             if let Some(n) = before {
-                let (tf, len) = row_terms(&self.node_value(&n)?);
+                let (tf, len) = row_terms(spec, &row, &self.node_value(&n)?);
                 c.removed = (c.removed.0 + 1, c.removed.1 + len);
                 tf.into_keys()
                     .for_each(|t| c.drops.entry(t).or_default().push(row.clone()));
             }
             if let Some(n) = after {
-                let (tf, len) = row_terms(&self.node_value(&n)?);
+                let (tf, len) = row_terms(spec, &row, &self.node_value(&n)?);
                 c.added = (c.added.0 + 1, c.added.1 + len);
                 for (t, f) in tf {
                     c.sets.entry(t).or_default().push((row.clone(), f, len));
@@ -527,7 +723,19 @@ impl<S: Store> Repo<S> {
         new: &Db,
         prefix: &str,
     ) -> Result<Bm25View, Error> {
-        let c = self.bm25_change(old, new, prefix)?;
+        self.bm25_view_update_spec(v, old, new, prefix, &Bm25Spec::default())
+    }
+
+    /// `bm25_view_update` for a view built with `spec` (E501).
+    pub fn bm25_view_update_spec(
+        &mut self,
+        v: &Bm25View,
+        old: &Db,
+        new: &Db,
+        prefix: &str,
+        spec: &Bm25Spec,
+    ) -> Result<Bm25View, Error> {
+        let c = self.bm25_change(old, new, prefix, spec)?;
         let (rows, total) = self.bm25_stats(&v.root)?;
         let stats = self.bm25_stats_node(
             rows + c.added.0 - c.removed.0,
@@ -545,7 +753,17 @@ impl<S: Store> Repo<S> {
     /// each term's postings are encoded as rows arrive (key order is
     /// postings order); the graph is put whole rather than edited in.
     pub fn bm25_view_build(&mut self, db: &Db, prefix: &str) -> Result<Bm25View, Error> {
-        self.bm25_view_build_observed(db, prefix, None)
+        self.bm25_view_build_observed(db, prefix, None, &Bm25Spec::default())
+    }
+
+    /// `bm25_view_build` with the terms `spec` gives (E501).
+    pub fn bm25_view_build_spec(
+        &mut self,
+        db: &Db,
+        prefix: &str,
+        spec: &Bm25Spec,
+    ) -> Result<Bm25View, Error> {
+        self.bm25_view_build_observed(db, prefix, None, spec)
     }
 
     /// E403: `bm25_view_build` that also gathers the rows' column
@@ -556,7 +774,7 @@ impl<S: Store> Repo<S> {
         prefix: &str,
         stats: &mut crate::colstats::TableStats,
     ) -> Result<Bm25View, Error> {
-        self.bm25_view_build_observed(db, prefix, Some(stats))
+        self.bm25_view_build_observed(db, prefix, Some(stats), &Bm25Spec::default())
     }
 
     /// E403: keep `stats` as a derived content of the table (its JSON,
@@ -573,6 +791,7 @@ impl<S: Store> Repo<S> {
         db: &Db,
         prefix: &str,
         mut stats: Option<&mut crate::colstats::TableStats>,
+        spec: &Bm25Spec,
     ) -> Result<Bm25View, Error> {
         let rows = self.node_values(self.graph_prefix(&db.kv, prefix)?)?;
         let mut post: HashMap<String, Vec<u8>> = HashMap::new();
@@ -583,7 +802,7 @@ impl<S: Store> Repo<S> {
                 s.observe_at(key, value);
             }
             row_terms.clear();
-            row_terms.extend(terms(&String::from_utf8_lossy(value)));
+            spec.row_terms_into(key, value, &mut row_terms);
             let len = row_terms.len();
             total += len;
             row_terms.sort_unstable();
@@ -674,14 +893,28 @@ impl<S: Store> Repo<S> {
         query: &str,
         k: usize,
     ) -> Result<Vec<(String, f32)>, Error> {
+        self.bm25_view_search_spec(v, query, k, &Bm25Spec::default())
+    }
+
+    /// `bm25_view_search` over a view built with `spec`, scored and its
+    /// query cut as `spec` says (E501).
+    pub fn bm25_view_search_spec(
+        &self,
+        v: &Bm25View,
+        query: &str,
+        k: usize,
+        spec: &Bm25Spec,
+    ) -> Result<Vec<(String, f32)>, Error> {
         let (rows, total) = self.bm25_stats(&v.root)?;
         let (n, avg) = (rows as f32, total as f32 / rows.max(1) as f32);
-        let q: std::collections::BTreeSet<String> = terms(query).collect();
+        let q = spec.query_terms(query);
         let encoded = self.bm25_encoded(&v.root, q.iter())?;
         let mut score = HashMap::new();
         for b in encoded.values() {
             let p = postings_in(b).ok_or(Error::Decode("bm25 postings"))?;
-            bm25_score(&p, n, avg, &mut score);
+            if spec.df_ok(p.len(), n) {
+                bm25_score(&p, (n, avg), (spec.k1, spec.b), &mut score);
+            }
         }
         Ok(ranked(score, k))
     }
@@ -694,7 +927,18 @@ impl<S: Store> Repo<S> {
         prefix: &str,
         merge_rows: usize,
     ) -> Result<Bm25Live, Error> {
-        let base = self.bm25_view_build(db, prefix)?;
+        self.bm25_live_build_spec(db, prefix, merge_rows, &Bm25Spec::default())
+    }
+
+    /// `bm25_live_build` with the terms `spec` gives (E501).
+    pub fn bm25_live_build_spec(
+        &mut self,
+        db: &Db,
+        prefix: &str,
+        merge_rows: usize,
+        spec: &Bm25Spec,
+    ) -> Result<Bm25Live, Error> {
+        let base = self.bm25_view_build_spec(db, prefix, spec)?;
         let stats = self.bm25_stats(&base.root)?;
         let node = self.bm25_stats_node(stats.0, stats.1)?;
         Ok(Bm25Live {
@@ -715,7 +959,19 @@ impl<S: Store> Repo<S> {
         new: &Db,
         prefix: &str,
     ) -> Result<Bm25Live, Error> {
-        let c = self.bm25_change(old, new, prefix)?;
+        self.bm25_live_update_spec(v, old, new, prefix, &Bm25Spec::default())
+    }
+
+    /// `bm25_live_update` for a view built with `spec` (E501).
+    pub fn bm25_live_update_spec(
+        &mut self,
+        v: &Bm25Live,
+        old: &Db,
+        new: &Db,
+        prefix: &str,
+        spec: &Bm25Spec,
+    ) -> Result<Bm25Live, Error> {
+        let c = self.bm25_change(old, new, prefix, spec)?;
         let (rows, total) = self.bm25_stats(&v.delta)?;
         let (rows, total) = (
             rows + c.added.0 - c.removed.0,
@@ -737,7 +993,7 @@ impl<S: Store> Repo<S> {
         if marked <= v.merge_rows {
             return Ok(Bm25Live { delta, ..*v });
         }
-        let base = self.bm25_view_update(&v.base, &v.base_db, new, prefix)?;
+        let base = self.bm25_view_update_spec(&v.base, &v.base_db, new, prefix, spec)?;
         let node = self.bm25_stats_node(rows, total)?;
         Ok(Bm25Live {
             base,
@@ -824,6 +1080,58 @@ impl<S: Store> Repo<S> {
         Ok(Some((at, v)))
     }
 
+    /// E501: keep a spec on the ref `name`: a commit with no parent whose
+    /// tree holds `spec` (the caller's text of it) and each content in
+    /// `data` (what the spec names: word lists, tables), so `gc` keeps them
+    /// while the ref stands. Gives the spec's id (the content id of
+    /// `spec`), by which a caller names the views built with it. Each save
+    /// replaces the last.
+    pub fn bm25_spec_save(&mut self, name: &str, spec: &[u8], data: &[Id]) -> Result<Id, Error> {
+        use crate::{Commit, Kind, Object, TreeEntry};
+        let id = self.put_content(spec)?.id;
+        let mut entries = vec![TreeEntry {
+            name: "spec".into(),
+            kind: Kind::File,
+            id,
+        }];
+        let data: std::collections::BTreeSet<Id> = data.iter().copied().collect();
+        for d in data {
+            entries.push(TreeEntry {
+                name: format!("d_{}", d.to_hex()),
+                kind: Kind::File,
+                id: d,
+            });
+        }
+        let tree = self.put(&Object::tree(entries)?)?;
+        let commit = self.put(&Object::Commit(Commit {
+            tree,
+            parents: Vec::new(),
+            message: "bm25 spec".into(),
+        }))?;
+        let old = self.store.get_ref(name)?;
+        self.store.set_ref(name, old, commit)?;
+        Ok(id)
+    }
+
+    /// The spec `bm25_spec_save` kept on `name`: its id and text; none
+    /// without the ref.
+    pub fn bm25_spec_load(&self, name: &str) -> Result<Option<(Id, Vec<u8>)>, Error> {
+        use crate::Object;
+        let Some(c) = self.store.get_ref(name)? else {
+            return Ok(None);
+        };
+        let tree = self.commit_tree(&c)?;
+        let Object::Tree(entries) = self.get(&tree)? else {
+            return Err(Error::WrongKind(tree));
+        };
+        let id = entries
+            .iter()
+            .find(|e| e.name == "spec")
+            .map(|e| e.id)
+            .ok_or(Error::Decode("kept bm25 spec"))?;
+        Ok(Some((id, self.read_content(&id)?)))
+    }
+
     /// `bm25_view_search` over a live view: the same scores as a view
     /// built at the rows it is at.
     pub fn bm25_live_search(
@@ -832,9 +1140,21 @@ impl<S: Store> Repo<S> {
         query: &str,
         k: usize,
     ) -> Result<Vec<(String, f32)>, Error> {
+        self.bm25_live_search_spec(v, query, k, &Bm25Spec::default())
+    }
+
+    /// `bm25_live_search` over a live view built with `spec`, scored and
+    /// its query cut as `spec` says (E501).
+    pub fn bm25_live_search_spec(
+        &self,
+        v: &Bm25Live,
+        query: &str,
+        k: usize,
+        spec: &Bm25Spec,
+    ) -> Result<Vec<(String, f32)>, Error> {
         let (rows, total) = self.bm25_stats(&v.delta)?;
         let (n, avg) = (rows as f32, total as f32 / rows.max(1) as f32);
-        let q: std::collections::BTreeSet<String> = terms(query).collect();
+        let q = spec.query_terms(query);
         let base = self.bm25_encoded(&v.base.root, q.iter())?;
         let delta = self.bm25_encoded(&v.delta, q.iter())?;
         let marked: std::collections::HashSet<String> = if base.is_empty() {
@@ -856,8 +1176,8 @@ impl<S: Store> Repo<S> {
             if let Some(d) = delta.get(t) {
                 p.extend(postings_in(d).ok_or_else(bad)?);
             }
-            if !p.is_empty() {
-                bm25_score(&p, n, avg, &mut score);
+            if !p.is_empty() && spec.df_ok(p.len(), n) {
+                bm25_score(&p, (n, avg), (spec.k1, spec.b), &mut score);
             }
         }
         Ok(ranked(score, k))

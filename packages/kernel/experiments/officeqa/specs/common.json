@@ -1,0 +1,4 @@
+{
+  "about": "E501: query terms held by more than a fifth of the pages left out",
+  "query": {"max_df": 0.2}
+}

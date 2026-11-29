@@ -1,0 +1,17 @@
+# E501: words that ask or instruct rather than name what is sought, for a
+# query-time drop list. Written by hand from how questions are phrased in
+# general, not from OfficeQA's questions. Analyzed as the spec analyzes
+# queries.
+
+# English stop words (the same 33 as Lucene's English stop set)
+a an and are as at be but by for if in into is it no not of on or such
+that the their then there these they this to was will with
+
+# Question words and forms of "to be", "to do", "to have"
+what which who whom whose when where why how
+were been being am do does did done have has had
+
+# Instructions on how to answer
+according answer based calculate calculated compute computed determine
+difference find give given list nearest please provide report reported
+round rounded show state using

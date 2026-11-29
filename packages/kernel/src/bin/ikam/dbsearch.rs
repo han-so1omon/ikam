@@ -30,16 +30,24 @@
 //! keeps the view's graphs (and the two databases it was built from)
 //! through `gc`. Vector indexes are not kept (an exact one loads in a
 //! scan; `--hnsw` builds again).
+//!
+//! E501: `search` and fused `search` take `spec=NAME`, a search build spec
+//! given at start (`--search-spec NAME=FILE`, `searchspec.rs`) or kept by
+//! an earlier run: the BM25 view is built, kept up and searched as the spec
+//! says (weights, how text becomes terms, query terms dropped, context
+//! indexed with rows), one view per spec, kept under the spec's id
+//! (`bm25_spec_ref`). Without `spec=`, nothing changes.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use ikam_kernel::bm25::Bm25Live;
+use ikam_kernel::bm25::{Bm25Live, Bm25Spec};
 use ikam_kernel::hnsw::HnswIndex;
 use ikam_kernel::{Db, Error, Repo, Store, fusion, vectors};
 
 use crate::http::{Request, Response};
 use crate::json::{self, Json, quote};
+use crate::searchspec::Loaded;
 
 /// The most rows one query may ask for.
 const MAX_K: usize = 1000;
@@ -85,10 +93,16 @@ struct KeptVecs {
 
 type Key = (String, String);
 
+/// A BM25 view's database, prefix and index (`Loaded::view`; empty: plain).
+type ViewKey = (String, String, String);
+
 /// The indexes a server keeps, by database name and prefix.
 #[derive(Default)]
 pub struct Kept {
-    bm25: Mutex<HashMap<Key, (Db, Bm25Live)>>,
+    /// BM25 views by database, prefix and index (empty: the plain one).
+    bm25: Mutex<HashMap<ViewKey, (Db, Bm25Live)>>,
+    /// Search specs (E501) by name, as stored at start or loaded on use.
+    specs: Mutex<HashMap<String, Arc<Loaded>>>,
     vecs: Mutex<HashMap<Key, Arc<Mutex<KeptVecs>>>>,
     pub index: VectorIndex,
     /// Keep BM25 views on refs across restarts (E369).
@@ -119,6 +133,19 @@ pub fn bm25_ref(name: &str, prefix: &str) -> String {
     }
     let hex: String = prefix.bytes().map(|b| format!("{b:02x}")).collect();
     format!("search/{name}/p{hex}")
+}
+
+/// E501: the ref a BM25 view built with a spec is kept on: under `s` and
+/// the first 32 hex digits of the index the spec gives (`Loaded::view`),
+/// then as `bm25_ref`'s last segment. Without a spec, or with one that
+/// leaves rows' terms as they are, `bm25_ref`'s own name.
+pub fn bm25_spec_ref(name: &str, prefix: &str, spec: Option<&Loaded>) -> String {
+    let plain = bm25_ref(name, prefix);
+    let Some(view) = spec.and_then(|l| l.view.as_deref()) else {
+        return plain;
+    };
+    let last = plain.rsplit('/').next().unwrap_or_default();
+    format!("search/{name}/s{}/{last}", &view[..32])
 }
 
 fn fail(e: Error) -> Response {
@@ -261,18 +288,61 @@ fn hits(list: &[(String, f32)], k: usize) -> Response {
 }
 
 impl Kept {
+    /// Serve `l` by its name (E501), in place of any spec of that name.
+    pub fn add_spec(&self, l: Loaded) {
+        self.specs
+            .lock()
+            .unwrap()
+            .insert(l.name.clone(), Arc::new(l));
+    }
+
+    /// The spec a query names (E501): one given at start, else one kept on
+    /// its ref; none without `spec=`. A 404 for a spec there is none of.
+    pub fn spec<S: Store>(
+        &self,
+        r: &Repo<S>,
+        name: Option<&str>,
+    ) -> Result<Option<Arc<Loaded>>, Response> {
+        let Some(name) = name else {
+            return Ok(None);
+        };
+        if let Some(l) = self.specs.lock().unwrap().get(name) {
+            return Ok(Some(l.clone()));
+        }
+        match crate::searchspec::load(r, name) {
+            Ok(Some(l)) => {
+                let l = Arc::new(l);
+                self.specs
+                    .lock()
+                    .unwrap()
+                    .insert(name.to_string(), l.clone());
+                Ok(Some(l))
+            }
+            Ok(None) => Err(Response::text(
+                404,
+                format!("no search spec {name}: start with --search-spec {name}=FILE"),
+            )),
+            Err(e) => Err(Response::text(400, e)),
+        }
+    }
+
     /// The BM25 view of `prefix` in `name`, at `db` (built or updated under
-    /// the writer's lock, which the caller holds as `w`).
+    /// the writer's lock, which the caller holds as `w`), built with `spec`
+    /// (E501) when given.
     pub fn bm25_at<S: Store>(
         &self,
         w: &mut Repo<S>,
         name: &str,
         prefix: &str,
         db: &Db,
+        spec: Option<&Loaded>,
     ) -> Result<Bm25Live, Error> {
+        let plain = Bm25Spec::default();
+        let s = spec.map_or(&plain, |l| &l.spec);
         let mut kept = self.bm25.lock().unwrap();
-        let key = (name.to_string(), prefix.to_string());
-        let refname = bm25_ref(name, prefix);
+        let view = spec.and_then(|l| l.view.clone()).unwrap_or_default();
+        let key = (name.to_string(), prefix.to_string(), view);
+        let refname = bm25_spec_ref(name, prefix, spec);
         let held = match kept.get(&key) {
             Some(held) => Some(*held),
             // A view kept by an earlier run; one that cannot be read is
@@ -285,10 +355,10 @@ impl Kept {
                 kept.insert(key, (at, v));
                 return Ok(v);
             }
-            Some((at, v)) => w.bm25_live_update(&v, &at, db, prefix)?,
+            Some((at, v)) => w.bm25_live_update_spec(&v, &at, db, prefix, s)?,
             None => {
                 let rows = w.db_count_prefix(db, prefix)?;
-                w.bm25_live_build(db, prefix, (rows / 20).max(1000))?
+                w.bm25_live_build_spec(db, prefix, (rows / 20).max(1000), s)?
             }
         };
         // A view that cannot be kept is still served; the next restart
@@ -415,6 +485,8 @@ pub struct Query {
     /// Vector rows, and the query vector.
     vectors: Option<(String, Vec<f32>)>,
     vsearch: bool,
+    /// The search spec named by `spec=` (E501).
+    spec: Option<String>,
 }
 
 impl Query {
@@ -434,13 +506,26 @@ impl Query {
             Some(vp) => Some((vp, query_vector(req)?)),
             None => None,
         };
+        let spec = req.param("spec");
+        if vsearch && spec.is_some() {
+            return Err(Response::text(
+                400,
+                "spec= is for keyword search (search), not vsearch",
+            ));
+        }
         Ok(Query {
             k,
             prefix,
             q,
             vectors,
             vsearch,
+            spec,
         })
+    }
+
+    /// The search spec the query names (E501), if any.
+    pub fn spec_name(&self) -> Option<&str> {
+        self.spec.as_deref()
     }
 
     /// The BM25 rows' prefix, when the query ranks by keywords.
@@ -451,20 +536,24 @@ impl Query {
 
 impl Kept {
     /// The answer to `q` at `db`; `bm25` is the keyword view at `db` when
-    /// `q` has keywords.
+    /// `q` has keywords, built with `spec` when given (E501).
+    #[allow(clippy::too_many_arguments)]
     pub fn answer<S: Store>(
         &self,
         r: &Repo<S>,
         name: &str,
         db: &Db,
         bm25: Option<Bm25Live>,
+        spec: Option<&Loaded>,
         q: &Query,
         req: &Request,
     ) -> Response {
         let fused = q.vectors.is_some() && !q.vsearch;
         let depth = if fused { FUSE_DEPTH.max(q.k) } else { q.k };
+        let plain = Bm25Spec::default();
+        let s = spec.map_or(&plain, |l| &l.spec);
         let keyword = match (&bm25, &q.q) {
-            (Some(v), Some(text)) => match r.bm25_live_search(v, text, depth) {
+            (Some(v), Some(text)) => match r.bm25_live_search_spec(v, text, depth, s) {
                 Ok(l) => l,
                 Err(e) => return fail(e),
             },
