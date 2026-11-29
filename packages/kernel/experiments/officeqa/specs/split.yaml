@@ -1,5 +1,13 @@
 # E501: terms also split where letters meet digits (FY2020 is fy and 2020),
 # in pages and questions.
-search:
-  terms:
-    split: [letter-digit]
+apiVersion: ikam/v1
+kind: Build
+metadata:
+  name: split
+  labels:
+    experiment: E501
+    benchmark: officeqa
+spec:
+  search:
+    terms:
+      split: [letter-digit]

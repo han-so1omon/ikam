@@ -1308,13 +1308,14 @@ pub(crate) mod tests {
         std::fs::write(dir.join("ctx.tsv"), "t/c\tbulletin\n").unwrap();
         std::fs::write(
             dir.join("split.yaml"),
-            "search:\n  terms:\n    split: [letter-digit]\n  bm25: {k1: 1.2, b: 0.75}\n\
-             \x20 rows:\n    context: file:local:ctx.tsv\n",
+            "apiVersion: ikam/v1\nkind: Build\nspec:\n  search:\n    terms:\n\
+             \x20     split: [letter-digit]\n    bm25: {k1: 1.2, b: 0.75}\n\
+             \x20   rows:\n      context: file:local:ctx.tsv\n",
         )
         .unwrap();
         std::fs::write(
             dir.join("lucene.yaml"),
-            "search.bm25.k1: 1.2\nsearch.bm25.b: 0.75\n",
+            "apiVersion: ikam/v1\nkind: Build\nspec:\n  search.bm25.k1: 1.2\n  search.bm25.b: 0.75\n",
         )
         .unwrap();
         let src = crate::searchspec::read(&format!("split={}", dir.join("split.yaml").display()))

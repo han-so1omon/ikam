@@ -1,6 +1,14 @@
 # E501: Lucene's BM25 weights (k1 1.2, b 0.75), the weights of the bench's
 # plain-bm25; every other key as the plain view.
-search:
-  bm25:
-    k1: 1.2
-    b: 0.75
+apiVersion: ikam/v1
+kind: Build
+metadata:
+  name: lucene
+  labels:
+    experiment: E501
+    benchmark: officeqa
+spec:
+  search:
+    bm25:
+      k1: 1.2
+      b: 0.75

@@ -1,26 +1,37 @@
 //! Search build specs for `db serve` (E501): how a BM25 view is built and
 //! searched, given at run time as data instead of compiled in. A spec is a
-//! YAML file in the build-spec format (`ikam_kernel::spec`, E510, E514)
-//! named on the command line (`--search-spec NAME=FILE`), and a query
-//! picks one with `spec=NAME`; without `spec=` a query is served as before
-//! (the kernel's `Bm25Spec::default()`).
+//! YAML file in the build-spec format (`ikam_kernel::spec`, E510 to E515),
+//! laid out like a Kubernetes resource with `kind: Build`, named on the
+//! command line (`--search-spec NAME=FILE`), and a query picks one with
+//! `spec=NAME`; without `spec=` a query is served as before (the kernel's
+//! `Bm25Spec::default()`).
 //!
 //! ```yaml
 //! # Lucene's BM25 weights, letter-digit splits, question words dropped.
-//! search:
-//!   bm25:
-//!     k1: 1.2
-//!     b: 0.75
-//!   terms:
-//!     split: [letter-digit]
-//!   query:
-//!     drop: file:local:question-words.txt
-//!     max_df: 0.2
-//!   rows:
-//!     context: file:local:doc-context.tsv
+//! apiVersion: ikam/v1
+//! kind: Build
+//! metadata:
+//!   name: all
+//!   labels:
+//!     experiment: E501
+//! spec:
+//!   search:
+//!     bm25:
+//!       k1: 1.2
+//!       b: 0.75
+//!     terms:
+//!       split: [letter-digit]
+//!     query:
+//!       drop: file:local:question-words.txt
+//!       max_df: 0.2
+//!     rows:
+//!       context: file:local:doc-context.tsv
 //! ```
 //!
-//! Nested and dotted keys are the same key (`search.bm25.k1: 1.2`).
+//! Under `spec:`, nested and dotted keys are the same key
+//! (`search.bm25.k1: 1.2`). `metadata` is for finding a spec; it is not
+//! part of the lock, so a spec's id does not change with its name or
+//! labels.
 //!
 //! The keys are [`SEARCH_KEYS`]; a key left out keeps today's behaviour,
 //! and an unknown key is refused, so a misspelt one cannot be silently
@@ -53,7 +64,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ikam_kernel::bm25::{Analyzer, Bm25Spec, Split};
-use ikam_kernel::spec::{self, Key, Loc, Local, RefKind, Spec, Ty, Value};
+use ikam_kernel::spec::{self, Key, Loc, Local, RefKind, Spec, SpecKind, Ty, Value};
 use ikam_kernel::{Id, Object, Repo, Store};
 
 /// The keys a search spec may set, each with today's behaviour as its
@@ -172,6 +183,12 @@ pub fn read(arg: &str) -> Result<Source, String> {
     check_name(name)?;
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let parsed = Spec::parse(&text).map_err(|e| format!("{path}: {e}"))?;
+    if parsed.kind != SpecKind::Build {
+        return Err(format!(
+            "{path}: a search spec is kind: Build, not {}",
+            parsed.kind.name()
+        ));
+    }
     let unknown: Vec<&str> = parsed
         .entries
         .keys()
@@ -323,10 +340,11 @@ fn view_of(stem: &str, split: &[String], keep_whole: bool, context: Option<Id>) 
 
 /// A lock's entries by key, from its text (itself a spec).
 fn lock_entries(text: &str) -> Result<BTreeMap<String, Value>, String> {
-    if !text.starts_with(spec::HEADER) {
-        return Err("a lock starts with its header".into());
+    let parsed = Spec::parse(text).map_err(|e| e.to_string())?;
+    if !text.starts_with(spec::HEADER) || parsed.kind != SpecKind::Lock {
+        return Err("not a lock (kind: Lock)".into());
     }
-    Ok(Spec::parse(text).map_err(|e| e.to_string())?.entries)
+    Ok(parsed.entries)
 }
 
 /// Lock `src` into `w` (its files stored), check what it says, and commit
@@ -417,25 +435,46 @@ mod tests {
         put(repo, &source(d, name, text)?)
     }
 
-    const LUCENE: &str = "# a test spec\n\
-        search:\n  \
-          bm25:\n    \
-            k1: 1.2\n    \
-            b: 0.75\n  \
-          terms:\n    \
-            split: [letter-digit]\n  \
-          query:\n    \
-            drop: file:local:words.txt\n    \
-            max_df: 0.5\n  \
-          rows:\n    \
-            context: file:local:ctx.tsv # by page\n";
+    /// A Build spec with `body` (lines of YAML) under `spec:`.
+    fn build_yaml(body: &str) -> String {
+        let mut out = String::from("apiVersion: ikam/v1\nkind: Build\nspec:\n");
+        for l in body.lines() {
+            out.push_str("  ");
+            out.push_str(l);
+            out.push('\n');
+        }
+        out
+    }
 
-    /// LUCENE with dotted keys, in another order.
-    const LUCENE_DOTTED: &str = "search.rows.context: file:local:ctx.tsv\n\
-        search.query.max_df: 0.5\n\
-        search.query.drop: file:local:words.txt\n\
-        search.terms.split: [letter-digit]\n\
-        search.bm25: {b: 0.75, k1: 1.2}\n";
+    const LUCENE: &str = "# a test spec\n\
+        apiVersion: ikam/v1\n\
+        kind: Build\n\
+        metadata:\n  \
+          name: lucene\n  \
+          labels:\n    \
+            experiment: E501\n\
+        spec:\n  \
+          search:\n    \
+            bm25:\n      \
+              k1: 1.2\n      \
+              b: 0.75\n    \
+            terms:\n      \
+              split: [letter-digit]\n    \
+            query:\n      \
+              drop: file:local:words.txt\n      \
+              max_df: 0.5\n    \
+            rows:\n      \
+              context: file:local:ctx.tsv # by page\n";
+
+    /// LUCENE with dotted keys, in another order, and no metadata.
+    const LUCENE_DOTTED: &str = "kind: Build\n\
+        spec:\n  \
+          search.rows.context: file:local:ctx.tsv\n  \
+          search.query.max_df: 0.5\n  \
+          search.query.drop: file:local:words.txt\n  \
+          search.terms.split: [letter-digit]\n  \
+          search.bm25: {b: 0.75, k1: 1.2}\n\
+        apiVersion: ikam/v1\n";
 
     #[test]
     fn a_spec_file_and_its_data_are_locked_and_come_back() {
@@ -453,15 +492,15 @@ mod tests {
         let text = String::from_utf8(repo.read_content(&put.id).unwrap()).unwrap();
         let keys: Vec<&str> = text
             .lines()
-            .skip(1)
-            .map(|l| l.split_once(": ").unwrap().0)
+            .skip(spec::HEADER.lines().count())
+            .map(|l| l.strip_prefix("  ").unwrap().split_once(": ").unwrap().0)
             .collect();
         let mut want: Vec<&str> = SEARCH_KEYS.iter().map(|k| k.name).collect();
         want.sort();
         assert_eq!(keys, want);
         assert!(text.starts_with(spec::HEADER), "{text}");
-        assert!(text.contains("\nsearch.terms.stem: plain\n"), "{text}");
-        assert!(text.contains("\nsearch.query.drop: file:id:"), "{text}");
+        assert!(text.contains("\n  search.terms.stem: plain\n"), "{text}");
+        assert!(text.contains("\n  search.query.drop: file:id:"), "{text}");
         let back = load(&repo, "lucene").unwrap().unwrap();
         assert_eq!((back.id, &back.spec), (put.id, &put.spec));
         assert!(put.view.is_some());
@@ -475,7 +514,8 @@ mod tests {
             put.id
         );
         assert_eq!(repo.resolve(&spec_ref("lucene")).unwrap(), head);
-        // Nested and dotted keys are the same keys, so the same lock.
+        // Nested and dotted keys are the same keys, so the same lock; and
+        // metadata is not part of it.
         assert_eq!(
             put_text(&mut repo, &d, "lucene", LUCENE_DOTTED).unwrap().id,
             put.id
@@ -492,7 +532,13 @@ mod tests {
     fn an_empty_spec_is_todays_search() {
         let d = temp("empty");
         let mut repo = Repo::new(MemStore::default());
-        let l = put_text(&mut repo, &d, "plain", "# nothing set\n").unwrap();
+        let l = put_text(
+            &mut repo,
+            &d,
+            "plain",
+            "# nothing set\napiVersion: ikam/v1\nkind: Build\n",
+        )
+        .unwrap();
         assert_eq!(l.spec, Bm25Spec::default());
         assert!(l.view.is_none());
         let _ = std::fs::remove_dir_all(&d);
@@ -503,7 +549,7 @@ mod tests {
         let d = temp("bad");
         std::fs::write(d.join("ctx.tsv"), "no tab here\n").unwrap();
         let mut repo = Repo::new(MemStore::default());
-        for (spec, want) in [
+        for (body, want) in [
             ("search.bm25.k: 1", "unknown keys: search.bm25.k"),
             ("search.bm25.b: 2", "search.bm25.b is 0 to 1"),
             ("search.bm25.k1: -1", "search.bm25.k1 is 0 or more"),
@@ -528,7 +574,33 @@ mod tests {
                 "search.bm25.k1 is set twice",
             ),
             ("{\"bm25\": {\"k1\": 1.2}}", "unknown keys: bm25.k1"),
-            ("- search.bm25.k1", "mapping"),
+            ("- search.bm25.k1", "spec is a mapping"),
+        ] {
+            let spec = build_yaml(body);
+            let e = put_text(&mut repo, &d, "x", &spec)
+                .err()
+                .unwrap_or_else(|| panic!("{spec} was taken"));
+            assert!(e.contains(want), "{spec}: {e}");
+        }
+        // The envelope: a version and a kind, and only Build for search.
+        for (spec, want) in [
+            (
+                "search.bm25.k1: 1.2",
+                "unknown top-level key \"search.bm25.k1\"",
+            ),
+            ("kind: Build\nspec: {}\n", "starts with apiVersion: ikam/v1"),
+            (
+                "apiVersion: ikam/v2\nkind: Build\n",
+                "reads apiVersion: ikam/v1",
+            ),
+            (
+                "apiVersion: ikam/v1\nkind: Template\nspec:\n  search.bm25.k1: ~\n",
+                "a search spec is kind: Build, not Template",
+            ),
+            (
+                "apiVersion: ikam/v1\nkind: Build\nsearch:\n  bm25.k1: 1\n",
+                "unknown top-level key",
+            ),
         ] {
             let e = put_text(&mut repo, &d, "x", spec)
                 .err()
@@ -545,13 +617,13 @@ mod tests {
         let d = temp("query-only");
         let mut repo = Repo::new(MemStore::default());
         let words = repo.put_content(b"the a").unwrap().id;
-        let text = format!("search.query.drop: file:id:{}\n", words.to_hex());
+        let text = build_yaml(&format!("search.query.drop: file:id:{}", words.to_hex()));
         let l = put_text(&mut repo, &d, "x", &text).unwrap();
         assert_eq!(l.spec.drop.len(), 2);
         assert!(l.view.is_none());
         assert_eq!(load(&repo, "x").unwrap().unwrap().spec, l.spec);
         // A kept lock with a key no list knows is refused.
-        let bad = format!("{}\nsearch.bm25.k9: 1\n", spec::HEADER);
+        let bad = format!("{}  search.bm25.k9: 1\n", spec::HEADER);
         let id = repo.put_content(bad.as_bytes()).unwrap().id;
         let tree = repo
             .put(

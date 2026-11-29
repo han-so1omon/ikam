@@ -1,5 +1,13 @@
 # E501: question and instruction words left out of queries
 # (question-words.txt, written by hand, not from the benchmark's questions).
-search:
-  query:
-    drop: file:local:question-words.txt
+apiVersion: ikam/v1
+kind: Build
+metadata:
+  name: drop
+  labels:
+    experiment: E501
+    benchmark: officeqa
+spec:
+  search:
+    query:
+      drop: file:local:question-words.txt
