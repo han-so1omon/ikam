@@ -82,7 +82,7 @@ Each is planned and would be a build-spec or search-spec field, off by default, 
 - Change: an example that reads E541's graph and asks, for every tag with a `formalizes` edge, its statement as the query over all Lean declarations, then the reverse. Ground truth is the tag attribute. Tag strings are removed from both sides first, since StacksCore docstrings name their tag ("**Stacks 09I8**"). A second task asks for the tags a statement's proof cites, with E541's reference edges as ground truth.
 - Measure: recall at 1, 10 and 100 and MRR, for BM25, vectors (WordLlama and the embedders a spec names), fusion methods (E535) and one step of graph expansion over reference edges.
 - Expected: BM25 is weak across the two notations (`IsLocalRing` against "local ring"); vectors and fusion do better; graph expansion helps the citation task most [inf].
-- Status: open.
+- Status: measured in E543 (see the log). BM25 is the strongest single method and WordLlama vectors the weakest, but their convex fusion is best: the true declaration first for half of the 212 statements (0.500, BM25 0.420) and in the first 10 rows for 62%. From a declaration's doc comment and signature, its statement comes first among 21,437 tags for 30% and in the first 10 for 64%; the whole declaration, proof included, does worse (21% and 53%). The graph step adds 1-3 points of recall at 10. For citations the chapter position finds more than any text method, and the two together find 42% of cited tags in 10 rows and 67% in 100. Not yet: other embedders, a reranker, elaborated Lean signatures.
 
 **H3. An AI-written Lean library as a dedup corpus (source 3).** Planned as **E542**, alongside E541.
 - Change: none in the kernel. Commit StacksFrontier's 63,769 files as a downstream corpus (not part of the fixed benchmark) and compare with zstd and a trained dictionary, and with `git`'s pack of the same tree.
@@ -98,6 +98,7 @@ Each is planned and would be a build-spec or search-spec field, off by default, 
 **H5. Fidelity as claims, for a review queue (sources 1, 3).** Planned as **E545**, after E543.
 - Change: a claim `declaration formalizes tag` per alignment, weighted by measured agreement between the tag's text and the declaration's statement (E543's retrieval score). Frontier tags whose own declaration does not rank first come out as a list to review first.
 - Expected: useful only if E543 ranks the true declaration first for most tags [inf].
+- Status: E543 ranks it first for about half (0.500 with convex fusion), so a review queue would hold about half the tags.
 - Status: open. Low priority.
 
 ## Not borrowed
