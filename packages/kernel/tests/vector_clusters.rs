@@ -7,8 +7,14 @@
 //! in one to `replicas` lists, its code its row's, lists within their
 //! bounds, the table, log and rows graph agreeing); threads do not change
 //! a build; an emptied index and rows too alike to split do not break it.
+//!
+//! E533: with 1-bit codes the lists, log and rows graph are the same as
+//! with int8 codes after every round, each list's 1-bit codes are its
+//! rows', reading every list still answers exactly, a spec with int8 codes
+//! searches such an index as it searches the int8 one, and an index
+//! updated with int8 codes drops the 1-bit codes of the lists it writes.
 
-use ikam_kernel::clusters::{ClusterSpec, Clusters};
+use ikam_kernel::clusters::{ClusterSpec, Clusters, Codes};
 use ikam_kernel::vectors::{dot, from_f32s};
 use ikam_kernel::{Db, Event, MemStore, Repo};
 
@@ -125,10 +131,13 @@ fn reading_every_list_answers_as_a_scan_through_every_change() {
     for fold in [0.0, 0.2, 1e6] {
         rounds(&ClusterSpec { fold, ..spec() });
     }
+    // Every round of the 1-bit index is checked in the test below.
 }
 
-fn rounds(s: &ClusterSpec) {
-    let what = |w: &str| format!("fold {}: {w}", s.fold);
+/// The index after its build and after each round of edits, and the
+/// database at the end.
+fn rounds(s: &ClusterSpec) -> (Vec<Clusters>, Repo<MemStore>, Db) {
+    let what = |w: &str| format!("fold {} {}: {w}", s.fold, s.codes.name());
     let mut rng = Lcg(532);
     let a = centres(&mut rng, 12);
     let b = centres(&mut rng, 12);
@@ -148,6 +157,7 @@ fn rounds(s: &ClusterSpec) {
         .map(|i| near(&mut rng, if i % 2 == 0 { &a } else { &b }))
         .collect();
     let mut c = repo.clusters_build(&db, "v/", s).unwrap();
+    let mut kept = vec![c];
     sound(&repo, &c, &db, &qs, s, &what("build"));
     let st = repo.clusters_stats(&c).unwrap();
     assert!(st.lists >= 1500 / 120, "{st:?}");
@@ -188,6 +198,7 @@ fn rounds(s: &ClusterSpec) {
         let next = repo.db_append(&db, &edits).unwrap();
         c = repo.clusters_update(&c, &db, &next, "v/", s).unwrap();
         db = next;
+        kept.push(c);
         sound(&repo, &c, &db, &qs, s, &what(&format!("round {round}")));
     }
     // The log holds changes only where lists are not written whole.
@@ -203,10 +214,14 @@ fn rounds(s: &ClusterSpec) {
         .db_append(&db, &[Event::upsert("w/x", b"x", "wx")])
         .unwrap();
     assert_eq!(repo.clusters_update(&c, &db, &next, "v/", s).unwrap(), c);
-    // A few probes find most of the exact top 10 on this data.
+    // A few probes find most of the exact top 10 on this data (1-bit
+    // codes of 16 dimensions are rough: more candidates are rescored).
     let few = ClusterSpec {
         probes: 3,
-        rescore: 40,
+        rescore: match s.codes {
+            Codes::Int8 => 40,
+            Codes::Rabitq { .. } => 80,
+        },
         ..*s
     };
     let hit: usize = qs
@@ -224,6 +239,77 @@ fn rounds(s: &ClusterSpec) {
         "{}",
         what(&format!("recall@10 at 3 probes: {hit}/200"))
     );
+    (kept, repo, next)
+}
+
+#[test]
+fn one_bit_codes_keep_the_lists_and_answer_through_every_change() {
+    for fold in [0.0, 0.2, 1e6] {
+        let s = ClusterSpec { fold, ..spec() };
+        let (int8, ri, _) = rounds(&s);
+        let bits = ClusterSpec {
+            codes: Codes::Rabitq { seed: 7 },
+            ..s
+        };
+        let (rq, mut repo, db) = rounds(&bits);
+        assert_eq!(int8.len(), rq.len());
+        for (a, b) in int8.iter().zip(&rq) {
+            assert_eq!(
+                (a.centroids, a.delta, a.rows),
+                (b.centroids, b.delta, b.rows),
+                "fold {fold}"
+            );
+            assert_ne!(a.table, b.table, "fold {fold}");
+        }
+        // Searched by its int8 codes, the index answers as the int8 one.
+        let few = ClusterSpec {
+            probes: 3,
+            rescore: 20,
+            ..s
+        };
+        let mut rng = Lcg(5339);
+        let cs = centres(&mut rng, 12);
+        let last = (int8.last().unwrap(), rq.last().unwrap());
+        for _ in 0..10 {
+            let q = near(&mut rng, &cs);
+            assert_eq!(
+                found(&repo, last.1, &db, &q, 10, &few),
+                found(&ri, last.0, &db, &q, 10, &few),
+                "fold {fold}"
+            );
+        }
+        // Another seed's check finds the codes not its own.
+        let other = ClusterSpec {
+            codes: Codes::Rabitq { seed: 8 },
+            ..s
+        };
+        let bad = repo.clusters_check(last.1, &db, "v/", &other).unwrap();
+        assert!(bad.iter().all(|b| b.contains("of seed 7")), "{bad:?}");
+        assert!(!bad.is_empty());
+        // Updated with int8 codes, the lists written lose their 1-bit
+        // codes; the index checks clean as an int8 one.
+        let next = repo
+            .db_append(
+                &db,
+                &(0..80)
+                    .map(|i| {
+                        Event::upsert(
+                            &format!("v/x{i:03}"),
+                            &from_f32s(&near(&mut rng, &cs)),
+                            &format!("x{i}"),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let c = repo.clusters_update(last.1, &db, &next, "v/", &s).unwrap();
+        assert!(repo.clusters_check(&c, &next, "v/", &s).unwrap().is_empty());
+        let lost = repo.clusters_check(&c, &next, "v/", &bits).unwrap();
+        assert!(
+            lost.iter().all(|b| b.contains("no 1-bit codes")) && (fold == 1e6 || !lost.is_empty()),
+            "fold {fold}: {lost:?}"
+        );
+    }
 }
 
 #[test]
