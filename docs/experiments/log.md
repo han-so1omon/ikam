@@ -11476,3 +11476,15 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Not done: `edit` takes no `expect` (it already fails unless its `old` text is there, which catches most changes in between); the render tools' draws (E583 covers hand edits there); a `move` without `expect` still replaces a file at `to`.
 - Found on the way, not fixed here: `dict::tests::a_reused_dictionary_compressor_writes_the_same_frames` panics on main in a debug build (`i * 2654435761` overflows `u32`), so `cargo test --lib` fails there before this change.
 - Run: `cargo test --bin ikam writes_given_expect`.
+
+### E589 path-roles (a writer reached the owner's calls by doubling a slash)
+
+- Branch / parent: exp/589-path-roles / main 3d206fc
+- Question: on a host, the owner's calls (`/api/repack`, `/api/gc`, `/api/fsck`, promoting a draft, and on the day-run branch opening and discarding one, E580) are refused to writers. Do they stay refused under other spellings of the same path?
+- Found (a probe against `ikam host` built from the day-run branch, with an owner, a writer and a reader, raw requests so each path went out as written; the test below shows the same on main): no. The checks compare the exact path, but the project's pages read a path after dropping its leading slashes, so `//api/fsck` (and `//api/gc`, `//api/repack`) answered 200 to a writer, and `//api/tool/draft_open` opened a draft for every user of the project. Under the explorer, `/p/acme//api/fsck` did the same. A writer's maintenance call also skipped the host's queue for heavy jobs (E362), since that queue keys on the same exact path. Readers stayed refused (their check goes by method). Other spellings (`/api//fsck`, `/./api/fsck`, a trailing slash, upper case, `%66`) found no call.
+- Hypothesis: the checks and the pages must see one spelling. Making each run of slashes one before anything reads the path does that for every check at once, including any added later.
+- Change: `Host::handle` turns each run of slashes in the request path into one before the explorer, the role checks or the pages see it. Nothing else changes: a path without `//` is untouched, and a writer's own calls spelled with `//` still work.
+- Checks: `owner_only_calls_hold_under_any_spelling_of_their_path`: a writer and a reader are refused `//api/gc`, `//api/fsck`, `///api/repack`, `/api//fsck`, `//api/tool/draft_promote` and `//api//tool//draft_promote`, and through the explorer `/p/a//api/fsck`, `//p/a/api/gc` and `/p//a/api/fsck`; the owner's `//api/fsck` still runs; a writer's `//dav//pub/three.md` still writes. Without the change, the writer's `//api/gc` answers 200 and the test fails. `cargo test --bin ikam` 113 pass, clippy clean.
+- Verdict: **kept** (a fix).
+- Not done: the same probe on `ikam live` and `ikam db serve`, which have no roles.
+- Run: `cargo test --bin ikam owner_only_calls_hold`.
