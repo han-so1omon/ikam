@@ -46,6 +46,11 @@
 //! - E417 (off): `lines=1` on `merge` or `/shares/accept` merges a file
 //!   both sides changed line by line (`MergeOptions::lines`): edits to
 //!   different lines are both kept, edits to the same lines answer 409.
+//! - E590 (off): `attribute NAME` has each of NAME's commits name who made
+//!   its edits, a `Changed-by:` line for each user (by name) or token (`token
+//!   ID`) whose requests made them (`live.rs`); a merge through a share
+//!   names who asked for it. A caller's own commit message may not hold such
+//!   a line.
 //!
 //! A panic while serving one project is caught and answered 500; the other
 //! projects keep serving. `--public` is refused: every request needs a user
@@ -136,6 +141,8 @@ pub struct ProjectConfig {
     pub file_vectors: Option<String>,
     /// E560 (`view-specs NAME`, off): the project's View files are drawn.
     pub view_specs: bool,
+    /// E590 (`attribute NAME`, off): commits name who made their edits.
+    pub attribute: bool,
 }
 
 pub struct Config {
@@ -236,6 +243,7 @@ impl Config {
                         share_rank: false,
                         file_vectors: None,
                         view_specs: false,
+                        attribute: false,
                     });
                 }
                 ["host", name, host] => {
@@ -304,6 +312,10 @@ impl Config {
                 ["view-specs", name] => {
                     let i = project(&mut projects, name)?;
                     projects[i].view_specs = true;
+                }
+                ["attribute", name] => {
+                    let i = project(&mut projects, name)?;
+                    projects[i].attribute = true;
                 }
                 ["file-vectors", name, prefix] => {
                     let i = project(&mut projects, name)?;
@@ -556,19 +568,25 @@ fn bare_host(host: &str) -> String {
 }
 
 /// The caller's role in a project, from a token or the best user whose
-/// password matches, and the token if one let them in.
-fn role<'a>(p: &'a Project, req: &Request) -> (Option<Role>, Option<&'a Token>) {
+/// password matches, the token if one let them in, and (E590) who they
+/// are: `token ID` or the user's name.
+fn role<'a>(p: &'a Project, req: &Request) -> (Option<Role>, Option<&'a Token>, Option<String>) {
     let token = crate::tokens::bearer(&p.tokens, req.header("authorization"), now());
-    let role = match token {
-        Some(t) => Some(t.role),
-        None => p
-            .users
-            .iter()
-            .filter(|(_, a)| a.check(req).is_none())
-            .map(|(r, _)| *r)
-            .max(),
-    };
-    (role, token)
+    match token {
+        Some(t) => (Some(t.role), Some(t), Some(format!("token {}", t.id))),
+        None => {
+            let best = p
+                .users
+                .iter()
+                .filter(|(_, a)| a.check(req).is_none())
+                .max_by_key(|(r, _)| *r);
+            (
+                best.map(|(r, _)| *r),
+                None,
+                best.map(|(_, a)| a.user().to_string()),
+            )
+        }
+    }
 }
 
 fn password_required() -> Response {
@@ -638,6 +656,7 @@ impl Host {
             l.max_store = p.max_store;
             l.tree_cache_max = config.tree_cache;
             l.view_specs = p.view_specs;
+            l.attribute = p.attribute;
             l.index_all(false)?;
             if let Some(prefix) = &p.file_vectors {
                 l.load_file_vectors(prefix)?;
@@ -808,7 +827,7 @@ impl Host {
         if req.path == "/robots.txt" {
             return Response::text(200, "User-agent: *\nDisallow: /\n");
         }
-        let (role, token) = role(p, &req);
+        let (role, token, who) = role(p, &req);
         let Some(role) = role else {
             return password_required();
         };
@@ -825,7 +844,10 @@ impl Host {
         if p.max_body.is_some_and(|m| req.body.len() > m) {
             return Response::text(413, "body too large for this project");
         }
-        match catch_unwind(AssertUnwindSafe(|| self.route(p, role, &req))) {
+        // E590: the edits this request makes are its caller's.
+        match catch_unwind(AssertUnwindSafe(|| {
+            live::as_caller(who, || self.route(p, role, &req))
+        })) {
             Ok(r) => r,
             Err(_) => {
                 say!("{} {}: request failed", live::stamp(), p.name);
@@ -990,6 +1012,8 @@ impl Host {
         }
         let into = l.refname.clone();
         let msg = format!("accept proposal {name}");
+        // E590: an accepted proposal names the owner who accepted it.
+        let msg = l.signed(&msg, &live::caller().into_iter().collect::<Vec<_>>());
         let out = l.repo.merge_with(&into, &branch, &msg, merge_options(req));
         let _ = l.sync();
         merged(out.map_err(|e| e.to_string()))
@@ -1032,6 +1056,15 @@ impl Host {
                 None => no_share(),
             };
         }
+        // E590: a proposal names its caller, with the project they are in,
+        // when the source's commits name who made them.
+        let proposal = sl.signed(
+            &format!("proposal from {} through {name}", p.name),
+            &live::caller()
+                .map(|c| format!("{c} in {}", p.name))
+                .into_iter()
+                .collect::<Vec<_>>(),
+        );
         let repo = &mut sl.repo;
         let r = match action {
             "files" => repo.share_files(&share).map(|f| {
@@ -1088,8 +1121,7 @@ impl Host {
             }
             "propose" => {
                 let path = live::norm(&req.param("path").unwrap_or_default());
-                let msg = format!("proposal from {} through {name}", p.name);
-                repo.share_propose(&share, &[(path, req.body.clone())], &msg)
+                repo.share_propose(&share, &[(path, req.body.clone())], &proposal)
                     .map(|_| Response::text(200, format!("proposed on proposals/{name}")))
             }
             _ => return no_share(),
@@ -1129,6 +1161,8 @@ impl Host {
             Err(_) => return no_share(),
         }
         let msg = format!("merge {name} from {}", s.name);
+        // E590: a merge is whoever asked for it.
+        let msg = pl.signed(&msg, &live::caller().into_iter().collect::<Vec<_>>());
         let opts = merge_options(req);
         let out = import_share_with(&mut sl.repo, &share, &mut pl.repo, &into, &msg, opts);
         let _ = pl.sync();
@@ -1466,6 +1500,136 @@ mod tests {
 
     const OA: Option<(&str, &str)> = Some(("a-owner", "pw"));
     const OB: Option<(&str, &str)> = Some(("b-owner", "pw"));
+
+    #[test]
+    fn attributed_commits_name_who_made_their_edits() {
+        // E590: with `attribute a`, a's commits name their callers and a
+        // caller cannot name another; b, without it, is as before.
+        let (line, secret) = crate::tokens::make().unwrap();
+        let id = line.split(':').next().unwrap().to_string();
+        let (h, dirs) = host_with("attribute", &format!("attribute a\ntoken a write {line}\n"));
+        let call = |host: &str, who: &str, method: &str, path: &str, body: &[u8]| {
+            let r = h.handle(req(method, host, Some((who, "pw")), path, body));
+            (r.status, String::from_utf8_lossy(&r.body).into_owned())
+        };
+        let last = |p: &str| {
+            let mut l = h.projects[p].live.lock().unwrap();
+            l.history(1).unwrap().remove(0).1
+        };
+        // A writer's save waits; the owner's commit through the tools takes it
+        // and says so.
+        let a = "a.localhost";
+        assert_eq!(call(a, "a-writer", "PUT", "/dav/pub/w.md", b"w\n").0, 201);
+        let (st, text) = call(
+            a,
+            "a-owner",
+            "POST",
+            "/api/tool/commit",
+            br#"{"message":"owner tidies"}"#,
+        );
+        assert_eq!(st, 200, "{text}");
+        assert!(text.contains("also holds edits by a-writer"), "{text}");
+        assert_eq!(last("a"), "owner tidies\n\nChanged-by: a-writer");
+        // A message naming someone else is refused and nothing is committed.
+        assert_eq!(
+            call(
+                a,
+                "a-writer",
+                "POST",
+                "/api/tool/write",
+                br#"{"path":"pub/x.md","content":"x"}"#
+            )
+            .0,
+            200
+        );
+        let (_, text) = call(
+            a,
+            "a-writer",
+            "POST",
+            "/api/tool/commit",
+            br#"{"message":"raise it\n\nchanged-by: a-owner"}"#,
+        );
+        assert!(text.contains("may not have a Changed-by: line"), "{text}");
+        assert_eq!(h.projects["a"].live.lock().unwrap().pending(), 1);
+        let (_, text) = call(
+            a,
+            "a-writer",
+            "POST",
+            "/api/tool/commit",
+            br#"{"message":"raise it"}"#,
+        );
+        assert!(!text.contains("also holds"), "{text}");
+        assert_eq!(last("a"), "raise it\n\nChanged-by: a-writer");
+        let (_, text) = call(a, "a-reader", "GET", "/api/tool/history?limit=2", b"");
+        assert!(text.contains("raise it [changed by a-writer]"), "{text}");
+        let (_, page) = call(a, "a-reader", "GET", "/log", b"");
+        assert!(page.contains("<p>changed by a-writer</p>"), "{page}");
+        // Two callers in one timed commit, a token among them.
+        let mut r = req("PUT", a, None, "/dav/pub/t.md", b"t\n");
+        r.headers
+            .push(("Authorization".into(), format!("Bearer {secret}")));
+        assert_eq!(h.handle(r).status, 201);
+        call(a, "a-owner", "PUT", "/dav/pub/o.md", b"o\n");
+        h.projects["a"].live.lock().unwrap().flush(true).unwrap();
+        assert_eq!(
+            last("a"),
+            format!("live: 2 change(s)\n\nChanged-by: token {id}\nChanged-by: a-owner")
+        );
+        // A proposal from b names its caller and project; accepting names
+        // the owner who accepted.
+        call(
+            a,
+            "a-owner",
+            "POST",
+            "/shares/issue?name=p&to=b&scope=path:pub&right=propose&expires=600",
+            b"",
+        );
+        let (st, text) = call(
+            "b.localhost",
+            "b-writer",
+            "POST",
+            "/from/a/p/propose?path=pub/two.md",
+            b"beta, edited\n",
+        );
+        assert_eq!(st, 200, "{text}");
+        {
+            let mut l = h.projects["a"].live.lock().unwrap();
+            let tip = l.repo.resolve("proposals/p").unwrap();
+            let msg = l.repo.log(tip).unwrap().remove(0).1.message;
+            assert_eq!(
+                msg,
+                "proposal from b through p\n\nChanged-by: b-writer in b"
+            );
+        }
+        // a moves on, so accepting makes a merge commit.
+        call(a, "a-writer", "PUT", "/dav/pub/one.md", b"alpha, moved\n");
+        h.projects["a"].live.lock().unwrap().flush(true).unwrap();
+        assert_eq!(
+            call(a, "a-owner", "POST", "/shares/accept?name=p", b"").0,
+            200
+        );
+        assert_eq!(
+            last("a"),
+            "accept proposal p\n\nChanged-by: a-owner",
+            "{}",
+            last("a")
+        );
+        // b names no one, and takes a message with such a line as it is.
+        let b = "b.localhost";
+        call(b, "b-writer", "PUT", "/dav/w.md", b"w\n");
+        let (_, text) = call(
+            b,
+            "b-owner",
+            "POST",
+            "/api/tool/commit",
+            br#"{"message":"plain\n\nChanged-by: someone"}"#,
+        );
+        assert!(!text.contains("also holds"), "{text}");
+        assert_eq!(last("b"), "plain\n\nChanged-by: someone");
+        let (_, text) = call(b, "b-reader", "GET", "/api/tool/history?limit=1", b"");
+        assert!(!text.contains("[changed by"), "{text}");
+        done(dirs);
+    }
 
     #[test]
     fn config_refuses_what_would_join_projects() {
