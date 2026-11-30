@@ -177,6 +177,9 @@ pub struct Live {
     /// Recent activity, newest last.
     pub events: VecDeque<String>,
     pub llm: bool,
+    /// `--view-specs` (E560, off): files of kind View are drawn at
+    /// `/view?path=P`.
+    pub view_specs: bool,
     /// Desktop metadata files (`is_junk`) a WebDAV client wrote: kept in
     /// memory for the client, never stored.
     pub junk: BTreeMap<String, (Vec<u8>, SystemTime)>,
@@ -297,6 +300,7 @@ impl Live {
             measured: None,
             events: VecDeque::new(),
             llm: false,
+            view_specs: false,
             junk: BTreeMap::new(),
             locks: HashMap::new(),
         };

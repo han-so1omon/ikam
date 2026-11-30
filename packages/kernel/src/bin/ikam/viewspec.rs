@@ -1,0 +1,3318 @@
+//! View specs (E560, off: `ikam live --view-specs`, or `view-specs NAME` in
+//! an `ikam host` config): a chart or a table described by a spec of kind
+//! `View`, stored in the tree like any other file and drawn by the server as
+//! SVG, so no project needs code of its own to be seen. Design in
+//! `docs/plans/2026-11-30-view-specs.md`.
+//!
+//! ```yaml
+//! apiVersion: ikam/v1
+//! kind: View
+//! metadata:
+//!   name: beam-load
+//! spec:
+//!   title: Load against deflection
+//!   design: file:designs/lab.yaml
+//!   source:
+//!     run:
+//!       from: file:runs/beam.tsv
+//!       as: tsv
+//!   mark: line
+//!   x: {field: deflection, title: Deflection (mm)}
+//!   y: {field: load, title: Load (N)}
+//!   color: {field: sample}
+//!   knob:
+//!     top: {key: y.max, min: 100, max: 2000, step: 50, label: Load axis top}
+//!   replay: {field: step}
+//! ```
+//!
+//! Everything a view does is a key: what it reads (`source.<name>.from` and
+//! `.as`, "load from here like this", as build specs say it), how it draws
+//! (`mark`, `x`, `y`, `color`, `layer.<name>.*`, `table.*`), how it looks (a
+//! `Design` spec of tokens named by `design`, and `style.<token>` for this
+//! view only), the sliders the page shows (`knob.<name>.*`, each bound to a
+//! numeric key) and how it replays (`replay.field`, rows up to or at each
+//! value of a field, or `replay.over: versions`, the committed versions of
+//! the data file). A source `as: output` reads a projection of an `Output`
+//! spec, a small dataflow in the manner of Rama: an append-only log of
+//! records kept as segments (a `corpus:` folder of JSON-lines files), and
+//! projections named over it (`series`, `latest`, `group`). With
+//! `dataflow: stream` (the default) each projection's state is kept by the
+//! log prefix it covers, so a read after one more segment folds that segment
+//! alone; `dataflow: batch` recomputes from the whole log. Both answer the
+//! same table, bit for bit, because a fold over segments one by one is a
+//! fold over them as one.
+//!
+//! The same spec, the same input bytes and the same frame give the same SVG
+//! bytes; the render key is the content id of the spec's canonical text,
+//! each input's content id and the frame, so a stored drawing can be named
+//! by what it was drawn from.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use ikam_kernel::spec::{Loc, Ref, RefKind, Spec, SpecKind, Value};
+use ikam_kernel::{Id, Kind};
+
+use crate::http::esc;
+use crate::json::{self, Json};
+use crate::live::{Live, norm};
+
+/// Deepest chain of designs one design `use`s.
+const MAX_USE: usize = 8;
+/// Committed versions `replay.over: versions` reads.
+const MAX_VERSIONS: usize = 200;
+/// Rows one source may hold.
+const MAX_ROWS: usize = 200_000;
+/// Files one `corpus:` log may hold.
+const MAX_SEGMENTS: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum T {
+    Num,
+    Text,
+    Bool,
+    Ref,
+    Texts,
+    Word(&'static [&'static str]),
+    /// Checked by another table (a design token, a filter value).
+    Any,
+}
+
+const MARKS: &[&str] = &["line", "point", "bar", "area", "table"];
+const SCALE_TYPES: &[&str] = &["quantitative", "nominal", "ordinal"];
+const AGGREGATES: &[&str] = &["none", "sum", "mean", "count", "min", "max"];
+const LOADERS: &[&str] = &["csv", "tsv", "jsonl", "output"];
+
+/// The keys of a `View`. `*` stands for one name; a trailing `*` for the
+/// rest of the key.
+const VIEW_KEYS: &[(&str, T, &str)] = &[
+    ("title", T::Text, "the title over the view"),
+    ("width", T::Num, "width in pixels (default 640)"),
+    (
+        "height",
+        T::Num,
+        "height in pixels (default 360; a table grows)",
+    ),
+    (
+        "design",
+        T::Ref,
+        "a Design spec whose tokens style the view",
+    ),
+    ("style.*", T::Any, "a design token for this view only"),
+    (
+        "source.*.from",
+        T::Ref,
+        "where the source is (file: or corpus:)",
+    ),
+    ("source.*.as", T::Word(LOADERS), "how to read it"),
+    (
+        "source.*.delimiter",
+        T::Text,
+        "csv: the field delimiter (default ,)",
+    ),
+    (
+        "source.*.header",
+        T::Bool,
+        "csv, tsv: the first line names the columns (default true)",
+    ),
+    (
+        "source.*.projection",
+        T::Text,
+        "output: the projection to read (default: the only one, or the log)",
+    ),
+    (
+        "source.*.where.*",
+        T::Any,
+        "keep rows whose field equals this value (or one of a list)",
+    ),
+    ("source.*.limit", T::Num, "keep the first N rows"),
+    (
+        "data",
+        T::Text,
+        "the source the main layer draws (default: the only one)",
+    ),
+    ("mark", T::Word(MARKS), "line, point, bar, area or table"),
+    ("x.field", T::Text, "the field across"),
+    (
+        "x.type",
+        T::Word(SCALE_TYPES),
+        "quantitative, nominal or ordinal (default: from the data)",
+    ),
+    ("x.title", T::Text, "the axis title (default: the field)"),
+    ("x.min", T::Num, "the axis start"),
+    ("x.max", T::Num, "the axis end"),
+    ("x.zero", T::Bool, "the axis includes 0 (default false)"),
+    ("y.field", T::Text, "the field up"),
+    ("y.title", T::Text, "the axis title (default: the field)"),
+    ("y.min", T::Num, "the axis start"),
+    ("y.max", T::Num, "the axis end"),
+    (
+        "y.zero",
+        T::Bool,
+        "the axis includes 0 (default: for bars and areas)",
+    ),
+    (
+        "y.aggregate",
+        T::Word(AGGREGATES),
+        "rows with the same x and color give one value",
+    ),
+    ("color.field", T::Text, "one series per value of this field"),
+    ("color.title", T::Text, "the legend title"),
+    ("layer.*.data", T::Text, "the source this layer draws"),
+    ("layer.*.mark", T::Word(MARKS), "this layer's mark"),
+    ("layer.*.x.field", T::Text, "this layer's field across"),
+    ("layer.*.y.field", T::Text, "this layer's field up"),
+    (
+        "layer.*.y.aggregate",
+        T::Word(AGGREGATES),
+        "this layer's aggregate",
+    ),
+    ("layer.*.color.field", T::Text, "this layer's series field"),
+    (
+        "layer.*.label",
+        T::Text,
+        "the legend name of a layer without a color field",
+    ),
+    (
+        "table.columns",
+        T::Texts,
+        "the columns a table shows, in order (default: all)",
+    ),
+    ("table.rows", T::Num, "the rows a table shows (default 50)"),
+    ("knob.*.key", T::Text, "the numeric key the slider sets"),
+    ("knob.*.min", T::Num, "the slider's lowest value"),
+    ("knob.*.max", T::Num, "the slider's highest value"),
+    (
+        "knob.*.step",
+        T::Num,
+        "the slider's step (default 1/100 of the range)",
+    ),
+    (
+        "knob.*.label",
+        T::Text,
+        "the slider's label (default its name)",
+    ),
+    (
+        "replay.data",
+        T::Text,
+        "the source that replays (default the main layer's)",
+    ),
+    (
+        "replay.field",
+        T::Text,
+        "replay over the values of this field",
+    ),
+    (
+        "replay.mode",
+        T::Word(&["upto", "at"]),
+        "rows up to the frame's value, or at it (default upto)",
+    ),
+    (
+        "replay.over",
+        T::Word(&["field", "versions"]),
+        "field (default with replay.field) or versions: the data file's commits",
+    ),
+];
+
+/// Design tokens: key, type, default. A `Design` spec sets them, a view's
+/// `style.<token>` overrides them, and `css.<token>` takes one from a CSS
+/// custom property of the file at `css.from` (a design system exported as
+/// CSS, such as one made in Claude).
+const TOKENS: &[(&str, T, &str)] = &[
+    ("color.background", T::Text, "#ffffff"),
+    ("color.text", T::Text, "#1f2328"),
+    ("color.muted", T::Text, "#59636e"),
+    ("color.grid", T::Text, "#e6e8eb"),
+    ("color.axis", T::Text, "#8c959f"),
+    (
+        "palette",
+        T::Texts,
+        "#2f6fdd #d1495b #2a9d8f #e9a03b #7b5ea7 #5c946e #c06c84 #3d5a80",
+    ),
+    (
+        "font.family",
+        T::Text,
+        "system-ui, -apple-system, Segoe UI, sans-serif",
+    ),
+    ("font.size", T::Num, "12"),
+    ("font.title", T::Num, "15"),
+    ("space.pad", T::Num, "16"),
+    ("line.width", T::Num, "2"),
+    ("point.size", T::Num, "3"),
+    ("bar.gap", T::Num, "0.2"),
+    ("grid.show", T::Bool, "true"),
+];
+
+const OUTPUT_KEYS: &[(&str, T, &str)] = &[
+    (
+        "log",
+        T::Ref,
+        "the records: a JSON-lines file, or a corpus: folder of them read in name order",
+    ),
+    (
+        "dataflow",
+        T::Word(&["stream", "batch"]),
+        "stream (default): fold only the segments added since the last read; batch: recompute from the whole log",
+    ),
+    (
+        "projection.*.as",
+        T::Word(&["series", "latest", "group"]),
+        "how the projection reads the log",
+    ),
+    (
+        "projection.*.fields",
+        T::Texts,
+        "series, latest: the fields kept (default: all)",
+    ),
+    ("projection.*.by", T::Text, "latest, group: the key field"),
+    (
+        "projection.*.sum",
+        T::Texts,
+        "group: fields summed (columns sum_<field>)",
+    ),
+    (
+        "projection.*.mean",
+        T::Texts,
+        "group: fields averaged (columns mean_<field>)",
+    ),
+    (
+        "projection.*.count",
+        T::Bool,
+        "group: a count column (default true)",
+    ),
+    (
+        "projection.*.where.*",
+        T::Any,
+        "keep records whose field equals this value",
+    ),
+];
+
+fn matches(pattern: &str, key: &str) -> bool {
+    let (p, k): (Vec<&str>, Vec<&str>) = (pattern.split('.').collect(), key.split('.').collect());
+    for (i, seg) in p.iter().enumerate() {
+        if *seg == "*" && i == p.len() - 1 && i < k.len() {
+            return true;
+        }
+        match k.get(i) {
+            Some(s) if *seg == "*" || seg == s => {}
+            _ => return false,
+        }
+    }
+    p.len() == k.len()
+}
+
+fn lookup(
+    table: &'static [(&'static str, T, &'static str)],
+    key: &str,
+) -> Option<(&'static str, T)> {
+    table
+        .iter()
+        .find(|(p, _, _)| matches(p, key))
+        .map(|(p, t, _)| (*p, *t))
+}
+
+fn type_ok(t: T, v: &Value) -> Result<(), String> {
+    let ok = match (t, v) {
+        (T::Any, _) => true,
+        (T::Num, Value::Num(n)) => n.is_finite(),
+        (T::Text, Value::Word(_) | Value::Str(_)) => true,
+        (T::Bool, Value::Bool(_)) => true,
+        (T::Ref, Value::Ref(_)) => true,
+        (T::Texts, Value::List(vs)) => vs
+            .iter()
+            .all(|v| matches!(v, Value::Word(_) | Value::Str(_))),
+        (T::Word(ws), Value::Word(w) | Value::Str(w)) => {
+            if !ws.contains(&w.as_str()) {
+                return Err(format!("{w} is not one of {}", ws.join(", ")));
+            }
+            true
+        }
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "{v} is not {}",
+            match t {
+                T::Num => "a number",
+                T::Text => "text",
+                T::Bool => "true or false",
+                T::Ref => "a reference such as file:PATH",
+                T::Texts => "a list of text, such as [a, b]",
+                T::Word(_) | T::Any => "allowed here",
+            }
+        ))
+    }
+}
+
+fn check(
+    table: &'static [(&'static str, T, &'static str)],
+    kind: &str,
+    spec: &Spec,
+) -> Result<(), String> {
+    for (k, v) in &spec.entries {
+        let Some((_, t)) = lookup(table, k) else {
+            return Err(format!(
+                "{k} is not a {kind} key; {kind} keys: {}",
+                table
+                    .iter()
+                    .map(|(p, _, _)| *p)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        };
+        type_ok(t, v).map_err(|e| format!("{k}: {e}"))?;
+        if let Some(token) = k.strip_prefix("style.") {
+            token_type(token)
+                .and_then(|t| type_ok(t, v))
+                .map_err(|e| format!("{k}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn token_type(token: &str) -> Result<T, String> {
+    TOKENS
+        .iter()
+        .find(|(k, _, _)| *k == token)
+        .map(|(_, t, _)| *t)
+        .ok_or_else(|| {
+            format!(
+                "{token} is not a design token; tokens: {}",
+                TOKENS
+                    .iter()
+                    .map(|(k, _, _)| *k)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+}
+
+fn text_of(v: &Value) -> Option<String> {
+    match v {
+        Value::Word(s) | Value::Str(s) => Some(s.clone()),
+        Value::Num(n) => Some(plain(*n)),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn texts_of(v: &Value) -> Vec<String> {
+    match v {
+        Value::List(vs) => vs.iter().filter_map(text_of).collect(),
+        v => text_of(v).into_iter().collect(),
+    }
+}
+
+/// Whether these bytes are a `View` spec (for a "draw" link).
+pub fn is_view(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(4096)];
+    let Ok(t) = std::str::from_utf8(head) else {
+        return false;
+    };
+    t.starts_with("apiVersion: ikam/v1") && t.lines().any(|l| l.trim_end() == "kind: View")
+}
+
+// ---- design -------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Design {
+    tokens: BTreeMap<String, Value>,
+}
+
+impl Design {
+    fn new() -> Design {
+        let mut tokens = BTreeMap::new();
+        for (k, t, d) in TOKENS {
+            let v = match t {
+                T::Num => Value::Num(d.parse().unwrap()),
+                T::Bool => Value::Bool(*d == "true"),
+                T::Texts => Value::List(d.split(' ').map(|s| Value::Str(s.into())).collect()),
+                _ => Value::Str((*d).into()),
+            };
+            tokens.insert((*k).to_string(), v);
+        }
+        Design { tokens }
+    }
+
+    fn set(&mut self, token: &str, v: Value) -> Result<(), String> {
+        let t = token_type(token)?;
+        type_ok(t, &v).map_err(|e| format!("{token}: {e}"))?;
+        let v = match (t, v) {
+            (T::Text, Value::Word(s)) => Value::Str(s),
+            (T::Texts, Value::List(vs)) => {
+                Value::List(vs.iter().filter_map(text_of).map(Value::Str).collect())
+            }
+            (_, v) => v,
+        };
+        if token.starts_with("color.") {
+            safe_color(&text_of(&v).unwrap_or_default()).map_err(|e| format!("{token}: {e}"))?;
+        }
+        if token == "palette" {
+            let cs = texts_of(&v);
+            if cs.is_empty() {
+                return Err("palette: give at least one color".into());
+            }
+            for c in &cs {
+                safe_color(c).map_err(|e| format!("palette: {e}"))?;
+            }
+        }
+        if token == "font.family" {
+            safe_font(&text_of(&v).unwrap_or_default())?;
+        }
+        if let Value::Num(n) = v
+            && !(0.0..=10_000.0).contains(&n)
+        {
+            return Err(format!("{token}: {n} is out of range"));
+        }
+        self.tokens.insert(token.into(), v);
+        Ok(())
+    }
+
+    fn s(&self, k: &str) -> String {
+        text_of(&self.tokens[k]).unwrap_or_default()
+    }
+
+    fn n(&self, k: &str) -> f64 {
+        match self.tokens[k] {
+            Value::Num(n) => n,
+            _ => 0.0,
+        }
+    }
+
+    fn palette(&self) -> Vec<String> {
+        texts_of(&self.tokens["palette"])
+    }
+
+    fn grid(&self) -> bool {
+        matches!(self.tokens["grid.show"], Value::Bool(true))
+    }
+}
+
+/// A color that cannot break out of an SVG attribute or a CSS value.
+fn safe_color(c: &str) -> Result<(), String> {
+    let hex = c.len() > 1
+        && c.len() <= 9
+        && c.starts_with('#')
+        && c[1..].bytes().all(|b| b.is_ascii_hexdigit());
+    let named = !c.is_empty() && c.len() <= 32 && c.bytes().all(|b| b.is_ascii_lowercase());
+    let func = c
+        .split_once('(')
+        .filter(|(f, rest)| {
+            matches!(
+                *f,
+                "rgb" | "rgba" | "hsl" | "hsla" | "oklch" | "oklab" | "lab" | "lch"
+            ) && rest.ends_with(')')
+                && rest[..rest.len() - 1]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" .,%/-".contains(&b))
+        })
+        .is_some();
+    if hex || named || func {
+        Ok(())
+    } else {
+        Err(format!(
+            "{c:?} is not a color (#hex, a name, or rgb()/hsl()/oklch())"
+        ))
+    }
+}
+
+fn safe_font(f: &str) -> Result<(), String> {
+    if !f.is_empty()
+        && f.len() <= 200
+        && f.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ,-_'".contains(&b))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "font.family: {f:?} holds characters a font list does not"
+        ))
+    }
+}
+
+/// CSS custom properties (`--name: value`), the first declaration of each;
+/// `var(--other)` in a value is resolved.
+fn css_vars(css: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let b = css.as_bytes();
+    let mut i = 0;
+    while let Some(off) = css[i..].find("--") {
+        let start = i + off;
+        let mut j = start + 2;
+        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'-' || b[j] == b'_') {
+            j += 1;
+        }
+        let name = &css[start..j];
+        let mut k = j;
+        while k < b.len() && b[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if k < b.len() && b[k] == b':' && name.len() > 2 {
+            let end = css[k + 1..]
+                .find([';', '}'])
+                .map_or(css.len(), |e| k + 1 + e);
+            out.entry(name.to_string())
+                .or_insert_with(|| css[k + 1..end].trim().to_string());
+            i = end;
+        } else {
+            i = j.max(start + 2);
+        }
+    }
+    let raw = out.clone();
+    for v in out.values_mut() {
+        for _ in 0..4 {
+            let Some(s) = v.strip_prefix("var(").and_then(|r| r.strip_suffix(')')) else {
+                break;
+            };
+            let (name, fallback) = s.split_once(',').unwrap_or((s, ""));
+            *v = raw
+                .get(name.trim())
+                .cloned()
+                .unwrap_or_else(|| fallback.trim().to_string());
+        }
+    }
+    out
+}
+
+fn load_design(
+    live: &mut Live,
+    r: &Ref,
+    depth: usize,
+    d: &mut Design,
+    ids: &mut Vec<(String, Id)>,
+) -> Result<(), String> {
+    if depth > MAX_USE {
+        return Err(format!("designs use each other more than {MAX_USE} deep"));
+    }
+    let (bytes, id, path) = read_file(live, r, "design")?;
+    ids.push((format!("design:{path}"), id));
+    let text = String::from_utf8(bytes).map_err(|_| format!("design {path} is not text"))?;
+    let spec = Spec::parse(&text).map_err(|e| format!("design {path}: {e}"))?;
+    if spec.kind != SpecKind::Design {
+        return Err(format!(
+            "design {path} is a {}, not a Design",
+            spec.kind.name()
+        ));
+    }
+    for u in &spec.uses {
+        load_design(live, u, depth + 1, d, ids)?;
+    }
+    let mut css: Option<BTreeMap<String, String>> = None;
+    if let Some(v) = spec.entries.get("css.from") {
+        let Value::Ref(r) = v else {
+            return Err(format!("design {path}: css.from takes file:PATH"));
+        };
+        let (b, id, p) = read_file(live, r, "css.from")?;
+        ids.push((format!("css:{p}"), id));
+        css = Some(css_vars(&String::from_utf8_lossy(&b)));
+    }
+    for (k, v) in &spec.entries {
+        if k == "css.from" {
+            continue;
+        }
+        if let Some(token) = k.strip_prefix("css.") {
+            let vars = css
+                .as_ref()
+                .ok_or_else(|| format!("design {path}: {k} needs css.from"))?;
+            let pick = |name: &str| {
+                vars.get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("design {path}: {k}: no {name} in the CSS"))
+            };
+            let value = match v {
+                Value::List(vs) => Value::List(
+                    vs.iter()
+                        .filter_map(text_of)
+                        .map(|n| pick(&n).map(Value::Str))
+                        .collect::<Result<_, _>>()?,
+                ),
+                v => {
+                    let n = text_of(v)
+                        .ok_or_else(|| format!("design {path}: {k} names a CSS property"))?;
+                    let got = pick(&n)?;
+                    match token_type(token)? {
+                        T::Num => {
+                            Value::Num(got.trim_end_matches("px").trim().parse().map_err(|_| {
+                                format!("design {path}: {k}: {n} is {got}, not a number")
+                            })?)
+                        }
+                        _ => Value::Str(got),
+                    }
+                }
+            };
+            d.set(token, value)
+                .map_err(|e| format!("design {path}: {e}"))?;
+        } else {
+            d.set(k, v.clone())
+                .map_err(|e| format!("design {path}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+// ---- data ---------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+enum Cell {
+    Num(f64),
+    Text(String),
+    Empty,
+}
+
+impl Cell {
+    fn num(&self) -> Option<f64> {
+        match self {
+            Cell::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Cell::Num(n) => plain(*n),
+            Cell::Text(s) => s.clone(),
+            Cell::Empty => String::new(),
+        }
+    }
+
+    fn parse(s: &str) -> Cell {
+        let s = s.trim();
+        if s.is_empty() {
+            return Cell::Empty;
+        }
+        if s.bytes()
+            .all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b))
+            && s.bytes().any(|b| b.is_ascii_digit())
+            && let Ok(n) = s.parse::<f64>()
+            && n.is_finite()
+        {
+            return Cell::Num(n);
+        }
+        Cell::Text(s.to_string())
+    }
+
+    fn equals(&self, v: &Value) -> bool {
+        match (self, v) {
+            (Cell::Num(a), Value::Num(b)) => a == b,
+            (c, v) => text_of(v).is_some_and(|t| c.label() == t),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Table {
+    columns: Vec<String>,
+    rows: Vec<Vec<Cell>>,
+}
+
+impl Table {
+    fn col(&self, name: &str, what: &str) -> Result<usize, String> {
+        self.columns.iter().position(|c| c == name).ok_or_else(|| {
+            format!(
+                "{what}: no field {name:?}; fields: {}",
+                self.columns.join(", ")
+            )
+        })
+    }
+
+    fn get(&self, row: usize, col: usize) -> &Cell {
+        self.rows[row].get(col).unwrap_or(&Cell::Empty)
+    }
+
+    fn filter(&mut self, wheres: &[(String, Value)], what: &str) -> Result<(), String> {
+        for (field, want) in wheres {
+            let c = self.col(field, what)?;
+            let wants: Vec<Value> = match want {
+                Value::List(vs) => vs.clone(),
+                v => vec![v.clone()],
+            };
+            self.rows.retain(|r| {
+                wants
+                    .iter()
+                    .any(|w| r.get(c).unwrap_or(&Cell::Empty).equals(w))
+            });
+        }
+        Ok(())
+    }
+}
+
+fn delimited(text: &str, delim: char, quotes: bool, header: bool) -> Result<Table, String> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let (mut quoted, mut any) = (false, false);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if quoted {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    quoted = false;
+                }
+            } else {
+                field.push(c);
+            }
+            continue;
+        }
+        match c {
+            '"' if quotes && field.is_empty() => {
+                quoted = true;
+                any = true;
+            }
+            '\r' => {}
+            '\n' => {
+                if any || !field.is_empty() || !row.is_empty() {
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                }
+                any = false;
+            }
+            c if c == delim => {
+                row.push(std::mem::take(&mut field));
+                any = true;
+            }
+            c => {
+                field.push(c);
+                any = true;
+            }
+        }
+        if rows.len() > MAX_ROWS {
+            return Err(format!("more than {MAX_ROWS} rows"));
+        }
+    }
+    if quoted {
+        return Err("a quoted field is not closed".into());
+    }
+    if any || !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    let mut it = rows.into_iter();
+    let columns = if header {
+        it.next()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.trim().to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut t = Table {
+        columns,
+        rows: it
+            .map(|r| r.iter().map(|s| Cell::parse(s)).collect())
+            .collect(),
+    };
+    let width = t.rows.iter().map(Vec::len).max().unwrap_or(0);
+    while t.columns.len() < width {
+        t.columns.push(format!("c{}", t.columns.len() + 1));
+    }
+    Ok(t)
+}
+
+fn jsonl(text: &str) -> Result<Table, String> {
+    let mut t = Table::default();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Json::Obj(fields) = json::parse(line).map_err(|e| format!("line {}: {e}", n + 1))?
+        else {
+            return Err(format!("line {}: a record is a JSON object", n + 1));
+        };
+        let mut row = vec![Cell::Empty; t.columns.len()];
+        for (k, v) in fields {
+            let c = match t.columns.iter().position(|c| *c == k) {
+                Some(c) => c,
+                None => {
+                    t.columns.push(k);
+                    row.push(Cell::Empty);
+                    t.columns.len() - 1
+                }
+            };
+            row[c] = match v {
+                Json::Num(x) if x.is_finite() => Cell::Num(x),
+                Json::Str(s) => Cell::Text(s),
+                Json::Bool(b) => Cell::Text(b.to_string()),
+                Json::Null | Json::Num(_) => Cell::Empty,
+                v => Cell::Text(v.encode()),
+            };
+        }
+        t.rows.push(row);
+        if t.rows.len() > MAX_ROWS {
+            return Err(format!("more than {MAX_ROWS} records"));
+        }
+    }
+    Ok(t)
+}
+
+/// A file a reference names in the served tree: its bytes, content id and
+/// path.
+fn read_file(live: &mut Live, r: &Ref, what: &str) -> Result<(Vec<u8>, Id, String), String> {
+    match (&r.kind, &r.loc) {
+        (RefKind::File, Loc::Path { path, rev: None }) => {
+            let path = norm(path);
+            match live.stat(&path)? {
+                Some((Kind::File, id)) => Ok((live.read(&id)?.to_vec(), id, path)),
+                Some(_) => Err(format!("{what}: {path} is a folder")),
+                None => Err(format!("{what}: no file {path}")),
+            }
+        }
+        (RefKind::File, Loc::Id(id)) => Ok((live.read(id)?.to_vec(), *id, format!("id:{id}"))),
+        (RefKind::File, Loc::Path { rev: Some(_), .. }) => Err(format!(
+            "{what}: PATH@REV is not read here; replay.over: versions draws a file's commits"
+        )),
+        _ => Err(format!(
+            "{what}: {r} is not a file of this tree (file:PATH or file:id:HEX)"
+        )),
+    }
+}
+
+/// A `corpus:` folder's files in name order (depth first), unread: a log
+/// kept as segments, and the content id of the listing.
+fn corpus_files(
+    live: &mut Live,
+    path: &str,
+    what: &str,
+) -> Result<(Vec<(String, Id)>, Id), String> {
+    let path = norm(path);
+    let Some((Kind::Tree, root)) = live.stat(&path)? else {
+        return Err(format!("{what}: no folder {path}"));
+    };
+    let mut out = Vec::new();
+    let mut names = String::new();
+    let mut stack = vec![(path.clone(), root)];
+    while let Some((dir, id)) = stack.pop() {
+        let entries = live.entries(&id)?;
+        let mut subdirs = Vec::new();
+        let mut sorted: Vec<_> = entries.iter().collect();
+        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        for e in sorted {
+            let p = format!("{dir}/{}", e.name);
+            match e.kind {
+                Kind::Tree => subdirs.push((p, e.id)),
+                Kind::File => {
+                    if out.len() == MAX_SEGMENTS {
+                        return Err(format!("{what}: more than {MAX_SEGMENTS} files in {path}"));
+                    }
+                    writeln!(names, "{p} {}", e.id).unwrap();
+                    out.push((p, e.id));
+                }
+                _ => {}
+            }
+        }
+        stack.extend(subdirs.into_iter().rev());
+    }
+    Ok((out, Id::of(names.as_bytes())))
+}
+
+/// A `corpus:` folder's files concatenated, a newline after each.
+fn read_corpus(live: &mut Live, path: &str, what: &str) -> Result<(Vec<u8>, Id), String> {
+    let (files, id) = corpus_files(live, path, what)?;
+    let mut out = Vec::new();
+    for (_, f) in files {
+        let b = live.read(&f)?;
+        out.extend_from_slice(&b);
+        if !b.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    }
+    Ok((out, id))
+}
+
+/// How one source turns bytes into a table.
+#[derive(Clone, Debug)]
+enum Reader {
+    Plain {
+        loader: String,
+        delimiter: char,
+        header: bool,
+    },
+    Output {
+        spec_path: String,
+        projection: Option<(String, Projection)>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct Projection {
+    how: String,
+    fields: Vec<String>,
+    by: Option<String>,
+    sum: Vec<String>,
+    mean: Vec<String>,
+    count: bool,
+    wheres: Vec<(String, Value)>,
+}
+
+impl Reader {
+    fn table(&self, bytes: &[u8], what: &str) -> Result<Table, String> {
+        let text = std::str::from_utf8(bytes).map_err(|_| format!("{what} is not UTF-8 text"))?;
+        match self {
+            Reader::Plain {
+                loader,
+                delimiter,
+                header,
+            } => match loader.as_str() {
+                "csv" => delimited(text, *delimiter, true, *header),
+                "tsv" => delimited(text, '\t', false, *header),
+                _ => jsonl(text),
+            }
+            .map_err(|e| format!("{what}: {e}")),
+            Reader::Output {
+                spec_path,
+                projection,
+            } => {
+                let p = projection.as_ref().map(|(_, p)| p);
+                let what = match projection {
+                    Some((name, _)) => format!("{spec_path} projection {name}"),
+                    None => format!("{spec_path} log"),
+                };
+                let mut f = Fold::default();
+                f.add(jsonl(text).map_err(|e| format!("{spec_path} log: {e}"))?, p);
+                f.table(p).map_err(|e| format!("{what}: {e}"))
+            }
+        }
+    }
+}
+
+/// What a projection holds after some segments of its log: the fields the
+/// records had, the rows kept (the log itself, a series, the latest record
+/// per key) or the running totals of a group. Folding segment after
+/// segment gives the same state as folding them as one, so a stream that
+/// folds each segment once and a batch that folds the whole log agree.
+#[derive(Clone, Debug, Default)]
+struct Fold {
+    rows: Table,
+    at: BTreeMap<String, usize>,
+    order: Vec<(String, Cell)>,
+    acc: BTreeMap<String, Acc>,
+}
+
+/// A group's running count, its sums and its (sum, count) means.
+type Acc = (f64, Vec<f64>, Vec<(f64, f64)>);
+
+impl Fold {
+    fn add(&mut self, seg: Table, p: Option<&Projection>) {
+        let field = |name: &str| seg.columns.iter().position(|c| c == name);
+        let cell =
+            |r: usize, name: &str| field(name).map_or(Cell::Empty, |c| seg.get(r, c).clone());
+        // The fields every record had, in the order first seen.
+        for c in &seg.columns {
+            if !self.rows.columns.contains(c) {
+                self.rows.columns.push(c.clone());
+            }
+        }
+        let wheres = p.map_or(&[][..], |p| &p.wheres[..]);
+        let how = p.map_or("series", |p| p.how.as_str());
+        for r in 0..seg.rows.len() {
+            let keep = wheres.iter().all(|(f, want)| match want {
+                Value::List(vs) => vs.iter().any(|w| cell(r, f).equals(w)),
+                w => cell(r, f).equals(w),
+            });
+            if !keep {
+                continue;
+            }
+            match how {
+                "series" | "latest" => {
+                    let row: Vec<Cell> = self.rows.columns.iter().map(|c| cell(r, c)).collect();
+                    if how == "series" {
+                        self.rows.rows.push(row);
+                        continue;
+                    }
+                    let k = cell(r, p.and_then(|p| p.by.as_deref()).unwrap_or("")).label();
+                    match self.at.get(&k) {
+                        Some(&i) => self.rows.rows[i] = row,
+                        None => {
+                            self.at.insert(k, self.rows.rows.len());
+                            self.rows.rows.push(row);
+                        }
+                    }
+                }
+                _ => {
+                    let p = p.unwrap();
+                    let by = cell(r, p.by.as_deref().unwrap_or(""));
+                    let k = by.label();
+                    let e = self.acc.entry(k.clone()).or_insert_with(|| {
+                        self.order.push((k, by));
+                        (0.0, vec![0.0; p.sum.len()], vec![(0.0, 0.0); p.mean.len()])
+                    });
+                    e.0 += 1.0;
+                    for (i, f) in p.sum.iter().enumerate() {
+                        e.1[i] += cell(r, f).num().unwrap_or(0.0);
+                    }
+                    for (i, f) in p.mean.iter().enumerate() {
+                        if let Some(x) = cell(r, f).num() {
+                            e.2[i].0 += x;
+                            e.2[i].1 += 1.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn table(&self, p: Option<&Projection>) -> Result<Table, String> {
+        let seen = &self.rows.columns;
+        let need = |f: &str, what: &str| {
+            if seen.iter().any(|c| c == f) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{what}: no field {f:?}; fields: {}",
+                    seen.join(", ")
+                ))
+            }
+        };
+        let Some(p) = p else {
+            return Ok(self.rows.clone());
+        };
+        for (f, _) in &p.wheres {
+            need(f, "where")?;
+        }
+        if p.how != "series" {
+            need(p.by.as_deref().ok_or(format!("{} needs by", p.how))?, "by")?;
+        }
+        if p.how != "group" {
+            if p.fields.is_empty() {
+                return Ok(self.rows.clone());
+            }
+            let cols = p
+                .fields
+                .iter()
+                .map(|f| self.rows.col(f, "fields"))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(Table {
+                columns: p.fields.clone(),
+                rows: (0..self.rows.rows.len())
+                    .map(|r| cols.iter().map(|c| self.rows.get(r, *c).clone()).collect())
+                    .collect(),
+            });
+        }
+        for f in p.sum.iter().chain(&p.mean) {
+            need(f, "sum or mean")?;
+        }
+        let mut columns = vec![p.by.clone().unwrap()];
+        if p.count {
+            columns.push("count".into());
+        }
+        columns.extend(p.sum.iter().map(|f| format!("sum_{f}")));
+        columns.extend(p.mean.iter().map(|f| format!("mean_{f}")));
+        let rows = self
+            .order
+            .iter()
+            .map(|(k, cell)| {
+                let (n, s, m) = &self.acc[k];
+                let mut row = vec![cell.clone()];
+                if p.count {
+                    row.push(Cell::Num(*n));
+                }
+                row.extend(s.iter().map(|x| Cell::Num(*x)));
+                row.extend(m.iter().map(|(t, n)| {
+                    if *n > 0.0 {
+                        Cell::Num(t / n)
+                    } else {
+                        Cell::Empty
+                    }
+                }));
+                row
+            })
+            .collect();
+        Ok(Table { columns, rows })
+    }
+}
+
+/// Projection states by the log prefix they cover (E560 `dataflow:
+/// stream`): the key after segment i is the key after segment i-1 and
+/// segment i's content id, so a log that grew by one segment finds the
+/// state of the log before it and folds the one new segment. Kept in
+/// memory for this process; storing them is E564's question.
+static FOLDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Id, Fold>>> =
+    std::sync::OnceLock::new();
+/// States kept at once; all are dropped past this.
+const MAX_FOLDS: usize = 256;
+
+/// The segments of an output's log folded for one projection: in `stream`,
+/// from the longest prefix already folded; in `batch`, from the start.
+/// Answers the table and how many segments were folded (read) this time.
+fn fold_log(
+    live: &mut Live,
+    start: Id,
+    segments: &[(String, Id)],
+    p: Option<&Projection>,
+    stream: bool,
+    what: &str,
+) -> Result<(Table, usize), String> {
+    let mut keys = Vec::with_capacity(segments.len());
+    let mut k = start;
+    for (_, id) in segments {
+        k = Id::of(format!("{k}{id}").as_bytes());
+        keys.push(k);
+    }
+    let folds = FOLDS.get_or_init(Default::default);
+    let (mut state, from) = match stream {
+        true => {
+            let cached = folds.lock().unwrap();
+            (0..keys.len())
+                .rev()
+                .find_map(|i| cached.get(&keys[i]).map(|f| (f.clone(), i + 1)))
+                .unwrap_or_default()
+        }
+        false => (Fold::default(), 0),
+    };
+    for (path, id) in &segments[from..] {
+        let b = live.read(id)?;
+        let text = std::str::from_utf8(&b).map_err(|_| format!("{what}: {path} is not UTF-8"))?;
+        state.add(jsonl(text).map_err(|e| format!("{what}: {path}: {e}"))?, p);
+    }
+    let table = state.table(p).map_err(|e| format!("{what}: {e}"))?;
+    if stream && from < segments.len() {
+        let mut cached = folds.lock().unwrap();
+        if cached.len() >= MAX_FOLDS {
+            cached.clear();
+        }
+        cached.insert(*keys.last().unwrap(), state);
+    }
+    Ok((table, segments.len() - from))
+}
+
+/// One loaded source: its table now, the reader that made it, the file
+/// whose commits `replay.over: versions` walks (if it is one file) and the
+/// content ids it was read from.
+struct Source {
+    reader: Reader,
+    table: Table,
+    /// An output's dataflow, and of its log's segments, how many were
+    /// folded for this read and how many there are.
+    flow: Option<(String, usize, usize)>,
+    versioned: Option<String>,
+    ids: Vec<(String, Id)>,
+    wheres: Vec<(String, Value)>,
+    limit: Option<usize>,
+}
+
+impl Source {
+    fn finish(&self, mut t: Table, what: &str) -> Result<Table, String> {
+        t.filter(&self.wheres, what)?;
+        if let Some(n) = self.limit {
+            t.rows.truncate(n);
+        }
+        Ok(t)
+    }
+}
+
+fn load_source(live: &mut Live, name: &str, e: &BTreeMap<String, Value>) -> Result<Source, String> {
+    let what = format!("source {name}");
+    let key = |k: &str| e.get(&format!("source.{name}.{k}"));
+    let Some(Value::Ref(from)) = key("from") else {
+        return Err(format!("{what}: give source.{name}.from"));
+    };
+    let ext_loader = |p: &str| match p.rsplit_once('.').map(|(_, x)| x) {
+        Some("csv") => "csv",
+        Some("tsv" | "tab") => "tsv",
+        Some("yaml" | "yml") => "output",
+        _ => "jsonl",
+    };
+    let path_of = |r: &Ref| match &r.loc {
+        Loc::Path { path, .. } => norm(path),
+        _ => String::new(),
+    };
+    let loader = key("as")
+        .and_then(text_of)
+        .unwrap_or_else(|| ext_loader(&path_of(from)).to_string());
+    let wheres: Vec<(String, Value)> = e
+        .iter()
+        .filter_map(|(k, v)| {
+            k.strip_prefix(&format!("source.{name}.where."))
+                .map(|f| (f.to_string(), v.clone()))
+        })
+        .collect();
+    let limit = match key("limit") {
+        Some(Value::Num(n)) if *n >= 0.0 => Some(*n as usize),
+        _ => None,
+    };
+    let mut ids = Vec::new();
+    let (mut flow, mut folded) = (None, None);
+    let (reader, bytes, versioned) = if loader == "output" {
+        let (b, id, spec_path) = read_file(live, from, &what)?;
+        ids.push((format!("output:{spec_path}"), id));
+        let text = String::from_utf8(b).map_err(|_| format!("{what}: {spec_path} is not text"))?;
+        let spec = Spec::parse(&text).map_err(|e| format!("{spec_path}: {e}"))?;
+        if spec.kind != SpecKind::Output {
+            return Err(format!(
+                "{what}: {spec_path} is a {}, not an Output",
+                spec.kind.name()
+            ));
+        }
+        check(OUTPUT_KEYS, "Output", &spec).map_err(|e| format!("{spec_path}: {e}"))?;
+        let names: BTreeSet<String> = spec
+            .entries
+            .keys()
+            .filter_map(|k| {
+                k.strip_prefix("projection.")?
+                    .split_once('.')
+                    .map(|(n, _)| n.to_string())
+            })
+            .collect();
+        let chosen = match key("projection").and_then(text_of) {
+            Some(p) if p == "log" => None,
+            Some(p) if names.contains(&p) => Some(p),
+            Some(p) => {
+                return Err(format!(
+                    "{what}: {spec_path} has no projection {p}; it has {} (or log)",
+                    names.iter().cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            None if names.len() == 1 => names.iter().next().cloned(),
+            None if names.is_empty() => None,
+            None => {
+                return Err(format!(
+                    "{what}: name source.{name}.projection: one of {}",
+                    names.iter().cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        };
+        let projection = chosen.map(|p| {
+            let g = |k: &str| spec.entries.get(&format!("projection.{p}.{k}"));
+            let how = g("as").and_then(text_of).unwrap_or_else(|| "series".into());
+            let proj = Projection {
+                how,
+                fields: g("fields").map(texts_of).unwrap_or_default(),
+                by: g("by").and_then(text_of),
+                sum: g("sum").map(texts_of).unwrap_or_default(),
+                mean: g("mean").map(texts_of).unwrap_or_default(),
+                count: !matches!(g("count"), Some(Value::Bool(false))),
+                wheres: spec
+                    .entries
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        k.strip_prefix(&format!("projection.{p}.where."))
+                            .map(|f| (f.to_string(), v.clone()))
+                    })
+                    .collect(),
+            };
+            (p, proj)
+        });
+        let Some(Value::Ref(log)) = spec.entries.get("log") else {
+            return Err(format!("{spec_path}: give log: file:PATH or corpus:PATH"));
+        };
+        let log_what = format!("{spec_path} log");
+        let (segments, versioned) = match (&log.kind, &log.loc) {
+            (RefKind::Corpus, Loc::Path { path, rev: None }) => {
+                let (files, id) = corpus_files(live, path, &log_what)?;
+                ids.push((format!("log:{}", norm(path)), id));
+                (files, None)
+            }
+            _ => {
+                let (_, id, p) = read_file(live, log, &log_what)?;
+                ids.push((format!("log:{p}"), id));
+                (vec![(p.clone(), id)], Some(p))
+            }
+        };
+        let stream = !matches!(
+            spec.entries.get("dataflow").and_then(text_of).as_deref(),
+            Some("batch")
+        );
+        // The chain starts from the output spec and the projection read.
+        let start = Id::of(
+            format!(
+                "ikam E560 fold\n{}\n{:?}\n",
+                spec.text(),
+                projection.as_ref().map(|(n, _)| n)
+            )
+            .as_bytes(),
+        );
+        let (t, n) = fold_log(
+            live,
+            start,
+            &segments,
+            projection.as_ref().map(|(_, p)| p),
+            stream,
+            &log_what,
+        )?;
+        flow = Some((
+            if stream { "stream" } else { "batch" }.to_string(),
+            n,
+            segments.len(),
+        ));
+        folded = Some(t);
+        (
+            Reader::Output {
+                spec_path,
+                projection,
+            },
+            Vec::new(),
+            versioned,
+        )
+    } else {
+        let delimiter = match key("delimiter").and_then(text_of) {
+            Some(d) if d.chars().count() == 1 => d.chars().next().unwrap(),
+            Some(d) => return Err(format!("{what}: delimiter {d:?} is one character")),
+            None => ',',
+        };
+        let header = !matches!(key("header"), Some(Value::Bool(false)));
+        let (bytes, versioned, id) = match (&from.kind, &from.loc) {
+            (RefKind::Corpus, Loc::Path { path, rev: None }) => {
+                let (b, id) = read_corpus(live, path, &what)?;
+                (b, None, (format!("corpus:{}", norm(path)), id))
+            }
+            _ => {
+                let (b, id, p) = read_file(live, from, &what)?;
+                (b, Some(p.clone()), (format!("file:{p}"), id))
+            }
+        };
+        ids.push(id);
+        (
+            Reader::Plain {
+                loader,
+                delimiter,
+                header,
+            },
+            bytes,
+            versioned,
+        )
+    };
+    let mut s = Source {
+        flow,
+        table: Table::default(),
+        reader,
+        versioned,
+        ids,
+        wheres,
+        limit,
+    };
+    let t = match folded {
+        Some(t) => t,
+        None => s.reader.table(&bytes, &what)?,
+    };
+    s.table = s.finish(t, &what)?;
+    Ok(s)
+}
+
+// ---- layers and scales --------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mark {
+    Line,
+    Point,
+    Bar,
+    Area,
+    Table,
+}
+
+impl Mark {
+    fn parse(s: &str) -> Mark {
+        match s {
+            "point" => Mark::Point,
+            "bar" => Mark::Bar,
+            "area" => Mark::Area,
+            "table" => Mark::Table,
+            _ => Mark::Line,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Mark::Line => "line",
+            Mark::Point => "point",
+            Mark::Bar => "bar",
+            Mark::Area => "area",
+            Mark::Table => "table",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Layer {
+    name: String,
+    data: String,
+    mark: Mark,
+    x: Option<String>,
+    y: Option<String>,
+    agg: String,
+    color: Option<String>,
+    label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum X {
+    Num(f64),
+    Cat(String),
+}
+
+#[derive(Clone, Debug)]
+struct Series {
+    layer: usize,
+    name: String,
+    pts: Vec<(X, f64)>,
+}
+
+fn layers(e: &BTreeMap<String, Value>, sources: &[String]) -> Result<Vec<Layer>, String> {
+    let only = || {
+        if sources.len() == 1 {
+            Ok(sources[0].clone())
+        } else {
+            Err(format!(
+                "name the source to draw with data: (one of {})",
+                sources.join(", ")
+            ))
+        }
+    };
+    let txt = |k: &str| e.get(k).and_then(text_of);
+    let names: BTreeSet<String> = e
+        .keys()
+        .filter_map(|k| {
+            k.strip_prefix("layer.")?
+                .split_once('.')
+                .map(|(n, _)| n.to_string())
+        })
+        .collect();
+    let mut out = Vec::new();
+    if e.contains_key("mark") || names.is_empty() {
+        out.push(Layer {
+            name: "main".into(),
+            data: match txt("data") {
+                Some(d) => d,
+                None => only()?,
+            },
+            mark: Mark::parse(&txt("mark").unwrap_or_else(|| "line".into())),
+            x: txt("x.field"),
+            y: txt("y.field"),
+            agg: txt("y.aggregate").unwrap_or_else(|| "none".into()),
+            color: txt("color.field"),
+            label: None,
+        });
+    }
+    for n in names {
+        let l = |k: &str| txt(&format!("layer.{n}.{k}"));
+        out.push(Layer {
+            data: match l("data").or_else(|| txt("data")) {
+                Some(d) => d,
+                None => only()?,
+            },
+            mark: Mark::parse(&l("mark").unwrap_or_else(|| "line".into())),
+            x: l("x.field").or_else(|| txt("x.field")),
+            y: l("y.field").or_else(|| txt("y.field")),
+            agg: l("y.aggregate").unwrap_or_else(|| "none".into()),
+            color: l("color.field"),
+            label: l("label"),
+            name: n,
+        });
+    }
+    for l in &out {
+        if !sources.contains(&l.data) {
+            return Err(format!(
+                "layer {}: no source {} (sources: {})",
+                l.name,
+                l.data,
+                sources.join(", ")
+            ));
+        }
+        if l.mark == Mark::Table && out.len() > 1 {
+            return Err("a table is a view of its own, not a layer".into());
+        }
+        if l.mark != Mark::Table {
+            if l.x.is_none() {
+                return Err(format!("layer {}: give x.field", l.name));
+            }
+            if l.y.is_none() && l.agg != "count" {
+                return Err(format!(
+                    "layer {}: give y.field (or y.aggregate: count)",
+                    l.name
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The series a layer draws from a table: one per color value (or one), in
+/// the order they first appear, with aggregated points where it asks.
+fn series(
+    l: &Layer,
+    li: usize,
+    t: &Table,
+    numeric_x: bool,
+    many_layers: bool,
+) -> Result<Vec<Series>, String> {
+    let what = format!("layer {}", l.name);
+    let xc = t.col(l.x.as_ref().unwrap(), &what)?;
+    let yc = l.y.as_ref().map(|y| t.col(y, &what)).transpose()?;
+    let cc = l.color.as_ref().map(|c| t.col(c, &what)).transpose()?;
+    let base = if many_layers || l.color.is_none() {
+        l.label.clone().unwrap_or_else(|| {
+            if many_layers {
+                l.name.clone()
+            } else {
+                String::new()
+            }
+        })
+    } else {
+        String::new()
+    };
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: BTreeMap<String, Vec<(String, X, Option<f64>)>> = BTreeMap::new();
+    for r in 0..t.rows.len() {
+        let xv = t.get(r, xc);
+        let x = if numeric_x {
+            match xv.num() {
+                Some(n) => X::Num(n),
+                None => continue,
+            }
+        } else {
+            match xv {
+                Cell::Empty => continue,
+                c => X::Cat(c.label()),
+            }
+        };
+        let y = yc.and_then(|c| t.get(r, c).num());
+        let name = match cc {
+            Some(c) => {
+                let v = t.get(r, c).label();
+                if base.is_empty() {
+                    v
+                } else {
+                    format!("{base}: {v}")
+                }
+            }
+            None => base.clone(),
+        };
+        if !groups.contains_key(&name) {
+            order.push(name.clone());
+        }
+        let xk = match &x {
+            X::Num(n) => format!("n{n}"),
+            X::Cat(s) => format!("c{s}"),
+        };
+        groups.entry(name).or_default().push((xk, x, y));
+    }
+    let mut out = Vec::new();
+    for name in order {
+        let rows = &groups[&name];
+        let mut pts: Vec<(X, f64)> = Vec::new();
+        if l.agg == "none" {
+            pts.extend(
+                rows.iter()
+                    .filter_map(|(_, x, y)| y.map(|y| (x.clone(), y))),
+            );
+        } else {
+            let mut xorder: Vec<(String, X)> = Vec::new();
+            let mut acc: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+            let mut counts: BTreeMap<String, f64> = BTreeMap::new();
+            for (k, x, y) in rows {
+                if !counts.contains_key(k) {
+                    xorder.push((k.clone(), x.clone()));
+                }
+                *counts.entry(k.clone()).or_default() += 1.0;
+                if let Some(y) = y {
+                    acc.entry(k.clone()).or_default().push(*y);
+                }
+            }
+            for (k, x) in xorder {
+                let ys = acc.get(&k).cloned().unwrap_or_default();
+                let v = match l.agg.as_str() {
+                    "count" => Some(counts[&k]),
+                    _ if ys.is_empty() => None,
+                    "sum" => Some(ys.iter().sum()),
+                    "mean" => Some(ys.iter().sum::<f64>() / ys.len() as f64),
+                    "min" => ys.iter().cloned().reduce(f64::min),
+                    _ => ys.iter().cloned().reduce(f64::max),
+                };
+                if let Some(v) = v {
+                    pts.push((x, v));
+                }
+            }
+        }
+        if numeric_x && matches!(l.mark, Mark::Line | Mark::Area) {
+            pts.sort_by(|a, b| match (&a.0, &b.0) {
+                (X::Num(p), X::Num(q)) => p.total_cmp(q),
+                _ => std::cmp::Ordering::Equal,
+            });
+        }
+        out.push(Series {
+            layer: li,
+            name,
+            pts,
+        });
+    }
+    Ok(out)
+}
+
+/// A linear axis: its domain and ticks.
+#[derive(Clone, Debug)]
+struct Axis {
+    lo: f64,
+    hi: f64,
+    ticks: Vec<f64>,
+    decimals: usize,
+}
+
+fn axis(
+    mut lo: f64,
+    mut hi: f64,
+    fixed_lo: Option<f64>,
+    fixed_hi: Option<f64>,
+    zero: bool,
+) -> Axis {
+    if !lo.is_finite() || !hi.is_finite() {
+        (lo, hi) = (0.0, 1.0);
+    }
+    if zero {
+        lo = lo.min(0.0);
+        hi = hi.max(0.0);
+    }
+    if let Some(v) = fixed_lo {
+        lo = v;
+    }
+    if let Some(v) = fixed_hi {
+        hi = v;
+    }
+    if hi < lo {
+        std::mem::swap(&mut lo, &mut hi);
+    }
+    if hi - lo < 1e-12 {
+        let d = if lo.abs() > 1e-12 {
+            lo.abs() * 0.1
+        } else {
+            1.0
+        };
+        if fixed_lo.is_none() {
+            lo -= d;
+        }
+        if fixed_hi.is_none() {
+            hi += d;
+        }
+        if hi - lo < 1e-12 {
+            hi = lo + 1.0;
+        }
+    }
+    let raw = (hi - lo) / 5.0;
+    let mag = 10f64.powf(raw.log10().floor());
+    let step = [1.0, 2.0, 5.0, 10.0]
+        .iter()
+        .map(|m| m * mag)
+        .find(|s| *s >= raw)
+        .unwrap_or(10.0 * mag);
+    if fixed_lo.is_none() {
+        lo = (lo / step).floor() * step;
+    }
+    if fixed_hi.is_none() {
+        hi = (hi / step).ceil() * step;
+    }
+    let mut ticks = Vec::new();
+    let mut t = (lo / step).ceil() * step;
+    while t <= hi + step * 1e-9 && ticks.len() < 24 {
+        ticks.push(if t.abs() < step * 1e-9 { 0.0 } else { t });
+        t += step;
+    }
+    let decimals = if step >= 1.0 {
+        0
+    } else {
+        (-step.log10() - 1e-9).ceil() as usize
+    };
+    Axis {
+        lo,
+        hi,
+        ticks,
+        decimals,
+    }
+}
+
+/// A number as short plain text, the same on every machine.
+fn plain(n: f64) -> String {
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        return format!("{}", n as i64);
+    }
+    let s = format!("{n:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
+}
+
+fn tick_text(v: f64, decimals: usize) -> String {
+    let s = format!("{v:.decimals$}");
+    if s.trim_start_matches('-')
+        .chars()
+        .all(|c| c == '0' || c == '.')
+    {
+        s.trim_start_matches('-').to_string()
+    } else {
+        s
+    }
+}
+
+/// A coordinate, two decimals, no trailing zeros.
+fn f(v: f64) -> String {
+    let s = format!("{v:.2}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
+}
+
+// ---- the view -----------------------------------------------------------
+
+/// A slider the page shows: it sets `key` to a number.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Knob {
+    pub name: String,
+    pub label: String,
+    pub key: String,
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+    pub value: f64,
+    /// Whether the spec (or the design) gives the key a value; if not, the
+    /// view draws as if there were no slider, and `value` is where it starts.
+    pub set: bool,
+}
+
+/// A drawn view.
+#[derive(Clone, Debug)]
+pub struct Drawn {
+    pub svg: String,
+    /// The content id of what it was drawn from (spec, inputs, frame).
+    pub key: Id,
+    pub title: String,
+    /// Replay frames by label, oldest first; empty without `replay`.
+    pub frames: Vec<String>,
+    pub frame: usize,
+    pub knobs: Vec<Knob>,
+    /// Each output source's dataflow: (source, stream or batch, segments
+    /// folded for this drawing, segments in its log).
+    pub flows: Vec<(String, String, usize, usize)>,
+}
+
+struct Prepared {
+    spec: Spec,
+    design: Design,
+    title: String,
+    width: f64,
+    height: f64,
+    layers: Vec<Layer>,
+    /// Each source's table for the frame shown, and every frame's rows (for
+    /// the axes a replay keeps still).
+    tables: BTreeMap<String, Table>,
+    all: BTreeMap<String, Vec<Table>>,
+    frames: Vec<String>,
+    frame: usize,
+    knobs: Vec<Knob>,
+    flows: Vec<(String, String, usize, usize)>,
+    key: Id,
+}
+
+/// `set`: key=value pairs (a page's sliders) laid over the spec's entries.
+fn overrides(spec: &mut Spec, set: &[(String, String)]) -> Result<(), String> {
+    for (k, v) in set {
+        let Some((_, t)) = lookup(VIEW_KEYS, k) else {
+            return Err(format!("set.{k}: not a View key"));
+        };
+        let value = match v.parse::<f64>() {
+            Ok(n) if n.is_finite() => Value::Num(n),
+            _ if v == "true" || v == "false" => Value::Bool(v == "true"),
+            _ => Value::Str(v.clone()),
+        };
+        type_ok(t, &value).map_err(|e| format!("set.{k}: {e}"))?;
+        if let Some(token) = k.strip_prefix("style.") {
+            token_type(token)
+                .and_then(|t| type_ok(t, &value))
+                .map_err(|e| format!("set.{k}: {e}"))?;
+        }
+        spec.entries.insert(k.clone(), value);
+    }
+    Ok(())
+}
+
+fn prepare(
+    live: &mut Live,
+    text: &str,
+    set: &[(String, String)],
+    frame: Option<usize>,
+) -> Result<Prepared, String> {
+    let mut spec = Spec::parse(text).map_err(|e| e.to_string())?;
+    if spec.kind != SpecKind::View {
+        return Err(format!("this is a {}, not a View", spec.kind.name()));
+    }
+    if !spec.uses.is_empty() {
+        return Err("a View names its design with design:, not use:".into());
+    }
+    check(VIEW_KEYS, "View", &spec)?;
+    overrides(&mut spec, set)?;
+    let e = spec.entries.clone();
+    let mut ids: Vec<(String, Id)> = Vec::new();
+    let mut design = Design::new();
+    if let Some(Value::Ref(r)) = e.get("design") {
+        load_design(live, r, 0, &mut design, &mut ids)?;
+    }
+    for (k, v) in &e {
+        if let Some(token) = k.strip_prefix("style.") {
+            design.set(token, v.clone())?;
+        }
+    }
+    let names: BTreeSet<String> = e
+        .keys()
+        .filter_map(|k| {
+            k.strip_prefix("source.")?
+                .split_once('.')
+                .map(|(n, _)| n.to_string())
+        })
+        .collect();
+    if names.is_empty() {
+        return Err(
+            "give a source: source.<name>.from (and .as: csv, tsv, jsonl or output)".into(),
+        );
+    }
+    let mut sources: BTreeMap<String, Source> = BTreeMap::new();
+    for n in &names {
+        let s = load_source(live, n, &e)?;
+        ids.extend(s.ids.iter().cloned());
+        sources.insert(n.clone(), s);
+    }
+    let names: Vec<String> = names.into_iter().collect();
+    let layers = layers(&e, &names)?;
+    let txt = |k: &str| e.get(k).and_then(text_of);
+    let mut tables: BTreeMap<String, Table> = sources
+        .iter()
+        .map(|(n, s)| (n.clone(), s.table.clone()))
+        .collect();
+    let mut all: BTreeMap<String, Vec<Table>> = sources
+        .iter()
+        .map(|(n, s)| (n.clone(), vec![s.table.clone()]))
+        .collect();
+    let (mut frames, mut chosen) = (Vec::new(), 0);
+    let over = txt("replay.over").unwrap_or_else(|| "field".into());
+    if e.contains_key("replay.field") || over == "versions" {
+        let data = txt("replay.data").unwrap_or_else(|| layers[0].data.clone());
+        let s = sources
+            .get(&data)
+            .ok_or_else(|| format!("replay.data: no source {data}"))?;
+        if over == "versions" {
+            let path = s.versioned.clone().ok_or_else(|| {
+                format!("replay.over: versions walks one file's commits; source {data} is a folder")
+            })?;
+            let mut vs: Vec<(String, Id)> = live
+                .versions(&path)?
+                .into_iter()
+                .rev()
+                .filter_map(|(c, msg, at)| {
+                    at.map(|id| {
+                        let m = msg.lines().next().unwrap_or("").trim();
+                        let m: String = m.chars().take(40).collect();
+                        (format!("{} {m}", &c.to_hex()[..8]).trim().to_string(), id)
+                    })
+                })
+                .collect();
+            if let Some((Kind::File, now)) = live.stat(&path)?
+                && vs.last().map(|(_, id)| *id) != Some(now)
+            {
+                vs.push(("now (not committed)".into(), now));
+            }
+            if vs.len() > MAX_VERSIONS {
+                vs.drain(..vs.len() - MAX_VERSIONS);
+            }
+            chosen = frame
+                .unwrap_or(vs.len().saturating_sub(1))
+                .min(vs.len().saturating_sub(1));
+            let mut every = Vec::new();
+            for (i, (_, id)) in vs.iter().enumerate() {
+                let b = live.read(id)?;
+                let t = s.finish(
+                    s.reader.table(&b, &format!("{path} version {}", i + 1))?,
+                    &data,
+                )?;
+                if i == chosen {
+                    tables.insert(data.clone(), t.clone());
+                }
+                every.push(t);
+            }
+            if vs.is_empty() {
+                return Err(format!("{path} has no versions yet"));
+            }
+            all.insert(data.clone(), every);
+            ids.push(("frame".into(), vs[chosen].1));
+            frames = vs.into_iter().map(|(l, _)| l).collect();
+        } else {
+            let field = txt("replay.field").unwrap();
+            let t = &s.table;
+            let c = t.col(&field, "replay.field")?;
+            let mut nums: Vec<f64> = Vec::new();
+            let mut cats: Vec<String> = Vec::new();
+            let numeric =
+                (0..t.rows.len()).all(|r| matches!(t.get(r, c), Cell::Num(_) | Cell::Empty));
+            for r in 0..t.rows.len() {
+                match t.get(r, c) {
+                    Cell::Num(n) => nums.push(*n),
+                    Cell::Text(s) => cats.push(s.clone()),
+                    Cell::Empty => {}
+                }
+            }
+            let values: Vec<Cell> = if numeric {
+                nums.sort_by(f64::total_cmp);
+                nums.dedup();
+                nums.into_iter().map(Cell::Num).collect()
+            } else {
+                let mut seen = BTreeSet::new();
+                cats.retain(|c| seen.insert(c.clone()));
+                cats.into_iter().map(Cell::Text).collect()
+            };
+            if values.is_empty() {
+                return Err(format!("replay.field: {field} has no values"));
+            }
+            chosen = frame.unwrap_or(values.len() - 1).min(values.len() - 1);
+            let upto = txt("replay.mode").as_deref() != Some("at");
+            let pos = |cell: &Cell| values.iter().position(|v| v == cell);
+            let mut shown = t.clone();
+            shown
+                .rows
+                .retain(|r| match pos(r.get(c).unwrap_or(&Cell::Empty)) {
+                    Some(i) => {
+                        if upto {
+                            i <= chosen
+                        } else {
+                            i == chosen
+                        }
+                    }
+                    None => false,
+                });
+            tables.insert(data.clone(), shown);
+            frames = values
+                .iter()
+                .map(|v| format!("{field} {}", v.label()))
+                .collect();
+        }
+    }
+    let mut knobs = Vec::new();
+    let knob_names: BTreeSet<String> = e
+        .keys()
+        .filter_map(|k| {
+            k.strip_prefix("knob.")?
+                .split_once('.')
+                .map(|(n, _)| n.to_string())
+        })
+        .collect();
+    for n in knob_names {
+        let g = |k: &str| e.get(&format!("knob.{n}.{k}"));
+        let key = g("key")
+            .and_then(text_of)
+            .ok_or_else(|| format!("knob {n}: give key"))?;
+        let numeric = match lookup(VIEW_KEYS, &key) {
+            Some((_, T::Num)) => true,
+            Some((_, T::Any)) if key.starts_with("style.") => token_type(&key[6..])? == T::Num,
+            _ => false,
+        };
+        if !numeric || key.starts_with("knob.") {
+            return Err(format!("knob {n}: {key} is not a numeric View key"));
+        }
+        let num = |k: &str| match g(k) {
+            Some(Value::Num(x)) => Some(*x),
+            _ => None,
+        };
+        let (Some(min), Some(max)) = (num("min"), num("max")) else {
+            return Err(format!("knob {n}: give min and max"));
+        };
+        if max <= min {
+            return Err(format!("knob {n}: max is not above min"));
+        }
+        let step = num("step")
+            .filter(|s| *s > 0.0)
+            .unwrap_or((max - min) / 100.0);
+        let (value, set) = match e.get(&key) {
+            Some(Value::Num(x)) => (*x, true),
+            _ => match key.strip_prefix("style.") {
+                Some(t) => (design.n(t), true),
+                None => ((min + max) / 2.0, false),
+            },
+        };
+        knobs.push(Knob {
+            label: g("label").and_then(text_of).unwrap_or_else(|| n.clone()),
+            name: n,
+            key,
+            min,
+            max,
+            step,
+            value,
+            set,
+        });
+    }
+    let mut canon = format!("ikam view E560\n{}\nframe={chosen}\n", spec.text());
+    for (n, id) in &ids {
+        writeln!(canon, "{n}={id}").unwrap();
+    }
+    let num = |k: &str, d: f64| match e.get(k) {
+        Some(Value::Num(x)) if *x >= 40.0 && *x <= 8000.0 => *x,
+        _ => d,
+    };
+    Ok(Prepared {
+        title: txt("title").unwrap_or_else(|| spec.meta.name.clone().unwrap_or_default()),
+        width: num("width", 640.0),
+        height: num("height", 360.0),
+        design,
+        layers,
+        tables,
+        all,
+        frames,
+        frame: chosen,
+        knobs,
+        flows: sources
+            .iter()
+            .filter_map(|(n, s)| {
+                s.flow
+                    .as_ref()
+                    .map(|(f, a, b)| (n.clone(), f.clone(), *a, *b))
+            })
+            .collect(),
+        key: Id::of(canon.as_bytes()),
+        spec,
+    })
+}
+
+fn text_w(s: &str, size: f64) -> f64 {
+    s.chars().count() as f64 * size * 0.6
+}
+
+/// Draw the view in `text` (a `View` spec) from the served tree, with `set`
+/// laid over its keys, at replay frame `frame` (default the last).
+pub fn draw(
+    live: &mut Live,
+    text: &str,
+    set: &[(String, String)],
+    frame: Option<usize>,
+) -> Result<Drawn, String> {
+    let p = prepare(live, text, set, frame)?;
+    let svg = if p.layers[0].mark == Mark::Table {
+        table_svg(&p)?
+    } else {
+        chart_svg(&p)?
+    };
+    Ok(Drawn {
+        svg,
+        key: p.key,
+        title: p.title,
+        frames: p.frames,
+        frame: p.frame,
+        knobs: p.knobs,
+        flows: p.flows,
+    })
+}
+
+fn svg_open(p: &Prepared, w: f64, h: f64) -> String {
+    let d = &p.design;
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" \
+font-family=\"{ff}\" font-size=\"{fs}\" role=\"img\" aria-label=\"{t}\">\
+<rect width=\"{w}\" height=\"{h}\" fill=\"{bg}\"/>",
+        w = f(w),
+        h = f(h),
+        ff = esc(&d.s("font.family")),
+        fs = f(d.n("font.size")),
+        t = esc(&p.title),
+        bg = esc(&d.s("color.background")),
+    )
+}
+
+fn chart_svg(p: &Prepared) -> Result<String, String> {
+    let d = &p.design;
+    let e = &p.spec.entries;
+    let txt = |k: &str| e.get(k).and_then(text_of);
+    let num = |k: &str| match e.get(k) {
+        Some(Value::Num(x)) => Some(*x),
+        _ => None,
+    };
+    let boolean = |k: &str| match e.get(k) {
+        Some(Value::Bool(b)) => Some(*b),
+        _ => None,
+    };
+    let (fs, ft, pad) = (d.n("font.size"), d.n("font.title"), d.n("space.pad"));
+    let many = p.layers.len() > 1;
+    // The x scale: numbers when asked or when every x value is a number.
+    let numeric_x = match txt("x.type").as_deref() {
+        Some("quantitative") => true,
+        Some(_) => false,
+        None => {
+            !p.layers.iter().any(|l| l.mark == Mark::Bar)
+                && p.layers.iter().all(|l| {
+                    let t = &p.tables[&l.data];
+                    t.col(l.x.as_ref().unwrap(), "x")
+                        .map(|c| (0..t.rows.len()).all(|r| !matches!(t.get(r, c), Cell::Text(_))))
+                        .unwrap_or(false)
+                })
+        }
+    };
+    let mut shown: Vec<Series> = Vec::new();
+    let mut every: Vec<Series> = Vec::new();
+    for (i, l) in p.layers.iter().enumerate() {
+        shown.extend(series(l, i, &p.tables[&l.data], numeric_x, many)?);
+        for t in &p.all[&l.data] {
+            every.extend(series(l, i, t, numeric_x, many)?);
+        }
+    }
+    // Series names, in order, for colors and the legend.
+    let mut names: Vec<String> = Vec::new();
+    for s in every.iter().chain(&shown) {
+        if !names.contains(&s.name) {
+            names.push(s.name.clone());
+        }
+    }
+    let palette = d.palette();
+    let color_of = |name: &str| {
+        let i = names.iter().position(|n| n == name).unwrap_or(0);
+        palette[i % palette.len()].clone()
+    };
+    let mut cats: Vec<String> = Vec::new();
+    let (mut xlo, mut xhi, mut ylo, mut yhi) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for s in &every {
+        for (x, y) in &s.pts {
+            match x {
+                X::Num(n) => {
+                    xlo = xlo.min(*n);
+                    xhi = xhi.max(*n);
+                }
+                X::Cat(c) => {
+                    if !cats.contains(c) {
+                        cats.push(c.clone());
+                    }
+                }
+            }
+            ylo = ylo.min(*y);
+            yhi = yhi.max(*y);
+        }
+    }
+    let filled = p
+        .layers
+        .iter()
+        .any(|l| matches!(l.mark, Mark::Bar | Mark::Area));
+    let yaxis = axis(
+        ylo,
+        yhi,
+        num("y.min"),
+        num("y.max"),
+        boolean("y.zero").unwrap_or(filled),
+    );
+    let xaxis = numeric_x.then(|| {
+        axis(
+            xlo,
+            xhi,
+            num("x.min"),
+            num("x.max"),
+            boolean("x.zero").unwrap_or(false),
+        )
+    });
+    let (w, h) = (p.width, p.height);
+    let title_h = if p.title.is_empty() { 0.0 } else { ft + 10.0 };
+    // Legend rows, wrapped to the width.
+    let legend: Vec<&String> = names.iter().filter(|n| !n.is_empty()).collect();
+    let mut legend_items: Vec<(f64, f64, &String)> = Vec::new();
+    let (mut lx, mut ly) = (pad, pad + title_h);
+    let legend_title = txt("color.title").or_else(|| txt("color.field"));
+    if !legend.is_empty() {
+        if let Some(t) = &legend_title {
+            lx += text_w(t, fs) + 10.0;
+        }
+        for n in &legend {
+            let iw = 16.0 + text_w(n, fs) + 14.0;
+            if lx + iw > w - pad && lx > pad + 1.0 {
+                lx = pad;
+                ly += fs + 8.0;
+            }
+            legend_items.push((lx, ly, n));
+            lx += iw;
+        }
+    }
+    let legend_h = if legend.is_empty() {
+        0.0
+    } else {
+        ly - (pad + title_h) + fs + 10.0
+    };
+    let ylabels: Vec<String> = yaxis
+        .ticks
+        .iter()
+        .map(|t| tick_text(*t, yaxis.decimals))
+        .collect();
+    let ylab_w = ylabels.iter().map(|s| text_w(s, fs)).fold(0.0, f64::max);
+    let ytitle = txt("y.title")
+        .or_else(|| p.layers[0].y.clone())
+        .or_else(|| Some("count".into()))
+        .filter(|s| !s.is_empty());
+    let xtitle = txt("x.title")
+        .or_else(|| p.layers[0].x.clone())
+        .filter(|s| !s.is_empty());
+    let left = pad + if ytitle.is_some() { fs + 8.0 } else { 0.0 } + ylab_w + 8.0;
+    let top = pad + title_h + legend_h + 4.0;
+    let bottom = pad + fs + 8.0 + if xtitle.is_some() { fs + 8.0 } else { 0.0 };
+    let right = pad + 8.0;
+    let (pw, ph) = (w - left - right, h - top - bottom);
+    if pw < 40.0 || ph < 40.0 {
+        return Err("the view is too small for its axes and legend; raise width or height".into());
+    }
+    let sy = |v: f64| top + ph - (v - yaxis.lo) / (yaxis.hi - yaxis.lo) * ph;
+    let band = if numeric_x {
+        0.0
+    } else {
+        pw / cats.len().max(1) as f64
+    };
+    let sx = |x: &X| match (x, &xaxis) {
+        (X::Num(n), Some(a)) => left + (n - a.lo) / (a.hi - a.lo) * pw,
+        (X::Cat(c), _) => {
+            left + band * (cats.iter().position(|k| k == c).unwrap_or(0) as f64 + 0.5)
+        }
+        _ => left,
+    };
+    let clip = format!("v{}", &p.key.to_hex()[..10]);
+    let (text_c, muted, grid, axis_c) = (
+        esc(&d.s("color.text")),
+        esc(&d.s("color.muted")),
+        esc(&d.s("color.grid")),
+        esc(&d.s("color.axis")),
+    );
+    let mut out = svg_open(p, w, h);
+    write!(
+        out,
+        "<defs><clipPath id=\"{clip}\"><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/></clipPath></defs>",
+        f(left),
+        f(top),
+        f(pw),
+        f(ph)
+    )
+    .unwrap();
+    if !p.title.is_empty() {
+        write!(
+            out,
+            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-weight=\"600\" fill=\"{text_c}\">{}</text>",
+            f(pad),
+            f(pad + ft),
+            f(ft),
+            esc(&p.title)
+        )
+        .unwrap();
+    }
+    if !legend.is_empty() {
+        if let Some(t) = &legend_title {
+            write!(
+                out,
+                "<text x=\"{}\" y=\"{}\" fill=\"{muted}\">{}</text>",
+                f(pad),
+                f(pad + title_h + fs),
+                esc(t)
+            )
+            .unwrap();
+        }
+        for (x, y, n) in &legend_items {
+            write!(
+                out,
+                "<rect x=\"{}\" y=\"{}\" width=\"12\" height=\"12\" rx=\"2\" fill=\"{}\"/><text x=\"{}\" y=\"{}\" fill=\"{text_c}\">{}</text>",
+                f(*x),
+                f(y + fs - 10.0),
+                esc(&color_of(n)),
+                f(x + 16.0),
+                f(y + fs),
+                esc(n)
+            )
+            .unwrap();
+        }
+    }
+    // Grid and axes.
+    for (t, label) in yaxis.ticks.iter().zip(&ylabels) {
+        let y = sy(*t);
+        if d.grid() {
+            write!(
+                out,
+                "<line x1=\"{}\" y1=\"{y}\" x2=\"{}\" y2=\"{y}\" stroke=\"{grid}\"/>",
+                f(left),
+                f(left + pw),
+                y = f(y)
+            )
+            .unwrap();
+        }
+        write!(
+            out,
+            "<text x=\"{}\" y=\"{}\" text-anchor=\"end\" fill=\"{muted}\">{}</text>",
+            f(left - 6.0),
+            f(y + fs * 0.35),
+            esc(label)
+        )
+        .unwrap();
+    }
+    match &xaxis {
+        Some(a) => {
+            for t in &a.ticks {
+                let x = sx(&X::Num(*t));
+                if d.grid() {
+                    write!(
+                        out,
+                        "<line x1=\"{x}\" y1=\"{}\" x2=\"{x}\" y2=\"{}\" stroke=\"{grid}\"/>",
+                        f(top),
+                        f(top + ph),
+                        x = f(x)
+                    )
+                    .unwrap();
+                }
+                write!(
+                    out,
+                    "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"{muted}\">{}</text>",
+                    f(x),
+                    f(top + ph + fs + 4.0),
+                    esc(&tick_text(*t, a.decimals))
+                )
+                .unwrap();
+            }
+        }
+        None => {
+            let widest = cats.iter().map(|c| text_w(c, fs) + 6.0).fold(1.0, f64::max);
+            let every_k = ((widest / band.max(1.0)).ceil() as usize).max(1);
+            for (i, c) in cats.iter().enumerate() {
+                if i % every_k != 0 {
+                    continue;
+                }
+                write!(
+                    out,
+                    "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"{muted}\">{}</text>",
+                    f(left + band * (i as f64 + 0.5)),
+                    f(top + ph + fs + 4.0),
+                    esc(c)
+                )
+                .unwrap();
+            }
+        }
+    }
+    write!(
+        out,
+        "<line x1=\"{l}\" y1=\"{b}\" x2=\"{r}\" y2=\"{b}\" stroke=\"{axis_c}\"/><line x1=\"{l}\" y1=\"{t}\" x2=\"{l}\" y2=\"{b}\" stroke=\"{axis_c}\"/>",
+        l = f(left),
+        r = f(left + pw),
+        t = f(top),
+        b = f(top + ph)
+    )
+    .unwrap();
+    if let Some(t) = &xtitle {
+        write!(
+            out,
+            "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"{text_c}\">{}</text>",
+            f(left + pw / 2.0),
+            f(h - pad),
+            esc(t)
+        )
+        .unwrap();
+    }
+    if let Some(t) = &ytitle {
+        let (x, y) = (pad + fs, top + ph / 2.0);
+        write!(
+            out,
+            "<text x=\"{x}\" y=\"{y}\" text-anchor=\"middle\" transform=\"rotate(-90 {x} {y})\" fill=\"{text_c}\">{}</text>",
+            esc(t),
+            x = f(x),
+            y = f(y)
+        )
+        .unwrap();
+    }
+    // Marks, clipped to the plot.
+    write!(out, "<g clip-path=\"url(#{clip})\">").unwrap();
+    let base = sy(yaxis.lo.max(0.0).min(yaxis.hi));
+    let (lw, pr, gap) = (
+        d.n("line.width"),
+        d.n("point.size"),
+        d.n("bar.gap").clamp(0.0, 0.9),
+    );
+    // Bars of one x share the band, one slot per bar series.
+    let bar_series: Vec<&Series> = shown
+        .iter()
+        .filter(|s| p.layers[s.layer].mark == Mark::Bar)
+        .collect();
+    for s in &shown {
+        let c = esc(&color_of(&s.name));
+        match p.layers[s.layer].mark {
+            Mark::Line | Mark::Area => {
+                if s.pts.is_empty() {
+                    continue;
+                }
+                let mut path = String::new();
+                for (i, (x, y)) in s.pts.iter().enumerate() {
+                    write!(
+                        path,
+                        "{}{},{}",
+                        if i == 0 { "M" } else { "L" },
+                        f(sx(x)),
+                        f(sy(*y))
+                    )
+                    .unwrap();
+                }
+                if p.layers[s.layer].mark == Mark::Area {
+                    let (first, last) = (sx(&s.pts[0].0), sx(&s.pts[s.pts.len() - 1].0));
+                    write!(
+                        out,
+                        "<path d=\"{path}L{},{b}L{},{b}Z\" fill=\"{c}\" fill-opacity=\"0.25\" stroke=\"none\"/>",
+                        f(last),
+                        f(first),
+                        b = f(base)
+                    )
+                    .unwrap();
+                }
+                write!(
+                    out,
+                    "<path d=\"{path}\" fill=\"none\" stroke=\"{c}\" stroke-width=\"{}\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>",
+                    f(lw)
+                )
+                .unwrap();
+            }
+            Mark::Point => {
+                for (x, y) in &s.pts {
+                    write!(
+                        out,
+                        "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{c}\"/>",
+                        f(sx(x)),
+                        f(sy(*y)),
+                        f(pr)
+                    )
+                    .unwrap();
+                }
+            }
+            Mark::Bar => {
+                let slots = bar_series.len().max(1) as f64;
+                let slot = bar_series
+                    .iter()
+                    .position(|b| std::ptr::eq(*b, s))
+                    .unwrap_or(0) as f64;
+                let width = if numeric_x {
+                    (pw / 40.0).max(2.0)
+                } else {
+                    band * (1.0 - gap)
+                };
+                let bw = width / slots;
+                for (x, y) in &s.pts {
+                    let x0 = sx(x) - width / 2.0 + slot * bw;
+                    let (y0, y1) = (sy(*y).min(base), sy(*y).max(base));
+                    write!(
+                        out,
+                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{c}\"/>",
+                        f(x0),
+                        f(y0),
+                        f(bw.max(1.0)),
+                        f((y1 - y0).max(0.5))
+                    )
+                    .unwrap();
+                }
+            }
+            Mark::Table => {}
+        }
+    }
+    out.push_str("</g></svg>");
+    Ok(out)
+}
+
+fn table_svg(p: &Prepared) -> Result<String, String> {
+    let d = &p.design;
+    let e = &p.spec.entries;
+    let t = &p.tables[&p.layers[0].data];
+    let cols: Vec<String> = match e.get("table.columns") {
+        Some(v) => texts_of(v),
+        None => t.columns.clone(),
+    };
+    let idx = cols
+        .iter()
+        .map(|c| t.col(c, "table.columns"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let limit = match e.get("table.rows") {
+        Some(Value::Num(n)) if *n >= 1.0 => *n as usize,
+        _ => 50,
+    };
+    let (fs, ft, pad) = (d.n("font.size"), d.n("font.title"), d.n("space.pad"));
+    let title_h = if p.title.is_empty() { 0.0 } else { ft + 10.0 };
+    let shown = t.rows.len().min(limit);
+    let row_h = fs + 10.0;
+    let w = p.width;
+    let more = t.rows.len() > shown;
+    let h = (pad * 2.0 + title_h + row_h * (shown as f64 + 1.0) + if more { row_h } else { 0.0 })
+        .max(p.height.min(200.0));
+    let cw = (w - pad * 2.0) / cols.len().max(1) as f64;
+    let fit = |s: &str| {
+        let max = ((cw - 8.0) / (fs * 0.6)).floor().max(1.0) as usize;
+        if s.chars().count() <= max {
+            s.to_string()
+        } else {
+            let mut c: String = s.chars().take(max.saturating_sub(1)).collect();
+            c.push('…');
+            c
+        }
+    };
+    let (text_c, muted, grid) = (
+        esc(&d.s("color.text")),
+        esc(&d.s("color.muted")),
+        esc(&d.s("color.grid")),
+    );
+    let mut out = svg_open(p, w, h);
+    if !p.title.is_empty() {
+        write!(
+            out,
+            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-weight=\"600\" fill=\"{text_c}\">{}</text>",
+            f(pad),
+            f(pad + ft),
+            f(ft),
+            esc(&p.title)
+        )
+        .unwrap();
+    }
+    let numeric: Vec<bool> = idx
+        .iter()
+        .map(|c| (0..t.rows.len()).all(|r| !matches!(t.get(r, *c), Cell::Text(_))))
+        .collect();
+    let top = pad + title_h;
+    for (i, c) in cols.iter().enumerate() {
+        let (x, anchor) = if numeric[i] {
+            (pad + cw * (i as f64 + 1.0) - 4.0, "end")
+        } else {
+            (pad + cw * i as f64 + 4.0, "start")
+        };
+        write!(
+            out,
+            "<text x=\"{}\" y=\"{}\" text-anchor=\"{anchor}\" font-weight=\"600\" fill=\"{text_c}\">{}</text>",
+            f(x),
+            f(top + row_h - 6.0),
+            esc(&fit(c))
+        )
+        .unwrap();
+    }
+    for r in 0..=shown {
+        let y = top + row_h * (r as f64 + 1.0);
+        write!(
+            out,
+            "<line x1=\"{}\" y1=\"{y}\" x2=\"{}\" y2=\"{y}\" stroke=\"{grid}\"/>",
+            f(pad),
+            f(w - pad),
+            y = f(y)
+        )
+        .unwrap();
+        if r == shown {
+            break;
+        }
+        for (i, c) in idx.iter().enumerate() {
+            let (x, anchor) = if numeric[i] {
+                (pad + cw * (i as f64 + 1.0) - 4.0, "end")
+            } else {
+                (pad + cw * i as f64 + 4.0, "start")
+            };
+            write!(
+                out,
+                "<text x=\"{}\" y=\"{}\" text-anchor=\"{anchor}\" fill=\"{text_c}\">{}</text>",
+                f(x),
+                f(y + row_h - 6.0),
+                esc(&fit(&t.get(r, *c).label()))
+            )
+            .unwrap();
+        }
+    }
+    if more {
+        write!(
+            out,
+            "<text x=\"{}\" y=\"{}\" fill=\"{muted}\">{} more rows (table.rows)</text>",
+            f(pad + 4.0),
+            f(top + row_h * (shown as f64 + 2.0) - 6.0),
+            t.rows.len() - shown
+        )
+        .unwrap();
+    }
+    out.push_str("</svg>");
+    Ok(out)
+}
+
+/// The view as a Vega-Lite spec, data inlined, for any Vega-Lite reader
+/// (a notebook, a chat that renders Vega-Lite).
+pub fn vega_lite(
+    live: &mut Live,
+    text: &str,
+    set: &[(String, String)],
+    frame: Option<usize>,
+) -> Result<String, String> {
+    let p = prepare(live, text, set, frame)?;
+    if p.layers[0].mark == Mark::Table {
+        return Err("a table has no Vega-Lite form; draw it as SVG".into());
+    }
+    let d = &p.design;
+    let e = &p.spec.entries;
+    let txt = |k: &str| e.get(k).and_then(text_of);
+    let num = |k: &str| match e.get(k) {
+        Some(Value::Num(x)) => Some(*x),
+        _ => None,
+    };
+    let s = |v: &str| Json::Str(v.to_string());
+    let scale = |lo: Option<f64>, hi: Option<f64>, zero: Option<bool>| {
+        let mut f = Vec::new();
+        if let (Some(a), Some(b)) = (lo, hi) {
+            f.push((
+                "domain".to_string(),
+                Json::Arr(vec![Json::Num(a), Json::Num(b)]),
+            ));
+        }
+        if let Some(z) = zero {
+            f.push(("zero".to_string(), Json::Bool(z)));
+        }
+        f
+    };
+    let boolean = |k: &str| match e.get(k) {
+        Some(Value::Bool(b)) => Some(*b),
+        _ => None,
+    };
+    let xtype = txt("x.type");
+    let mut layers = Vec::new();
+    for l in &p.layers {
+        let t = &p.tables[&l.data];
+        let used: Vec<String> = [&l.x, &l.y, &l.color]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let cols: Vec<usize> = used
+            .iter()
+            .map(|c| t.col(c, "vega-lite"))
+            .collect::<Result<_, _>>()?;
+        let values = (0..t.rows.len())
+            .map(|r| {
+                Json::Obj(
+                    used.iter()
+                        .zip(&cols)
+                        .map(|(n, c)| {
+                            let v = match t.get(r, *c) {
+                                Cell::Num(x) => Json::Num(*x),
+                                Cell::Text(s) => Json::Str(s.clone()),
+                                Cell::Empty => Json::Null,
+                            };
+                            (n.clone(), v)
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        let numeric_x = match xtype.as_deref() {
+            Some("quantitative") => true,
+            Some(_) => false,
+            None => {
+                l.mark != Mark::Bar
+                    && cols.first().is_some_and(|c| {
+                        (0..t.rows.len()).all(|r| !matches!(t.get(r, *c), Cell::Text(_)))
+                    })
+            }
+        };
+        let mut x = vec![
+            ("field".to_string(), s(l.x.as_ref().unwrap())),
+            (
+                "type".to_string(),
+                s(if numeric_x {
+                    "quantitative"
+                } else {
+                    xtype.as_deref().unwrap_or("nominal")
+                }),
+            ),
+            (
+                "title".to_string(),
+                s(&txt("x.title").unwrap_or_else(|| l.x.clone().unwrap())),
+            ),
+        ];
+        let xs = scale(num("x.min"), num("x.max"), boolean("x.zero"));
+        if !xs.is_empty() && numeric_x {
+            x.push(("scale".into(), Json::Obj(xs)));
+        }
+        let mut y = vec![("type".to_string(), s("quantitative"))];
+        if let Some(f) = &l.y {
+            y.push(("field".into(), s(f)));
+        }
+        if l.agg != "none" {
+            y.push((
+                "aggregate".into(),
+                s(if l.agg == "mean" { "mean" } else { &l.agg }),
+            ));
+        }
+        y.push((
+            "title".into(),
+            s(&txt("y.title")
+                .or_else(|| l.y.clone())
+                .unwrap_or_else(|| "count".into())),
+        ));
+        let ys = scale(num("y.min"), num("y.max"), boolean("y.zero"));
+        if !ys.is_empty() {
+            y.push(("scale".into(), Json::Obj(ys)));
+        }
+        let mut enc = vec![
+            ("x".to_string(), Json::Obj(x)),
+            ("y".to_string(), Json::Obj(y)),
+        ];
+        match &l.color {
+            Some(c) => enc.push((
+                "color".into(),
+                Json::Obj(vec![
+                    ("field".into(), s(c)),
+                    ("type".into(), s("nominal")),
+                    (
+                        "title".into(),
+                        s(&txt("color.title").unwrap_or_else(|| c.clone())),
+                    ),
+                ]),
+            )),
+            None if p.layers.len() > 1 => enc.push((
+                "color".into(),
+                Json::Obj(vec![(
+                    "datum".into(),
+                    s(&l.label.clone().unwrap_or_else(|| l.name.clone())),
+                )]),
+            )),
+            None => {}
+        }
+        let mut mark = vec![(
+            "type".to_string(),
+            s(match l.mark {
+                Mark::Point => "circle",
+                m => m.name(),
+            }),
+        )];
+        match l.mark {
+            Mark::Line => mark.push(("strokeWidth".into(), Json::Num(d.n("line.width")))),
+            Mark::Point => mark.push(("size".into(), Json::Num((d.n("point.size") * 2.0).powi(2)))),
+            Mark::Area => mark.push(("opacity".into(), Json::Num(0.25))),
+            _ => {}
+        }
+        layers.push(Json::Obj(vec![
+            (
+                "data".into(),
+                Json::Obj(vec![("values".into(), Json::Arr(values))]),
+            ),
+            ("mark".into(), Json::Obj(mark)),
+            ("encoding".into(), Json::Obj(enc)),
+        ]));
+    }
+    let axis_cfg = Json::Obj(vec![
+        ("labelColor".into(), s(&d.s("color.muted"))),
+        ("titleColor".into(), s(&d.s("color.text"))),
+        ("gridColor".into(), s(&d.s("color.grid"))),
+        ("domainColor".into(), s(&d.s("color.axis"))),
+        ("tickColor".into(), s(&d.s("color.axis"))),
+        ("grid".into(), Json::Bool(d.grid())),
+        ("labelFontSize".into(), Json::Num(d.n("font.size"))),
+        ("titleFontSize".into(), Json::Num(d.n("font.size"))),
+    ]);
+    let config = Json::Obj(vec![
+        ("background".into(), s(&d.s("color.background"))),
+        ("font".into(), s(&d.s("font.family"))),
+        ("padding".into(), Json::Num(d.n("space.pad"))),
+        (
+            "range".into(),
+            Json::Obj(vec![(
+                "category".into(),
+                Json::Arr(d.palette().iter().map(|c| s(c)).collect()),
+            )]),
+        ),
+        ("axis".into(), axis_cfg),
+        (
+            "legend".into(),
+            Json::Obj(vec![
+                ("labelColor".into(), s(&d.s("color.text"))),
+                ("titleColor".into(), s(&d.s("color.muted"))),
+            ]),
+        ),
+        (
+            "title".into(),
+            Json::Obj(vec![
+                ("color".into(), s(&d.s("color.text"))),
+                ("fontSize".into(), Json::Num(d.n("font.title"))),
+            ]),
+        ),
+    ]);
+    let mut top = vec![
+        (
+            "$schema".to_string(),
+            s("https://vega.github.io/schema/vega-lite/v6.json"),
+        ),
+        ("width".into(), Json::Num(p.width)),
+        ("height".into(), Json::Num(p.height)),
+    ];
+    if !p.title.is_empty() {
+        top.push(("title".into(), s(&p.title)));
+    }
+    if layers.len() == 1 {
+        let Json::Obj(fields) = layers.pop().unwrap() else {
+            unreachable!()
+        };
+        top.extend(fields);
+    } else {
+        top.push(("layer".into(), Json::Arr(layers)));
+    }
+    top.push(("config".into(), config));
+    Ok(Json::Obj(top).encode())
+}
+
+/// The spec's text with `set` written in: the canonical layout (one dotted
+/// key a line), so comments are not kept.
+pub fn with_values(text: &str, set: &[(String, String)]) -> Result<String, String> {
+    let mut spec = Spec::parse(text).map_err(|e| e.to_string())?;
+    if spec.kind != SpecKind::View {
+        return Err(format!("this is a {}, not a View", spec.kind.name()));
+    }
+    check(VIEW_KEYS, "View", &spec)?;
+    overrides(&mut spec, set)?;
+    Ok(spec.text())
+}
+
+/// The keys of each kind, for the page's help.
+pub fn keys_help() -> String {
+    let mut out = String::new();
+    for (kind, table) in [("View", VIEW_KEYS), ("Output", OUTPUT_KEYS)] {
+        writeln!(out, "{kind}:").unwrap();
+        for (k, _, doc) in table {
+            writeln!(out, "  {k}: {doc}").unwrap();
+        }
+    }
+    writeln!(out, "Design (and a View's style.<token>):").unwrap();
+    for (k, _, d) in TOKENS {
+        writeln!(out, "  {k}: default {d}").unwrap();
+    }
+    writeln!(
+        out,
+        "  css.from: a CSS file; css.<token>: \"--property\" takes the token from it"
+    )
+    .unwrap();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live::Op;
+
+    fn live(name: &str, files: &[(&str, &str)]) -> Live {
+        let dir = std::env::temp_dir().join(format!("ikam-viewspec-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut l = Live::open(dir.to_str().unwrap(), "main").unwrap();
+        l.index_all(false).unwrap();
+        put(&mut l, files);
+        l
+    }
+
+    fn put(l: &mut Live, files: &[(&str, &str)]) {
+        l.apply(
+            files
+                .iter()
+                .map(|(p, b)| Op::Put(p.to_string(), b.as_bytes().to_vec()))
+                .collect(),
+        )
+        .unwrap();
+    }
+
+    const CURVES: &str = "step\tsample\tdeflection\tload\n\
+        1\ta\t0\t0\n2\ta\t1.5\t120\n3\ta\t3\t260\n4\ta\t4.5\t300\n\
+        1\tb\t0\t0\n2\tb\t1.2\t150\n3\tb\t2.8\t310\n4\tb\t4.1\t390\n";
+
+    const VIEW: &str = "apiVersion: ikam/v1\nkind: View\nmetadata:\n  name: curves\nspec:\n  \
+        title: Load against deflection\n  source:\n    run:\n      from: file:data/curves.tsv\n  \
+        mark: line\n  x: {field: deflection}\n  y: {field: load, title: Load (N)}\n  color: {field: sample}\n";
+
+    fn count(s: &str, pat: &str) -> usize {
+        s.matches(pat).count()
+    }
+
+    /// Points in each line path, in order.
+    fn points(svg: &str) -> Vec<usize> {
+        svg.split("<path d=\"")
+            .skip(1)
+            .filter(|p| p.contains("stroke-linejoin"))
+            .map(|p| p[..p.find('"').unwrap()].matches(['M', 'L']).count())
+            .collect()
+    }
+
+    #[test]
+    fn draws_a_line_per_series_the_same_every_time() {
+        let mut l = live("line", &[("data/curves.tsv", CURVES)]);
+        let a = draw(&mut l, VIEW, &[], None).unwrap();
+        let b = draw(&mut l, VIEW, &[], None).unwrap();
+        assert_eq!(a.svg, b.svg);
+        assert_eq!(a.key, b.key);
+        assert!(
+            a.svg
+                .starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+        );
+        assert_eq!(count(&a.svg, "stroke-linejoin"), 2, "{}", a.svg);
+        assert!(a.svg.contains(">Load against deflection<"));
+        assert!(a.svg.contains(">Load (N)<"));
+        // The default palette's first two colors, one per sample.
+        assert!(a.svg.contains("stroke=\"#2f6fdd\"") && a.svg.contains("stroke=\"#d1495b\""));
+        // Changed data, another key.
+        put(
+            &mut l,
+            &[("data/curves.tsv", &CURVES.replace("390", "400"))],
+        );
+        assert_ne!(draw(&mut l, VIEW, &[], None).unwrap().key, a.key);
+    }
+
+    #[test]
+    fn designs_set_tokens_from_yaml_and_css() {
+        let design = "apiVersion: ikam/v1\nkind: Design\nmetadata:\n  name: lab\nspec:\n  \
+            css.from: file:designs/tokens.css\n  css.color.background: \"--surface\"\n  \
+            css.palette: [\"--chart-1\", \"--chart-2\"]\n  font.size: 13\n";
+        let css = ":root {\n  --surface: #fafaf7;\n  --brand: #0b6e4f;\n  --chart-1: var(--brand);\n  --chart-2: #c2410c;\n}\n\
+            .dark { --surface: #111111; }\n";
+        let view = VIEW.replace(
+            "  mark: line",
+            "  design: file:designs/lab.yaml\n  style.line.width: 3\n  mark: line",
+        );
+        let mut l = live(
+            "design",
+            &[
+                ("data/curves.tsv", CURVES),
+                ("designs/lab.yaml", design),
+                ("designs/tokens.css", css),
+            ],
+        );
+        let d = draw(&mut l, &view, &[], None).unwrap();
+        assert!(
+            d.svg.contains("fill=\"#fafaf7\""),
+            "the first --surface wins: {}",
+            d.svg
+        );
+        assert!(d.svg.contains("stroke=\"#0b6e4f\"") && d.svg.contains("stroke=\"#c2410c\""));
+        assert!(d.svg.contains("font-size=\"13\"") && d.svg.contains("stroke-width=\"3\""));
+        // A token that could leave its attribute is refused.
+        let bad = design.replace("font.size: 13", "color.text: \"red\\\" onload=\\\"x\"");
+        put(&mut l, &[("designs/lab.yaml", &bad)]);
+        let e = draw(&mut l, &view, &[], None).unwrap_err();
+        assert!(e.contains("is not a color"), "{e}");
+    }
+
+    #[test]
+    fn knobs_set_numeric_keys() {
+        let view = format!(
+            "{VIEW}  knob:\n    top: {{key: y.max, min: 100, max: 1000, step: 50, label: Load axis top}}\n"
+        );
+        let mut l = live("knob", &[("data/curves.tsv", CURVES)]);
+        let d = draw(&mut l, &view, &[], None).unwrap();
+        assert_eq!(d.knobs.len(), 1);
+        assert_eq!(
+            (d.knobs[0].key.as_str(), d.knobs[0].value, d.knobs[0].set),
+            ("y.max", 550.0, false)
+        );
+        let set = vec![("y.max".to_string(), "1000".to_string())];
+        let up = draw(&mut l, &view, &set, None).unwrap();
+        assert!(up.svg.contains(">1000<") && !d.svg.contains(">1000<"));
+        assert_ne!(up.key, d.key);
+        let written = with_values(&view, &set).unwrap();
+        assert!(written.contains("y.max: 1000"), "{written}");
+        assert!(
+            draw(&mut l, &view, &[("nope".into(), "1".into())], None)
+                .unwrap_err()
+                .contains("not a View key")
+        );
+        let bad = view.replace("key: y.max", "key: title");
+        assert!(
+            draw(&mut l, &bad, &[], None)
+                .unwrap_err()
+                .contains("not a numeric View key")
+        );
+    }
+
+    #[test]
+    fn replays_by_field_with_the_axes_kept_still() {
+        let view = format!("{VIEW}  replay: {{field: step}}\n");
+        let mut l = live("replay", &[("data/curves.tsv", CURVES)]);
+        let last = draw(&mut l, &view, &[], None).unwrap();
+        assert_eq!(last.frames, vec!["step 1", "step 2", "step 3", "step 4"]);
+        assert_eq!(last.frame, 3);
+        let first = draw(&mut l, &view, &[], Some(1)).unwrap();
+        // Two points per sample up to step 2, four at the end; the axes stay.
+        assert_eq!(points(&first.svg), vec![2, 2]);
+        assert_eq!(points(&last.svg), vec![4, 4]);
+        let ticks = |s: &str| s.matches("text-anchor=\"end\"").count();
+        assert_eq!(ticks(&first.svg), ticks(&last.svg));
+        assert!(
+            first.svg.contains(">400<"),
+            "the axis reaches the last frame's top"
+        );
+        // `at` draws the frame's rows alone.
+        let at = format!("{VIEW}  replay: {{field: step, mode: at}}\n")
+            .replace("mark: line", "mark: point");
+        let one = draw(&mut l, &at, &[], Some(2)).unwrap();
+        assert_eq!(count(&one.svg, "<circle"), 2);
+        let bad = format!("{VIEW}  replay: {{field: step}}\n  mark.x: 1\n");
+        assert!(
+            draw(&mut l, &bad, &[], None)
+                .unwrap_err()
+                .contains("not a View key")
+        );
+    }
+
+    #[test]
+    fn replays_a_files_commits() {
+        let view = format!("{VIEW}  replay: {{over: versions}}\n");
+        let mut l = live(
+            "versions",
+            &[(
+                "data/curves.tsv",
+                &CURVES[..CURVES.find("\n1\tb").unwrap() + 1],
+            )],
+        );
+        l.flush_with(true, Some("sample a")).unwrap();
+        put(&mut l, &[("data/curves.tsv", CURVES)]);
+        l.flush_with(true, Some("sample b")).unwrap();
+        let d = draw(&mut l, &view, &[], None).unwrap();
+        assert_eq!(d.frames.len(), 2, "{:?}", d.frames);
+        assert!(d.frames[0].ends_with("sample a") && d.frames[1].ends_with("sample b"));
+        assert_eq!(count(&d.svg, "stroke-linejoin"), 2);
+        let old = draw(&mut l, &view, &[], Some(0)).unwrap();
+        assert_eq!(count(&old.svg, "stroke-linejoin"), 1);
+        // Both samples stay in the legend, so colors do not move between frames.
+        assert!(old.svg.contains(">b<"));
+        put(
+            &mut l,
+            &[("data/curves.tsv", &CURVES.replace("390", "395"))],
+        );
+        let now = draw(&mut l, &view, &[], None).unwrap();
+        assert_eq!(now.frames.last().unwrap(), "now (not committed)");
+    }
+
+    #[test]
+    fn bars_aggregate_and_tables_list() {
+        let csv = "phase,kind,energy\nwarm,\"heat, dry\",3\nwarm,cool,1\nrun,heat,5\nrun,heat,2\n";
+        let bar = "apiVersion: ikam/v1\nkind: View\nspec:\n  source:\n    e:\n      from: file:e.csv\n  \
+            mark: bar\n  x: {field: phase}\n  y: {field: energy, aggregate: sum}\n";
+        let mut l = live("bars", &[("e.csv", csv)]);
+        let d = draw(&mut l, bar, &[], None).unwrap();
+        assert_eq!(
+            count(&d.svg, "<rect x="),
+            2 + 1,
+            "two bars and the clip: {}",
+            d.svg
+        );
+        assert!(d.svg.contains(">warm<") && d.svg.contains(">run<"));
+        let table = "apiVersion: ikam/v1\nkind: View\nspec:\n  title: Energy\n  source:\n    e:\n      from: file:e.csv\n  \
+            mark: table\n  table: {columns: [kind, energy], rows: 2}\n";
+        let t = draw(&mut l, table, &[], None).unwrap();
+        assert!(
+            t.svg.contains(">heat, dry<") && t.svg.contains("2 more rows"),
+            "{}",
+            t.svg
+        );
+        assert!(!t.svg.contains(">warm<"));
+    }
+
+    #[test]
+    fn outputs_are_drawn_through_their_projections() {
+        let log1 = "{\"step\":1,\"sensor\":\"s1\",\"phase\":\"warm\",\"energy\":2}\n\
+            {\"step\":1,\"sensor\":\"s2\",\"phase\":\"warm\",\"energy\":3}\n";
+        let log2 = "{\"step\":2,\"sensor\":\"s1\",\"phase\":\"run\",\"energy\":5}\n\
+            {\"step\":3,\"sensor\":\"s1\",\"phase\":\"run\",\"energy\":7}\n";
+        let output = "apiVersion: ikam/v1\nkind: Output\nmetadata:\n  name: run7\nspec:\n  \
+            log: corpus:out/run7/log\n  projection:\n    totals:\n      as: group\n      by: phase\n      sum: [energy]\n    \
+            latest:\n      as: latest\n      by: sensor\n      fields: [sensor, step, energy]\n";
+        let view = "apiVersion: ikam/v1\nkind: View\nspec:\n  source:\n    r:\n      from: file:out/run7/output.yaml\n      \
+            projection: totals\n  mark: bar\n  x: {field: phase}\n  y: {field: sum_energy}\n";
+        let mut l = live(
+            "output",
+            &[
+                ("out/run7/log/0001.jsonl", log1),
+                ("out/run7/log/0002.jsonl", log2),
+                ("out/run7/output.yaml", output),
+            ],
+        );
+        let d = draw(&mut l, view, &[], None).unwrap();
+        assert!(d.svg.contains(">warm<") && d.svg.contains(">run<"));
+        let latest = view
+            .replace("projection: totals", "projection: latest")
+            .replace("mark: bar", "mark: table")
+            .replace("  x: {field: phase}\n  y: {field: sum_energy}\n", "");
+        let t = draw(&mut l, &latest, &[], None).unwrap();
+        // s1's last record is step 3; s2's is step 1.
+        assert!(t.svg.contains(">7<") && !t.svg.contains(">5<"), "{}", t.svg);
+        // Another segment appended: the projection moves, the key too.
+        put(
+            &mut l,
+            &[(
+                "out/run7/log/0003.jsonl",
+                "{\"step\":4,\"sensor\":\"s2\",\"phase\":\"run\",\"energy\":1}\n",
+            )],
+        );
+        let after = draw(&mut l, view, &[], None).unwrap();
+        assert_ne!(after.key, d.key);
+        let missing = view.replace("projection: totals", "projection: nope");
+        assert!(
+            draw(&mut l, &missing, &[], None)
+                .unwrap_err()
+                .contains("no projection nope")
+        );
+    }
+
+    #[test]
+    fn a_stream_folds_new_segments_and_agrees_with_a_batch() {
+        let seg = |i: usize| {
+            (0..50)
+                .map(|j| {
+                    format!(
+                        "{{\"t\":{},\"unit\":\"u{}\",\"phase\":\"p{}\",\"v\":{}.{}}}\n",
+                        i * 50 + j,
+                        j % 7,
+                        (i + j) % 3,
+                        j,
+                        i
+                    )
+                })
+                .collect::<String>()
+        };
+        let output = |flow: &str| {
+            format!(
+                "apiVersion: ikam/v1\nkind: Output\nspec:\n  log: corpus:out/log\n  dataflow: {flow}\n  \
+                projection:\n    by_phase: {{as: group, by: phase, sum: [v], mean: [v]}}\n"
+            )
+        };
+        let view = |path: &str| {
+            format!(
+                "apiVersion: ikam/v1\nkind: View\nspec:\n  source:\n    r:\n      from: file:{path}\n  \
+                mark: table\n"
+            )
+        };
+        let mut l = live(
+            "flow",
+            &[
+                ("out/log/0001.jsonl", &seg(1)),
+                ("out/log/0002.jsonl", &seg(2)),
+                ("out/stream.yaml", &output("stream")),
+                ("out/batch.yaml", &output("batch")),
+            ],
+        );
+        let s = draw(&mut l, &view("out/stream.yaml"), &[], None).unwrap();
+        assert_eq!(s.flows, vec![("r".into(), "stream".into(), 2, 2)]);
+        let again = draw(&mut l, &view("out/stream.yaml"), &[], None).unwrap();
+        assert_eq!(again.flows[0].2, 0, "nothing new: nothing folded");
+        assert_eq!(again.svg, s.svg);
+        put(&mut l, &[("out/log/0003.jsonl", &seg(3))]);
+        let s3 = draw(&mut l, &view("out/stream.yaml"), &[], None).unwrap();
+        assert_eq!(s3.flows[0].2, 1, "one new segment: one folded");
+        let b3 = draw(&mut l, &view("out/batch.yaml"), &[], None).unwrap();
+        assert_eq!(b3.flows[0], ("r".into(), "batch".into(), 3, 3));
+        // The same table either way (the svg differs only in its clip id).
+        let rows = |svg: &str| {
+            svg.split("<text")
+                .skip(1)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&s3.svg), rows(&b3.svg));
+        assert_ne!(rows(&s3.svg), rows(&s.svg));
+    }
+
+    /// E560's dataflow measure: a log of 200 segments of 1,000 records,
+    /// one appended, read through a group projection by stream and by
+    /// batch. `cargo test --release --bin ikam dataflow_bench -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore]
+    fn dataflow_bench() {
+        let seg = |i: usize| {
+            (0..1000)
+                .map(|j| {
+                    format!(
+                        "{{\"t\":{},\"unit\":\"u{}\",\"v\":{}.5}}\n",
+                        i * 1000 + j,
+                        j % 97,
+                        j
+                    )
+                })
+                .collect::<String>()
+        };
+        let mut files: Vec<(String, String)> = (0..200)
+            .map(|i| (format!("out/log/{i:05}.jsonl"), seg(i)))
+            .collect();
+        for flow in ["stream", "batch"] {
+            files.push((
+                format!("out/{flow}.yaml"),
+                format!(
+                    "apiVersion: ikam/v1\nkind: Output\nspec:\n  log: corpus:out/log\n  dataflow: {flow}\n  \
+                    projection:\n    units: {{as: group, by: unit, sum: [v]}}\n"
+                ),
+            ));
+        }
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let mut l = live("flowbench", &refs);
+        let view = |flow: &str| {
+            format!(
+                "apiVersion: ikam/v1\nkind: View\nspec:\n  source:\n    r:\n      from: file:out/{flow}.yaml\n  \
+                mark: bar\n  x: {{field: unit}}\n  y: {{field: sum_v}}\n"
+            )
+        };
+        let time = |l: &mut Live, flow: &str| {
+            let t = std::time::Instant::now();
+            let d = draw(l, &view(flow), &[], None).unwrap();
+            (t.elapsed().as_secs_f64() * 1e3, d.flows[0].2, d.svg)
+        };
+        let (cold, n0, _) = time(&mut l, "stream");
+        put(&mut l, &[("out/log/99999.jsonl", &seg(200))]);
+        let (warm, n1, s) = time(&mut l, "stream");
+        let (batch, n2, b) = time(&mut l, "batch");
+        println!(
+            "stream cold {cold:.1} ms ({n0} segments); stream +1 {warm:.1} ms ({n1}); batch {batch:.1} ms ({n2})"
+        );
+        // The same bars either way (the drawings differ only in their clip id).
+        let bars = |svg: &str| {
+            svg.split("<rect")
+                .filter(|r| !r.contains("clip"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bars(&s), bars(&b));
+    }
+
+    #[test]
+    fn vega_lite_carries_the_data_and_the_design() {
+        let mut l = live("vl", &[("data/curves.tsv", CURVES)]);
+        let vl = vega_lite(&mut l, VIEW, &[], None).unwrap();
+        let j = json::parse(&vl).unwrap();
+        assert_eq!(
+            j.get("mark")
+                .and_then(|m| m.get("type"))
+                .and_then(Json::as_str),
+            Some("line")
+        );
+        assert_eq!(
+            j.get("encoding")
+                .and_then(|e| e.get("x"))
+                .and_then(|x| x.get("field"))
+                .and_then(Json::as_str),
+            Some("deflection")
+        );
+        assert_eq!(
+            j.get("data")
+                .and_then(|d| d.get("values"))
+                .map(|v| v.as_arr().len()),
+            Some(8)
+        );
+        let cat = j
+            .get("config")
+            .and_then(|c| c.get("range"))
+            .and_then(|r| r.get("category"))
+            .unwrap();
+        assert_eq!(cat.as_arr()[0].as_str(), Some("#2f6fdd"));
+    }
+
+    #[test]
+    fn text_is_escaped_and_mistakes_name_the_key() {
+        let mut l = live("esc", &[("data/curves.tsv", CURVES)]);
+        let view = VIEW.replace("Load against deflection", "\"<script>x</script>\"");
+        let d = draw(&mut l, &view, &[], None).unwrap();
+        assert!(!d.svg.contains("<script>") && d.svg.contains("&lt;script&gt;"));
+        let e = draw(
+            &mut l,
+            &VIEW.replace("field: load", "field: weight"),
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("no field \"weight\"") && e.contains("deflection"),
+            "{e}"
+        );
+        let e = draw(&mut l, &VIEW.replace("mark: line", "mark: pie"), &[], None).unwrap_err();
+        assert!(e.contains("pie is not one of"), "{e}");
+        assert!(is_view(VIEW.as_bytes()) && !is_view(b"apiVersion: ikam/v1\nkind: Build\n"));
+    }
+}

@@ -11050,3 +11050,67 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Checks: `an_empty_spec_is_every_default_and_keys_nest_or_dot` (an empty spec is every default; nested and dotted keys lock alike; the id follows the settings), `unknown_keys_wrong_types_and_other_kinds_are_refused`; run by hand, a spec turning on passages, ranked files and paths served E553's ranking, and `mcp.rank.path` (a typo) was refused with `unknown keys: mcp.rank.path`. `cargo test --release`: 680 pass, 0 fail; clippy `-D warnings` clean.
 - Verdict: **kept** (off: without `--spec` nothing changes). An example for business-case projects is `experiments/project-layout/specs/cases.yaml`.
 - Not done: `ikam host` projects do not read a spec yet (they set `share-rank` and `file-vectors` in the host config); keys for the passage analyzer and BM25 weights, which E501's search spec has for `db serve`.
+
+### E560 view-specs (views, designs and data outputs as specs, drawn in ikam)
+- Branch / parent: exp/560-view-specs / main (E510 to E516 build specs, E440 explorer)
+- Question: a project kept on ikam is seen as a list of files; a chart means a web app outside the store that knows nothing of its history, dedup or specs. The owner asked for views that "incorporate something like claude design", replay of runs that "should be in ikam (can make use of dedup, database capabilities, etc)", "generic and configurable data outputs", and a dataflow model "for streaming / batch storage / scalable storage / fast storage" (Rama's). Can a view and an output be specs like a build spec, drawn by ikam itself, with no code per project?
+- Hypothesis: three spec kinds cover it: a View (what to read, how to draw it), a Design (the tokens a view is drawn with, Claude Design's design system) and an Output (an append-only log of segments and the projections kept over it). Drawing in Rust to SVG makes a view the same bytes for the same spec, inputs and frame, so it can be keyed and cached like any other derived object; and folding a log's new segments onto a projection's kept state answers the same table as folding the whole log, in time that grows with the new segments only.
+- Change (all behind `ikam live --view-specs`, or `view-specs NAME` in an `ikam host` config; off by default):
+  - `SpecKind::View`, `Design` and `Output` in `spec.rs` (E514 layout); `spec::lock` refuses them, since a view is read where it is drawn.
+  - `src/bin/ikam/viewspec.rs`: a key registry per kind (type and help for every key; an unknown key or wrong type is refused and named). Views read CSV, TSV, JSON lines, a corpus folder or an Output; `where` filters, `limit`; marks line, point, bar, area and table; `color` series; `layer.<name>` marks over the same axes; `y.aggregate` sum, mean, count, min, max; `knob.<name>` sliders bound to numeric keys; `replay.field` (rows up to, or at, each value) and `replay.over: versions` (each committed version of the data file), with axes and colors fixed over the frames. Designs hold tokens (colors, an 8-color palette, fonts, sizes, spacing, grid), `use:` other designs (8 deep), take tokens from a CSS file's custom properties (`css.from`, `css.<token>`, `var()` followed), and a view overrides one with `style.<token>`; every color and font is checked before it is drawn and all text is escaped. Outputs: `log: corpus:DIR` (JSON-lines segments in name order), `dataflow: stream | batch` (default stream), `projection.<name>.as: series | latest | group` with `fields`, `by`, `sum`, `mean`, `count`, `where`.
+  - Stream folding: each projection's state is kept, in memory (256 at most), by a chain key over the log prefix it covers (the key after segment i is the id of the key after i - 1 and segment i's content id, seeded by the spec's canonical text and the projection's name), so a read finds the longest kept prefix and folds only the segments after it. Batch folds the whole log on every read.
+  - Render key: the id of the spec's canonical text, every input's content id and the frame; sent as the ETag. `as=vega-lite` gives a Vega-Lite v6 spec with the data inlined and the design as `config`; `as=spec` gives the spec with the slider values written in.
+  - `ui.rs`: a "draw" link on a View file's page; `GET view?path=P` (the drawing, a slider per replay frame and knob, a line per output's dataflow, a spec editor with preview); `&as=svg|vega-lite|spec`, `&frame=N`, `&set.KEY=V`; `POST api/view` (needs `X-Ikam`) draws posted text without saving it. SVG answers carry `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'`. With the flag off every view route answers 404 and names the flag.
+- Result (a 4-core cloud Xeon, release; `dataflow_bench`, synthetic: a log of 200 JSON-lines segments of 500 records, a `group` projection by 8 keys with a sum and a mean, then one segment more):
+
+  | read | segments folded | ms |
+  |---|---|---|
+  | stream, first read | 200 | 95.9 |
+  | stream, after one new segment | 1 | 1.9 |
+  | batch, after one new segment | 201 | 96.3 |
+
+  The stream and batch tables were the same text, row for row. A debug build took 474, 5.4 and 442.6 ms.
+- Checks: `cargo test --release` 688 pass, 0 fail; clippy `-D warnings` clean. `viewspec` tests: a line per series, the same bytes twice and a new key after an input changes; designs from YAML, from CSS with `var()`, chained, and overridden by `style`; knobs set numeric keys and report whether the key was set; field replay with the axes kept still (`mode: at` draws the frame's points only; a misspelt `mark.x` is refused by name); replay over a file's commits; bar aggregates and tables; outputs through series, latest and group; stream after 0 and 1 new segments folds 0 and 1, and agrees with batch; Vega-Lite carries the data and the design; text is escaped and mistakes name the key. `ui::view_specs_over_http`: off gives 404 and no draw link; on: the page, `as=svg` with `set.y.max` and an ETag, `as=vega-lite`, `as=spec`, a POST without `X-Ikam` refused (403), a preview that saves nothing, a bad mark answered 422. `host` reads `view-specs`; `tests/spec.rs` parses the three kinds and refuses to lock them.
+- Verdict: **kept as an option** (off; `--view-specs`).
+- Not measured: an Apple silicon run; a log of many thousand segments or one segment of millions of rows (`MAX_SEGMENTS` 4,096, `MAX_ROWS` 200,000 a source); kept states after a restart (in memory only, E564); a browser other than through the tests' HTTP client; the draw time of a large table view.
+- Run: `cargo test --release --bin ikam viewspec`, `cargo test --release --bin ikam view_specs_over_http`, `cargo test --release --bin ikam dataflow_bench -- --ignored --nocapture`, `cargo test --release --test spec`; `ikam live --view-specs` and open a View file's "draw" link. Plan: docs/plans/2026-11-30-view-specs.md.
+
+### E561 graph-history-pages (a stored graph and a file's history drawn as pages)
+- Branch / parent: exp/561-graph-history-pages / exp/560-view-specs (E560)
+- Question: `ikam live` lists a file's commits and shows a graph's nodes as text. Can a stored graph (a Petri net, a derivation, a fragment graph) and a file's versions be drawn from the store, as SVG with no layout library, and stay readable as they grow?
+- Change (planned): `mark: graph` (nodes and edges from a stored graph, layered layout, groups collapsed past a size) and `mark: history` (a file's versions with what changed in each, linked to the commit), both View marks, linked from the file page.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: draw time and bytes against graph size (100, 1,000, 10,000 nodes); edge crossings of the layered layout; that the same graph draws the same bytes.
+
+### E562 views-in-claude (the same views inside Claude)
+- Branch / parent: exp/562-views-in-claude / exp/560-view-specs (E560)
+- Question: an agent can edit a View file through `ikam mcp` today, but cannot see what it drew. Can the same views be shown in a chat?
+- Change (planned): MCP tools `view_draw` (a View's SVG and Vega-Lite, by path or posted text) and `view_set` (set keys, return the drawing and the new spec text), and an MCP App (an MCP UI resource) that serves the view page with its sliders.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: tool round trip; that an edit, a preview and a save are three calls; bytes returned per drawing.
+
+### E563 sheet-view (spreadsheet view and edit)
+- Branch / parent: exp/563-sheet-view / exp/560-view-specs (E560)
+- Question: a table view is read-only. Can a View show a CSV or TSV as cells that can be edited and written back, a commit per save?
+- Change (planned): `mark: sheet`, cells edited in the page and written back in the file's own format and quoting; formulas as in E510's workbook plan.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: edit to commit time; that a save with nothing changed leaves the file byte for byte; dedup of a one-cell edit against the old version.
+
+### E564 dataflow-store (appends, stored projections and fast reads)
+- Branch / parent: exp/564-dataflow-store / exp/560-view-specs (E560)
+- Question: E560's projection states live in memory, so a restart folds the whole log again, and a reader of one key gets the whole state. Can states be stored in ikam, keyed by the log prefix they cover, so a restart or another reader folds nothing old, and one key be read alone? And can runs (simulation, robotics, any program) append to an Output through ikam?
+- Change (planned): `POST api/append?output=P` and an MCP tool that writes one segment; states stored as fragments under the E560 chain key; point reads of one key from a stored state; compaction of small segments into one.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: append to visible time; read time after a restart against E560's cold fold; bytes of states against the log's; that a replay of a run's frames reads its stored states.
+
+### E565 dataflow-partitions (partitioned logs and states)
+- Branch / parent: exp/565-dataflow-partitions / exp/564-dataflow-store (E564)
+- Question: one log and one fold per projection runs on one thread. Does splitting segments and states by a hash of the key, folded in parallel and merged on read, scale with threads?
+- Change (planned): `partition: {by: FIELD, count: N}` on an Output.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: fold time against partitions and threads; that the merged table equals the unpartitioned one, row for row.
