@@ -164,6 +164,9 @@ impl<S: Store> Repo<S> {
                 Ok(()) | Err(Error::NotFound(_)) => {}
                 Err(e) => return Err(e),
             }
+            if self.needed_index {
+                self.dropped.lock().unwrap().push(old);
+            }
         }
         Ok(())
     }

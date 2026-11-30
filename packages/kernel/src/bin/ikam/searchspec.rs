@@ -69,13 +69,15 @@
 //! (`ikam_kernel::clusters`) kept per database, prefix and the keys that
 //! change it (`list_rows`, `replicas`, `slack`, `reassign`, `fold`).
 //! `probes` and `rescore` change only how a query reads it, and `writes`
-//! only how its chunks are stored.
+//! only how its chunks are stored. E533: `codes: rabitq` keeps each list
+//! as 1-bit codes too (turned by the rotation `code_seed` gives), which a
+//! query reads in place of the int8 codes: another index.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ikam_kernel::bm25::{Analyzer, Blocks, Bm25Spec, Layout, Pruning, Split, Writes};
-use ikam_kernel::clusters::ClusterSpec;
+use ikam_kernel::clusters::{ClusterSpec, Codes};
 use ikam_kernel::spec::{self, Key, Loc, Local, RefKind, Spec, SpecKind, Ty, Value};
 use ikam_kernel::{Id, Object, Repo, Store};
 
@@ -242,6 +244,20 @@ pub const SEARCH_KEYS: &[Key] = &[
         default: "plain",
         doc: "with clusters, how the index's chunks are stored, as search.view.writes (the same index either way)",
         since: "E532",
+    },
+    Key {
+        name: "search.vectors.codes",
+        ty: Ty::Word(&["int8", "rabitq"]),
+        default: "int8",
+        doc: "with clusters, what a query scores a list's rows by before rescoring: int8 (a byte a dimension) or rabitq (a bit a dimension, kept beside the int8 codes)",
+        since: "E533",
+    },
+    Key {
+        name: "search.vectors.code_seed",
+        ty: Ty::Int,
+        default: "533",
+        doc: "with codes: rabitq, the seed of the rotation the codes are turned by (0 to 4294967295)",
+        since: "E533",
     },
 ];
 
@@ -486,6 +502,12 @@ fn vectors(
         Ok(n as f32)
     };
     let writes = word("search.vectors.writes")?;
+    let seed = int("search.vectors.code_seed", 0.0, 4294967295.0)? as u64;
+    let codes = match word("search.vectors.codes")?.as_str() {
+        "int8" => Codes::Int8,
+        "rabitq" => Codes::Rabitq { seed },
+        _ => return Err("search.vectors.codes is int8 or rabitq".into()),
+    };
     let c = ClusterSpec {
         list_rows: int("search.vectors.list_rows", 16.0, 1e6)?,
         replicas: int("search.vectors.replicas", 1.0, 8.0)?,
@@ -497,6 +519,7 @@ fn vectors(
         writes: Writes::from_name(&writes)
             .ok_or("search.vectors.writes is planned, slices or plain")?,
         threads: 1,
+        codes,
     };
     match word("search.vectors.index")?.as_str() {
         "server" => Ok(None),
@@ -798,10 +821,32 @@ mod tests {
                 fold: 0.0,
                 writes: Writes::Planned,
                 threads: 1,
+                codes: Codes::Int8,
             })
         );
         let back = load(&repo, "c").unwrap().unwrap();
         assert_eq!(back.vectors, l.vectors);
+        // E533: 1-bit codes with the default seed, and with one named.
+        let l = put_text(
+            &mut repo,
+            &d,
+            "q",
+            &build_yaml("search.vectors:\n  index: clusters\n  codes: rabitq"),
+        )
+        .unwrap();
+        assert_eq!(
+            l.vectors.map(|c| c.codes),
+            Some(Codes::Rabitq { seed: Codes::SEED })
+        );
+        let l = put_text(
+            &mut repo,
+            &d,
+            "q",
+            &build_yaml("search.vectors:\n  index: clusters\n  codes: rabitq\n  code_seed: 9"),
+        )
+        .unwrap();
+        assert_eq!(l.vectors.map(|c| c.codes), Some(Codes::Rabitq { seed: 9 }));
+        assert_eq!(load(&repo, "q").unwrap().unwrap().vectors, l.vectors);
         // The other keys alone leave vectors to the server's index.
         let l = put_text(&mut repo, &d, "s", &build_yaml("search.vectors.probes: 3")).unwrap();
         assert!(l.vectors.is_none());
@@ -842,6 +887,11 @@ mod tests {
             ),
             ("search.vectors.rescore: 1.5", "search.vectors.rescore"),
             ("search.vectors.fold: -1", "search.vectors.fold is 0 to"),
+            ("search.vectors.codes: f32", "f32 is not one of"),
+            (
+                "search.vectors.code_seed: -1",
+                "search.vectors.code_seed is a whole number",
+            ),
             (
                 "search.postings.layout: blocks\nsearch.postings.block: 0",
                 "search.postings.block is a whole number, 1 to 65536",

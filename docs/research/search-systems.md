@@ -89,10 +89,10 @@ Each would be a search-spec field (E501), off by default with today's results bi
 - Result: at 1M of E389's rows through `db serve`, 23.7 ms a query against exact's 168 ms at the same recall, 98 MB live against 1,742 MB (810 MB resident just after the build, freed memory the Linux allocator kept), first query 137 s. At 100k slower than exact. After half the rows drift, recall 0.956 at 16 probes where a trained IVF view gives 0.831.
 - Status: kept as an option, off by default. Open: keeping the index across restarts, giving the build's memory back, and real vectors (OfficeQA's pages, on the Mac).
 
-**H4. RaBitQ 1-bit codes with exact rescoring (sources 1, 2).** Planned as **E533**.
-- Change: `search.vectors.codes: f32 | int8 | rabitq`, with the rotation's seed stored with the view.
-- Expected: about 56 bytes a row at 384 dimensions against int8's 384, at int8's recall for a similar rescore count. Low-dimension vectors (WordLlama's 256) may lose more [inf]. The RaBitQ paper itself was not read.
-- Status: open.
+**H4. RaBitQ 1-bit codes with exact rescoring (sources 1, 2).** Measured in **E533**.
+- Change: `search.vectors.codes: int8 | rabitq` with `search.vectors.code_seed`, for E532's cluster index: each list keeps 1-bit codes against its centre beside its int8 codes, a query scores the 1-bit codes and rescores the best `rescore` exactly. The planned `f32` value was left out (the index rescores exactly already), and IVF and the server's exact index were not given codes, since only the cluster index reads a list at a time.
+- Result: 56 bytes a row at 384. At 16 probes, int8's recall needs 100 rescored on LSA text vectors (0.971 against 0.974, 4.7 against 8.1 ms, 43% of the bytes read) and 200 on E389's rows (0.985 both, 15.4 against 19.3 ms); with int8's 20 rescored, recall falls 0.1 to 0.45. 256-wide vectors lose a little more at 100 rescored, nothing at 200. The store holds 25% more, since the int8 lists stay for splits and merges. The RaBitQ paper itself was not read.
+- Status: kept as an option, off by default. Open: keeping only the 1-bit codes (lists a seventh of the bytes; splits would read exact rows), the popcount scorer in the index (3 to 33% faster in flat scans), and real embeddings on the Mac.
 
 **H5. Filters planned per query (sources 1, 2, 4; exp/259 note, hypothesis 6).** Planned as **E534**.
 - Change: `search.filter.plan: post | auto | exact`, with `exact_below` and `widen_cap` thresholds and a per-list bitmap of each filter value.
