@@ -1241,6 +1241,7 @@ impl<S: Store> Repo<S> {
             cents,
             lists: table,
             delta: c.delta,
+            rows: c.rows,
         })
     }
 
@@ -1408,6 +1409,53 @@ pub struct ClusterIndex {
     /// Each list, in the centroids' order.
     lists: Vec<Entry>,
     delta: Id,
+    /// The graph of which lists hold each row (E534 reads it to find the
+    /// lists holding rows a filter passes).
+    rows: Id,
+}
+
+/// E534: which rows a query may return and which lists it reads
+/// (`ClusterIndex::search_where`); `Where::default()` is
+/// `ClusterIndex::search`.
+#[derive(Default)]
+pub struct Where<'a> {
+    /// Lists read, nearest first (`None`: the spec's `probes`).
+    pub probes: Option<usize>,
+    /// Only lists with these ids are read and counted (`None`: any);
+    /// `ClusterIndex::lists_holding` gives them.
+    pub lists: Option<&'a HashSet<u64>>,
+    /// Which rows may be candidates.
+    pub admit: Admit<'a>,
+}
+
+/// E534: given keys, which of them pass a filter.
+pub type Passes<'a> = dyn Fn(&[String]) -> Result<Vec<bool>, Error> + 'a;
+
+/// E534: which rows of the lists read may be candidates for rescoring.
+#[derive(Default)]
+pub enum Admit<'a> {
+    /// Every row.
+    #[default]
+    All,
+    /// Only these keys, left out as the lists are scored.
+    Set(&'a HashSet<String>),
+    /// Asked of the rows best by code first, a batch of `rescore` at a
+    /// time, until `rescore` pass or none are left: which of these keys
+    /// pass. Gives the same candidates as `Set` with the passing keys.
+    Ask(&'a Passes<'a>),
+}
+
+/// What `ClusterIndex::search_where` read (for measuring).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Read {
+    /// Lists read.
+    pub lists: usize,
+    /// Rows scored by their codes.
+    pub scored: usize,
+    /// Rows asked about (`Admit::Ask`).
+    pub asked: usize,
+    /// Rows rescored with their vectors.
+    pub rescored: usize,
 }
 
 impl ClusterIndex {
@@ -1433,18 +1481,37 @@ impl ClusterIndex {
         k: usize,
         spec: &ClusterSpec,
     ) -> Result<Vec<(String, f32)>, Error> {
+        Ok(self
+            .search_where(repo, db, q, k, spec, &Where::default())?
+            .0)
+    }
+
+    /// `search`, reading the lists and admitting the candidates `w` says
+    /// (E534), and what it read.
+    pub fn search_where<S: Store>(
+        &self,
+        repo: &Repo<S>,
+        db: &Db,
+        q: &[f32],
+        k: usize,
+        spec: &ClusterSpec,
+        w: &Where,
+    ) -> Result<(Vec<(String, f32)>, Read), Error> {
         let dim = self.dim;
+        let mut read = Read::default();
         if dim == 0 || k == 0 || self.lists.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), read));
         }
         let mut order: Vec<(f32, usize)> = self
             .cents
             .chunks_exact(dim)
             .enumerate()
+            .filter(|(c, _)| w.lists.is_none_or(|l| l.contains(&self.lists[*c].id)))
             .map(|(c, cent)| (dot_lanes(cent, q), c))
             .collect();
         order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        order.truncate(spec.probes.max(1));
+        order.truncate(w.probes.unwrap_or(spec.probes).max(1));
+        read.lists = order.len();
         // E533: lists with 1-bit codes are read by them when the spec asks;
         // int8 scores are then put on the same scale (a code is 127 times
         // its vector), and are kept as they are otherwise.
@@ -1458,11 +1525,15 @@ impl ClusterIndex {
             })
             .collect();
         let int8 = if bits { 1.0 / 127.0 } else { 1.0 };
+        let only = match w.admit {
+            Admit::Set(keys) => Some(keys),
+            _ => None,
+        };
         let mut turned: HashMap<u64, Query> = HashMap::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut scored: Vec<(f32, String)> = Vec::new();
         let mut score = |key: String, s: f32| {
-            if !seen.contains(&key) {
+            if !seen.contains(&key) && only.is_none_or(|o| o.contains(&key)) {
                 scored.push((s, key.clone()));
                 seen.insert(key);
             }
@@ -1502,14 +1573,39 @@ impl ClusterIndex {
                 }
             }
         }
-        let keep = spec.rescore.max(k).min(scored.len());
-        if keep == 0 {
-            return Ok(Vec::new());
-        }
+        read.scored = scored.len();
+        let want = spec.rescore.max(k);
         let by =
             |a: &(f32, String), b: &(f32, String)| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+        if let Admit::Ask(ask) = w.admit {
+            // Best by code first, a batch at a time, until enough pass.
+            scored.sort_unstable_by(by);
+            let mut kept = Vec::with_capacity(want.min(scored.len()));
+            for batch in scored.chunks(want.max(1)) {
+                let keys: Vec<String> = batch.iter().map(|s| s.1.clone()).collect();
+                read.asked += keys.len();
+                let pass = ask(&keys)?;
+                if pass.len() != keys.len() {
+                    return Err(Error::Decode("a filter answered another number of rows"));
+                }
+                for (s, p) in batch.iter().zip(pass) {
+                    if p && kept.len() < want {
+                        kept.push(s.clone());
+                    }
+                }
+                if kept.len() >= want {
+                    break;
+                }
+            }
+            scored = kept;
+        }
+        let keep = want.min(scored.len());
+        if keep == 0 {
+            return Ok((Vec::new(), read));
+        }
         scored.select_nth_unstable_by(keep - 1, by);
         scored.truncate(keep);
+        read.rescored = keep;
         let keep: BTreeSet<String> = scored.into_iter().map(|s| s.1).collect();
         let mut exact: Vec<(String, f32)> = repo
             .node_values(repo.graph_nodes_in(&db.kv, &keep)?)?
@@ -1521,6 +1617,47 @@ impl ClusterIndex {
             .collect();
         exact.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         exact.truncate(k);
-        Ok(exact)
+        Ok((exact, read))
+    }
+
+    /// The ids of the lists holding any of `keys` (rows' keys), read from
+    /// the index's graph of rows (E534).
+    pub fn lists_holding<S: Store>(
+        &self,
+        repo: &Repo<S>,
+        keys: &BTreeSet<String>,
+    ) -> Result<HashSet<u64>, Error> {
+        let mut out = HashSet::new();
+        for (_, v) in repo.node_values(repo.graph_nodes_in(&self.rows, keys)?)? {
+            out.extend(list_ids(&v)?);
+        }
+        Ok(out)
+    }
+
+    /// How many lists the index has.
+    pub fn list_count(&self) -> usize {
+        self.lists.len()
+    }
+
+    /// About how many bytes of codes a query reading `lists` lists scores
+    /// under `spec` (E534): that many lists of the mean size, at a byte a
+    /// dimension (int8) or the 1-bit code's length, keys not counted.
+    pub fn code_bytes(&self, lists: usize, spec: &ClusterSpec) -> usize {
+        let n = self.lists.len();
+        if n == 0 {
+            return 0;
+        }
+        let rows: usize = self
+            .lists
+            .iter()
+            .map(|e| e.rows as usize + e.edits as usize)
+            .sum();
+        let row = match spec.codes {
+            Codes::Rabitq { .. } if self.lists.iter().all(|e| e.bits.is_some()) => {
+                code_len(self.dim)
+            }
+            _ => self.dim,
+        };
+        lists.min(n).saturating_mul(rows / n).saturating_mul(row)
     }
 }

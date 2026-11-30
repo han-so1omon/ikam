@@ -72,12 +72,22 @@
 //! only how its chunks are stored. E533: `codes: rabitq` keeps each list
 //! as 1-bit codes too (turned by the rotation `code_seed` gives), which a
 //! query reads in place of the int8 codes: another index.
+//!
+//! E534: `search.filter.*` say how a vector search with `filter=` keeps to
+//! the items under the filter's prefixes (`ikam_kernel::filters`): `post`,
+//! the default, keeps what passes of a search `widen_cap` times as deep;
+//! `exact` scores every passing item; `auto` scores exactly when at most
+//! `exact_below` pass or (`choose: bytes`, the default) when that reads
+//! fewer bytes, and otherwise, with `index: clusters`, searches inside the
+//! filter (`lists` says which lists it reads). None of them changes an
+//! index.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ikam_kernel::bm25::{Analyzer, Blocks, Bm25Spec, Layout, Pruning, Split, Writes};
 use ikam_kernel::clusters::{ClusterSpec, Codes};
+use ikam_kernel::filters::{Choose, FilterSpec, Lists, Plan};
 use ikam_kernel::spec::{self, Key, Loc, Local, RefKind, Spec, SpecKind, Ty, Value};
 use ikam_kernel::{Id, Object, Repo, Store};
 
@@ -259,6 +269,41 @@ pub const SEARCH_KEYS: &[Key] = &[
         doc: "with codes: rabitq, the seed of the rotation the codes are turned by (0 to 4294967295)",
         since: "E533",
     },
+    Key {
+        name: "search.filter.plan",
+        ty: Ty::Word(&["post", "exact", "auto"]),
+        default: "post",
+        doc: "how a vector search with filter= keeps to the items under the filter's prefixes: post (search, then keep what passes), exact (score every passing item) or auto (exact when at most exact_below pass, else, with clusters, search inside the filter)",
+        since: "E534",
+    },
+    Key {
+        name: "search.filter.exact_below",
+        ty: Ty::Int,
+        default: "2000",
+        doc: "with auto, score the passing items exactly when at most this many pass (0 to 1000000000)",
+        since: "E534",
+    },
+    Key {
+        name: "search.filter.choose",
+        ty: Ty::Word(&["count", "bytes"]),
+        default: "bytes",
+        doc: "with auto, when else to score exactly: count (only at most exact_below passing) or bytes (also when, with clusters, the passing vectors are no more bytes than the codes a search inside the filter would read)",
+        since: "E534",
+    },
+    Key {
+        name: "search.filter.widen_cap",
+        ty: Ty::Int,
+        default: "8",
+        doc: "at most how many times the lists an unfiltered query reads auto reads inside a filter, and the rows post takes before keeping what passes (1 to 1024)",
+        since: "E534",
+    },
+    Key {
+        name: "search.filter.lists",
+        ty: Ty::Word(&["nearest", "passing"]),
+        default: "nearest",
+        doc: "with auto and clusters, which lists a search inside a filter reads: nearest, or only those holding a passing item (listed from the filter's keys)",
+        since: "E534",
+    },
 ];
 
 /// A spec ready to serve: its name, id and what it says.
@@ -274,6 +319,8 @@ pub struct Loaded {
     /// E532: the cluster index vector searches use; none when they use the
     /// server's own index.
     pub vectors: Option<ClusterSpec>,
+    /// E534: how vector searches with `filter=` run.
+    pub filter: FilterSpec,
 }
 
 /// A spec read from a file, waiting to be locked into the store.
@@ -358,9 +405,9 @@ fn defaults() -> BTreeMap<String, Value> {
         .entries
 }
 
-/// What a lock says: the BM25 spec, the view it gives, and the cluster
-/// index vector searches use (E532).
-type Built = (Bm25Spec, Option<String>, Option<ClusterSpec>);
+/// What a lock says: the BM25 spec, the view it gives, the cluster index
+/// vector searches use (E532) and how filtered ones run (E534).
+type Built = (Bm25Spec, Option<String>, Option<ClusterSpec>, FilterSpec);
 
 /// The spec, view and cluster index `entries` (a lock's, every key set)
 /// give, data read from `repo`.
@@ -477,7 +524,31 @@ fn build<S: Store>(repo: &Repo<S>, entries: &BTreeMap<String, Value>) -> Result<
         context.map(|(id, _)| id),
         s.layout,
     );
-    Ok((s, view, vectors(&num, &word)?))
+    Ok((s, view, vectors(&num, &word)?, filter(&num, &word)?))
+}
+
+/// E534: how vector searches with `filter=` run.
+fn filter(
+    num: &dyn Fn(&str) -> Result<f64, String>,
+    word: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<FilterSpec, String> {
+    let int = |k: &str, lo: f64, hi: f64| -> Result<usize, String> {
+        let n = num(k)?;
+        if n.fract() != 0.0 || !(lo..=hi).contains(&n) {
+            return Err(format!("{k} is a whole number, {lo} to {hi}"));
+        }
+        Ok(n as usize)
+    };
+    Ok(FilterSpec {
+        plan: Plan::from_name(&word("search.filter.plan")?)
+            .ok_or("search.filter.plan is post, exact or auto")?,
+        exact_below: int("search.filter.exact_below", 0.0, 1e9)?,
+        choose: Choose::from_name(&word("search.filter.choose")?)
+            .ok_or("search.filter.choose is count or bytes")?,
+        widen_cap: int("search.filter.widen_cap", 1.0, 1024.0)?,
+        lists: Lists::from_name(&word("search.filter.lists")?)
+            .ok_or("search.filter.lists is nearest or passing")?,
+    })
 }
 
 /// E532: the cluster index the `search.vectors.*` keys give; none for the
@@ -592,7 +663,7 @@ pub fn put<S: Store>(w: &mut Repo<S>, src: &Source) -> Result<Loaded, String> {
         &mut Local,
     )
     .map_err(|e| e.to_string())?;
-    let (spec, view, vectors) = build(w, &lock_entries(&lock.text)?)?;
+    let (spec, view, vectors, filter) = build(w, &lock_entries(&lock.text)?)?;
     lock.commit(w, &lock_name(&src.name))
         .map_err(|e| e.to_string())?;
     Ok(Loaded {
@@ -601,6 +672,7 @@ pub fn put<S: Store>(w: &mut Repo<S>, src: &Source) -> Result<Loaded, String> {
         spec,
         view,
         vectors,
+        filter,
     })
 }
 
@@ -635,13 +707,14 @@ pub fn load<S: Store>(r: &Repo<S>, name: &str) -> Result<Option<Loaded>, String>
         return Err(format!("{rf}: unknown keys: {}", unknown.join(", ")));
     }
     entries.extend(kept);
-    let (spec, view, vectors) = build(r, &entries).map_err(|e| format!("{rf}: {e}"))?;
+    let (spec, view, vectors, filter) = build(r, &entries).map_err(|e| format!("{rf}: {e}"))?;
     Ok(Some(Loaded {
         name: name.to_string(),
         id: lock.id,
         spec,
         view,
         vectors,
+        filter,
     }))
 }
 
@@ -854,6 +927,39 @@ mod tests {
     }
 
     #[test]
+    fn filter_keys_say_how_filtered_searches_run() {
+        // E534: post by default; the keys read back from the lock, and they
+        // change no index.
+        let d = temp("filter");
+        let mut repo = Repo::new(MemStore::default());
+        let l = put_text(&mut repo, &d, "p", &build_yaml("search.bm25.k1: 0.9")).unwrap();
+        assert_eq!(l.filter, FilterSpec::default());
+        assert_eq!(l.filter.plan, Plan::Post);
+        let l = put_text(
+            &mut repo,
+            &d,
+            "f",
+            &build_yaml(
+                "search.vectors.index: clusters\nsearch.filter:\n  plan: auto\n  exact_below: 500\n\
+                \x20 widen_cap: 4\n  lists: passing\n  choose: count",
+            ),
+        )
+        .unwrap();
+        let want = FilterSpec {
+            plan: Plan::Auto,
+            exact_below: 500,
+            choose: Choose::Count,
+            widen_cap: 4,
+            lists: Lists::Passing,
+        };
+        assert_eq!(l.filter, want);
+        assert_eq!(l.vectors, Some(ClusterSpec::default()));
+        assert!(l.view.is_none());
+        assert_eq!(load(&repo, "f").unwrap().unwrap().filter, want);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn bad_specs_are_refused_before_serving() {
         let d = temp("bad");
         std::fs::write(d.join("ctx.tsv"), "no tab here\n").unwrap();
@@ -871,6 +977,17 @@ mod tests {
             ("search.postings.layout: columns", "columns is not one of"),
             ("search.view.writes: fast", "fast is not one of"),
             ("search.vectors.index: hnsw", "hnsw is not one of"),
+            ("search.filter.plan: pre", "pre is not one of"),
+            ("search.filter.lists: all", "all is not one of"),
+            ("search.filter.choose: cost", "cost is not one of"),
+            (
+                "search.filter.widen_cap: 0",
+                "search.filter.widen_cap is a whole number, 1 to 1024",
+            ),
+            (
+                "search.filter.exact_below: -1",
+                "search.filter.exact_below is a whole number",
+            ),
             ("search.vectors.writes: fast", "fast is not one of"),
             (
                 "search.vectors.list_rows: 8",

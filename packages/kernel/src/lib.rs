@@ -31,6 +31,7 @@ pub mod embed_graph;
 #[cfg(feature = "embed")]
 pub mod embed_table;
 pub mod embeds;
+pub mod filters;
 mod exec;
 mod fragment;
 pub mod func;
