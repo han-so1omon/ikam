@@ -186,6 +186,9 @@ pub struct ProjectConfig {
     /// E583 (`render-hand-edits NAME MODE`): what a draw does with hand
     /// edits to its artifacts (default replace).
     pub hand_edits: crate::render::HandEdits,
+    /// E585 (`conns NAME N`, off): connections the project's requests hold
+    /// at once.
+    pub conns: Option<usize>,
 }
 
 pub struct Config {
@@ -201,6 +204,14 @@ pub struct Config {
     pub tree_cache: Option<usize>,
     /// E418: the nice value maintenance jobs run at.
     pub heavy_nice: Option<i32>,
+    /// E585 (`max-conns N`, off): connections the host serves at once.
+    pub max_conns: Option<usize>,
+    /// E585 (`idle SECS`, default 120): how long a connection may wait for
+    /// its next request, and for that request's head.
+    pub idle: Option<Duration>,
+    /// E585 (`open-files N`, off): the open-files limit the host asks the
+    /// system for at start (up to the hard limit).
+    pub open_files: Option<u64>,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -216,7 +227,8 @@ impl Config {
     /// BYTES`, `max-body NAME BYTES`, `token NAME ROLE ID:HASH [rate=N/s]
     /// [expires=SECS]` and `rate NAME N/s` (E363); `explorer HOSTNAME`,
     /// `title NAME TEXT`, `about NAME TEXT` and `link NAME GROUP URL LABEL`
-    /// (E440); `#` starts a comment.
+    /// (E440); `max-conns N`, `idle SECS`, `open-files N` and `conns NAME N`
+    /// (E585); `#` starts a comment.
     pub fn parse(text: &str) -> Result<Config, String> {
         let mut port = 8750;
         let mut projects: Vec<ProjectConfig> = Vec::new();
@@ -225,6 +237,7 @@ impl Config {
         let mut skip_busy_commits = false;
         let mut tree_cache = None;
         let mut heavy_nice = None;
+        let (mut max_conns, mut idle, mut open_files) = (None, None, None);
         for (n, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -252,6 +265,18 @@ impl Config {
                 ["tree-cache", n] => match n.parse() {
                     Ok(n) if n > 0 => tree_cache = Some(n),
                     _ => return Err(bad("tree-cache ENTRIES, at least 1")),
+                },
+                ["max-conns", n] => match n.parse() {
+                    Ok(n) if n > 0 => max_conns = Some(n),
+                    _ => return Err(bad("max-conns N, at least 1")),
+                },
+                ["idle", secs] => match secs.parse() {
+                    Ok(s) if s > 0 => idle = Some(Duration::from_secs(s)),
+                    _ => return Err(bad("idle SECS, at least 1")),
+                },
+                ["open-files", n] => match n.parse() {
+                    Ok(n) if n >= 64 => open_files = Some(n),
+                    _ => return Err(bad("open-files N, at least 64")),
                 },
                 ["heavy-wait", secs] => match secs.parse() {
                     Ok(s) => heavy_wait = Duration::from_secs(s),
@@ -289,6 +314,7 @@ impl Config {
                         view_specs: false,
                         render_tools: false,
                         hand_edits: crate::render::HandEdits::Replace,
+                        conns: None,
                     });
                 }
                 ["host", name, host] => {
@@ -353,6 +379,13 @@ impl Config {
                 ["share-rank", name] => {
                     let i = project(&mut projects, name)?;
                     projects[i].share_rank = true;
+                }
+                ["conns", name, n] => {
+                    let i = project(&mut projects, name)?;
+                    match n.parse() {
+                        Ok(n) if n > 0 => projects[i].conns = Some(n),
+                        _ => return Err(bad("conns NAME N, at least 1")),
+                    }
                 }
                 ["view-specs", name] => {
                     let i = project(&mut projects, name)?;
@@ -420,6 +453,9 @@ impl Config {
             skip_busy_commits,
             tree_cache,
             heavy_nice,
+            max_conns,
+            idle,
+            open_files,
         })
     }
 }
@@ -494,6 +530,8 @@ pub struct Project {
     /// scope, by the share's encoding (which names its commit and scope),
     /// newest last. `None`: shares do not rank.
     ranked: Option<Ranked>,
+    /// E585: connections the project's requests hold at once.
+    conns: Option<usize>,
 }
 
 /// E416: scope indexes by share encoding, newest last.
@@ -753,6 +791,7 @@ impl Host {
                     about: p.about,
                     links: p.links,
                     ranked: p.share_rank.then(|| Mutex::new(VecDeque::new())),
+                    conns: p.conns,
                 },
             );
         }
@@ -815,6 +854,19 @@ impl Host {
             Some((p, _)) => p.max_body,
             None => self.project(Some(host)).map_or(Some(0), |p| p.max_body),
         }
+    }
+
+    /// E585: the key a request's connection is counted under (its
+    /// project's name, by host name or explorer path) and the project's
+    /// cap; none for a project without `conns`, or a request that names
+    /// none. Counted before the caller is known, so a flood that names a
+    /// project uses up that project's connections, not the host's.
+    fn conn_key(&self, host: &str, path: &str) -> Option<(String, usize)> {
+        let p = match self.explorer_project(host, path) {
+            Some((p, _)) => p,
+            None => self.project(Some(host))?,
+        };
+        Some((p.name.clone(), p.conns?))
     }
 
     pub fn handle(&self, req: Request) -> Response {
@@ -1624,6 +1676,64 @@ fn parse_scope(l: &mut Live, s: &str, commit: Id) -> Result<Scope, String> {
     })
 }
 
+/// E585: the process's open-files limit (soft), first raised to `want`
+/// (no higher than the hard limit) when given; none where it cannot be read.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[allow(clippy::unnecessary_cast)] // rlim_t is not u64 everywhere
+fn open_files(want: Option<u64>) -> Option<u64> {
+    let mut r = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit and setrlimit on this process, with a valid struct.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) != 0 {
+            return None;
+        }
+        if let Some(w) = want {
+            let w = (w as libc::rlim_t).min(r.rlim_max);
+            if w > r.rlim_cur {
+                let raised = libc::rlimit {
+                    rlim_cur: w,
+                    rlim_max: r.rlim_max,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                    r.rlim_cur = w;
+                }
+            }
+        }
+    }
+    Some(r.rlim_cur as u64)
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn open_files(_: Option<u64>) -> Option<u64> {
+    None
+}
+
+/// E585: the files a connection holds (its socket, and the copy its
+/// answers are written through).
+const FILES_PER_CONN: u64 = 2;
+/// E585: files kept for the projects' stores and logs.
+const FILES_KEPT: u64 = 64;
+
+/// E585: a warning when the open-files limit leaves fewer connections
+/// than `max-conns` asks for, or none is set: past the limit, new
+/// connections fail and so do every project's commits.
+fn files_warning(files: Option<u64>, max_conns: Option<usize>) -> Option<String> {
+    let files = files?;
+    let room = files.saturating_sub(FILES_KEPT) / FILES_PER_CONN;
+    match max_conns {
+        Some(m) if (m as u64) <= room => None,
+        Some(m) => Some(format!(
+            "max-conns {m} is more than the open-files limit ({files}) leaves room for (about {room}); lower it, or raise the limit with open-files N"
+        )),
+        None => Some(format!(
+            "the open-files limit ({files}) leaves room for about {room} connections and no max-conns is set: past that, every project's requests and commits fail; set max-conns {room} or lower"
+        )),
+    }
+}
+
 /// `ikam host --config FILE [--keep-on-hangup] [PORT]`: serve until stopped
 /// (SIGTERM, SIGINT or SIGHUP; `--keep-on-hangup` ignores SIGHUP, E374).
 pub fn host_cmd(args: &[String]) -> Result<(), String> {
@@ -1639,6 +1749,9 @@ pub fn host_cmd(args: &[String]) -> Result<(), String> {
     if let Some(p) = args.first() {
         config.port = p.parse().map_err(|_| "PORT must be a number")?;
     }
+    let (max_conns, idle) = (config.max_conns, config.idle);
+    let want_files = config.open_files;
+    let files = open_files(want_files);
     let host = Arc::new(Host::open(config)?);
     auth::catch_stop_signals(keep_on_hangup);
     {
@@ -1663,14 +1776,28 @@ pub fn host_cmd(args: &[String]) -> Result<(), String> {
         say!("{t} explorer: {}", host.explorers.join(", "));
     }
     say!("{t} host on 127.0.0.1:{}", host.port);
+    if let (Some(w), Some(f)) = (want_files, files)
+        && f < w
+    {
+        say!("{t} open-files {w}: the system allows {f}");
+    }
+    if let Some(w) = files_warning(files, max_conns) {
+        say!("{t} {w}");
+    }
     // Each project's body limit applies before its body is read: the
     // server asks for the limit of the project the Host header names. An
     // unknown host gets no body at all; its answer is 404 either way.
     let b = host.clone();
     let body_limit: &'static http::BodyLimit =
         Box::leak(Box::new(move |h: &str, path: &str| b.body_limit(h, path)));
+    let k = host.clone();
+    let conn_key: &'static http::ConnKey =
+        Box::leak(Box::new(move |h: &str, path: &str| k.conn_key(h, path)));
     let limits = http::Limits {
         body_limit: Some(body_limit),
+        max_conns,
+        conn_key: Some(conn_key),
+        idle: idle.unwrap_or(http::Limits::default().idle),
         ..http::Limits::default()
     };
     let port = host.port;
@@ -1853,6 +1980,68 @@ mod tests {
             "title a",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn connection_limits_are_config_lines_and_off_by_default() {
+        // E585.
+        let owner = user("o", "pw");
+        let base = format!("project a st\nuser a owner {owner}\nhost a a.example-host\n");
+        let c = Config::parse(&base).unwrap();
+        assert_eq!((c.max_conns, c.idle, c.open_files), (None, None, None));
+        assert_eq!(c.projects[0].conns, None);
+        let c = Config::parse(&format!(
+            "{base}max-conns 100\nidle 15\nopen-files 4096\nconns a 20\n"
+        ))
+        .unwrap();
+        assert_eq!(c.max_conns, Some(100));
+        assert_eq!(c.idle, Some(Duration::from_secs(15)));
+        assert_eq!(c.open_files, Some(4096));
+        assert_eq!(c.projects[0].conns, Some(20));
+        for bad in [
+            "max-conns 0",
+            "max-conns x",
+            "idle 0",
+            "open-files 10",
+            "conns a 0",
+            "conns b 5",
+            "conns a",
+        ] {
+            assert!(Config::parse(&format!("{base}{bad}\n")).is_err(), "{bad}");
+        }
+        // The key is the project, by host name or explorer path; none for
+        // a project without conns, or a request that names none.
+        let (h, dirs) = host_with("conns", "explorer explorer.example\nconns a 3\n");
+        assert_eq!(
+            h.conn_key("a.example-host", "/dav/x"),
+            Some(("a".to_string(), 3))
+        );
+        assert_eq!(
+            h.conn_key("explorer.example", "/p/a/dav/x"),
+            Some(("a".to_string(), 3))
+        );
+        assert_eq!(h.conn_key("b.example-host", "/dav/x"), None);
+        assert_eq!(h.conn_key("explorer.example", "/"), None);
+        assert_eq!(h.conn_key("z.example-host", "/"), None);
+        done(dirs);
+        // The warning: none when max-conns fits the open-files limit.
+        assert_eq!(files_warning(Some(4096), Some(100)), None);
+        assert_eq!(files_warning(None, None), None);
+        assert!(
+            files_warning(Some(256), None)
+                .unwrap()
+                .contains("about 96 connections")
+        );
+        assert!(
+            files_warning(Some(256), Some(500))
+                .unwrap()
+                .contains("max-conns 500")
+        );
+        // Raising the limit never lowers it, and stays under the hard limit.
+        if let Some(now) = open_files(None) {
+            assert!(open_files(Some(64)).unwrap() >= now.min(64));
+            assert!(open_files(Some(now)).unwrap() >= now);
         }
     }
 
