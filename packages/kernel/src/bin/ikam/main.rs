@@ -28,6 +28,7 @@ mod mcp;
 mod netcmd;
 mod searchspec;
 mod serve;
+mod viewspec;
 mod text;
 mod tokens;
 mod ui;
@@ -112,7 +113,7 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
        [--allow-host NAME]... [--log-requests] [--public]
        [--max-body BYTES] [--max-store BYTES] [--max-conns N] [--gc-every N]
        [--deferred-sync] [--no-object-templates] [--passage-index] [--keep-on-hangup]
-       [--rank-files] [--file-vectors PREFIX] [--edit-journal]
+       [--rank-files] [--file-vectors PREFIX] [--edit-journal] [--view-specs]
                                    run REF (default main) as a live filesystem:
                                    WebDAV at http://127.0.0.1:PORT/dav/ (mount it
                                    in Finder: Go > Connect to Server), a web page
@@ -158,6 +159,10 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    Ask, /api/ask, the passages tool) from an
                                    index of words kept as files change: same
                                    answers, more memory (E378, off).
+                                   --view-specs draws files of kind View (charts
+                                   and tables from data in the tree, styled by a
+                                   Design, replayed by field or by commit) at
+                                   /view?path=P, with a spec editor (E560, off).
   passwd USER                      read a password from stdin, print the
                                    IKAM_AUTH line for it
   token                            a new host token (E363): the config's
@@ -1243,6 +1248,9 @@ fn live_cmd(
     let before = args.len();
     args.retain(|a| a != "--passage-index");
     let passage_index = args.len() != before;
+    let before = args.len();
+    args.retain(|a| a != "--view-specs");
+    let view_specs = args.len() != before;
     let rank = mcp::RankFlags::take(&mut args)?;
     let before = args.len();
     args.retain(|a| a != "--public");
@@ -1289,6 +1297,7 @@ fn live_cmd(
         }
     }
     l.llm = llm;
+    l.view_specs = view_specs;
     if llm && !ask::key_available() {
         say!("--llm: ANTHROPIC_API_KEY is not set; questions will show sources only");
     }

@@ -33,6 +33,8 @@
 //!   new bytes as body (write role, propose right), and `merge[?into=REF]`
 //!   (receiver owner, merge right). Every refusal of a share answers 404,
 //!   as if the share did not exist.
+//! - E560 (off): `view-specs NAME` draws NAME's files of kind View at
+//!   `view?path=` (as `ikam live --view-specs` does).
 //! - E416 (off): `share-rank NAME` lets NAME's folder (`path:`) shares
 //!   answer `GET /from/NAME/SHARE/rank?q=[&k=][&vector=X,Y,..][&fuse=rrf|
 //!   convex][&alpha=]`: the scope's files ranked as `ikam mcp`'s `rank`
@@ -132,6 +134,8 @@ pub struct ProjectConfig {
     pub share_rank: bool,
     /// E416: vectors for the project's files (`--file-vectors PREFIX`).
     pub file_vectors: Option<String>,
+    /// E560 (`view-specs NAME`, off): the project's View files are drawn.
+    pub view_specs: bool,
 }
 
 pub struct Config {
@@ -231,6 +235,7 @@ impl Config {
                         links: Vec::new(),
                         share_rank: false,
                         file_vectors: None,
+                        view_specs: false,
                     });
                 }
                 ["host", name, host] => {
@@ -295,6 +300,10 @@ impl Config {
                 ["share-rank", name] => {
                     let i = project(&mut projects, name)?;
                     projects[i].share_rank = true;
+                }
+                ["view-specs", name] => {
+                    let i = project(&mut projects, name)?;
+                    projects[i].view_specs = true;
                 }
                 ["file-vectors", name, prefix] => {
                     let i = project(&mut projects, name)?;
@@ -618,6 +627,7 @@ impl Host {
             }
             l.max_store = p.max_store;
             l.tree_cache_max = config.tree_cache;
+            l.view_specs = p.view_specs;
             l.index_all(false)?;
             if let Some(prefix) = &p.file_vectors {
                 l.load_file_vectors(prefix)?;
@@ -2231,6 +2241,12 @@ mod tests {
         assert_eq!(c.projects[0].file_vectors.as_deref(), Some("v"));
         let c = Config::parse(&format!("project a st\nuser a owner {owner}\n")).unwrap();
         assert!(!c.projects[0].share_rank && c.projects[0].file_vectors.is_none());
+        assert!(!c.projects[0].view_specs);
+        let c = Config::parse(&format!(
+            "project a st\nuser a owner {owner}\nview-specs a\n"
+        ))
+        .unwrap();
+        assert!(c.projects[0].view_specs);
         assert!(
             Config::parse(&format!(
                 "project a st\nuser a owner {owner}\nshare-rank b\n"
