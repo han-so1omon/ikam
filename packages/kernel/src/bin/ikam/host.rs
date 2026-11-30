@@ -617,6 +617,17 @@ fn ok_json(j: Json) -> Response {
     Response::new(200).body("application/json", j.encode())
 }
 
+/// E589: `path` with each run of slashes made one.
+fn one_slash(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if !(c == '/' && out.ends_with('/')) {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn no_share() -> Response {
     Response::text(404, "no such share")
 }
@@ -738,7 +749,13 @@ impl Host {
         }
     }
 
-    pub fn handle(&self, req: Request) -> Response {
+    pub fn handle(&self, mut req: Request) -> Response {
+        // E589: one spelling of each path. The project's pages read `//api/x`
+        // as `/api/x`, so the checks below must too, or a writer reaches an
+        // owner's call by doubling a slash.
+        if req.path.contains("//") {
+            req.path = one_slash(&req.path);
+        }
         if self
             .explorers
             .contains(&bare_host(req.header("host").unwrap_or("")))
@@ -1466,6 +1483,40 @@ mod tests {
 
     const OA: Option<(&str, &str)> = Some(("a-owner", "pw"));
     const OB: Option<(&str, &str)> = Some(("b-owner", "pw"));
+
+    /// E589: the owner's calls stay the owner's however their path is
+    /// spelled; the pages read `//api/gc` as `/api/gc`, and so do the checks.
+    #[test]
+    fn owner_only_calls_hold_under_any_spelling_of_their_path() {
+        let (h, dirs) = host_with("slashes", "explorer explore.example-host\n");
+        let r = |m: &str, host: &str, who: &str, path: &str, body: &str| {
+            h.handle(req(m, host, Some((who, "pw")), path, body.as_bytes()))
+                .status
+        };
+        let a = "a.example-host";
+        for path in [
+            "//api/gc",
+            "//api/fsck",
+            "///api/repack",
+            "/api//fsck",
+            "//api/tool/draft_promote",
+            "//api//tool//draft_promote",
+        ] {
+            assert_eq!(r("POST", a, "a-writer", path, ""), 403, "{path}");
+            assert_eq!(r("POST", a, "a-reader", path, ""), 403, "{path}");
+        }
+        let e = "explore.example-host";
+        for path in ["/p/a//api/fsck", "//p/a/api/gc", "/p//a/api/fsck"] {
+            assert_eq!(r("POST", e, "a-writer", path, ""), 403, "{path}");
+        }
+        assert_eq!(r("POST", a, "a-owner", "//api/fsck", ""), 200);
+        assert_eq!(r("POST", e, "a-owner", "/p/a//api/fsck", ""), 200);
+        // A writer's own calls still work when spelled so.
+        assert_eq!(r("PUT", a, "a-writer", "//dav//pub/three.md", "c"), 201);
+        assert_eq!(r("GET", a, "a-reader", "/dav/pub/three.md", ""), 200);
+        assert_eq!(one_slash("//a///b/"), "/a/b/");
+        done(dirs);
+    }
 
     #[test]
     fn config_refuses_what_would_join_projects() {
