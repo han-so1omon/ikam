@@ -14,6 +14,7 @@
 //!   disk in `<store>/cache/sizes`), tree entries, recently read bytes, and
 //!   each file's extracted text for search and questions.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -211,6 +212,55 @@ pub struct Cost {
     pub tree_ms: f64,
     pub index_ms: f64,
     pub new_bytes: usize,
+}
+
+/// E593: the start of the error a write outside the caller's paths gets.
+pub const OUTSIDE: &str = "outside the paths this caller may write";
+
+thread_local! {
+    /// E593: the paths the request being served may write; none: any.
+    static WRITE_PATHS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// E593: run `f` with this thread's writes limited to `paths` and below
+/// (none: no limit), as `ikam host` does for a caller with `paths=`; the
+/// limit before is put back after, even if `f` panics.
+pub fn writing_within<T>(paths: Option<Vec<String>>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Vec<String>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let old = self.0.take();
+            WRITE_PATHS.with(|w| *w.borrow_mut() = old);
+        }
+    }
+    let _restore = Restore(WRITE_PATHS.with(|w| w.replace(paths)));
+    f()
+}
+
+/// E593: whether this thread's writes are limited to some paths.
+pub fn write_limited() -> bool {
+    WRITE_PATHS.with(|w| w.borrow().is_some())
+}
+
+/// E593: refuse a write to `path` (normalized) outside this thread's
+/// paths.
+pub fn may_write(path: &str) -> Result<(), String> {
+    WRITE_PATHS.with(|w| match &*w.borrow() {
+        Some(paths)
+            if !paths.iter().any(|p| {
+                path == p
+                    || path
+                        .strip_prefix(p.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }) =>
+        {
+            Err(format!(
+                "{OUTSIDE}: {path} (it may write under {})",
+                paths.join(", ")
+            ))
+        }
+        _ => Ok(()),
+    })
 }
 
 /// A change requested through any front end; content as bytes.
@@ -508,6 +558,18 @@ impl Live {
 
     /// Apply `ops` to the current tree as one change, return its cost.
     pub fn apply(&mut self, ops: Vec<Op>) -> Result<Cost, String> {
+        // E593: the whole change is refused if any of it is outside the
+        // caller's paths. A copy may read from anywhere.
+        for op in &ops {
+            match op {
+                Op::Put(p, _) | Op::Mkdir(p) | Op::Remove(p) => may_write(&norm(p))?,
+                Op::Rename(from, to) => {
+                    may_write(&norm(from))?;
+                    may_write(&norm(to))?;
+                }
+                Op::Copy(_, to) => may_write(&norm(to))?,
+            }
+        }
         self.sync()?;
         let mut cost = Cost::default();
         let written = self.repo.bytes_written;
