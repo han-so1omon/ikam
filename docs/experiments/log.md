@@ -11530,3 +11530,25 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept as an option**, off by default (host line `edit-journal NAME`).
 - Not done: the PUT cost on the host was not measured again (E398's numbers are `ikam live`'s, the same code); edits a restart recovers carry no caller (E590 names them `unknown`).
 - Run: `cargo test --bin ikam a_journaled_project`.
+
+### E592 auth-fails (a password could be guessed as fast as the host answers)
+
+- Branch / parent: exp/592-auth-fails / main 3d206fc
+- Question: a project's users sign in with a password (HTTP Basic) and agents with a token, on each project's host and on the explorer. How many guesses does a host take before it slows a caller down?
+- Found (a probe against `ikam host` built from main: one project and an explorer, 4 clients guessing one owner's password for 3 s on each): none. The project host answered 8,123 wrong guesses and the explorer 8,767, every one 401 and none slower than the last, about 2,800 a second; the right password then answered 207 and 200 at once. The host has rates per user and per token (E363), but they are counted only once a caller has signed in, so they never see a wrong password. At that pace, from one machine, a password of 6 lowercase letters would fall within about 31 hours, and one among the 10,000 most common passwords within about 4 seconds.
+- Hypothesis: counting failed sign-ins by the name they send, and pausing a name past a set number, bounds guessing at that number a minute without changing what a right password, another user or a caller without a password sees. Off by default, since it lets anyone pause a name by failing on purpose.
+- Change (`auth-fails N/m` in the `ikam host` config, one line for the host, off): `Host::handle` reads whom a request's Authorization names (`user NAME` from a Basic header, cut to 64 bytes; `token` and a bearer token's first 20 characters, `ikt_` and its id) before the explorer or any project sees it. A name with no failures left gets 429 with `Retry-After`, the right password included, before any password is hashed; each 401 to a request that named someone takes one. Each name gets a burst of N and then one more every minute/N (E363's `Bucket`, with `ready` and `left` added, which take nothing). Any name sent is counted, known or not, so the answers still do not tell which names exist. At most 4,096 names are counted at once; past that, the name with the most failures left is forgotten first, so names failed once each cannot push out one being guessed. A pause is logged once, with the name escaped.
+- Result (the same probe on this branch, `auth-fails 10/m`):
+
+  | | main 3d206fc | E592 with `auth-fails 10/m` |
+  |---|---|---|
+  | project host, 3 s of wrong guesses | 8,123 answers, all 401 | 10 answered 401, then 8,573 answered 429 |
+  | explorer, 3 s of wrong guesses (4 s after) | 8,767 answers, all 401 | 1 answered 401 (one refilled), then 9,015 answered 429 |
+  | the right password right after | 207, 200 | 429 on both |
+  | another user's right password | 207, 200 | 207, 200 |
+
+- Checks: `failed_sign_ins_pause_a_name_when_asked`: three wrong passwords on a project and the explorer pause a-owner on both, its right password waits with a `Retry-After` of 1 to 20 s, other users and callers without a password are as before, a name no project has is paused the same way, a bad rate is refused, past the wait (2/s, 0.6 s) the right password works, and without the line 20 wrong passwords then the right one answer 401s and a 200. `failed_sign_ins_are_counted_by_name_within_a_bound`: which name a Basic or bearer header gives (a long name cut on a character boundary, other schemes and bad base64 none), and 4,596 names failed once each leave a name with no failures left paused. `cargo test --bin ikam` 114 pass, clippy clean.
+- Verdict: **kept as an option**, off by default (host line `auth-fails N/m`).
+- Costs and limits: anyone who knows a user name or a token's id can keep it paused by failing on purpose (with a token, its holder still signs in once the pause ends; tokens and passwords are counted apart). Every 401 to a named request counts, including a right password sent to a project that name does not open, since the answers cannot tell those apart. Names are counted per host process, in memory, so a restart forgets them. Counting is by name, not by client address, so guesses at many names from one client are each allowed N a minute.
+- Not done: a pause by client address (the host sees only its proxy's address behind Tailscale Serve); a growing pause after repeated pauses.
+- Run: `cargo test --bin ikam failed_sign_ins`; the probe is a guessing loop against `ikam host` with and without the line.
