@@ -11434,3 +11434,24 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept** (a fix: the scopes already define these bytes).
 - Not done: a `graph` share (nodes of another project's render graph) as a render source; a merge of one puts a graph, not a file, so it needs its own step kind.
 - Run: `cargo test --bin ikam render_builds_from`.
+
+### E587 dav-conditional (two people editing one file: a later save no longer wipes the earlier)
+
+- Branch / parent: exp/587-dav-conditional / main 3d206fc
+- Question: on a host, several people with the write role edit the same project, through WebDAV clients and the explorer's edit page. When two of them open one file and both save, is either save lost?
+- Found (an end-to-end run against `ikam host` with three users of one project, driving the explorer's own script in node): yes, silently, four ways. (1) A DAV client that saves with `If-Match` of the version it read had the condition ignored: the second save answered 204 and the first person's line was gone. (2) The explorer's edit page saved with a plain PUT, so its save replaced a change made after the page was opened. (3) "New file" with the name of a file that is there sent an empty PUT and emptied that file. (4) "Move or rename" onto a file that is there replaced it (and the target's text was lost).
+- Hypothesis: the server only has to honour the conditions HTTP already defines (RFC 9110, 13.1.1 and 13.1.2), and the explorer has to send them. Nothing is locked or held, so there is no lock to expire and nothing new to configure.
+- Change: `dav::handle` checks `If-Match` and `If-None-Match` before PUT, DELETE, MOVE and COPY: a failed condition is a 412 with a plain message and nothing changes. `If-Match` compares the served ETag (the file's content id) strongly, `If-None-Match` weakly, and `*` matches anything that is there. The check and the write happen under the same hold on the project. The edit page carries the id of the version it shows and saves with `If-Match` (a file that was not there saves with `If-None-Match: *`); on a 412 it says so and keeps the text in the box. "New file" creates with `If-None-Match: *` and opens the file as it is if one is there; "Move or rename" sends `Overwrite: F` (already honoured) and says nothing moved; "Upload" asks before it replaces a file of the same name. Requests without these headers behave as before.
+- Checks: `conditional_writes_refuse_a_stale_copy` (DAV: a stale If-Match on PUT, DELETE and MOVE is refused and the file kept; a list naming the current tag and `*` pass; a weak If-Match never matches; `If-Match: *` on a missing file and `If-None-Match: *` on a file that is there are refused; `If-None-Match` with the current tag, weak or strong, is refused; unconditional writes unchanged) and `the_edit_page_saves_only_over_the_version_it_showed` (the page carries the tag, a save over a newer version is refused and the newer text kept). Mutants: `*` matching a missing file, If-Match compared weakly, If-None-Match compared strongly, and no check on DELETE and MOVE each fail the first test. `cargo test --bin ikam` 114 pass, clippy clean.
+  - The end-to-end run, before and after:
+
+  | step | main 3d206fc | E587 |
+  |---|---|---|
+  | DAV client saves from the version another has replaced | 204, the other's line lost | 412, the other's line kept |
+  | edit page saves after someone else saved | their save replaced | refused, text kept in the box |
+  | "New file" with the name of a file that is there | the file emptied | opens the file as it is |
+  | "Move or rename" onto a file that is there | the target replaced and lost | refused, both kept |
+
+- Verdict: **kept** (a fix: clients that send a condition get the answer HTTP promises them, and the explorer sends one).
+- Not done: WebDAV locks are still advisory (a LOCK does not stop another user's PUT; enforcing it needs lock timeouts so a crashed client cannot hold a file forever, which would be an option); the agent tools' file writes (`ikam mcp`, `/api/tool/write`) take no expected version, so an agent can still write over a person's save made a moment before; a real browser run (the explorer's script ran in node with the browser's calls stubbed).
+- Run: `cargo test --bin ikam conditional_writes` and `cargo test --bin ikam the_edit_page`.
