@@ -11307,3 +11307,23 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept as an option**, off by default, and not worth turning on with today's block coding: `search.postings.order: bisection` makes a blocks view no smaller and slower to build and search. It waits on a coding that rewards it. From `BITS=1`, patched gaps (PFor: a block packed at a narrower width, its few wide gaps stored after it) would cost 6.46 bits a posting with bisection against 6.98 in key order at the READMEs, and 9.99 against 13.96 on topic rows; row lengths, now stored with every posting, are 13 to 14 of about 25 bits a posting at the READMEs and could be kept once a row.
 - Not measured: an Apple silicon run; OfficeQA's pages (on the Mac); 1M rows; patched gaps or lengths kept once a row (above, not built); BP's order kept across folds (each fold orders afresh); a store on disk, where fewer, more alike blocks a query might matter more.
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `ORDERS=keys,bisection RECORDS=0 cargo run --release --example bm25_blocks -- readmes DIR`, `-- zipf 100000` and `-- topics 100000` (`QUERIES=100` for the synthetic sets, `BITS=1` for the bits table, `BLOCK_GROUPS`, `PRUNINGS` and `BISECTION` as its comment says); `cargo test --release --test bm25_blocks`.
+
+### E594 claimed-length (one unsigned request with a huge Content-Length stopped a host and every tenant on it)
+
+- Branch / parent: exp/594-claimed-length / main 3d206fc
+- Question: a host serves several projects, and a project without a `max-body` line takes uploads of any size. Can a large upload, or a request that only says it is large, harm the other tenants?
+- Found (a run against `ikam host` with two projects and no `max-body` line): yes. One request with no sign-in, `PUT /dav/x.md` saying `Content-Length: 1099511627776` (a terabyte) and sending nothing more, stopped the host process with "memory allocation failed" (SIGABRT) before any check ran; the other project stopped answering too. The server made room for the whole claimed body before reading a byte of it. A claimed chunk size (`Transfer-Encoding: chunked`) did the same. The same server runs `ikam live` and the db server, so a copy opened to others with no `--max-body` stopped the same way. Where the system refuses large allocations outright (as Linux does by default, and any system does for a claim near 2^62), one request is enough.
+- Hypothesis: the claim should size nothing. Reading the body in pieces as it arrives costs the same for honest uploads, and a client that claims a terabyte and sends three bytes holds only its own connection.
+- Change: `http::read_more` reads a body (or a chunk) 64 KiB at a time onto a growing buffer, and ends the connection if the client hangs up early. Both the `Content-Length` path and the chunked path use it. Limits (`max-body`, `--max-body`) are checked as before, before anything is read. Nothing to configure.
+- Checks: `a_claimed_length_sizes_nothing_until_the_bytes_come` (no limits: claims of 2^62 and 2^40 bytes and chunk sizes of 2^62 and 2^64-1, each followed by a hang-up, end their own connection and the next request is answered; chunked bodies still add up). Against the old read the test process aborts with "memory allocation of 4611686018427387904 bytes failed". `cargo test --bin ikam` 113 pass, clippy clean.
+  - The run, before and after:
+
+  | step (no sign-in, project without `max-body`) | main 3d206fc | E594 |
+  |---|---|---|
+  | PUT saying 2^40 bytes, nothing sent, on the project's host name | host aborted, other project unreachable | connection waits for bytes, host and other project answer |
+  | the same on the explorer path `/p/NAME/dav/` | (host already down) | the same |
+  | PUT saying 2^62 bytes | aborts on any system | the same as 2^40 |
+
+- Verdict: **kept** (a fix: one request without a sign-in could stop every tenant).
+- Not done: a body is still read whole before the caller is known, so with no `max-body` a client without a sign-in can fill memory by actually sending the bytes. Setting `max-body` for each project stops that today; reading the sign-in before the body (and refusing an unsigned body unread) would be an option. The read-only `ikam serve` reads its request line without a length cap (local only).
+- Run: `cargo test --bin ikam a_claimed_length`.

@@ -358,8 +358,8 @@ fn connection(
                 Err(e) => return Err(e),
             },
             Some(n) => {
-                let mut body = vec![0; n];
-                input.read_exact(&mut body)?;
+                let mut body = Vec::new();
+                read_more(&mut input, &mut body, n)?;
                 body
             }
         };
@@ -407,7 +407,31 @@ fn connection(
 }
 
 fn too_large_msg(max_body: Option<usize>) -> String {
-    format!("uploads are limited to {} bytes here", max_body.unwrap_or(0))
+    format!(
+        "uploads are limited to {} bytes here",
+        max_body.unwrap_or(0)
+    )
+}
+
+/// Read `n` more bytes onto `body`, growing it only as they arrive (E594).
+/// A length the client merely claims, in Content-Length or a chunk size,
+/// never sizes an allocation: a claim of a terabyte, with no limit set,
+/// aborted the whole process (every tenant of a host) before any sign-in.
+fn read_more(input: &mut impl Read, body: &mut Vec<u8>, mut n: usize) -> std::io::Result<()> {
+    let mut buf = [0u8; 64 * 1024];
+    while n > 0 {
+        let want = n.min(buf.len());
+        match input.read(&mut buf[..want]) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(k) => {
+                body.extend_from_slice(&buf[..k]);
+                n -= k;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn chunked(input: &mut BufReader<TcpStream>, max: Option<usize>) -> std::io::Result<Vec<u8>> {
@@ -437,9 +461,7 @@ fn chunked(input: &mut BufReader<TcpStream>, max: Option<usize>) -> std::io::Res
                 TOO_LARGE,
             ));
         }
-        let start = body.len();
-        body.resize(start + n, 0);
-        input.read_exact(&mut body[start..])?;
+        read_more(input, &mut body, n)?;
         let mut crlf = [0u8; 2];
         input.read_exact(&mut crlf)?;
     }
@@ -562,7 +584,10 @@ mod tests {
             port,
             b"PUT /a HTTP/1.1\r\nHost: small\r\nContent-Length: 999999999\r\nExpect: 100-continue\r\n\r\n",
         );
-        assert!(r.starts_with("HTTP/1.1 413") && !r.contains("100 Continue"), "{r}");
+        assert!(
+            r.starts_with("HTTP/1.1 413") && !r.contains("100 Continue"),
+            "{r}"
+        );
     }
 
     #[test]
@@ -644,6 +669,39 @@ mod tests {
             }
         };
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    }
+
+    #[test]
+    fn a_claimed_length_sizes_nothing_until_the_bytes_come() {
+        // E594: with no limit, a request that only claims a huge body (by
+        // Content-Length or by chunk size) and then hangs up ends its own
+        // connection, not the server.
+        let port = start(Limits::default());
+        for head in [
+            format!("PUT /a HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", 1u64 << 62),
+            format!("PUT /a HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\nabc", 1u64 << 40),
+            "PUT /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4000000000000000\r\nabc"
+                .to_string(),
+            "PUT /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc"
+                .to_string(),
+        ] {
+            // Sends the claim, then hangs up its side.
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            c.write_all(head.as_bytes()).unwrap();
+            c.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut r = Vec::new();
+            let _ = c.read_to_end(&mut r);
+            assert!(!r.starts_with(b"HTTP/1.1 200"), "{head}");
+            let ok = send(port, b"PUT /b HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nConnection: close\r\n\r\nxyz");
+            assert!(ok.ends_with("got 3"), "{head}: {ok}");
+        }
+        // Chunked bodies still add up as before.
+        let r = send(
+            port,
+            b"PUT /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n",
+        );
+        assert!(r.ends_with("got 5"), "{r}");
     }
 
     #[test]
