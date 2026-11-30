@@ -5,20 +5,34 @@
 //! every result is the same to the bit.
 //!
 //! `cargo run --release --example bm25_blocks -- readmes DIR` (DIR from
-//! `experiments/bm25-pruning/readmes.py`, as E530's) or
+//! `experiments/bm25-pruning/readmes.py`, as E530's),
 //! `cargo run --release --example bm25_blocks -- zipf ROWS` (E530's
-//! synthetic rows). `BLOCK_GROUPS=4096,16384,65536` sets the blocks layouts'
-//! group sizes, `PRUNINGS=none,maxscore` the prunings timed; `UPDATES=0`
-//! leaves out the update rounds and `QUERIES=0` the queries. Each layout is
-//! built in a copy of the same store, so none shares a content.
+//! synthetic rows) or `... -- topics ROWS` (E538: synthetic rows that each
+//! draw most of their words from one of many topics, keys in no topic's
+//! order). `BLOCK_GROUPS=4096,16384,65536` sets the blocks layouts' group
+//! sizes, `ORDERS=keys,bisection` how their rows are numbered (E538;
+//! `BISECTION=rounds,leaf,min_df`, default 20,32,2), `PRUNINGS=none,maxscore`
+//! the prunings timed; `UPDATES=0` leaves out the update rounds,
+//! `QUERIES=N` keeps each set's first N queries (0, none) and `RECORDS=0`
+//! leaves out the records layout (the first layout is then the one the
+//! others are checked against). Each layout is built in a copy of the same
+//! store, so none shares a content. `BITS=1` builds no view: it prints
+//! what each order does to the postings' bits, under the log-gap model and
+//! bitpacked as blocks of 128 keep them (gaps, tf and lengths apart), and
+//! two codings blocks do not use: gaps patched (each block packed at the
+//! width that costs least, larger gaps kept apart with their places, as
+//! PFor does) and lengths less the block's smallest.
 
 #[path = "db_common/mod.rs"]
 mod db_common;
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use db_common::Counting;
-use ikam_kernel::bm25::{Blocks, Bm25Live, Bm25Spec, Layout, Pruning, terms};
+use ikam_kernel::bm25::{
+    Bisection, Blocks, Bm25Live, Bm25Spec, Layout, Order, Pruning, bisection_order, terms,
+};
 use ikam_kernel::{Db, Event, Repo, Store};
 
 struct Lcg(u64);
@@ -70,6 +84,51 @@ fn zipf(rows: usize) -> Bench {
     (docs, queries)
 }
 
+/// E538: rows in topics, as a real collection's are, keys in no topic's
+/// order: each row has one of `rows / 200` topics and takes 70% of its
+/// words from that topic's 2,000, the rest from 200,000 shared ones (both
+/// Zipf-like); queries take most of their words from one topic.
+fn topics(rows: usize) -> Bench {
+    let n_topics = (rows / 200).max(2);
+    let (own, shared) = (2_000usize, 200_000usize);
+    let mut rng = Lcg(538);
+    let zipf = |rng: &mut Lcg, n: usize, skew: f64| {
+        (((n as f64).powf(rng.unit().powf(skew)) - 1.0) as usize).min(n - 1)
+    };
+    let word = |rng: &mut Lcg, topic: usize, p_own: f64, skew: f64| {
+        if rng.unit() < p_own {
+            format!("t{topic}w{}", zipf(rng, own, skew))
+        } else {
+            format!("w{}", zipf(rng, shared, skew))
+        }
+    };
+    let docs = (0..rows)
+        .map(|i| {
+            let topic = rng.next() as usize % n_topics;
+            let len = 5 + (rng.unit().powi(2) * 300.0) as usize;
+            let t = (0..len)
+                .map(|_| word(&mut rng, topic, 0.7, 1.0))
+                .collect::<Vec<_>>()
+                .join(" ");
+            (format!("{i:08}"), t)
+        })
+        .collect();
+    let mut queries = Vec::new();
+    for n in [2usize, 4, 8] {
+        let q = (0..300)
+            .map(|_| {
+                let topic = rng.next() as usize % n_topics;
+                (0..n)
+                    .map(|_| word(&mut rng, topic, 0.8, 0.6))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        queries.push((format!("{n} words"), q));
+    }
+    (docs, queries)
+}
+
 fn readmes(dir: &str) -> Bench {
     let docs: Vec<(String, String)> = std::fs::read_to_string(format!("{dir}/docs.tsv"))
         .unwrap()
@@ -104,6 +163,109 @@ fn readmes(dir: &str) -> Bench {
             ("summary".to_string(), long),
         ],
     )
+}
+
+/// E538: each order's postings bits, as `BITS=1` prints them. Rows are
+/// numbered in key order and terms as first seen, as a blocks view does.
+fn order_bits(docs: &[(String, String)], p: Bisection) {
+    let mut by_key: Vec<usize> = (0..docs.len()).collect();
+    by_key.sort_by(|&a, &b| docs[a].0.cmp(&docs[b].0));
+    let mut ids: HashMap<String, u32> = HashMap::new();
+    let mut rows: Vec<Vec<u32>> = Vec::with_capacity(docs.len());
+    let mut post: Vec<Vec<(u32, u32, u32)>> = Vec::new();
+    for (row, &i) in by_key.iter().enumerate() {
+        let mut t: Vec<String> = terms(&docs[i].1).collect();
+        let len = t.len() as u32;
+        t.sort_unstable();
+        let mut r = Vec::new();
+        let mut j = 0;
+        while j < t.len() {
+            let mut e = j;
+            while e < t.len() && t[e] == t[j] {
+                e += 1;
+            }
+            let next = ids.len() as u32;
+            let id = *ids.entry(t[j].clone()).or_insert(next);
+            if id as usize == post.len() {
+                post.push(Vec::new());
+            }
+            post[id as usize].push((row as u32, (e - j) as u32, len));
+            r.push(id);
+            j = e;
+        }
+        rows.push(r);
+    }
+    let t = Instant::now();
+    let bp = bisection_order(&rows, &p);
+    let secs = t.elapsed().as_secs_f64();
+    let n: usize = post.iter().map(Vec::len).sum();
+    let keys: Vec<u32> = (0..rows.len() as u32).collect();
+    println!(
+        "| order | order s | log-gap bits a posting | gap bits | tf bits | length bits | packed MB | patched gap bits | length less smallest bits |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|");
+    for (name, order, s) in [("keys", &keys, 0.0), ("bisection", &bp, secs)] {
+        let mut pos = vec![0u32; order.len()];
+        for (i, &r) in order.iter().enumerate() {
+            pos[r as usize] = i as u32;
+        }
+        let width = |m: u32| (32 - m.leading_zeros()) as f64;
+        let (mut log_gap, mut bits) = (0.0f64, [0.0f64; 3]);
+        let (mut patched, mut less_min) = (0.0f64, 0.0f64);
+        let mut gaps: Vec<u32> = Vec::with_capacity(128);
+        for list in &post {
+            let mut l: Vec<(u32, u32, u32)> = list
+                .iter()
+                .map(|&(r, tf, dl)| (pos[r as usize], tf, dl))
+                .collect();
+            l.sort_unstable();
+            let mut base = 0u32;
+            for c in l.chunks(128) {
+                let mut prev: Option<u32> = None;
+                let mut m = [0u32; 3];
+                let mut dl_min = u32::MAX;
+                gaps.clear();
+                for &(r, tf, dl) in c {
+                    let g = match prev {
+                        None => r - base,
+                        Some(p) => r - p - 1,
+                    };
+                    log_gap += ((g + 1) as f64).log2();
+                    prev = Some(r);
+                    gaps.push(g);
+                    dl_min = dl_min.min(dl);
+                    m = [m[0].max(g), m[1].max(tf - 1), m[2].max(dl)];
+                }
+                for k in 0..3 {
+                    bits[k] += c.len() as f64 * width(m[k]);
+                }
+                less_min += c.len() as f64 * width(m[2] - dl_min);
+                // Each width b: every gap in b bits, those that do not fit
+                // their high bits and a 7-bit place apart, a byte for b.
+                let w = width(m[0]) as u32;
+                patched += (0..=w)
+                    .map(|b| {
+                        let e = gaps.iter().filter(|&&g| b < 32 && g >> b != 0).count();
+                        (c.len() as u32 * b + e as u32 * (w - b + 7) + 8) as f64
+                    })
+                    .fold(f64::MAX, f64::min);
+                base = prev.unwrap() + 1;
+            }
+        }
+        let a = |x: f64| x / n as f64;
+        println!(
+            "| {name} | {s:.1} | {:.2} | {:.2} | {:.2} | {:.2} | {:.1} | {:.2} | {:.2} |",
+            a(log_gap),
+            a(bits[0]),
+            a(bits[1]),
+            a(bits[2]),
+            bits.iter().sum::<f64>() / 8e6,
+            a(patched),
+            a(less_min)
+        );
+    }
+    println!();
+    println!("{} rows, {} terms, {n} postings.", rows.len(), post.len());
 }
 
 fn bits(v: &[(String, f32)]) -> Vec<(String, u32)> {
@@ -169,13 +331,14 @@ fn run(
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let kind = args.next().expect("readmes DIR | zipf ROWS");
+    let kind = args.next().expect("readmes DIR | zipf ROWS | topics ROWS");
     let arg = args.next().expect("DIR or ROWS");
     let t = Instant::now();
-    let (docs, sets) = match kind.as_str() {
+    let (docs, mut sets) = match kind.as_str() {
         "readmes" => readmes(&arg),
         "zipf" => zipf(arg.parse().unwrap()),
-        _ => panic!("readmes DIR | zipf ROWS"),
+        "topics" => topics(arg.parse().unwrap()),
+        _ => panic!("readmes DIR | zipf ROWS | topics ROWS"),
     };
     let rows = docs.len();
     let words: usize = docs.iter().map(|d| terms(&d.1).count()).sum();
@@ -184,10 +347,45 @@ fn main() {
         words as f64 / rows as f64,
         t.elapsed().as_secs_f64()
     );
+    if std::env::var("BITS").is_ok_and(|v| v == "1") {
+        let bp: Vec<usize> = std::env::var("BISECTION")
+            .unwrap_or("20,32,2".into())
+            .split(',')
+            .map(|g| g.parse().unwrap())
+            .collect();
+        order_bits(
+            &docs,
+            Bisection {
+                iters: bp[0],
+                leaf: bp[1],
+                min_df: bp[2],
+            },
+        );
+        return;
+    }
     let groups: Vec<usize> = std::env::var("BLOCK_GROUPS")
         .unwrap_or("4096,16384,65536".into())
         .split(',')
         .map(|g| g.parse().unwrap())
+        .collect();
+    let bp: Vec<usize> = std::env::var("BISECTION")
+        .unwrap_or("20,32,2".into())
+        .split(',')
+        .map(|g| g.parse().unwrap())
+        .collect();
+    let bp = Bisection {
+        iters: bp[0],
+        leaf: bp[1],
+        min_df: bp[2],
+    };
+    let orders: Vec<Order> = std::env::var("ORDERS")
+        .unwrap_or("keys".into())
+        .split(',')
+        .map(|o| match o {
+            "keys" => Order::Keys,
+            "bisection" => Order::Bisection(bp),
+            _ => panic!("ORDERS: keys, bisection"),
+        })
         .collect();
     let updates = std::env::var("UPDATES").map(|v| v != "0").unwrap_or(true);
     let prunings: Vec<Pruning> = std::env::var("PRUNINGS")
@@ -238,16 +436,33 @@ fn main() {
     let base = repo.store().copy();
     drop(repo);
 
-    let mut layouts: Vec<(String, Bm25Spec)> = vec![("records".into(), Bm25Spec::default())];
+    if let Some(n) = std::env::var("QUERIES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        sets.iter_mut().for_each(|(_, q)| q.truncate(n));
+    }
+    let mut layouts: Vec<(String, Bm25Spec)> = Vec::new();
+    if std::env::var("RECORDS").map_or(true, |v| v != "0") {
+        layouts.push(("records".into(), Bm25Spec::default()));
+    }
     for &g in &groups {
-        let spec = Bm25Spec {
-            layout: Layout::Blocks(Blocks {
-                group_bytes: g,
-                ..Blocks::default()
-            }),
-            ..Bm25Spec::default()
-        };
-        layouts.push((format!("blocks {}K", g / 1024), spec));
+        for &order in &orders {
+            let spec = Bm25Spec {
+                layout: Layout::Blocks(Blocks {
+                    group_bytes: g,
+                    order,
+                    ..Blocks::default()
+                }),
+                ..Bm25Spec::default()
+            };
+            let by = match order {
+                Order::Keys => String::new(),
+                Order::Bisection(_) => " bisection".into(),
+            };
+            layouts.push((format!("blocks {}K{by}", g / 1024), spec));
+        }
     }
     let mut built = Vec::new();
     let mut queries = Vec::new();

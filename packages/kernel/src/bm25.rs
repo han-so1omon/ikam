@@ -36,8 +36,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::group::{put_varint, varint};
 use crate::{Db, Error, Id, Repo, Store};
 
+mod bisect;
 mod blocks;
 mod prune;
+pub use bisect::{Bisection, Order, bisection_order};
 pub use blocks::{Blocks, Layout};
 pub use prune::{BLOCK, Counts, Pruning};
 
@@ -702,6 +704,11 @@ const ROWS: &str = "r";
 const FIRSTS: &str = "rf";
 const MARKED: &str = "m";
 const BLOCKS_V1: &[u8] = b"b1";
+/// E538: a blocks view whose rows are not in key order, with its maps
+/// from row to rank (`RANK`) and rank to row (`ROW_OF`).
+const BLOCKS_ORDERED: &[u8] = b"b1o";
+const RANK: &str = "o";
+const ROW_OF: &str = "ro";
 
 type Postings = BTreeMap<String, (usize, usize)>;
 
@@ -790,11 +797,115 @@ fn sum_blocks(
     hit
 }
 
-/// The `k` best of `hit` by `score`, best first, ties by row (key order).
-fn best_rows(mut hit: Vec<u32>, k: usize, score: impl Fn(u32) -> f32) -> Vec<(u32, f32)> {
-    let order = |a: &u32, b: &u32| score(*b).total_cmp(&score(*a)).then(a.cmp(b));
+/// E538: a blocks base's rank of each row (its place in key order), read
+/// a content of the map at a time as a query asks. In key order a row is
+/// its own rank. A map that cannot be read sets `failed`.
+struct Ranks<'r, S: Store> {
+    repo: &'r Repo<S>,
+    base: &'r Id,
+    ordered: bool,
+    per: usize,
+    rows: usize,
+    got: RefCell<HashMap<usize, Option<Vec<u32>>>>,
+    failed: &'r Cell<bool>,
+}
+
+impl<S: Store> Ranks<'_, S> {
+    fn rank(&self, row: u32) -> u32 {
+        if !self.ordered {
+            return row;
+        }
+        let (g, i) = (row as usize / self.per, row as usize % self.per);
+        let mut got = self.got.borrow_mut();
+        let map = got.entry(g).or_insert_with(|| self.read(g));
+        match map.as_ref().and_then(|m| m.get(i)) {
+            Some(&r) => r,
+            None => {
+                self.failed.set(true);
+                0
+            }
+        }
+    }
+
+    fn read(&self, g: usize) -> Option<Vec<u32>> {
+        let labels = BTreeSet::from([format!("{RANK}{US}{g}")]);
+        let nodes = self.repo.graph_nodes_in(self.base, &labels).ok()?;
+        let (_, b) = self.repo.node_values(nodes).ok()?.into_iter().next()?;
+        blocks::decode_map(&b, g, self.per, self.rows)
+    }
+
+    /// The parts of the map that hold `rows`, read in one pass (the
+    /// results' ranks; ties read theirs one part at a time).
+    fn load(&self, rows: impl Iterator<Item = u32>) {
+        if !self.ordered {
+            return;
+        }
+        let mut got = self.got.borrow_mut();
+        let want: BTreeSet<usize> = rows
+            .map(|r| r as usize / self.per)
+            .filter(|g| !got.contains_key(g))
+            .collect();
+        if want.is_empty() {
+            return;
+        }
+        let labels: BTreeSet<String> = want.iter().map(|g| format!("{RANK}{US}{g}")).collect();
+        let read = self
+            .repo
+            .graph_nodes_in(self.base, &labels)
+            .and_then(|n| self.repo.node_values(n));
+        let Ok(values) = read else {
+            self.failed.set(true);
+            return;
+        };
+        for (label, b) in values {
+            let g = label[RANK.len() + US.len_utf8()..].parse::<usize>();
+            if let Ok(g) = g
+                && want.contains(&g)
+            {
+                got.insert(g, blocks::decode_map(&b, g, self.per, self.rows));
+            }
+        }
+    }
+
+    /// Rows by their keys' order.
+    fn cmp(&self, a: u32, b: u32) -> std::cmp::Ordering {
+        if !self.ordered {
+            return a.cmp(&b);
+        }
+        self.rank(a).cmp(&self.rank(b))
+    }
+}
+
+/// The `k` best of `hit` by `score`, best first, ties by `tie` (key
+/// order: the row itself, or with rows reordered its rank, E538).
+fn best_rows(
+    mut hit: Vec<u32>,
+    k: usize,
+    score: impl Fn(u32) -> f32,
+    tie: impl Fn(u32, u32) -> std::cmp::Ordering,
+) -> Vec<(u32, f32)> {
+    let order = |a: &u32, b: &u32| score(*b).total_cmp(&score(*a)).then_with(|| tie(*a, *b));
     if hit.len() > k && k > 0 {
-        hit.select_nth_unstable_by(k - 1, order);
+        // The k-th best score by score alone: only rows tied with it are
+        // put in the tie order to choose among (a lookup each, E538).
+        hit.select_nth_unstable_by(k - 1, |a, b| score(*b).total_cmp(&score(*a)));
+        let cut = score(hit[k - 1]);
+        let mut top: Vec<u32> = Vec::with_capacity(k);
+        let mut tied: Vec<u32> = Vec::new();
+        for &r in &hit {
+            match score(r).total_cmp(&cut) {
+                std::cmp::Ordering::Greater => top.push(r),
+                std::cmp::Ordering::Equal => tied.push(r),
+                std::cmp::Ordering::Less => {}
+            }
+        }
+        let need = k - top.len();
+        if tied.len() > need {
+            tied.select_nth_unstable_by(need - 1, |a, b| tie(*a, *b));
+            tied.truncate(need);
+        }
+        top.extend(tied);
+        hit = top;
     }
     hit.truncate(k);
     hit.sort_by(order);
@@ -1154,6 +1265,18 @@ impl<S: Store> Repo<S> {
         let mut post: HashMap<String, Vec<(u32, u32, u32)>> = HashMap::new();
         let mut terms: Vec<String> = Vec::new();
         let mut total = 0;
+        // E538: with bisection, each row's terms as numbers (numbered as
+        // first seen in key order), for the order.
+        let bisection = match b.order {
+            Order::Keys => None,
+            Order::Bisection(p) => Some(p),
+        };
+        let mut ids: HashMap<String, u32> = HashMap::new();
+        let mut fwd = bisect::Forward {
+            at: vec![0],
+            terms: Vec::new(),
+            n_terms: 0,
+        };
         for (row, (key, value)) in rows.iter().enumerate() {
             if let Some(s) = stats.as_deref_mut() {
                 s.observe_at(key, value);
@@ -1170,12 +1293,38 @@ impl<S: Store> Repo<S> {
                     j += 1;
                 }
                 let t = std::mem::take(&mut terms[i]);
+                if bisection.is_some() {
+                    let next = ids.len() as u32;
+                    fwd.terms.push(*ids.entry(t.clone()).or_insert(next));
+                }
                 post.entry(t)
                     .or_default()
                     .push((row as u32, (j - i) as u32, len as u32));
                 i = j;
             }
+            if bisection.is_some() {
+                fwd.at.push(fwd.terms.len());
+            }
         }
+        // Rows renumbered: `order[i]` is the key-order row (its rank) that
+        // becomes row `i`, `row_of[rank]` the inverse; postings re-sorted.
+        let order = bisection.map(|p| {
+            fwd.n_terms = ids.len();
+            drop(std::mem::take(&mut ids));
+            let order = bisect::order(&fwd, &p);
+            drop(fwd);
+            let mut row_of = vec![0u32; order.len()];
+            for (i, &r) in order.iter().enumerate() {
+                row_of[r as usize] = i as u32;
+            }
+            for p in post.values_mut() {
+                for x in p.iter_mut() {
+                    x.0 = row_of[x.0 as usize];
+                }
+                p.sort_unstable_by_key(|x| x.0);
+            }
+            (order, row_of)
+        });
         let mut nodes = Vec::with_capacity(post.len() + 4);
         let mut heads: HashMap<String, Vec<u8>> = HashMap::with_capacity(post.len());
         for (t, p) in post {
@@ -1199,7 +1348,26 @@ impl<S: Store> Repo<S> {
         for (i, g) in map.groups.iter().enumerate() {
             nodes.push(self.bm25_node(format!("r{US}{i}"), g)?);
         }
-        nodes.push(self.bm25_node(LAYOUT.to_string(), BLOCKS_V1)?);
+        let layout = match &order {
+            None => BLOCKS_V1,
+            Some((order, row_of)) => {
+                let n = rows.len();
+                for (i, g) in blocks::encode_map(order, blocks::map_per(b.keys), n)
+                    .iter()
+                    .enumerate()
+                {
+                    nodes.push(self.bm25_node(format!("{RANK}{US}{i}"), g)?);
+                }
+                for (i, g) in blocks::encode_map(row_of, blocks::map_per(b.keys), n)
+                    .iter()
+                    .enumerate()
+                {
+                    nodes.push(self.bm25_node(format!("{ROW_OF}{US}{i}"), g)?);
+                }
+                BLOCKS_ORDERED
+            }
+        };
+        nodes.push(self.bm25_node(LAYOUT.to_string(), layout)?);
         nodes.push(self.bm25_stats_node(rows.len(), total)?);
         Ok(Bm25View {
             root: self.put_graph_with(nodes, crate::Keys::Any)?,
@@ -1210,16 +1378,16 @@ impl<S: Store> Repo<S> {
     /// not in the base are left out.
     fn bm25_base_rows(&self, base: &Id, keys: &[&String]) -> Result<HashMap<String, u32>, Error> {
         let bad = || Error::Decode("bm25 row map");
-        let labels = BTreeSet::from([ROWS.to_string(), FIRSTS.to_string()]);
-        let (mut head, mut firsts) = (None, None);
+        let labels = BTreeSet::from([ROWS.to_string(), FIRSTS.to_string(), LAYOUT.to_string()]);
+        let (mut head, mut firsts, mut layout) = (None, None, None);
         for (label, b) in self.node_values(self.graph_nodes_in(base, &labels)?)? {
-            if label == ROWS {
-                head = blocks::decode_head(&b);
-            } else {
-                firsts = blocks::decode_firsts(&b);
+            match label.as_str() {
+                ROWS => head = blocks::decode_head(&b),
+                LAYOUT => layout = Some(b),
+                _ => firsts = blocks::decode_firsts(&b),
             }
         }
-        let ((_, per), firsts) = (head.ok_or_else(bad)?, firsts.ok_or_else(bad)?);
+        let ((rows, per), firsts) = (head.ok_or_else(bad)?, firsts.ok_or_else(bad)?);
         let mut want: BTreeMap<usize, Vec<&String>> = BTreeMap::new();
         for k in keys {
             if let Some(g) = blocks::group_of(&firsts, k) {
@@ -1235,6 +1403,29 @@ impl<S: Store> Repo<S> {
                     out.insert(k.to_string(), (g * per + i) as u32);
                 }
             }
+        }
+        // E538: with rows reordered, that is the key's rank; its row is in
+        // the rank-to-row map.
+        match layout.as_deref() {
+            Some(BLOCKS_V1) => {}
+            Some(BLOCKS_ORDERED) if !out.is_empty() => {
+                let per = blocks::map_per(per);
+                let labels: BTreeSet<String> = out
+                    .values()
+                    .map(|&r| format!("{ROW_OF}{US}{}", r as usize / per))
+                    .collect();
+                let mut maps: HashMap<usize, Vec<u32>> = HashMap::new();
+                for (label, b) in self.node_values(self.graph_nodes_in(base, &labels)?)? {
+                    let g: usize = label[ROW_OF.len() + 1..].parse().map_err(|_| bad())?;
+                    maps.insert(g, blocks::decode_map(&b, g, per, rows).ok_or_else(bad)?);
+                }
+                for r in out.values_mut() {
+                    let (g, i) = (*r as usize / per, *r as usize % per);
+                    *r = *maps.get(&g).and_then(|m| m.get(i)).ok_or_else(bad)?;
+                }
+            }
+            Some(BLOCKS_ORDERED) => {}
+            _ => return Err(Error::Decode("bm25 view not kept as blocks")),
         }
         Ok(out)
     }
@@ -1304,9 +1495,11 @@ impl<S: Store> Repo<S> {
                 }
             }
         }
-        if layout.as_deref() != Some(BLOCKS_V1) {
-            return Err(Error::Decode("bm25 view not kept as blocks"));
-        }
+        let ordered = match layout.as_deref() {
+            Some(BLOCKS_V1) => false,
+            Some(BLOCKS_ORDERED) => true,
+            _ => return Err(Error::Decode("bm25 view not kept as blocks")),
+        };
         let (base_rows, per) = head.ok_or_else(bad)?;
         let mut lists: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut marked: Vec<u32> = Vec::new();
@@ -1360,6 +1553,16 @@ impl<S: Store> Repo<S> {
             avg: avg.max(1.0),
         };
         let is_marked = |r: u32| marked.binary_search(&r).is_ok();
+        let ranks = Ranks {
+            repo: self,
+            base,
+            ordered,
+            per: blocks::map_per(per),
+            rows: base_rows,
+            got: RefCell::new(HashMap::new()),
+            failed: &failed,
+        };
+        let by_rank = |a: u32, b: u32| ranks.cmp(a, b);
         let mut counts = Counts::default();
         let mut found = None;
         if spec.pruning != Pruning::None && w.monotone() {
@@ -1390,13 +1593,12 @@ impl<S: Store> Repo<S> {
                     idf,
                 })
                 .collect();
-            let by_row = |a: u32, b: u32| a.cmp(&b);
             let b = prune::top_k(
                 &base_terms,
                 &w,
                 k,
                 spec.pruning,
-                by_row,
+                by_rank,
                 is_marked,
                 &mut counts,
             );
@@ -1430,11 +1632,11 @@ impl<S: Store> Repo<S> {
                 let b = if touched * 16 >= base_rows {
                     let mut s = vec![0f32; base_rows];
                     let hit = sum_blocks(&kept, &w, &load, &failed, &is_marked, base_rows, &mut s);
-                    best_rows(hit, k, |r| s[r as usize])
+                    best_rows(hit, k, |r| s[r as usize], by_rank)
                 } else {
                     let mut s: HashMap<u32, f32> = HashMap::new();
                     let hit = sum_blocks(&kept, &w, &load, &failed, &is_marked, base_rows, &mut s);
-                    best_rows(hit, k, |r| s[&r])
+                    best_rows(hit, k, |r| s[&r], by_rank)
                 };
                 let mut score: HashMap<&str, f32> = HashMap::new();
                 for &(_, d, idf) in &kept {
@@ -1446,6 +1648,12 @@ impl<S: Store> Repo<S> {
                 (b, ranked(score, k))
             }
         };
+        // The row map is in key order: a row's key is at its rank.
+        ranks.load(base_top.iter().map(|x| x.0));
+        let base_top: Vec<(u32, f32)> = base_top
+            .into_iter()
+            .map(|(r, s)| (ranks.rank(r), s))
+            .collect();
         if failed.get() {
             return Err(Error::Decode("bm25 blocks: a group could not be read"));
         }

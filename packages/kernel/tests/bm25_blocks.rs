@@ -1,9 +1,9 @@
 //! E531: a view whose postings are blocks gives the records view's rows
 //! and scores, to the bit, for any weights, `k`, query and pruning, and a
 //! live view over a blocks base keeps doing so through updates, removals
-//! and folds.
+//! and folds. E538: so does one whose rows are numbered by bisection.
 
-use ikam_kernel::bm25::{Blocks, Bm25Spec, Layout, Pruning, Split};
+use ikam_kernel::bm25::{Bisection, Blocks, Bm25Spec, Layout, Order, Pruning, Split};
 use ikam_kernel::{Event, MemStore, Repo};
 
 struct Lcg(u64);
@@ -55,19 +55,43 @@ fn queries(rng: &mut Lcg, vocab: usize) -> Vec<String> {
     out
 }
 
-/// Small sizes, so lists span many blocks and groups.
+/// Small sizes, so lists span many blocks and groups; rows in key order
+/// and by bisection (E538), with small parts and every term counted.
 fn layouts() -> Vec<Layout> {
+    let small = Bisection {
+        iters: 4,
+        leaf: 3,
+        min_df: 1,
+    };
     vec![
         Layout::Blocks(Blocks::default()),
         Layout::Blocks(Blocks {
             block: 16,
             group_bytes: 64,
             keys: 7,
+            order: Order::Keys,
         }),
         Layout::Blocks(Blocks {
             block: 5,
             group_bytes: 300,
             keys: 1,
+            order: Order::Keys,
+        }),
+        Layout::Blocks(Blocks {
+            order: Order::Bisection(Bisection::default()),
+            ..Blocks::default()
+        }),
+        Layout::Blocks(Blocks {
+            block: 16,
+            group_bytes: 64,
+            keys: 7,
+            order: Order::Bisection(small),
+        }),
+        Layout::Blocks(Blocks {
+            block: 5,
+            group_bytes: 300,
+            keys: 1,
+            order: Order::Bisection(small),
         }),
     ]
 }
@@ -216,7 +240,7 @@ fn a_blocks_spec_searches_as_the_records_spec() {
             Event::upsert(&k, t.as_bytes(), &k)
         })
         .collect();
-    let mut db = repo.db_append(&empty, &events).unwrap();
+    let db = repo.db_append(&empty, &events).unwrap();
     let spec = Bm25Spec {
         k1: 1.2,
         b: 0.75,
@@ -225,51 +249,110 @@ fn a_blocks_spec_searches_as_the_records_spec() {
         max_df: Some(0.5),
         ..Bm25Spec::default()
     };
-    let blocks_spec = Bm25Spec {
-        layout: Layout::Blocks(Blocks {
-            block: 32,
-            group_bytes: 128,
-            keys: 16,
-        }),
-        ..spec.clone()
-    };
-    let mut records = repo.bm25_live_build_spec(&db, "doc/", 100, &spec).unwrap();
-    let mut blocks = repo
-        .bm25_live_build_spec(&db, "doc/", 100, &blocks_spec)
-        .unwrap();
-    let mut qs = queries(&mut rng, vocab);
-    qs.push("fy2001 w3 w40".into());
-    qs.push("fy fy1995".into());
-    for round in 0..3 {
-        for q in &qs {
-            for k in [1, 10, 100] {
-                let want = repo.bm25_live_search_spec(&records, q, k, &spec).unwrap();
-                for p in [Pruning::None, Pruning::MaxScore, Pruning::BlockMax] {
-                    let s = Bm25Spec {
-                        pruning: p,
-                        ..blocks_spec.clone()
-                    };
-                    let got = repo.bm25_live_search_spec(&blocks, q, k, &s).unwrap();
-                    assert_eq!(bits(&got), bits(&want), "{round} {p:?} {q:?} k={k}");
+    for order in [Order::Keys, Order::Bisection(Bisection::default())] {
+        let blocks_spec = Bm25Spec {
+            layout: Layout::Blocks(Blocks {
+                block: 32,
+                group_bytes: 128,
+                keys: 16,
+                order,
+            }),
+            ..spec.clone()
+        };
+        let mut db = db;
+        let mut rng = Lcg(5313);
+        let mut records = repo.bm25_live_build_spec(&db, "doc/", 100, &spec).unwrap();
+        let mut blocks = repo
+            .bm25_live_build_spec(&db, "doc/", 100, &blocks_spec)
+            .unwrap();
+        let mut qs = queries(&mut rng, vocab);
+        qs.push("fy2001 w3 w40".into());
+        qs.push("fy fy1995".into());
+        for round in 0..3 {
+            for q in &qs {
+                for k in [1, 10, 100] {
+                    let want = repo.bm25_live_search_spec(&records, q, k, &spec).unwrap();
+                    for p in [Pruning::None, Pruning::MaxScore, Pruning::BlockMax] {
+                        let s = Bm25Spec {
+                            pruning: p,
+                            ..blocks_spec.clone()
+                        };
+                        let got = repo.bm25_live_search_spec(&blocks, q, k, &s).unwrap();
+                        assert_eq!(bits(&got), bits(&want), "{round} {p:?} {q:?} k={k}");
+                    }
                 }
             }
+            let edits: Vec<Event> = (0..40)
+                .map(|j| {
+                    let k = format!("doc/{:04}", rng.next() % 800);
+                    let t = format!("{} fy{}", text(&mut rng, vocab), 1990 + j % 30);
+                    Event::upsert(&k, t.as_bytes(), &format!("u{round}{j}"))
+                })
+                .collect();
+            let next = repo.db_append(&db, &edits).unwrap();
+            records = repo
+                .bm25_live_update_spec(&records, &db, &next, "doc/", &spec)
+                .unwrap();
+            blocks = repo
+                .bm25_live_update_spec(&blocks, &db, &next, "doc/", &blocks_spec)
+                .unwrap();
+            db = next;
         }
-        let edits: Vec<Event> = (0..40)
-            .map(|j| {
-                let k = format!("doc/{:04}", rng.next() % 800);
-                let t = format!("{} fy{}", text(&mut rng, vocab), 1990 + j % 30);
-                Event::upsert(&k, t.as_bytes(), &format!("u{round}{j}"))
-            })
-            .collect();
-        let next = repo.db_append(&db, &edits).unwrap();
-        records = repo
-            .bm25_live_update_spec(&records, &db, &next, "doc/", &spec)
-            .unwrap();
-        blocks = repo
-            .bm25_live_update_spec(&blocks, &db, &next, "doc/", &blocks_spec)
-            .unwrap();
-        db = next;
     }
+}
+
+/// E538: rows from a few topics, interleaved in key order, are numbered
+/// apart from key order by bisection, the same way each build, and every
+/// answer stays the key-order view's.
+#[test]
+fn bisection_renumbers_rows_the_same_way_each_time() {
+    let mut rng = Lcg(538);
+    let mut repo = Repo::new(MemStore::default());
+    let empty = repo.db_empty().unwrap();
+    let events: Vec<Event> = (0..1500)
+        .map(|i| {
+            let topic = i % 6;
+            let t: Vec<String> = (0..20)
+                .map(|_| format!("x{topic}y{}", rng.next() % 40))
+                .collect();
+            let k = format!("doc/{i:05}");
+            Event::upsert(&k, t.join(" ").as_bytes(), &k)
+        })
+        .collect();
+    let db = repo.db_append(&empty, &events).unwrap();
+    let spec = |order| Bm25Spec {
+        layout: Layout::Blocks(Blocks {
+            order,
+            ..Blocks::default()
+        }),
+        ..Bm25Spec::default()
+    };
+    let keys = repo
+        .bm25_view_build_spec(&db, "doc/", &spec(Order::Keys))
+        .unwrap();
+    let bp = spec(Order::Bisection(Bisection::default()));
+    let a = repo.bm25_view_build_spec(&db, "doc/", &bp).unwrap();
+    let b = repo.bm25_view_build_spec(&db, "doc/", &bp).unwrap();
+    assert_eq!(a, b);
+    assert_ne!(a, keys);
+    let mut qs: Vec<String> = (0..6).map(|t| format!("x{t}y1 x{t}y2")).collect();
+    qs.push("x0y1 x3y7 x5y39".into());
+    for q in &qs {
+        for k in [1, 10, 300] {
+            let want = repo
+                .bm25_view_search_spec(&keys, q, k, &spec(Order::Keys))
+                .unwrap();
+            for p in [Pruning::None, Pruning::MaxScore, Pruning::BlockMax] {
+                let s = Bm25Spec {
+                    pruning: p,
+                    ..bp.clone()
+                };
+                let got = repo.bm25_view_search_spec(&a, q, k, &s).unwrap();
+                assert_eq!(bits(&got), bits(&want), "{p:?} {q:?} k={k}");
+            }
+        }
+    }
+    assert_eq!(Order::default(), Order::Keys);
 }
 
 #[test]
