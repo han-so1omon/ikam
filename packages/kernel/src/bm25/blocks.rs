@@ -20,9 +20,16 @@
 //! The order of the rows is the order of their keys, so ranking by row
 //! number ranks by key, and the rows, scores and ties are those of the
 //! records layout, to the bit.
+//!
+//! E538: rows may instead be numbered by bisection (`Order`). The row map
+//! then stays in key order, read by a row's rank (its place in key order),
+//! and two maps beside it give each row's rank and each rank's row,
+//! bitpacked `keys` to a content. Ties are ranked by rank, so the rows,
+//! scores and ties are still the records layout's.
 
 use std::cell::{Cell, OnceCell};
 
+use super::bisect::Order;
 use super::prune::{List, Meta};
 use crate::Id;
 use crate::group::{put_varint, varint};
@@ -46,6 +53,8 @@ pub struct Blocks {
     pub group_bytes: usize,
     /// Keys per content of the row map.
     pub keys: usize,
+    /// How rows are numbered (E538): in key order, or by bisection.
+    pub order: Order,
 }
 
 impl Default for Blocks {
@@ -54,6 +63,7 @@ impl Default for Blocks {
             block: 128,
             group_bytes: 64 * 1024,
             keys: 512,
+            order: Order::Keys,
         }
     }
 }
@@ -654,6 +664,44 @@ pub(crate) fn index_of(mut b: &[u8], key: &str) -> Option<usize> {
     None
 }
 
+/// Values to a content of a row-numbering map, for a row map of `keys`
+/// keys a content (E538): a value takes a few bytes where a key takes
+/// tens, so a map content holds 16 row-map contents' rows, and the k rows
+/// of a query read a few of them, not one each.
+pub(crate) fn map_per(keys: usize) -> usize {
+    keys.max(1).saturating_mul(16)
+}
+
+/// Bits each value of a row-numbering map takes, for `rows` rows.
+pub(crate) fn map_width(rows: usize) -> u8 {
+    width(rows.saturating_sub(1) as u32)
+}
+
+/// `vals` (each below `rows`) bitpacked, `per` to a content (E538).
+pub(crate) fn encode_map(vals: &[u32], per: usize, rows: usize) -> Vec<Vec<u8>> {
+    let w = map_width(rows);
+    vals.chunks(per.max(1))
+        .map(|c| {
+            let mut out = Vec::with_capacity(packed_len(c.len(), w));
+            pack(c, w, &mut out);
+            out
+        })
+        .collect()
+}
+
+/// Content `g` of a map of `rows` values, `per` to a content, unpacked.
+pub(crate) fn decode_map(b: &[u8], g: usize, per: usize, rows: usize) -> Option<Vec<u32>> {
+    let per = per.max(1);
+    let n = rows.checked_sub(g * per)?.min(per);
+    let w = map_width(rows);
+    if b.len() != packed_len(n, w) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    unpack(b, n, w, &mut out)?;
+    out.iter().all(|&v| (v as usize) < rows).then_some(out)
+}
+
 /// Sorted row numbers as gaps.
 pub(crate) fn encode_marked(rows: &[u32]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -711,6 +759,7 @@ mod tests {
                 block: 16,
                 group_bytes,
                 keys: 4,
+                order: Order::Keys,
             };
             let e = encode_term(&post, &b);
             let h = Header::decode(&e.header).unwrap();
@@ -760,5 +809,28 @@ mod tests {
         assert_eq!(group_of(&firsts, "a"), None);
         let marks = vec![0, 1, 5, 6, 1000, u32::MAX];
         assert_eq!(decode_marked(&encode_marked(&marks)).unwrap(), marks);
+    }
+
+    #[test]
+    fn maps_round_trip() {
+        for rows in [1usize, 2, 7, 1000, 1025] {
+            let vals: Vec<u32> = (0..rows as u32).rev().collect();
+            for per in [1usize, 3, 64, 5000] {
+                let m = encode_map(&vals, per, rows);
+                assert_eq!(m.len(), rows.div_ceil(per));
+                let back: Vec<u32> = m
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(g, b)| decode_map(b, g, per, rows).unwrap())
+                    .collect();
+                assert_eq!(back, vals, "{rows} {per}");
+            }
+        }
+        // A value past the rows, or bytes of the wrong length, is refused.
+        // (6 rows and 5 both pack 3 bits a value, so only the 5 tells.)
+        let m = encode_map(&[0, 1, 2, 5], 4, 6);
+        assert!(decode_map(&m[0], 0, 4, 6).is_some());
+        assert_eq!(decode_map(&m[0], 0, 4, 5), None);
+        assert_eq!(decode_map(&m[0], 1, 4, 6), None);
     }
 }

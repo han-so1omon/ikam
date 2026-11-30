@@ -85,7 +85,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ikam_kernel::bm25::{Analyzer, Blocks, Bm25Spec, Layout, Pruning, Split, Writes};
+use ikam_kernel::bm25::{
+    Analyzer, Bisection, Blocks, Bm25Spec, Layout, Order, Pruning, Split, Writes,
+};
 use ikam_kernel::clusters::{ClusterSpec, Codes};
 use ikam_kernel::filters::{Choose, FilterSpec, Lists, Plan};
 use ikam_kernel::fusion::{FusionSpec, Method};
@@ -143,6 +145,34 @@ pub const SEARCH_KEYS: &[Key] = &[
         default: "512",
         doc: "with blocks, row keys a stored part of the row map holds (1 to 65536)",
         since: "E531",
+    },
+    Key {
+        name: "search.postings.order",
+        ty: Ty::Word(&["keys", "bisection"]),
+        default: "keys",
+        doc: "with blocks, how rows are numbered: keys (in key order) or bisection (rows that share terms get near numbers, so gaps are smaller; the same rows and scores)",
+        since: "E538",
+    },
+    Key {
+        name: "search.postings.bisection_rounds",
+        ty: Ty::Int,
+        default: "20",
+        doc: "with bisection, the most rounds of swaps at each split (1 to 1000)",
+        since: "E538",
+    },
+    Key {
+        name: "search.postings.bisection_leaf",
+        ty: Ty::Int,
+        default: "32",
+        doc: "with bisection, rows a part holds when splitting stops (1 to 1000000)",
+        since: "E538",
+    },
+    Key {
+        name: "search.postings.bisection_min_df",
+        ty: Ty::Int,
+        default: "2",
+        doc: "with bisection, rows a term must be in to count toward the order (1 to 1000000000)",
+        since: "E538",
     },
     Key {
         name: "search.view.writes",
@@ -511,6 +541,15 @@ fn build<S: Store>(repo: &Repo<S>, entries: &BTreeMap<String, Value>) -> Result<
             block: int("search.postings.block", 1.0, 65536.0)?,
             group_bytes: int("search.postings.group_bytes", 64.0, 16777216.0)?,
             keys: int("search.postings.row_keys", 1.0, 65536.0)?,
+            order: match word("search.postings.order")?.as_str() {
+                "keys" => Order::Keys,
+                "bisection" => Order::Bisection(Bisection {
+                    iters: int("search.postings.bisection_rounds", 1.0, 1000.0)?,
+                    leaf: int("search.postings.bisection_leaf", 1.0, 1e6)?,
+                    min_df: int("search.postings.bisection_min_df", 1.0, 1e9)?,
+                }),
+                _ => return Err("search.postings.order is keys or bisection".into()),
+            },
         }),
         _ => return Err("search.postings.layout is records or blocks".into()),
     };
@@ -684,7 +723,8 @@ fn vectors(
 /// The index the terms keys, context and postings layout give: none when
 /// rows become terms as in the plain view, kept as records. A records
 /// layout adds nothing to the hash, so views kept before E531 keep their
-/// names.
+/// names, and nor does rows in key order, so blocks views kept before
+/// E538 keep theirs.
 fn view_of(
     stem: &str,
     split: &[String],
@@ -721,6 +761,11 @@ fn view_of(
             )
             .as_bytes(),
         );
+        if let Order::Bisection(p) = b.order {
+            h.update(
+                format!("\0order\0bisection\0{}\0{}\0{}", p.iters, p.leaf, p.min_df).as_bytes(),
+            );
+        }
     }
     Some(h.finalize().to_hex().to_string())
 }
@@ -1121,6 +1166,19 @@ mod tests {
                 "search.postings.layout: blocks\nsearch.postings.row_keys: 70000",
                 "search.postings.row_keys is a whole number",
             ),
+            ("search.postings.order: random", "random is not one of"),
+            (
+                "search.postings.layout: blocks\nsearch.postings.order: bisection\nsearch.postings.bisection_rounds: 0",
+                "search.postings.bisection_rounds is a whole number, 1 to 1000",
+            ),
+            (
+                "search.postings.layout: blocks\nsearch.postings.order: bisection\nsearch.postings.bisection_leaf: 0.5",
+                "search.postings.bisection_leaf: 0.5 is not a",
+            ),
+            (
+                "search.postings.layout: blocks\nsearch.postings.order: bisection\nsearch.postings.bisection_min_df: 0",
+                "search.postings.bisection_min_df is a whole number",
+            ),
             ("search.query.max_df: 0", "max_df"),
             ("search.query.drop: file:local:missing.txt", "missing.txt"),
             (
@@ -1371,9 +1429,41 @@ mod tests {
                 block: 32,
                 group_bytes: 4096,
                 keys: 64,
+                order: Order::Keys,
             })
         );
         assert!(small.view.is_some() && small.view != blocks.view);
+        // E538: rows by bisection keep a view of their own, one for each
+        // setting; keys, the default, names the view as before.
+        let keys = put_body(
+            "keys",
+            "search.bm25.k1: 1.2\nsearch.postings.layout: blocks\nsearch.postings.order: keys",
+        );
+        assert_eq!(keys.view, blocks.view);
+        let bp = put_body(
+            "bisection",
+            "search.postings:\n  layout: blocks\n  order: bisection",
+        );
+        assert_eq!(
+            bp.spec.layout,
+            Layout::Blocks(Blocks {
+                order: Order::Bisection(Bisection::default()),
+                ..Blocks::default()
+            })
+        );
+        assert!(bp.view.is_some() && bp.view != blocks.view);
+        let bp8 = put_body(
+            "bisection-8",
+            "search.postings:\n  layout: blocks\n  order: bisection\n  bisection_leaf: 8",
+        );
+        assert!(bp8.view.is_some() && bp8.view != bp.view);
+        // Bisection keys with records change nothing.
+        let records_bp = put_body(
+            "records-bisection",
+            "search.postings.layout: records\nsearch.postings.order: bisection",
+        );
+        assert_eq!(records_bp.spec.layout, Layout::Records);
+        assert!(records_bp.view.is_none());
         // Block sizes with records change nothing.
         let records = put_body(
             "records",
@@ -1395,7 +1485,7 @@ mod tests {
         assert_eq!(split_records.view, split.view);
         assert!(split_blocks.view.is_some() && split_blocks.view != split.view);
         assert_ne!(split_blocks.view, blocks.view);
-        for l in [&blocks, &small, &split_blocks] {
+        for l in [&blocks, &small, &split_blocks, &bp, &bp8] {
             let back = load(&repo, &l.name).unwrap().unwrap();
             assert_eq!((&back.spec, &back.view), (&l.spec, &l.view));
         }

@@ -77,12 +77,12 @@ Each would be a search-spec field (E501), off by default with today's results bi
 **H1. Exact pruning for BM25 (sources 1, 2, 5, 6).** Measured in **E530**.
 - Change: `Pruning { None, MaxScore, BlockMax }` on the loaded index and the served view, and `search.bm25.pruning: none | maxscore | block-max` in a search spec. Per term and per block of 128 postings, bounds from (max tf, min row length), so they hold for any k1 above 0 and b in [0, 1]. Document at a time over today's lists, sorted by key. `block-max` is block-max MaxScore, not block-max WAND.
 - Result: every result the same, keys and score bits. MaxScore at 1M rows and k=10 is 6 to 9 times faster (3.2 to 0.5 ms for two words, 8.5 to 1.2 ms for eight); on the served view at 11k READMEs 1.3 to 1.9 times faster. On a small loaded index at k=100 it is slower than the dense sum. Block-max skipped almost nothing on rows in key order.
-- Status: kept as an option, off by default. Block-max waits on H9 (on H2's blocks it skipped no group, E531).
+- Status: kept as an option, off by default. Block-max waits on H9 (on H2's blocks it skipped no group, E531); with H9's order it still skipped nothing (E538).
 
 **H2. Blocked, bitpacked postings (sources 2, 6; exp/259 note, hypothesis 1).** Measured in **E531**.
 - Change: `search.postings.layout: records | blocks`, with `search.postings.block`, `group_bytes` and `row_keys`. Blocks of 128 row gaps, tf and row lengths, bitpacked, behind a header with a skip entry each and the H1 frontier; blocks grouped into contents of about 64 KiB, read only when a query needs one; keys front-coded so a query turns only its k rows back into keys. A live view marks edited base rows and a fold builds afresh.
 - Result: every result the same, keys and score bits. 25 to 45% smaller, not several times. Long queries on the served view 2 to 5 times faster at p50 (100k rows, eight words, k=10: 13.7 to 2.7 ms) and their p99 far lower; two-word queries with MaxScore faster on records. Updates 9 to 18% slower, folds 13 to 42 times faster.
-- Status: kept as an option, off by default. Block-max skipped no group on blocks either; it waits on H9.
+- Status: kept as an option, off by default. Block-max skipped no group on blocks either, nor with H9's order (E538).
 
 **H3. A cluster index kept balanced by SPFresh's split, merge and reassign (sources 1, 2).** Measured in **E532**.
 - Change: `search.vectors.index: server | clusters`, with `list_rows`, `replicas`, `slack`, `probes`, `rescore`, `reassign`, `fold` and `writes`. Lists by nearest centroid as contents with a log of changes, boundary rows in up to two lists, centroids and the table of lists in memory, lists read when probed and the best candidates rescored exactly. The planned `ivf` and `hnsw` values were left out: the server's flags choose those.
@@ -115,7 +115,10 @@ Each would be a search-spec field (E501), off by default with today's results bi
 - Needs a model's weights on the Mac (never committed) and the owner's choice of model.
 - Status: open.
 
-**H9. Row reordering by recursive graph bisection (source 1).** After H2, as an option on the fold. Status: open.
+**H9. Row reordering by recursive graph bisection (source 1).** Measured in **E538**.
+- Change: `search.postings.order: keys | bisection` on a blocks view, with `bisection_rounds`, `bisection_leaf` and `bisection_min_df` (20, 32 and 2). BP renumbers the rows at each build and fold; the row map stays in key order, and maps from row to rank and back keep ties and results in key order.
+- Result: every result the same, keys and score bits. Log-gap bits a posting 15 to 20% fewer at the READMEs and 45% on rows written to have topics, but H2's blocks pack each block at its widest gap and BP makes gaps uneven, so packed gaps grew 1 to 6% and views were 2% smaller to 0.7% larger. Builds and folds 1.5 to 3.3 times as long, queries 1.2 to 2.6 times slower, and block-max still skipped nothing.
+- Status: kept as an option, off by default. It waits on a coding that rewards it: patched gaps, or row lengths kept once a row instead of with every posting.
 
 ## Not borrowed
 
