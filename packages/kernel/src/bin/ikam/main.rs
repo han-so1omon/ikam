@@ -42,7 +42,7 @@ use ikam_kernel::{Arg, FsStore, Id, Object, Repo, Store, snapshot};
 
 use corpus::{err, lookup};
 
-const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] [--slow-codec-max BYTES] [--group-size BYTES] [--needed-index] [--read-memo] [--screen-trials] [--trial-threads N|all] [--trial-log FILE] <command>
+const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] [--slow-codec-max BYTES] [--group-size BYTES] [--needed-index] [--no-needed-index] [--read-memo] [--screen-trials] [--trial-threads N|all] [--trial-log FILE] <command>
   ingest DIR [-m MSG] [--ref REF]  commit DIR, repack, verify; print what it cost
   ls [REV[:PATH]] [-r]             list a directory of REV (default main)
   grep TEXT [REV]                  files of REV containing TEXT, with lines
@@ -803,6 +803,20 @@ fn quiet_on_closed_stdout() {
     }));
 }
 
+/// E537: fail loudly if a copy dropped with the needed index on is named
+/// by an encoding the store holds (only another writer can cause that).
+fn check_drops(repo: &Repo<FsStore>) -> Result<(), String> {
+    let lost = repo.lost_drops().map_err(err)?;
+    if lost.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} dropped copies are still named by stored encodings: something else wrote this store during the run. Run `ikam fsck`, and use --no-needed-index while other writers are open (first: {})",
+        lost.len(),
+        lost[0]
+    ))
+}
+
 fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), String> {
     if is_pack_store(store_dir) {
         // E414: opened as a store on disk, a pack store shows no objects,
@@ -818,6 +832,18 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
     }
     if let Some(i) = args.iter().position(|a| a == "--needed-index") {
         args.remove(i);
+        repo.needed_index = true;
+    }
+    // E537: a one-off `ingest` or `commit` is the store's only writer while
+    // it runs, so it keeps the needed index by default (E390: enwik9's load
+    // went from 6.6 h to 15 min). `--no-needed-index` reads the whole store
+    // per dropped copy instead, as before; either way the run checks at the
+    // end that no copy it dropped is named by a stored encoding.
+    let no_needed = args.iter().position(|a| a == "--no-needed-index");
+    if let Some(i) = no_needed {
+        args.remove(i);
+        repo.needed_index = false;
+    } else if matches!(args.first().map(String::as_str), Some("ingest" | "commit")) {
         repo.needed_index = true;
     }
     if let Some(i) = args.iter().position(|a| a == "--read-memo") {
@@ -884,6 +910,7 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
             let id = repo.commit(&refname, tree, &message).map_err(err)?;
             println!("{id}");
             say!("new_bytes={}", repo.bytes_written);
+            check_drops(&repo)?;
         }
         Some("log") => {
             let start = repo
@@ -996,7 +1023,10 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
             Some(put) => println!("{} now derived", put.id),
             None => println!("no smaller derivation found"),
         },
-        Some("ingest") => ingest(&mut repo, store_dir, &arg(1)?, &refname, &message)?,
+        Some("ingest") => {
+            ingest(&mut repo, store_dir, &arg(1)?, &refname, &message)?;
+            check_drops(&repo)?;
+        }
         Some("ls") => {
             let recursive = args.iter().any(|a| a == "-r");
             let spec = args
