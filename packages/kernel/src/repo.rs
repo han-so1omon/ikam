@@ -204,6 +204,9 @@ pub struct Repo<S: Store> {
     /// Off, every drop at ingest reads the whole store.
     pub needed_index: bool,
     pub(crate) needed: Arc<std::sync::Mutex<Option<crate::dict::Needed>>>,
+    /// Stored copies this handle dropped while `needed_index` was on
+    /// (E537), for `lost_drops` to check once the run is over.
+    pub(crate) dropped: Arc<std::sync::Mutex<Vec<Id>>>,
     /// Where new content looks for repeats (E131). `None` (the default):
     /// every stored content, so the first write on a handle reads the whole
     /// store to build the matcher's seed index. `Some(roots)`: only those
@@ -500,6 +503,7 @@ impl<S: Store> Repo<S> {
             group_size: crate::group::GROUP_SIZE,
             needed_index: false,
             needed: Default::default(),
+            dropped: Default::default(),
             seed_scope: None,
             level: crate::dict::MEASURE_LEVEL,
             deflate_memo: None,
@@ -892,6 +896,25 @@ impl<S: Store> Repo<S> {
         Ok(added)
     }
 
+    /// Copies dropped with the needed index on (E537) that some stored
+    /// encoding names and the store no longer holds. The index assumes this
+    /// handle is the store's only writer; an encoding another process wrote
+    /// meanwhile is not in it, so its copy could have been dropped. One pass
+    /// over every object's header, read fresh, finds any such loss.
+    pub fn lost_drops(&self) -> Result<Vec<Id>, Error> {
+        let dropped = self.dropped.lock().unwrap().clone();
+        if dropped.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut set = crate::dict::Needed::default();
+        self.store
+            .heads(crate::dict::HEAD_LEN, &mut |_, head| set.add(head))?;
+        Ok(dropped
+            .into_iter()
+            .filter(|id| set.names(id) && !self.store.has(id))
+            .collect())
+    }
+
     /// Another handle on the same store (one whose clones share it, such as
     /// `SharedStore`), for reads on another thread (E232). It shares the
     /// ledger, so it reads what this handle derives, and the needed index
@@ -905,6 +928,7 @@ impl<S: Store> Repo<S> {
         let mut r = Repo::new(self.store.clone());
         r.ledger = self.ledger.clone();
         r.needed = self.needed.clone();
+        r.dropped = self.dropped.clone();
         r.needed_index = self.needed_index;
         if let Some(d) = self.dict.get() {
             let _ = r.dict.set(d.clone());
@@ -1314,4 +1338,30 @@ impl<S: Store> Repo<S> {
 pub(crate) fn select(bytes: &[u8], start: u64, len: u64) -> Option<&[u8]> {
     let start = usize::try_from(start).ok()?;
     bytes.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+}
+
+#[cfg(test)]
+mod lost_drops_tests {
+    use super::*;
+    use crate::MemStore;
+
+    #[test]
+    fn lost_drops_names_a_dropped_copy_another_writer_still_needs() {
+        let mut repo = Repo::new(MemStore::default());
+        repo.needed_index = true;
+        let gone = Id::of_content(b"a template page");
+        let unnamed = Id::of_content(b"a page nothing names");
+        repo.dropped.lock().unwrap().extend([gone, unnamed]);
+        // Nothing names either: nothing was lost.
+        assert!(repo.lost_drops().unwrap().is_empty());
+        // Another writer stores a "Q" encoding whose context is `gone`.
+        let mut q = vec![b'Q'];
+        q.extend_from_slice(gone.as_bytes());
+        q.extend_from_slice(b"frame");
+        repo.store.write(Id::of(&q), &q).unwrap();
+        assert_eq!(repo.lost_drops().unwrap(), vec![gone]);
+        // Stored again, it is not lost.
+        repo.store.write(gone, b"\0a template page").unwrap();
+        assert!(repo.lost_drops().unwrap().is_empty());
+    }
 }
