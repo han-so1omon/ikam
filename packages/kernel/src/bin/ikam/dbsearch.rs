@@ -11,10 +11,14 @@
 //!   array of numbers. The server holds no embedding model: the client
 //!   embeds rows and queries with its own.
 //! - `POST /db/NAME/search?q=TEXT&prefix=P&vectors=VP[&k=N][&alpha=A]
-//!   [&fuse=rrf]`, the query vector as body: both lists fused, convex
-//!   with `A` on the keyword list (default `fusion::DEFAULT_ALPHA`), or
-//!   reciprocal rank fusion. A row `P` + `S` and a vector `VP` + `S` are
-//!   the same item.
+//!   [&fuse=rrf|dbsf]`, the query vector as body: both lists fused, convex
+//!   with `A` on the keyword list (default `fusion::DEFAULT_ALPHA`),
+//!   reciprocal rank fusion or (E535) distribution-based score fusion. A
+//!   row `P` + `S` and a vector `VP` + `S` are the same item. A search
+//!   spec's `search.fusion.*` keys (E535) set the method, its weights, how
+//!   deep each list is read and a window of fused rows scored again with
+//!   their exact vector scores; `fuse=` and `alpha=` win over them, and
+//!   the default spec fuses as no spec does.
 //!
 //! Answers are `[{"key":"...","score":S},...]`, best first, at the head
 //! (no `at=`). An index is built on the first query of its database and
@@ -50,14 +54,15 @@
 //! across restarts (one is built again). A spec that leaves vectors to the
 //! server's index, or no spec, searches vectors as before.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use ikam_kernel::bm25::{Bm25Live, Bm25Spec};
 use ikam_kernel::clusters::{ClusterIndex, ClusterSpec, Clusters, Codes};
+use ikam_kernel::fusion::{FusionSpec, Method};
 use ikam_kernel::hnsw::HnswIndex;
 use ikam_kernel::rotq::RotqIndex;
-use ikam_kernel::{Db, Error, Repo, Store, fusion, vectors};
+use ikam_kernel::{Db, Error, Repo, Store, vectors};
 
 use crate::http::{Request, Response};
 use crate::json::{self, Json, quote};
@@ -65,9 +70,6 @@ use crate::searchspec::Loaded;
 
 /// The most rows one query may ask for.
 const MAX_K: usize = 1000;
-
-/// Rows taken from each list before fusing.
-const FUSE_DEPTH: usize = 100;
 
 /// HNSW settings E332 suggests: m 16, ef_build 100, search beam 80.
 const HNSW_M: usize = 16;
@@ -709,7 +711,26 @@ impl Kept {
         req: &Request,
     ) -> Response {
         let fused = q.vectors.is_some() && !q.vsearch;
-        let depth = if fused { FUSE_DEPTH.max(q.k) } else { q.k };
+        // E535: the spec's fusion, `fuse=` and `alpha=` over it. `alpha=`
+        // is read with convex and dbsf only: with rrf it never was.
+        let mut fusion = spec.map_or(FusionSpec::default(), |l| l.fusion);
+        if fused {
+            if let Some(m) = req.param("fuse") {
+                fusion.method = match Method::from_name(&m) {
+                    Some(m) => m,
+                    None => return Response::text(400, "fuse=convex, fuse=rrf or fuse=dbsf"),
+                };
+            }
+            if fusion.method != Method::Rrf {
+                match req.param("alpha").map(|a| a.parse::<f32>()) {
+                    None => {}
+                    Some(Ok(a)) if (0.0..=1.0).contains(&a) => fusion.alpha = a,
+                    Some(_) => return Response::text(400, "alpha is 0 to 1"),
+                }
+            }
+            fusion.depth = fusion.depth.max(q.k);
+        }
+        let depth = if fused { fusion.depth } else { q.k };
         let plain = Bm25Spec::default();
         let s = spec.map_or(&plain, |l| &l.spec);
         let keyword = match (&bm25, &q.q) {
@@ -750,21 +771,26 @@ impl Kept {
                 Some((format!("{}{}", q.prefix, key.strip_prefix(vp.as_str())?), s))
             })
             .collect();
-        let fused = match req.param("fuse").as_deref() {
-            Some("rrf") => {
-                let keys = |l: &[(String, f32)]| l.iter().map(|x| x.0.clone()).collect();
-                fusion::rrf(&[keys(&keyword), keys(&near)], 60.0)
-            }
-            Some("convex") | None => {
-                let alpha = match req.param("alpha").map(|a| a.parse::<f32>()) {
-                    None => fusion::DEFAULT_ALPHA,
-                    Some(Ok(a)) if (0.0..=1.0).contains(&a) => a,
-                    Some(_) => return Response::text(400, "alpha is 0 to 1"),
-                };
-                fusion::convex(&keyword, &near, alpha)
-            }
-            Some(_) => return Response::text(400, "fuse=convex or fuse=rrf"),
+        // The window's rows the vector list missed are scored by their own
+        // vectors, read in one call; the keyword list is not filled (the
+        // live view keeps no score by row).
+        let fill = |keys: &[String]| -> Result<Vec<Option<f32>>, Error> {
+            let at = |k: &String| Some(format!("{vp}{}", k.strip_prefix(q.prefix.as_str())?));
+            let want: BTreeSet<String> = keys.iter().filter_map(at).collect();
+            let rows: HashMap<String, Vec<f32>> = (r.db_get_many(db, &want)?.into_iter())
+                .filter_map(|(key, v)| f32s(&v).map(|v| (key, v)))
+                .collect();
+            Ok(keys
+                .iter()
+                .map(|k| {
+                    let v = rows.get(&at(k)?)?;
+                    (v.len() == qv.len()).then(|| vectors::dot_lanes(qv, v))
+                })
+                .collect())
         };
-        hits(&fused, q.k)
+        match fusion.fuse_filled(&keyword, &near, None, Some(&fill)) {
+            Ok(fused) => hits(&fused, q.k),
+            Err(e) => fail(e),
+        }
     }
 }

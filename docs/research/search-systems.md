@@ -18,7 +18,7 @@ What do Kosha, turbopuffer, OpenSearch and similar engines do that ikam's search
 
 - **BM25** (`bm25.rs`): Lucene's idf, `K1` 0.9 and `B` 0.4, or other weights per query (E349; search specs, E501, unmerged). The whole index stores postings as row-number deltas and tf. `Bm25View` keeps one graph node per term whose postings content is `{ key tf dl }` sorted by key. `Bm25Live` adds a delta graph folded into the base past `merge_rows` (E329). Every posting of every query term is scored; there is no WAND or MaxScore.
 - **Vectors** (`vectors.rs`, `hnsw.rs`): an IVF view with int8 codes, exact rescoring of the best `rescore`, and centroids that stay as trained (E253, E325); HNSW in memory with optional int8 codes (E332, E334); exact scoring below about 20,000 rows. Embeddings are cached by content id (E255).
-- **Fusion** (`fusion.rs`): `convex` (min-max, alpha) and `rrf` (k). The served fused route takes the top 100 of each list (`FUSE_DEPTH` in `dbsearch.rs`).
+- **Fusion** (`fusion.rs`): `convex` (min-max, alpha) and `rrf` (k). The served fused route takes the top 100 of each list (`FUSE_DEPTH` in `dbsearch.rs`; since E535 a spec's `search.fusion.depth`, 100 by default).
 - **Storage:** content-addressed objects and refs moved by compare-and-swap, on files, packs or key-value engines (`backends.rs`).
 
 ## Sources read
@@ -99,10 +99,11 @@ Each would be a search-spec field (E501), off by default with today's results bi
 - Expected: recall@10 near exact from 50% down to 0.1% of rows passing, where post-filtering falls toward zero.
 - Status: open.
 
-**H6. More fusion methods and a rescore window (sources 1, 2, 4; exp/259 note, hypothesis 5).** Planned as **E535**.
-- Change: `search.fusion.method: convex | rrf | dbsf | weighted-rrf`, with `weights`, `rrf_k`, `depth` (today's fixed 100) and `search.rank.rescore_window`.
+**H6. More fusion methods and a rescore window (sources 1, 2, 4; exp/259 note, hypothesis 5).** Measured in **E535**.
+- Change: `search.fusion.method: convex | rrf | dbsf` (rrf weighted by `alpha`, which replaces the planned `weighted-rrf` and `weights`), with `alpha`, `rrf_k`, `depth` (the old fixed 100) and `window` (in place of `search.rank.rescore_window`). The default fuses as before, byte for byte.
 - Expected: one DBSF or weighted-RRF setting lands closer to each task's tuned convex result than one alpha did in E259.
-- Status: open.
+- Result: on 12,000 PyPI READMEs with LSA vectors (weak against BM25), the weight mattered far more than the method: best alpha 0.6 to 0.9, and one convex alpha (0.9) came within 0.009 nDCG@10 of each case's tuned convex, as close as one DBSF setting (0.010) and closer than weighted RRF (0.019). Depth and a window moved means by 0.006 or less.
+- Status: kept as an option; with real embeddings (the Mac) still open.
 
 **H7. Fewer round trips on a cold query (sources 1, 2, 7; `store-backends.md` S6, S9).**
 - Change: a small footer object per index view (term ranges, list offsets, centroids) named in the view's root, and ranged reads with verified ranges.
