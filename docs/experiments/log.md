@@ -10888,3 +10888,115 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept** (default for a one-off `ingest` and `commit`; `--no-needed-index` off).
 - Not measured: the Mac on this branch (E390 measured the same index there: 924.8 s for enwik9's load); a second writer during a run in practice; making the drop itself safe under another writer (deferring drops to the end would change what later pages can be planned against).
 - Run: `python3 -I experiments/enwik-speed/towns.py PAGES 20000`; `ikam [--no-needed-index] --store S commit PAGES -m t`; `ikam [--no-needed-index] --store S ingest PAGES -m t`; `cargo test --release --lib lost_drops`.
+
+### E550 project-split (what drawing project lines costs: one store against one per case, industry, size or file type)
+- Branch / parent: exp/550-project-layout / main 154a378 (E126, E313)
+- Question: a project is its own store (`ikam host`, E313: each project its own store; a second project on the same store is refused), and an agent's `ikam mcp` serves one store. When business cases are put into projects through the MCP, how much do the project lines cost in bytes, and does it matter where they fall?
+- Hypothesis: every store trains its own dictionaries (E003) and forms its own groups (E016) and slice bases, so cases that share templates compress together only inside one store. E126 measured 2.81 times for one store per case with the images, nearly all of it identical images; without them the cost should come from near-duplicate documents instead.
+- Change: none to the kernel. `experiments/project-layout/make_layouts.py` lays `tests/fixtures/cases` (24 cases, 4 sizes by 6 industries) out as hard links; `layouts.py` ingests each top-level folder as its own store with `ikam ingest` (which repacks, verifies every file and fscks) and sums the stores.
+- Result (cloud, 4 CPUs shared with builds; one run each; the documents are the 813 files that are not images, 4,674,142 distinct bytes; every store exact, fsck clean):
+
+  | projects | stores | stored bytes | x one store | largest store |
+  | --- | --- | --- | --- | --- |
+  | one for all 24 cases | 1 | 385,045 | 1.00 | 385,045 |
+  | one per size (6 cases each) | 4 | 538,839 | 1.40 | 146,278 |
+  | one per industry (4 cases each) | 6 | 638,668 | 1.66 | 130,262 |
+  | one per case | 24 | 1,289,489 | 3.35 | 74,995 |
+  | one per file type | 9 | 386,177 | 1.003 | 80,834 |
+  | with images (1,393 files): one store | 1 | 229,119,194 | 1.00 | |
+  | with images: one per case | 24 | 644,020,933 | 2.81 | |
+
+- Findings:
+  1. Without images the cases hold almost no identical files across cases (7,861 bytes counted twice when split by case), so the 3.35 times is near-duplicate compression lost, not dedup: the one store holds 127 dictionary-compressed contents (152,911 B), 958 contents in 16 groups (99,541 B of groups) and 400 slice records (68,179 B) shared by every case; one case alone (37 files, 335,656 B) takes 74,995 B with groups and dictionaries of its own.
+  2. What compresses together is files of the same kind, wherever their case is: nine stores split by file type cost 0.3% more than one (E077 found the same on its parent: one store per type was 3.7% smaller then), while four split by size cost 40% more. A store learns a template once; every store that holds the template learns it again.
+  3. With the images the split costs 2.81 times, the same as E126 found on its parent (644.0 MB against 229.1 MB here, 644.1 against 229.2 then): the diagram images that several cases hold identically are stored once per store. Images make the split dearer in bytes, documents in ratio.
+- Verdict: **measurement**. Draw project lines where access must differ, and keep cases that share templates and assets inside one project as folders; one project per case costs 3.35 times the bytes here (2.8 times with images). Hard isolation stays the default for separate projects (E126: storage objects cross tenants, so one store for two tenants needs checks at the file layer).
+- Run: `python3 -I experiments/project-layout/make_layouts.py ../../tests/fixtures/cases OUT`; `python3 -I experiments/project-layout/layouts.py IKAM STORES OUT/all OUT/percase OUT/perindustry OUT/persize OUT/bytype OUT/img-all OUT/img-percase`.
+
+### E551 folder-layout (folders inside one project: by case, by file type, or none)
+- Branch / parent: exp/550-project-layout / E550
+- Question: inside one project, does it matter how files are foldered?
+- Hypothesis: `repack` groups and frames contents by what they hold, not where they sit (E151, E460), so folders should cost only their trees.
+- Change: none. The same 813 documents ingested as one store three ways: by case (`case/...`, E550's one store), by file type then case (`xlsx/case/...`), and flat (`case__path` names in one folder).
+- Result (one run each, every file read back, fsck clean):
+
+  | folders | stored bytes | x by case | trees | contents, groups and slices |
+  | --- | --- | --- | --- | --- |
+  | by case | 385,045 | 1.000 | 76 trees, 21,105 B | 363,896 B |
+  | by file type, then case | 391,110 | 1.016 | 299 trees, 28,864 B | 362,202 B |
+  | none (flat) | 375,139 | 0.974 | 1 tree, 12,893 B | 362,202 B |
+
+- Findings: the content bytes are the same within 0.5% (by type and flat store exactly the same contents; by case's plan differs by one group), and the rest is trees: 3 to 7% of a store of small documents, less for larger files.
+- Verdict: **measurement**. Fold for people, shares and search: a share's scope and a permission are paths (share.rs `Path`, `Section`), so put what is shared or restricted together under one folder; the bytes barely move.
+- Run: `ikam --store S ingest OUT/all/all`; `ikam --store S ingest OUT/bytype`; `ikam --store S ingest OUT/flat/flat` (E550's layouts).
+
+### E552 versions-as-commits (a document's versions as commits on one path, as copies side by side, or only the newest)
+- Branch / parent: exp/550-project-layout / E550 (E397)
+- Question: an agent keeping a document's history can commit each version over the same path, or keep `v1.md`, `v2.md` side by side. What does each cost in bytes, and what does it do to search through the MCP?
+- Hypothesis: the store dedups and frames versions either way, so bytes should be close; side-by-side copies put every version in the working tree, where `rank` and `passages` see them all.
+- Change: none to the kernel. `fetch_readmes.py` drew 30,000 PyPI projects (8,585 kept: OSI licence, a 5 to 30 word summary, a README of 600 to 60,000 mostly ASCII bytes) and the READMEs of up to six recent releases of 600 of them (596 with three or more). `readme_layouts.py` lays them out; `versions.py` stores each layout in a fresh store, repacks, gcs, fscks and checks out every commit against its folder; `search_eval.py` asks each project's summary through `ikam mcp --rank-files --passage-index` (`rank` k 10, `passages` k 10) and scores its README.
+- Result (596 projects, 3,325 versions; one run each; every checkout exact, fsck clean):
+
+  | layout | stored after `repack` and `gc` | x newest only | `rank` recall@1 / @10 | projects in a top 10 | `passages` p50 |
+  | --- | --- | --- | --- | --- | --- |
+  | six commits over `t/<name>.md` | 1,784,346 | 1.46 | 0.914 / 0.972 | 10.0 | 0.96 ms |
+  | copies side by side (`t/<name>/v<k>.md`, one commit) | 1,757,757 | 1.44 | 0.923 / 0.945 (any version) | 2.37 | 5.07 ms |
+  | newest only, one commit | 1,220,137 | 1.00 | 0.914 / 0.972 | 10.0 | 0.96 ms |
+
+- Findings:
+  1. Bytes are the same within 1.5% either way (copies a little smaller, one tree against six); the history costs 0.46 times the newest versions for six releases.
+  2. Search is not: with copies a top 10 holds 2.4 projects on average, the rest older versions of the same ones, and when the right project ranked first, the version first was the newest of those listed at most 66 times in 550 (BM25's length norm favours the shorter, older READMEs). Commits leave the working tree with one version, and search answers exactly as for a store holding only the newest (every figure equal); `history`, `diff` and `checkout` still reach the rest. `passages` reads 5.3 times as much text with copies.
+- Verdict: **measurement**. Keep one file per document and commit its versions; keep copies side by side only when they are different documents (a template and its filled-in copies).
+- Run: `python3 -I experiments/project-layout/fetch_readmes.py readmes.jsonl 30000 600 simple.json`; `python3 -I experiments/project-layout/readme_layouts.py readmes.jsonl R`; `python3 -I experiments/project-layout/versions.py IKAM STORES R`; `python3 -I experiments/project-layout/search_eval.py IKAM STORES/versions-copies R/queries.tsv copies 1000` (and `versions-commits` and `versions-latest` with `hist`).
+
+### E553 names-in-search (what a file's name does for `rank` and `passages`, and `--rank-paths`)
+- Branch / parent: exp/550-project-layout / E550 (E388, E378)
+- Question: the MCP's `rank` (E388) scores each file's text by BM25 and never reads its path; `passages` (`text.rs`) multiplies a passage's score by 1 + 0.2 for each query word found in its path. Does a file's name matter to an agent's search, and should `rank` read it?
+- Change (option, off by default): `ikam mcp --rank-paths` (spec key `mcp.rank.paths`, E555) has the file ranker index each file's path as words before its text (`live::ranked_text`: every run of letters and digits, so `invoices/2026-q1.xlsx` adds `invoices 2026 q1 xlsx`), at build, on every change and for a share's scope. Off, the ranker is unchanged. Test `rank_paths_lets_a_file_rank_by_the_words_of_its_name`. The fixed bench drives the library, which this branch does not change, so it was not rerun.
+- Method: two known-item sets through `ikam mcp --rank-files --passage-index`, with and without `--rank-paths` (`rank` k 10; `passages` read until 10 files).
+  - Business cases (`name_eval.py`): E550's one store of the 24 cases' 813 documents; each distinct file name of two or more words is a query (368: "brand guide", "accounts receivable 2026 09", "change order log desert vista"), and its answers are every file with that name.
+  - READMEs (`search_eval.py`): E552's 8,585 READMEs stored once as `<project>.md` and once under 8 hex digits of a hash of the name (so its name says nothing); each of 3,000 projects' summary is a query, its README the answer.
+- Result (one run each):
+
+  | set | names | `--rank-paths` | `rank` hit@1 | `rank` recall@10 | `passages` hit@1 | `passages` recall@10 |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | cases, 368 queries | the cases' own | off | 0.049 | 0.572 | 0.587 | 0.771 |
+  | cases, 368 queries | the cases' own | on | 0.361 | 0.924 | 0.587 | 0.771 |
+  | READMEs, 3,000 queries | the project's name | off | 0.838 | 0.930 | 0.845 | 0.933 |
+  | READMEs, 3,000 queries | the project's name | on | 0.839 | 0.930 | 0.845 | 0.933 |
+  | READMEs, 3,000 queries | a hash | off | 0.838 | 0.930 | 0.835 | 0.926 |
+
+- Findings:
+  1. A business file's text rarely says what the file is: a sheet of figures, a slide deck, a generated report. Asked for "accounts receivable 2026 09", `rank` without paths puts first the notes and generator scripts that mention the file (`idea.md`, `generate_artifacts.py`), and finds the file itself in its top 10 for 57% of names; reading paths takes that to 92%, at the same speed (p50 0.29 to 0.31 ms). The describers still come first often (hit@1 0.36), since they repeat the name.
+  2. A README names its project in its own text, so reading paths changes nothing there (0.838 to 0.839).
+  3. `passages` already reads paths (its 1.2 factor), so the flag leaves it as it was. With hashes for names it finds the README first 1 point less often (0.845 to 0.835); `rank`, which reads no path, is the same but for ties. Hashed names stored 0.2% fewer bytes (14,117,859 against 14,151,310: shorter trees).
+- Verdict: **kept** as an option (off: `rank` unchanged). Name files for what they hold, and turn `mcp.rank.paths` on for projects of office files, tables and generated documents.
+- Run: `python3 -I experiments/project-layout/name_eval.py IKAM STORE [--rank-paths]`; `python3 -I experiments/project-layout/search_eval.py IKAM STORE R/queries.tsv desc|opaque 3000 [--rank-paths]`.
+
+### E554 mcp-writes-vs-ingest (filling a project through `ikam mcp`, against `ikam ingest`, and when to repack)
+- Branch / parent: exp/550-project-layout / E550 (E397, E461)
+- Question: an agent can fill a project file by file through the MCP's `write` and `commit`, or load it with `ikam ingest`. What does each leave in the store, and what does `repack` and `gc` recover?
+- Hypothesis: MCP writes are planned one at a time without a repack (E461: the store grows to twice what a repack leaves); `ingest` repacks at the end.
+- Change: none to the kernel. `experiments/project-layout/mcp_writes.py` writes the 531 text files of the 24 cases (1,791,936 B) through one `ikam mcp` process (`mcpc.py`, line-delimited JSON-RPC), one commit per case, then `repack`, `gc`, `fsck` and a checkout compared with the source; `layouts.py` ingests the same folder.
+- Result (one run each; every checkout equal to the source, fsck clean):
+
+  | load | stored before repack | x ingest | after `repack` and `gc` | x ingest |
+  | --- | --- | --- | --- | --- |
+  | `ikam ingest` (repacks) | | | 187,597 | 1.00 |
+  | MCP `write` + `commit`, options off | 806,263 | 4.30 | 200,878 | 1.07 |
+  | the same, `--write-frames` | 733,322 | 3.91 | 200,878 | 1.07 |
+  | the same, `--write-frames=seeds` | 753,103 | 4.01 | 200,878 | 1.07 |
+
+- Findings:
+  1. Writing a project through the MCP leaves 4.3 times what an ingest stores, until a repack; `repack` and `gc` bring it to 1.07 times. Of the 7% left, 2 KB is the 24 commits and their trees; the rest is a different plan (127 dictionary-compressed contents and 3 groups against the ingest's 13 and 2): repack keeps a plan only if it is smaller than what is stored, so the order contents arrived in still shows. A second repack changes nothing.
+  2. Write-time frames cut the pre-repack store by 7 to 9%, as in E461; after a repack the three are byte-identical.
+- Verdict: **measurement**. Load what already exists with `ikam ingest`, then let the agent edit through the MCP; after a burst of MCP writes (a new project filled file by file), run `ikam repack` and `ikam gc`. `--write-frames` helps only between repacks.
+- Run: `python3 -I experiments/project-layout/layouts.py IKAM STORES TEXT_PARENT`; `python3 -I experiments/project-layout/mcp_writes.py IKAM STORES TEXT [--write-frames[=seeds]]`.
+
+### E555 mcp-spec (`ikam mcp --spec FILE`: the agent server's settings as a build spec kept with the project)
+- Branch / parent: exp/550-project-layout / E550 (E510 to E515, E501)
+- Question: the settings E550 to E554 point to (`--passage-index`, `--rank-files`, E553's `--rank-paths`, `--write-frames`) are flags each agent client must repeat in its server command. Can a project keep them as one spec file, in the format of E510 to E515, as `db serve --search-spec` does (E501)?
+- Change (option, off by default): `bin/ikam/mcpspec.rs`. `ikam mcp --spec FILE` reads a YAML spec (`kind: Build`) whose keys are `mcp.index.passages`, `mcp.rank.files`, `mcp.rank.paths` (booleans, default false) and `mcp.write.frames` (`off`, `sketch` or `seeds`, default off), nested or dotted, each typed in `MCP_KEYS` with today's behaviour as its default. An unknown key, a wrong type or another kind is refused before the server starts. The spec is locked in memory with `spec::lock` (nothing is written to the store) and the lock's id is logged (`mcp spec <id>`), so a session names the settings it ran with. A flag given as well turns its setting on whatever the spec says. Without `--spec`, `ikam mcp` is unchanged.
+- Checks: `an_empty_spec_is_every_default_and_keys_nest_or_dot` (an empty spec is every default; nested and dotted keys lock alike; the id follows the settings), `unknown_keys_wrong_types_and_other_kinds_are_refused`; run by hand, a spec turning on passages, ranked files and paths served E553's ranking, and `mcp.rank.path` (a typo) was refused with `unknown keys: mcp.rank.path`. `cargo test --release`: 680 pass, 0 fail; clippy `-D warnings` clean.
+- Verdict: **kept** (off: without `--spec` nothing changes). An example for business-case projects is `experiments/project-layout/specs/cases.yaml`.
+- Not done: `ikam host` projects do not read a spec yet (they set `share-rank` and `file-vectors` in the host config); keys for the passage analyzer and BM25 weights, which E501's search spec has for `db serve`.

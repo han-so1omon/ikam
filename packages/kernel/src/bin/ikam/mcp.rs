@@ -43,9 +43,11 @@ pub struct Session<L: DerefMut<Target = Live> = Box<Live>> {
 
 /// E388 (off): `--rank-files` builds the file ranker at start rather than
 /// on the first `rank`; `--file-vectors PREFIX` loads vectors for files.
+/// E553 (off): `--rank-paths` has the ranker read each file's path too.
 #[derive(Default)]
 pub struct RankFlags {
     pub rank_files: bool,
+    pub rank_paths: bool,
     pub file_vectors: Option<String>,
 }
 
@@ -55,6 +57,9 @@ impl RankFlags {
         let before = args.len();
         args.retain(|a| a != "--rank-files");
         let rank_files = args.len() != before;
+        let before = args.len();
+        args.retain(|a| a != "--rank-paths");
+        let rank_paths = args.len() != before;
         let file_vectors = match args.iter().position(|a| a == "--file-vectors") {
             Some(i) if i + 1 < args.len() => {
                 let v = args.remove(i + 1);
@@ -66,11 +71,13 @@ impl RankFlags {
         };
         Ok(RankFlags {
             rank_files,
+            rank_paths,
             file_vectors,
         })
     }
 
     pub fn apply(&self, live: &mut Live) -> Result<(), String> {
+        live.rank_paths = self.rank_paths;
         if self.rank_files {
             live.index_files();
         }
@@ -2380,6 +2387,39 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(dir);
     }
+    #[test]
+    fn rank_paths_lets_a_file_rank_by_the_words_of_its_name() {
+        // E553: off, the ranker reads only a file's text; on, its path's
+        // words too, so a file is found by its name and folders.
+        for paths in [false, true] {
+            let (dir, mut s) = session(&format!("rank-paths-{paths}"));
+            s.live.rank_paths = paths;
+            for (p, t) in [
+                ("invoices/q1-totals.md", "sums for the quarter"),
+                ("notes.md", "a draft for the quarter"),
+            ] {
+                call(
+                    &mut s,
+                    "write",
+                    &format!(r#"{{"path":"{p}","content":"{t}"}}"#),
+                )
+                .unwrap();
+            }
+            let r = call(&mut s, "rank", r#"{"query":"invoices totals"}"#).unwrap();
+            if paths {
+                assert!(
+                    r.starts_with("1 file(s)") && r.contains("1. invoices/q1-totals.md"),
+                    "{r}"
+                );
+            } else {
+                assert!(!r.contains("q1-totals"), "{r}");
+            }
+            let r = call(&mut s, "rank", r#"{"query":"quarter"}"#).unwrap();
+            assert!(r.starts_with("2 file(s)"), "{r}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     #[test]
     fn rank_orders_files_follows_edits_and_fuses_vectors() {
         // E388: whole files ranked by BM25, kept as files change, with
