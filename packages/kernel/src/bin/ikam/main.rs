@@ -1285,6 +1285,7 @@ fn live_cmd(
             .map(|n| n as usize),
         body_limit: None,
         max_conns: max_conns.or(public.then_some(PUBLIC_MAX_CONNS)),
+        conn_key: None,
         idle: if public {
             Duration::from_secs(30)
         } else {
