@@ -93,7 +93,15 @@ pub fn handle(live: &mut Live, req: &Request) -> Response {
         }
         _ => Ok(Response::new(405)),
     };
-    r.unwrap_or_else(|e| Response::text(500, e))
+    r.unwrap_or_else(|e| {
+        // E593: a write outside the caller's paths is forbidden, not a fault.
+        let status = if e.starts_with(crate::live::OUTSIDE) {
+            403
+        } else {
+            500
+        };
+        Response::text(status, e)
+    })
 }
 
 enum Node {
