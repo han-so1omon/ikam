@@ -69,6 +69,17 @@
 //! comes back to it on the next round (a quarter second later); when the
 //! host stops, it still waits for every project.
 //!
+//! Failed sign-ins (E592, off): `auth-fails N/m` lets each user name and
+//! each token make N failed sign-ins a minute (a burst of N, then one every
+//! minute/N); past that, every request naming it, the right password
+//! included, is answered 429 with `Retry-After` until one is allowed again,
+//! so a password cannot be guessed faster than that. It counts any name
+//! sent, known or not, so the answers still do not tell which names exist,
+//! and it holds the explorer as well as each project. At most 4,096 names
+//! are counted at once; when more fail, the one with the fewest failures is
+//! forgotten first. Without the line, as before, a wrong password costs
+//! only a 401.
+//!
 //! Memory (E418): each project caches every tree version it reads, so a
 //! host's memory grows with the number of edits, not with the files kept.
 //! `tree-cache ENTRIES` (off) empties a project's tree cache when it would
@@ -79,7 +90,7 @@
 //! so the scheduler serves other projects' reads first while it runs. The
 //! job takes longer when the machine has other work.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
@@ -151,6 +162,9 @@ pub struct Config {
     pub tree_cache: Option<usize>,
     /// E418: the nice value maintenance jobs run at.
     pub heavy_nice: Option<i32>,
+    /// E592 (`auth-fails N/m`, off): failed sign-ins each user name or
+    /// token may make.
+    pub auth_fails: Option<Rate>,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -175,6 +189,7 @@ impl Config {
         let mut skip_busy_commits = false;
         let mut tree_cache = None;
         let mut heavy_nice = None;
+        let mut auth_fails = None;
         for (n, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -193,6 +208,7 @@ impl Config {
                     _ => return Err(bad("heavy-jobs N, at least 1")),
                 },
                 ["skip-busy-commits"] => skip_busy_commits = true,
+                ["auth-fails", rate] => auth_fails = Some(Rate::parse(rate).map_err(|e| bad(&e))?),
                 ["heavy-nice", n] => match n.parse() {
                     Ok(n) if (1..=19).contains(&n) && cfg!(target_os = "linux") => {
                         heavy_nice = Some(n)
@@ -354,6 +370,7 @@ impl Config {
             skip_busy_commits,
             tree_cache,
             heavy_nice,
+            auth_fails,
         })
     }
 }
@@ -433,6 +450,74 @@ pub struct Host {
     explorers: Vec<String>,
     skip_busy_commits: bool,
     heavy_nice: Option<i32>,
+    /// E592: failed sign-ins by the name or token they named.
+    fails: Option<Fails>,
+}
+
+/// E592: the most names whose failed sign-ins are counted at once.
+const FAIL_NAMES: usize = 4096;
+
+/// E592: each name's failed sign-ins, as a bucket of the ones it may make.
+struct Fails {
+    rate: Rate,
+    by: Mutex<HashMap<String, Bucket>>,
+}
+
+impl Fails {
+    /// Whether `name` may try to sign in now; if not, how long until it may.
+    fn ready(&self, name: &str) -> Result<(), Duration> {
+        let now = std::time::Instant::now();
+        match self.by.lock().unwrap().get_mut(name) {
+            Some(b) => b.ready(now),
+            None => Ok(()),
+        }
+    }
+
+    /// Count a failed sign-in by `name`.
+    fn failed(&self, name: &str) {
+        let now = std::time::Instant::now();
+        let mut by = self.by.lock().unwrap();
+        if !by.contains_key(name) && by.len() >= FAIL_NAMES {
+            // Forget the name with the fewest failures, so names sent once
+            // each cannot push out one being guessed.
+            let most = by
+                .iter_mut()
+                .map(|(k, b)| (b.left(now), k.clone()))
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, k)| k);
+            if let Some(k) = most {
+                by.remove(&k);
+            }
+        }
+        let b = by
+            .entry(name.to_string())
+            .or_insert_with(|| Bucket::new(self.rate, now));
+        if b.take(now).is_ok() && b.left(now) < 1.0 {
+            say!(
+                "{} sign-ins for {} paused after {} failures",
+                live::stamp(),
+                name.escape_debug(),
+                self.rate.per
+            );
+        }
+    }
+}
+
+/// E592: whom a request's credentials name: `user NAME` for a password or
+/// `token PREFIX` for a bearer token (its id part), cut short so a long
+/// header cannot fill memory.
+fn named(req: &Request) -> Option<String> {
+    let (scheme, rest) = req.header("authorization")?.split_once(' ')?;
+    let rest = rest.trim();
+    if scheme.eq_ignore_ascii_case("basic") {
+        let s = String::from_utf8(crate::auth::base64(rest)?).ok()?;
+        let (u, _) = s.split_once(':')?;
+        Some(format!("user {}", &u[..u.floor_char_boundary(64)]))
+    } else if scheme.eq_ignore_ascii_case("bearer") {
+        Some(format!("token {}", &rest[..rest.floor_char_boundary(20)]))
+    } else {
+        None
+    }
 }
 
 /// E362: at most `max` heavy jobs at once across the host's projects; the
@@ -684,6 +769,10 @@ impl Host {
             explorers: config.explorers,
             skip_busy_commits: config.skip_busy_commits,
             heavy_nice: config.heavy_nice,
+            fails: config.auth_fails.map(|rate| Fails {
+                rate,
+                by: Mutex::new(HashMap::new()),
+            }),
         })
     }
 
@@ -739,6 +828,26 @@ impl Host {
     }
 
     pub fn handle(&self, req: Request) -> Response {
+        // E592: a name past its failed sign-ins waits, whatever it sends.
+        let name = self.fails.as_ref().and_then(|_| named(&req));
+        if let (Some(f), Some(n)) = (&self.fails, &name)
+            && let Err(wait) = f.ready(n)
+        {
+            let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
+            return Response::text(429, "too many failed sign-ins; try again later")
+                .with("Retry-After", secs.to_string());
+        }
+        let r = self.route_host(req);
+        if r.status == 401
+            && let (Some(f), Some(n)) = (&self.fails, &name)
+        {
+            f.failed(n);
+        }
+        r
+    }
+
+    /// The explorer, or the project the Host header names.
+    fn route_host(&self, req: Request) -> Response {
         if self
             .explorers
             .contains(&bare_host(req.header("host").unwrap_or("")))
@@ -3062,5 +3171,107 @@ mod tests {
             );
         }
         done(dirs);
+    }
+    #[test]
+    fn failed_sign_ins_pause_a_name_when_asked() {
+        let (h, dirs) = host_with("fails", "auth-fails 3/m\nexplorer explorer.example\n");
+        let get = |host: &str, who: (&str, &str)| h.handle(req("GET", host, Some(who), "/", b""));
+        // Three wrong passwords for a-owner, on the project and the
+        // explorer alike, then even the right one waits.
+        assert_eq!(get("a.example-host", ("a-owner", "no")).status, 401);
+        assert_eq!(get("explorer.example", ("a-owner", "no")).status, 401);
+        assert_eq!(get("a.example-host", ("a-owner", "no")).status, 401);
+        for host in ["a.example-host", "explorer.example"] {
+            let r = get(host, ("a-owner", "pw"));
+            assert_eq!(r.status, 429, "{host}");
+            let wait: u64 = r
+                .headers
+                .iter()
+                .find(|(k, _)| k == "Retry-After")
+                .map(|(_, v)| v.parse().unwrap())
+                .unwrap();
+            assert!((1..=20).contains(&wait), "{wait}");
+        }
+        // Other names, and requests without a password, go on as before.
+        assert_eq!(get("b.example-host", ("b-owner", "pw")).status, 200);
+        assert_eq!(get("a.example-host", ("a-writer", "pw")).status, 200);
+        assert_eq!(
+            h.handle(req("GET", "a.example-host", None, "/", b""))
+                .status,
+            401
+        );
+        // A name no project has answers the same as one that exists.
+        for _ in 0..3 {
+            assert_eq!(get("a.example-host", ("nobody", "no")).status, 401);
+        }
+        assert_eq!(get("a.example-host", ("nobody", "pw")).status, 429);
+        assert!(Config::parse("auth-fails often\n").is_err());
+        done(dirs);
+
+        // Past the wait, the right password works again.
+        let (h, dirs) = host_with("fails-wait", "auth-fails 2/s\n");
+        let get = |who: (&str, &str)| h.handle(req("GET", "a.example-host", Some(who), "/", b""));
+        assert_eq!(get(("a-owner", "no")).status, 401);
+        assert_eq!(get(("a-owner", "no")).status, 401);
+        assert_eq!(get(("a-owner", "pw")).status, 429);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(get(("a-owner", "pw")).status, 200);
+        done(dirs);
+
+        // Without the line, guesses cost only a 401.
+        let (h, dirs) = host("fails-off");
+        for _ in 0..20 {
+            let r = h.handle(req(
+                "GET",
+                "a.example-host",
+                Some(("a-owner", "no")),
+                "/",
+                b"",
+            ));
+            assert_eq!(r.status, 401);
+        }
+        assert_eq!(
+            h.handle(req("GET", "a.example-host", OA, "/", b"")).status,
+            200
+        );
+        done(dirs);
+    }
+
+    #[test]
+    fn failed_sign_ins_are_counted_by_name_within_a_bound() {
+        let with = |auth: &str| Request {
+            method: "GET".into(),
+            path: "/".into(),
+            query: String::new(),
+            headers: vec![("Authorization".into(), auth.into())],
+            body: vec![],
+        };
+        assert_eq!(
+            named(&with(&format!("Basic {}", b64("a-owner:x:y")))).as_deref(),
+            Some("user a-owner")
+        );
+        assert_eq!(
+            named(&with("bearer ikt_0123456789abcdef_secret")).as_deref(),
+            Some("token ikt_0123456789abcdef")
+        );
+        let long = format!("Basic {}", b64(&format!("{}:x", "é".repeat(100))));
+        assert_eq!(named(&with(&long)).unwrap().len(), "user ".len() + 64);
+        assert_eq!(named(&with("Digest x")), None);
+        assert_eq!(named(&with("Basic !!")), None);
+        // Names failed once each push out one another, not a name being
+        // guessed.
+        let f = Fails {
+            rate: Rate::parse("3/m").unwrap(),
+            by: Mutex::new(HashMap::new()),
+        };
+        for _ in 0..3 {
+            f.failed("user victim");
+        }
+        for i in 0..FAIL_NAMES + 500 {
+            f.failed(&format!("user n{i}"));
+        }
+        assert!(f.by.lock().unwrap().len() <= FAIL_NAMES);
+        assert!(f.ready("user victim").is_err());
+        assert!(f.ready("user n1").is_ok());
     }
 }
