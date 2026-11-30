@@ -38,6 +38,13 @@
 //! - E569 (off): `render-tools NAME` serves the render tools on NAME's
 //!   `/api/tool/` (as `ikam live --render-tools`): writers draw and edit
 //!   Render chains in the project; readers list a chain's nodes.
+//! - E584: a Render spec drawn by `render` in a host may name `share:`
+//!   sources (`file:share:SOURCE/SHARE/PATH`): before the call takes the
+//!   project's lock, the host reads each through the project's shares,
+//!   one project at a time, and only through a share that gives the merge
+//!   right, since the source's bytes are stored in the project as a merge
+//!   stores them. A ref that cannot be read is refused by the render and
+//!   nothing changes. Outside a host, share refs are refused.
 //! - E583: `render-hand-edits NAME keep|absorb` keeps the project's hand
 //!   edits to drawn artifacts (a writer's edit, an accepted proposal) when
 //!   another writer's chain edit draws them again: `keep` refuses that
@@ -925,9 +932,55 @@ impl Host {
         }
         if req.path == dav::PREFIX || req.path.starts_with("/dav/") {
             dav::handle(&mut p.live.lock().unwrap(), req)
+        } else if post && req.path == "/api/tool/render" {
+            let shared = self.render_shares(p, req);
+            crate::render::with_shared(shared, || ui::handle(&p.live, req))
         } else {
             ui::handle(&p.live, req)
         }
+    }
+
+    /// E584: the `share:` sources of the Render spec a `render` call names,
+    /// read through `p`'s shares that give the merge right (a source's
+    /// bytes are stored in `p`, as a merge stores them). Each project is
+    /// locked on its own, one after the other, so a render never holds
+    /// two projects at once; a ref that cannot be read is left out and the
+    /// render refuses it.
+    fn render_shares(&self, p: &Project, req: &Request) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let body = String::from_utf8_lossy(&req.body);
+        let Some(spec) = crate::json::parse(&body)
+            .ok()
+            .and_then(|j| j.get("spec").and_then(|v| v.as_str().map(live::norm)))
+        else {
+            return out;
+        };
+        let text = {
+            let mut l = p.live.lock().unwrap();
+            if !l.render_tools {
+                return out;
+            }
+            match l.stat(&spec) {
+                Ok(Some((Kind::File, id))) => l.read(&id).ok(),
+                _ => None,
+            }
+        };
+        let Some(text) = text.and_then(|b| String::from_utf8(b.to_vec()).ok()) else {
+            return out;
+        };
+        for (src, name, path) in crate::render::share_refs(&text) {
+            let Some(s) = self.projects.get(&src).filter(|s| s.name != p.name) else {
+                continue;
+            };
+            let mut sl = s.live.lock().unwrap();
+            let Some(share) = checked(&mut sl, s, &name, &p.name, Right::Merge) else {
+                continue;
+            };
+            if let Ok(b) = sl.repo.share_read(&share, &live::norm(&path), None) {
+                out.insert(format!("share:{src}/{name}/{path}"), b);
+            }
+        }
+        out
     }
 
     fn list(&self, p: &Project) -> Response {
@@ -3175,6 +3228,90 @@ mod tests {
             String::from_utf8_lossy(&got.body),
             proposed.replace("#1a1a1a", "#202830")
         );
+        done(dirs);
+    }
+
+    #[test]
+    fn render_builds_from_a_share_only_with_its_merge_right() {
+        // E584: a spec in project b names a source in project a through a
+        // share; the host reads it before the call, one project at a time.
+        let (h, dirs) = host_with("rshare", "render-tools b\n");
+        let r = |m: &str, p: &str, who: &str, path: &str, body: &str| {
+            h.handle(req(
+                m,
+                &format!("{p}.example-host"),
+                Some((who, "pw")),
+                path,
+                body.as_bytes(),
+            ))
+        };
+        let text = |w: Response| (w.status, String::from_utf8_lossy(&w.body).to_string());
+        let spec = |from: &str| {
+            format!(
+                "apiVersion: ikam/v1\nkind: Render\nmetadata:\n  name: n\nspec:\n  node:\n    theirs: {{from: file:share:{from}}}\n    ours: {{from: file:notes/ours.md}}\n    both: {{join: [theirs, ours]}}\n  artifact:\n    both: {{node: both, to: out/both.md}}\n"
+            )
+        };
+        let put = |from: &str| {
+            let mut l = h.projects["b"].live.lock().unwrap();
+            l.apply(vec![
+                live::Op::Put("notes/ours.md".into(), b"ours\n".to_vec()),
+                live::Op::Put("render/n.yaml".into(), spec(from).into_bytes()),
+            ])
+            .unwrap();
+        };
+        let body = r#"{"spec":"render/n.yaml","graph":"render/n.graph"}"#;
+        let render = |who: &str| text(r("POST", "b", who, "/api/tool/render", body));
+        let issue = |q: &str| {
+            let (st, t) = text(r("POST", "a", "a-owner", &format!("/shares/issue?{q}"), ""));
+            assert_eq!(st, 200, "{t}");
+        };
+        let out = || h.projects["b"].live.lock().unwrap().stat("out").unwrap();
+        // No share yet, then a read share: refused, nothing written.
+        put("a/m/pub/one.md");
+        let (st, t) = render("b-writer");
+        assert!(
+            st != 200 && t.contains("not readable through this project's shares"),
+            "{st} {t}"
+        );
+        issue("name=r&to=b&scope=path:pub&right=read&expires=600");
+        put("a/r/pub/one.md");
+        let (st, t) = render("b-writer");
+        assert!(st != 200 && t.contains("merge right"), "{st} {t}");
+        assert!(out().is_none());
+        // A merge share: drawn, the source's bytes stored in b.
+        issue("name=m&to=b&scope=path:pub&right=merge&expires=600");
+        put("a/m/pub/one.md");
+        assert_eq!(render("b-reader").0, 403);
+        let (st, t) = render("b-writer");
+        assert_eq!(st, 200, "{t}");
+        let got = r("GET", "b", "b-reader", "/dav/out/both.md", "");
+        assert_eq!(got.body, b"alpha shared\nours\n");
+        // Outside the share's scope, or through a share to another
+        // project: refused.
+        put("a/m/priv/secret.md");
+        assert_ne!(render("b-writer").0, 200);
+        issue("name=toc&to=c&scope=path:pub&right=merge&expires=600");
+        put("a/toc/pub/one.md");
+        assert_ne!(render("b-writer").0, 200);
+        assert_eq!(
+            r("GET", "b", "b-reader", "/dav/out/both.md", "").body,
+            b"alpha shared\nours\n"
+        );
+        // Revoked: the spec is refused, the chain already drawn stays.
+        put("a/m/pub/one.md");
+        assert_eq!(
+            text(r("POST", "a", "a-owner", "/shares/revoke?name=m", "")).0,
+            200
+        );
+        assert_ne!(render("b-writer").0, 200);
+        let (st, t) = text(r(
+            "POST",
+            "b",
+            "b-writer",
+            "/api/tool/render",
+            r#"{"graph":"render/n.graph"}"#,
+        ));
+        assert_eq!(st, 200, "{t}");
         done(dirs);
     }
 

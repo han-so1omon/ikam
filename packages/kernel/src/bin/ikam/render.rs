@@ -85,10 +85,56 @@ impl HandEdits {
     }
 }
 
+thread_local! {
+    /// E584: the bytes of a spec's `share:` refs, read by a host through
+    /// the calling project's shares before the call took the project's
+    /// lock, keyed by the ref (`share:SOURCE/SHARE/PATH`).
+    static SHARED: std::cell::RefCell<Option<BTreeMap<String, Vec<u8>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` (a render call) with `shared`, a host's reads of the spec's
+/// `share:` refs, for the spec's sources to resolve to (E584).
+pub fn with_shared<R>(shared: BTreeMap<String, Vec<u8>>, f: impl FnOnce() -> R) -> R {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            SHARED.with(|s| *s.borrow_mut() = None);
+        }
+    }
+    SHARED.with(|s| *s.borrow_mut() = Some(shared));
+    let _clear = Clear;
+    f()
+}
+
+/// The `share:` refs a Render spec names (sources and modules), as
+/// (source project, share, path); none if it does not parse.
+pub fn share_refs(text: &str) -> Vec<(String, String, String)> {
+    let Ok(chain) = Chain::parse(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for step in chain.steps.values() {
+        let r = match step {
+            artifacts::Step::Source { from, .. } => from,
+            artifacts::Step::Module { module, .. } => module,
+            _ => continue,
+        };
+        if let Loc::Share { alias, share, path } = &r.loc {
+            let t = (alias.clone(), share.clone(), path.clone());
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
 /// A spec's sources, read from the working tree: `file:PATH` without a
-/// revision is the file as it is now; every other ref resolves as
-/// [`Local`] resolves it from the store (so `local:` and `share:` refs and
-/// urls not yet stored are refused).
+/// revision is the file as it is now; `share:` refs are the bytes a host
+/// read through the project's shares for this call (E584), refused
+/// outside a host; every other ref resolves as [`Local`] resolves it from
+/// the store (so `local:` refs and urls not yet stored are refused).
 struct WorkTree {
     work: Id,
 }
@@ -102,9 +148,19 @@ impl Resolve<FsStore> for WorkTree {
     ) -> Result<(Kind, Id), Error> {
         match &r.loc {
             Loc::Path { path, rev: None } => spec::at_path(repo, self.work, path),
-            Loc::Share { .. } => Err(Error::Spec(format!(
-                "{r}: share refs are not read by the render tools yet"
-            ))),
+            Loc::Share { alias, share, path } => {
+                let key = format!("share:{alias}/{share}/{path}");
+                let bytes = SHARED.with(|s| s.borrow().as_ref().map(|m| m.get(&key).cloned()));
+                match bytes {
+                    None => Err(Error::Spec(format!(
+                        "{r}: share refs are read only in a host, through this project's shares"
+                    ))),
+                    Some(None) => Err(Error::Spec(format!(
+                        "{r}: not readable through this project's shares (a share used as a source must give the merge right)"
+                    ))),
+                    Some(Some(b)) => Ok((Kind::File, repo.put_content(&b)?.id)),
+                }
+            }
             _ => Local.resolve(repo, r, from),
         }
     }
