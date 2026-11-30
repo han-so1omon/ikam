@@ -1,0 +1,199 @@
+//! `ikam mcp --spec FILE` (E555): the agent server's settings as a build
+//! spec (`ikam_kernel::spec`, E510 to E515) instead of flags, so a
+//! project's choice of indexes and write plans is a file kept with the
+//! project, versioned and shared like any other.
+//!
+//! ```yaml
+//! # Business-case projects: ranked files that also read their names.
+//! apiVersion: ikam/v1
+//! kind: Build
+//! metadata:
+//!   name: cases
+//! spec:
+//!   mcp:
+//!     index:
+//!       passages: true
+//!     rank:
+//!       files: true
+//!       paths: true
+//! ```
+//!
+//! Every key is off by default ([`MCP_KEYS`]): an empty spec serves what
+//! `ikam mcp` served before. An unknown key is refused. A flag given on the
+//! command line as well turns its setting on whatever the spec says. The
+//! spec is checked and locked in memory (nothing is written to the store);
+//! its lock id is logged, so a run names the settings it ran with.
+
+use std::collections::BTreeMap;
+
+use ikam_kernel::spec::{self, Key, Local, Spec, SpecKind, Ty, Value};
+use ikam_kernel::{MemStore, Repo};
+
+/// The keys an agent server spec may set, each with today's behaviour as
+/// its default.
+pub const MCP_KEYS: &[Key] = &[
+    Key {
+        name: "mcp.index.passages",
+        ty: Ty::Bool,
+        default: "false",
+        doc: "answer `passages` from an index kept as files change (`--passage-index`)",
+        since: "E378",
+    },
+    Key {
+        name: "mcp.rank.files",
+        ty: Ty::Bool,
+        default: "false",
+        doc: "build the file ranker at start rather than on the first `rank` (`--rank-files`)",
+        since: "E388",
+    },
+    Key {
+        name: "mcp.rank.paths",
+        ty: Ty::Bool,
+        default: "false",
+        doc: "the file ranker also reads each file's path as words (`--rank-paths`)",
+        since: "E553",
+    },
+    Key {
+        name: "mcp.write.frames",
+        ty: Ty::Word(&["off", "sketch", "seeds"]),
+        default: "off",
+        doc: "store each written file as a frame against a related stored file when that is smaller (`--write-frames[=seeds]`)",
+        since: "E461",
+    },
+];
+
+/// What a spec sets.
+#[derive(Debug, Default, PartialEq)]
+pub struct McpSpec {
+    pub passages: bool,
+    pub rank_files: bool,
+    pub rank_paths: bool,
+    /// `None` off; `Some(true)` frames with the sketch index, `Some(false)`
+    /// with the seed index (as `mcp::take_write_frames`).
+    pub frames: Option<bool>,
+    /// The lock's id, hex.
+    pub id: String,
+}
+
+/// Read, check and lock the spec in `text` (from the file at `path`).
+pub fn parse(path: &str, text: &str) -> Result<McpSpec, String> {
+    let e = |m: String| format!("{path}: {m}");
+    let parsed = Spec::parse(text).map_err(|x| e(x.to_string()))?;
+    if parsed.kind != SpecKind::Build {
+        return Err(e(format!(
+            "an mcp spec is kind: Build, not {}",
+            parsed.kind.name()
+        )));
+    }
+    let unknown: Vec<&str> = parsed
+        .entries
+        .keys()
+        .filter(|k| !MCP_KEYS.iter().any(|m| m.name == k.as_str()))
+        .map(String::as_str)
+        .collect();
+    if !unknown.is_empty() {
+        return Err(e(format!("unknown keys: {}", unknown.join(", "))));
+    }
+    let dir = std::path::Path::new(path)
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .to_path_buf();
+    let mut scratch = Repo::new(MemStore::default());
+    let lock = spec::lock(
+        &mut scratch,
+        text,
+        spec::Origin::Disk(dir),
+        MCP_KEYS,
+        &mut Local,
+    )
+    .map_err(|x| e(x.to_string()))?;
+    let entries: BTreeMap<String, Value> = Spec::parse(&lock.text)
+        .map_err(|x| e(x.to_string()))?
+        .entries;
+    let on = |k: &str| matches!(entries.get(k), Some(Value::Bool(true)));
+    let frames = match entries.get("mcp.write.frames") {
+        Some(Value::Word(w)) if w == "sketch" => Some(true),
+        Some(Value::Word(w)) if w == "seeds" => Some(false),
+        _ => None,
+    };
+    Ok(McpSpec {
+        passages: on("mcp.index.passages"),
+        rank_files: on("mcp.rank.files"),
+        rank_paths: on("mcp.rank.paths"),
+        frames,
+        id: lock.id.to_hex(),
+    })
+}
+
+/// Take `--spec FILE` out of `args` and read it.
+pub fn take(args: &mut Vec<String>) -> Result<Option<McpSpec>, String> {
+    let Some(i) = args.iter().position(|a| a == "--spec") else {
+        return Ok(None);
+    };
+    if i + 1 >= args.len() {
+        return Err("--spec FILE (an mcp build spec in YAML)".into());
+    }
+    let path = args.remove(i + 1);
+    args.remove(i);
+    let text = std::fs::read_to_string(&path).map_err(|x| format!("{path}: {x}"))?;
+    parse(&path, &text).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(body: &str) -> String {
+        let mut out = String::from("apiVersion: ikam/v1\nkind: Build\nspec:\n");
+        for l in body.lines() {
+            out.push_str("  ");
+            out.push_str(l);
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn an_empty_spec_is_every_default_and_keys_nest_or_dot() {
+        let empty = parse("s.yaml", &spec("{}")).unwrap();
+        assert_eq!(
+            (
+                empty.passages,
+                empty.rank_files,
+                empty.rank_paths,
+                empty.frames
+            ),
+            (false, false, false, None)
+        );
+        let nested = parse(
+            "s.yaml",
+            &spec("mcp:\n  rank:\n    paths: true\n    files: true"),
+        )
+        .unwrap();
+        let dotted = parse(
+            "s.yaml",
+            &spec("mcp.rank.paths: true\nmcp.rank.files: true"),
+        )
+        .unwrap();
+        assert!(nested.rank_paths && nested.rank_files && !nested.passages);
+        assert_eq!(nested, dotted);
+        assert_ne!(nested.id, empty.id);
+        let seeds = parse("s.yaml", &spec("mcp.write.frames: seeds")).unwrap();
+        assert_eq!(seeds.frames, Some(false));
+        let sketch = parse("s.yaml", &spec("mcp.write.frames: sketch")).unwrap();
+        assert_eq!(sketch.frames, Some(true));
+    }
+
+    #[test]
+    fn unknown_keys_wrong_types_and_other_kinds_are_refused() {
+        assert!(
+            parse("s.yaml", &spec("mcp.rank.path: true"))
+                .unwrap_err()
+                .contains("unknown keys")
+        );
+        assert!(parse("s.yaml", &spec("mcp.rank.paths: 3")).is_err());
+        assert!(parse("s.yaml", &spec("mcp.write.frames: always")).is_err());
+        let load = "apiVersion: ikam/v1\nkind: Template\nspec:\n  mcp.rank.paths: true\n";
+        assert!(parse("s.yaml", load).is_err());
+    }
+}

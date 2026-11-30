@@ -149,6 +149,8 @@ The live filesystem stores each edit as it comes and leaves re-planning to
 | `--passage-index` (E378; also `ikam mcp`) | off | questions (Ask, `/api/ask`, the `passages` tool) read an index of words kept as files change instead of scanning all text, with the same answers, against memory (about 1.3 MB per MB of text) and a slower start (about 5 s per 100 MB of text) | 98 MB of text: ask p50 38.1 to 5.3 ms, p95 94.8 to 38.0 ms, 310 to 438 MB |
 | `--rank-files` (E388; `ikam live` and `ikam mcp`), with `--file-vectors PREFIX` | off | the `rank` tool: files best first by BM25 with their best passages, the same ranks as `db serve` search, fused with caller vectors when given, against memory for a term list per file and a slower start | 1,656 paths: p50 50.7 ms, 424 MB, start 26.5 s; 6,854 READMEs: 300/300 same top 10 as `db serve` |
 | `--skills [PATH]` (E407; `ikam mcp`) | off | MCP skills (`io.modelcontextprotocol/skills` with `directoryRead`, on `resources`): the built-in `ikam-store` how-to and, with PATH, each skill folder under PATH at the ref head, with SHA-256 digests; the instructions point to the skill | start answers +47 bytes (initialize 373 to 420, discover 526 to 573); a 2,514-byte how-to read only when loaded |
+| `--rank-paths` (E553; `ikam mcp`, spec key `mcp.rank.paths`) | off | the `rank` tool's index reads each file's path as words before its text, so a file is found by its name and folders, against slightly longer documents in the index; `passages` already weighs paths and is unchanged | 24 cases' 813 documents, a file by its name's words: recall@10 0.572 to 0.924, p50 0.29 to 0.31 ms; 3,000 README known items: r@1 0.838 to 0.839 |
+| `--spec FILE` (E555; `ikam mcp`) | none | the server's settings (`mcp.index.passages`, `mcp.rank.files`, `mcp.rank.paths`, `mcp.write.frames`) from a YAML build spec kept with the project, checked before start and named by its lock id in the log, against one more file; a flag still turns its setting on | not scored |
 | `IKAM_AUTH` (E111) | unset | a password on every request against one more thing to keep secret; the hash is fast (BLAKE3), so the line belongs in a file only its owner reads | not scored |
 
 **Not yet a setting**: an incremental repack that re-plans only what was
@@ -397,3 +399,16 @@ One setting for every corpus tried (E216): `columns`, `numbers`, `siblings`, `ne
 | Setting | Default | Trade | Measured |
 |---|---|---|---|
 | cargo feature `embed`, `embed::Embedder::open(dir, pin, max_tokens)` | off (not built) | vectors made in the kernel from a BERT-class model folder (bge-small-en-v1.5), `Embedder::id` (a BLAKE3 of weights, tokenizer, config, token limit and pooling) as the stored vectors' id and an optional pin on the weights; adds candle and tokenizers to the build; embedding is the ingest cost of semantic search on a CPU | E387: bge-small's shape on 4 cloud CPUs, 30-65 ms a 64-token text, 0.6-0.7 s a 510-token one, up to 2.2 GB for 32 long texts at once; quality on real weights not yet measured |
+
+## Laying out a project for `ikam mcp` (E550 to E554)
+
+Not settings but choices a project's owner makes; `docs/ikam/organizing-projects.md`
+is the guide.
+
+| Choice | Trade | Measured |
+|---|---|---|
+| where project lines fall (each project its own store) | isolation against bytes: a store learns its dictionaries, groups and slice bases from its own files, and nothing crosses stores | 24 cases' documents: one store 385,045 B; per size 1.40x, per industry 1.66x, per case 3.35x, per file type 1.003x (E550); with images per case 2.81x (E126: 2.81x) |
+| folders inside a project | none in bytes beyond trees | by case 385,045, by type 391,110, flat 375,139 (E551) |
+| versions as commits or side-by-side copies | the same bytes; copies crowd search | copies: 2.37 projects in a rank top 10, the newest first at most 66 of 550 times; commits search as newest-only (E552) |
+| filling a project through the MCP or `ingest` | an agent's file-by-file writes against a store that waits for `repack` | 531 text files: MCP 806,263 B before repack (4.30x ingest), 200,878 after repack and gc (1.07x) (E554) |
+

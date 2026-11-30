@@ -25,6 +25,7 @@ A paper's claim stays *unverified for this kernel* until an experiment reproduce
 - `graph-storage.md`: graph stores compared (HugeGraph, Rama, TerminusDB, Dolt/Noms prolly trees, Datomic/XTDB, HDT, k²-trees, WebGraph, Kùzu, Neo4j) for a versioned, sliceable, deduplicating graph layer.
 - `semantic-grouping.md`: which signal (byte order, MinHash/seeds, NCD, embeddings, LLM) should decide which small contents are compressed together.
 - `search-systems.md`: search engines on object storage (Kosha, turbopuffer, Quickwit, Lance) and hybrid ranking (OpenSearch, Qdrant, Vespa, Milvus) against ikam's BM25, vectors and fusion, for E529 to E535.
+- `formal-math.md`: Axiom Math's Lean formalization of the Stacks Project, its AXLE Lean service, and the Stacks Project's tags and references, as a mathematical corpus, a labeled search task and stored checks, for E540 to E545.
 - `store-backends.md`: store backends (git packs, Dolt, LSM and key/value separation, COW B-trees, SQLite, journaling, R2) and access paths (sections, queries, permissions) for E122 to E127.
 - `latent-reasoning.md`: latent chain-of-thought (Coconut, CODI, CoLaR, VQ reasoning codes, looped depth) and where it can act as a proposer for grouping, claims, program writing and filtering. It is never stored truth.
 - `experiment-loop.md`: running the experiment loop with little input on IKAM itself: a gap queue from the records, ranking, a Petri net of experiment states, and execution modes for it (E275 on).

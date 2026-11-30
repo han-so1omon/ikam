@@ -25,6 +25,7 @@ mod http;
 mod json;
 mod live;
 mod mcp;
+mod mcpspec;
 mod netcmd;
 mod searchspec;
 mod serve;
@@ -170,8 +171,8 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
   write PATH [FILE|-]              store FILE (or stdin) at PATH in REF, commit
   rm PATH | mkdir PATH             remove a file or folder / make a folder in REF
   mv FROM TO | cp FROM TO          rename or copy a file or folder in REF
-  mcp [--passage-index] [--rank-files] [--file-vectors PREFIX] [--skills [PATH]]
-      [--write-frames[=seeds]]
+  mcp [--passage-index] [--rank-files] [--rank-paths] [--file-vectors PREFIX]
+      [--skills [PATH]] [--write-frames[=seeds]] [--spec FILE]
                                    the store as tools for an AI agent: a Model
                                    Context Protocol server on stdin/stdout (list,
                                    read, search, write, edit, commit with a
@@ -194,6 +195,11 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    found by a sketch index (=seeds: the seed
                                    index); smaller between repacks, slower
                                    writes (E460, E461, off)
+                                   --rank-paths has `rank` read each file's path
+                                   as words too (E553, off)
+                                   --spec FILE sets these from a build spec in
+                                   YAML (mcp.index.passages, mcp.rank.files,
+                                   mcp.rank.paths, mcp.write.frames; E555)
   search TEXT                      files of REF whose text contains TEXT (also the
                                    text inside docx, xlsx, pdf and tar members)
   ask QUESTION [--llm]             the passages of REF that answer QUESTION best;
@@ -1071,11 +1077,18 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
         Some("mcp") => {
             drop(repo);
             let stdin = std::io::stdin();
-            let passage_index = args.iter().any(|a| a == "--passage-index");
             let mut rest = args.to_vec();
-            let rank = mcp::RankFlags::take(&mut rest)?;
+            // E555: settings from a spec; a flag turns its setting on too.
+            let spec = mcpspec::take(&mut rest)?.unwrap_or_default();
+            let passage_index = spec.passages || rest.iter().any(|a| a == "--passage-index");
+            let mut rank = mcp::RankFlags::take(&mut rest)?;
+            rank.rank_files |= spec.rank_files;
+            rank.rank_paths |= spec.rank_paths;
             let skills = mcp::take_skills(&mut rest);
-            let frames = mcp::take_write_frames(&mut rest)?;
+            let frames = mcp::take_write_frames(&mut rest)?.or(spec.frames);
+            if !spec.id.is_empty() {
+                say!("mcp spec {}", spec.id);
+            }
             mcp::run(
                 store_dir,
                 &refname,
