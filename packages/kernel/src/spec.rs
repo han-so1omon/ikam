@@ -344,10 +344,13 @@ pub enum SpecKind {
     /// A data output: an append-only log and the projections kept over it,
     /// which views draw (E560, E564).
     Output,
+    /// A render chain (E566, `artifacts.rs`): artifacts drawn from
+    /// fragments by steps; lowered to a graph and drawn, not locked.
+    Render,
 }
 
 impl SpecKind {
-    const ALL: [(SpecKind, &'static str); 8] = [
+    const ALL: [(SpecKind, &'static str); 9] = [
         (SpecKind::Build, "Build"),
         (SpecKind::Load, "Load"),
         (SpecKind::Template, "Template"),
@@ -356,6 +359,7 @@ impl SpecKind {
         (SpecKind::View, "View"),
         (SpecKind::Design, "Design"),
         (SpecKind::Output, "Output"),
+        (SpecKind::Render, "Render"),
     ];
 
     pub fn name(self) -> &'static str {
@@ -454,7 +458,7 @@ impl Spec {
                     line,
                     format!(
                         "kind {k} is not one of Build, Load, Template, Case, Lock, View, \
-                         Design, Output"
+                         Design, Output, Render"
                     ),
                 )
             })?,
@@ -1195,6 +1199,12 @@ pub fn lock_with<S: Store>(
             "a {} is read where it is drawn (E560), not locked",
             head.kind.name()
         )));
+    }
+    if head.kind == SpecKind::Render {
+        return Err(Error::Spec(
+            "a Render spec is lowered to a chain graph and drawn (artifacts.rs), not locked"
+                .into(),
+        ));
     }
 
     let mut registry: BTreeMap<String, Key> =

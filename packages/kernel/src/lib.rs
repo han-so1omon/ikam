@@ -6,6 +6,7 @@
 
 mod abbrev;
 pub mod answers;
+pub mod artifacts;
 pub mod backends;
 pub mod bm25;
 pub mod clusters;

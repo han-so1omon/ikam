@@ -11114,3 +11114,73 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Result: not yet run.
 - Verdict: planned.
 - Measure: fold time against partitions and threads; that the merged table equals the unpartitioned one, row for row.
+
+### E566 render-chains (visual artifacts as render chains over shared fragments, in their own projects)
+- Branch / parent: exp/566-render-chains / main (E510 build specs, E155 render facts, E315 shares)
+- Question: the owner wants visual artifacts designed and edited through ikam's computational graphs, kept in the projects they belong to (corpora, possibly linked to other projects), "All decomposed into fragments that can be part of multiple render chains for artifacts", "So that information editing is efficient/consistent". A fact here is "a data point or a computational process or anything that can be behind a node or edge". Can an artifact be a stored graph over its project's fragments, so that an edit to any such fact is made once, redraws exactly the artifacts that show it, and gives what a draw from nothing gives?
+- Hypothesis: with each step's output a derivation in the ledger and the chain a stored graph, a redraw that diffs the old and new graph and recomputes only what the changed nodes reach equals a cold draw byte for byte, touches no artifact outside the reach, and costs a fraction of a cold draw.
+- Change: `kernel/src/artifacts.rs` (new). A `kind: Render` spec (new `SpecKind::Render`, YAML, not lockable) names nodes and artifacts; `lower` turns it into an ikam graph: `src/` nodes (the fragment a source selects from a project file at `main` or, through a resolver, a linked project's share: `whole`, `block:N`, `lines:A-B`, `header`, `row:KEY`), `op/` nodes (target: the op's text, itself a fragment), `wasm/` nodes (target: a pure module), `join/` nodes (a render fact) and `out/` nodes (target: the artifact's path); inputs are edges `in/000`, `in/001`, .... `draw` evaluates in dependency order through the ledger; `redraw` reads `graph_diff` of the old and new graph, replans the changed nodes, and recomputes what they reach, stopping where an output is unchanged; `changed` lists artifacts whose id moved; `place` writes changed artifacts into the project tree and removes gone ones, optionally with the chain graph beside them. A cycle, an input naming a node that is gone, a bad select, or a source outside a share's scope is refused. Off by default: nothing runs unless a caller lowers a Render spec or draws a chain graph.
+- Tests: `tests/artifacts.rs`, 10 tests, each edit followed by three checks (the redraw's root and every artifact equal a cold draw in a fresh store; a full draw agrees; exactly the expected artifacts changed). Edits: a data point (one CSV cell), a paragraph, an op's parameter, a template, a WASM module, an edge rewired, added and removed, a node and artifact added and removed (placed and removed from the tree), the same rewire as a direct `graph_edit`, a dangling input and a cycle (refused), a decomposed artifact's words and layout (E567), ten options, and a linked project's file read through a share (a file outside its scope refused; `Local` cannot resolve a share). Full suite: 689 pass, 0 fail; clippy `-D warnings` clean.
+- Result (`examples/e566_render_chains.rs`, synthetic project on a 4-core cloud Xeon, median of 7 runs: 200 sales rows, 20 paragraphs, 61 artifacts from 390 nodes: a report page in 10 design options, each a table, a bar chart and a total over all rows and a paragraph; 50 cards, one row each with its name through a WASM step; a deck joining the cards; filled templates kept as bytes, E567 has parts):
+
+  | edit | looked at | ran | artifacts changed | redraw ms | cold ms | bytes written | plain copies bytes |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | data point (one sales cell) | 32 | 18 | 12 | 8.02 | 16.1 | 12,011 | 11,307 |
+  | paragraph (the intro) | 22 | 11 | 10 | 6.86 | 15.8 | 10,577 | 3,922 |
+  | op parameter (chart width) | 21 | 11 | 10 | 7.56 | 15.7 | 8,853 | 5,976 |
+  | template (the card design) | 103 | 51 | 51 | 1.91 | 16.1 | 17,473 | 3,613 |
+  | template (one option's design) | 3 | 1 | 1 | 1.48 | 16.0 | 1,364 | 206 |
+  | WASM module (the name step) | 152 | 101 | 51 | 2.80 | 15.9 | 18,098 | 3,613 |
+  | edge rewired (card 7 reads row 8) | 6 | 3 | 2 | 0.86 | 15.5 | 2,603 | 232 |
+  | node and artifact added (an option) | 3 | 0 | 1 | 0.94 | 15.6 | 4,566 | 0 |
+  | node and artifact removed (card 49) | 2 | 1 | 2 | 1.28 | 15.5 | 4,315 | 164 |
+
+  Every edit: 0 stale artifacts, 0 changed outside the edit's reach, the redraw equal to the cold draw. Re-lowering the spec took 4.1 to 5.6 ms an edit on top of the redraw (YAML, sources, graph). A full draw of the new graph after the redraw, every step recorded, took 1.2 to 1.8 ms. The first draw took 16.3 ms and wrote 80,646 bytes beyond the project's files (fragments, op texts, graph, ledger); the same 61 artifacts as plain copies in an ikam store wrote 10,589, since their chunks dedup. "Plain copies bytes" is the same edit made by rewriting each artifact that shows the fact.
+- Trade-off: consistency holds for every kind of edit, and a redraw costs 5 to 50% of a cold draw; the large redraws are the ones that rewrite ten 30 KB report pages. The chain writes more than ikam's deduped plain copies on most edits (the graph's changed chunks and the ledger's records) and about 5 ms of re-lowering each time; copies made by hand would need every artifact that shows the fact found and rewritten, which the chain does and checks. Hypothesis confirmed for consistency and time; bytes per edit higher than deduped copies.
+- Verdict: **kept as an option** (off by default; nothing reads a Render spec unless a caller lowers it). Next: E567's parts to cut the page rewrites, edits straight to the chain graph to skip re-lowering, then E568 and E569.
+- Not measured: an Apple silicon run; a real business case's artifacts; a store on disk or packs; a chain of thousands of nodes; serving the artifacts (E560's routes could).
+- Run: `cargo run --release --example e566_render_chains 7`; `cargo test --release --test artifacts`.
+
+### E567 render-ops (render ops as graph nodes: fill, table, chart, compose, and how a filled page is kept)
+- Branch / parent: exp/566-render-chains / E566
+- Question: can the steps that make an artifact be nodes in its chain, memoized by their inputs so a step drawn once is reused by every chain and option; can an existing page be decomposed into fragments and composed back byte for byte, so edits to its words and layout are fragment edits; and can a filled template be kept without storing the whole page again on each edit?
+- Hypothesis: (1) ops as one builtin over an op-text fragment and inputs reuse across options and chains through the ledger; (2) `markup::split` gives a skeleton and text lines that compose back exactly; (3) a filled template kept as a render of the template's literal pieces and its inputs (the same bytes and id) cuts the redraw and the bytes of edits that rewrite many pages, with reads still well under a millisecond.
+- Change: one builtin appended to `BUILTINS`, `artifact-op/1`: its first argument is the op's text (name, sorted `with` parameters, slot names), the rest the inputs. Ops: `slots` (fill `{{name}}`; a slot with no input refused), `escape-html`, `md-html` (headings, lists, paragraphs, all escaped), `table-html` (CSV or TSV), `field`, `sum`, `svg-bars` (fill colour checked), `markup-build`. Any other step is a `wasm/` node: a pure module from the project (`exec.rs`). `decompose(name, path, bytes)` splits HTML or SVG into `src/<name>_skeleton`, one `src/<name>_tNNNN` per text line, a join of the lines and a `markup-build` op; other bytes into blocks and a join. Option `slots` `with: {keep: bytes | parts}` (default bytes): with parts, the chain derives `render` over ranges of the template and the slot inputs, recorded as a fact, so no new bytes are stored for the page; the same op text with bytes runs the op. A keep other than bytes or parts is refused.
+- Tests (`tests/artifacts.rs`): ops draw what they say (unit); ten options run the shared table, chart and total once (19 ops for 10 pages, a data edit runs 3 + 1 + 10); a decomposed HTML page, an SVG, a plain file, a file with a 0x00 byte and an empty file compose back byte for byte, a second draw runs nothing, a text line two pages share is stored once, a one-word edit looks at 4 nodes, a skeleton edit redraws its page only; `kept_as_parts_draws_the_same_bytes_and_writes_less`: the same artifact ids as bytes, fewer bytes written, the laws after a data point, a template's words, a slot added, and turning parts off (no artifact changes; the three slots ops run once as bytes); a missing slot and a bad keep refused.
+- Result (E566's bench, median of 7, `E566_KEEP=parts` against the default bytes):
+
+  | edit | redraw ms bytes, parts | bytes written bytes, parts | cold ms bytes, parts |
+  | --- | --- | --- | --- |
+  | data point (one sales cell) | 8.02, 2.99 | 12,011, 9,328 | 16.1, 11.4 |
+  | paragraph (the intro) | 6.86, 1.50 | 10,577, 7,951 | 15.8, 11.3 |
+  | op parameter (chart width) | 7.56, 2.61 | 8,853, 6,356 | 15.7, 11.1 |
+  | template (the card design) | 1.91, 1.73 | 17,473, 14,272 | 16.1, 11.3 |
+  | template (one option's design) | 1.48, 0.80 | 1,364, 1,114 | 16.0, 11.0 |
+  | WASM module (the name step) | 2.80, 2.49 | 18,098, 14,895 | 15.9, 11.1 |
+  | edge rewired | 0.86, 0.93 | 2,603, 2,539 | 15.5, 11.2 |
+  | node and artifact added | 0.94, 0.90 | 4,566, 4,566 | 15.6, 10.8 |
+  | node and artifact removed | 1.28, 1.49 | 4,315, 4,315 | 15.5, 11.4 |
+
+  First draw 16.3 and 11.2 ms; written beyond the files 80,646 and 75,000 bytes; reading all 61 artifacts back 0.62 and 0.80 ms. Same artifact ids in both, 0 stale, 0 outside reach.
+- Trade-off: parts take the data point's redraw from 8.0 to 3.0 ms, the paragraph's from 6.9 to 1.5 and a cold draw from 16 to 11, and write 18 to 25% less on those edits, for reads about 0.2 ms slower over 61 artifacts (pages are assembled from their pieces). With parts the data point writes less than plain copies do (9,328 against 11,307); other edits still write more. A parts page needs its template and inputs kept, which they are in the chain's project. Hypotheses 1 to 3 confirmed.
+- Verdict: **kept as an option** (off by default with E566; within it, `keep: parts` an option of each `slots` op, bytes the default; parts suggested for templates filled with tables or charts that many artifacts show).
+- Not measured: an Apple silicon run; HTML rendered through a browser (PNG, PDF), which would be an optional op; deck and spreadsheet formats; a design system's ops (E568); reads of a parts page from a pack store.
+- Run: `cargo run --release --example e566_render_chains 7` and `E566_KEEP=parts cargo run --release --example e566_render_chains 7`; `cargo test --release --test artifacts`.
+
+### E568 design-fragments (design systems as fragments every chain can read)
+- Branch / parent: planned / E566, E567
+- Question: can a design system (tokens and components taken from a repo, CSS, files or a linked project) be fragments in the project, applied by ops in the chain, so one token edit redraws every artifact that uses it and checks keep artifacts on the system?
+- Hypothesis: tokens as fragments and "apply" and "check" as ops (contrast, overflow, text fit, colours off the system) keep E566's laws, and a token edit reaches only the artifacts that use the token.
+- Change (planned): token and component fragments read from sources; ops that apply them to templates; check ops whose output is a list of defects, a node like any other.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: how much of a target look's colours, type and spacing it recovers; defects per artifact with and without the checks; a token edit's redraw against a cold draw; artifacts still on the system after a run of edits.
+
+### E569 render-mcp (the same ops through ikam mcp)
+- Branch / parent: planned / E566, E567, E568
+- Question: can an agent design and edit artifacts through `ikam mcp` (lower, draw, redraw, place, decompose, edit a fragment, options as drafts), so artifacts are made in conversation and every edit keeps the chains consistent?
+- Hypothesis: the E566 and E567 functions as tools, with options as drafts (`draft_open`, `draft_promote`), give artifacts the owner picks over a plain prompt's, in less time per artifact.
+- Change (planned): tools over `artifacts.rs`; a skill describing Render specs.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: the owner's blind pairwise picks against a plain prompt on a fixed set of briefs; time per artifact; edits per artifact; stale artifacts after a session (target 0).
