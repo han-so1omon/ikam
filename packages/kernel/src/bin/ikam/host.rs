@@ -56,6 +56,13 @@
 //! (`ikam token` makes one); `rate NAME N/s` limits all of a project's
 //! callers together. Over a rate, a request gets 429 and `Retry-After`.
 //!
+//! Limits through shares (E581): a proposal through a share is written into
+//! the source project, so the source's `max-body` and `max-store` hold for it
+//! (413 and 507), as they do for the source's own users. `share-rate NAME
+//! N/s` (off) gives each project that reads NAME's shares a bucket of its
+//! own: over it, every `/from/NAME/...` request from that project gets 429.
+//! Without the line, share requests take only the receiver's own rates.
+//!
 //! Heavy jobs (E362): `heavy-jobs N` lets at most N maintenance jobs
 //! (`/api/repack`, `/api/gc`, `/api/fsck`) run at once across all projects;
 //! the others wait their turn in order, for up to `heavy-wait SECS` (60 by
@@ -126,6 +133,9 @@ pub struct ProjectConfig {
     pub tokens: Vec<(Role, String, Vec<String>)>,
     /// E363: a rate for all the project's callers together.
     pub rate: Option<Rate>,
+    /// E581 (`share-rate NAME N/s`, off): the rate each receiving project
+    /// gets for its requests through this project's shares.
+    pub share_rate: Option<Rate>,
     /// E440: what the explorer shows for the project.
     pub title: Option<String>,
     pub about: Option<String>,
@@ -230,6 +240,7 @@ impl Config {
                         max_body: None,
                         tokens: Vec::new(),
                         rate: None,
+                        share_rate: None,
                         title: None,
                         about: None,
                         links: Vec::new(),
@@ -312,6 +323,10 @@ impl Config {
                 ["rate", name, rate] => {
                     let i = project(&mut projects, name)?;
                     projects[i].rate = Some(Rate::parse(rate).map_err(|e| bad(&e))?);
+                }
+                ["share-rate", name, rate] => {
+                    let i = project(&mut projects, name)?;
+                    projects[i].share_rate = Some(Rate::parse(rate).map_err(|e| bad(&e))?);
                 }
                 ["max-store", name, bytes] | ["max-body", name, bytes] => {
                     let i = project(&mut projects, name)?;
@@ -411,6 +426,9 @@ pub struct Project {
     key: [u8; 32],
     tokens: Vec<Token>,
     bucket: Option<Mutex<Bucket>>,
+    /// E581: the rate for each receiver's requests through this project's
+    /// shares, and each receiver's bucket, by its name.
+    share_rate: Option<(Rate, Mutex<BTreeMap<String, Bucket>>)>,
     pub title: Option<String>,
     pub about: Option<String>,
     pub links: Vec<Link>,
@@ -670,6 +688,7 @@ impl Host {
                     key,
                     tokens,
                     bucket: p.rate.map(|r| Mutex::new(Bucket::new(r, start))),
+                    share_rate: p.share_rate.map(|r| (r, Mutex::new(BTreeMap::new()))),
                     title: p.title,
                     about: p.about,
                     links: p.links,
@@ -1005,6 +1024,19 @@ impl Host {
         let Some(s) = self.projects.get(src).filter(|s| s.name != p.name) else {
             return no_share();
         };
+        // E581: the source's rate for this receiver, when it sets one.
+        if let Some((rate, buckets)) = &s.share_rate {
+            let at = std::time::Instant::now();
+            let mut buckets = buckets.lock().unwrap();
+            let b = buckets
+                .entry(p.name.clone())
+                .or_insert_with(|| Bucket::new(*rate, at));
+            if let Err(wait) = b.take(at) {
+                let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
+                return Response::text(429, "too many requests through that project's shares")
+                    .with("Retry-After", secs.to_string());
+            }
+        }
         let need = match (req.method.as_str(), action) {
             ("POST", "propose") => (Role::Write, Right::Propose),
             ("POST", "merge") => (Role::Owner, Right::Merge),
@@ -1087,6 +1119,15 @@ impl Host {
                 })
             }
             "propose" => {
+                // E581: the proposal is written into the source, so the
+                // source's limits hold for it.
+                if s.max_body.is_some_and(|m| req.body.len() > m) {
+                    return Response::text(413, "body too large for that project");
+                }
+                if !sl.has_room(req.body.len()) {
+                    return Response::text(507, "that project's store is full");
+                }
+                let repo = &mut sl.repo;
                 let path = live::norm(&req.param("path").unwrap_or_default());
                 let msg = format!("proposal from {} through {name}", p.name);
                 repo.share_propose(&share, &[(path, req.body.clone())], &msg)
@@ -2097,6 +2138,71 @@ mod tests {
         assert!(!l.repo.has_content(&other).unwrap());
         assert!(l.repo.fsck().unwrap().is_empty());
         drop(l);
+        done(dirs);
+    }
+
+    #[test]
+    fn shares_hold_the_sources_limits() {
+        // E581: a has a body limit, a store limit (set below) and a share
+        // rate; b has none of them.
+        let (h, dirs) = host_with("sharelimits", "max-body a 1K\nshare-rate a 4/m\n");
+        let post =
+            |host: &str, who, path: &str, body: &[u8]| h.handle(req("POST", host, who, path, body));
+        let get = |host: &str, who, path: &str| h.handle(req("GET", host, who, path, b""));
+        let issue = "/shares/issue?name=pub&to=b&scope=path:pub&right=propose&expires=600";
+        assert_eq!(post("a.localhost", OA, issue, b"").status, 200);
+        let bw = Some(("b-writer", "pw"));
+        // A body a's own writer may not send may not reach a through a share.
+        let big = vec![b'x'; 2048];
+        let put = h.handle(req(
+            "PUT",
+            "a.localhost",
+            Some(("a-writer", "pw")),
+            "/dav/pub/big.md",
+            &big,
+        ));
+        assert_eq!(put.status, 413);
+        let p = post(
+            "b.localhost",
+            bw,
+            "/from/a/pub/propose?path=pub/big.md",
+            &big,
+        );
+        assert_eq!(p.status, 413, "{}", String::from_utf8_lossy(&p.body));
+        let p = post(
+            "b.localhost",
+            bw,
+            "/from/a/pub/propose?path=pub/two.md",
+            b"b's\n",
+        );
+        assert_eq!(p.status, 200, "{}", String::from_utf8_lossy(&p.body));
+        // A full source takes no proposal.
+        {
+            let mut l = h.projects["a"].live.lock().unwrap();
+            let used = l.used_bytes();
+            l.max_store = Some(used + 16);
+        }
+        let p = post(
+            "b.localhost",
+            bw,
+            "/from/a/pub/propose?path=pub/two.md",
+            &[b'y'; 100],
+        );
+        assert_eq!(p.status, 507, "{}", String::from_utf8_lossy(&p.body));
+        // Four requests a minute from b through a's shares: the fifth waits.
+        assert_eq!(get("b.localhost", OB, "/from/a/pub/files").status, 200);
+        let over = get("b.localhost", OB, "/from/a/pub/files");
+        assert_eq!(over.status, 429);
+        assert!(over.headers.iter().any(|(k, _)| k == "Retry-After"));
+        // Each receiver has its own bucket, and a's own users and b's other
+        // routes are not counted.
+        let c = get("c.localhost", Some(("c-owner", "pw")), "/from/a/pub/files");
+        assert_eq!(c.status, 404);
+        assert_eq!(get("a.localhost", OA, "/dav/pub/one.md").status, 200);
+        assert_eq!(get("b.localhost", OB, "/api/status").status, 200);
+        // Without the line, as before: b sets no share rate.
+        assert!(Config::parse("project b st\nshare-rate b 0/m\n").is_err());
+        drop(h);
         done(dirs);
     }
 
