@@ -66,6 +66,16 @@ impl Request {
             .find(|(k, _)| *k == key)
             .map(|(_, v)| decode(v, true))
     }
+
+    /// Every value of `key`, in order (`filter=A&filter=B`).
+    pub fn params(&self, key: &str) -> Vec<String> {
+        self.query
+            .split('&')
+            .filter_map(|kv| kv.split_once('=').or(Some((kv, ""))))
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| decode(v, true))
+            .collect()
+    }
 }
 
 pub struct Response {
