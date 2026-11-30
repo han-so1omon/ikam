@@ -259,6 +259,13 @@ fn each_kind_is_used_the_way_it_says() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("not locked itself"), "{e}");
+    // Views, designs and outputs (E560) are read where they are drawn.
+    for kind in ["View", "Design", "Output"] {
+        let text = doc(kind, "title: t\n");
+        assert_eq!(Spec::parse(&text).unwrap().kind.name(), kind);
+        let e = lock(&mut r, &text).unwrap_err().to_string();
+        assert!(e.contains("is read where it is drawn"), "{kind}: {e}");
+    }
     // A Build names inputs as references; a Load names at least one source.
     let e = lock_sources(&mut r, &build(&source), Origin::Store)
         .unwrap_err()
