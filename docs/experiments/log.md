@@ -10935,3 +10935,299 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept** (default for a one-off `ingest` and `commit`; `--no-needed-index` off).
 - Not measured: the Mac on this branch (E390 measured the same index there: 924.8 s for enwik9's load); a second writer during a run in practice; making the drop itself safe under another writer (deferring drops to the end would change what later pages can be planned against).
 - Run: `python3 -I experiments/enwik-speed/towns.py PAGES 20000`; `ikam [--no-needed-index] --store S commit PAGES -m t`; `ikam [--no-needed-index] --store S ingest PAGES -m t`; `cargo test --release --lib lost_drops`.
+
+### E540 formal-math (what Axiom Math's Lean Stacks Project, AXLE and the Stacks Project give ikam)
+- Branch / parent: exp/540-formal-math / main (c3f305d)
+- Question: the owner asked to look into Axiom Math, the Stacks Project it formalized, and AXLE. Against the gaps the log leaves (no mathematical corpus whose dependency graph is known, no labeled task across two notations for search, no stored verdicts of an external checker), what should ikam try, and in what order?
+- Change: none in the kernel. `docs/research/formal-math.md`: six sources read (Axiom's release post and site; AxiomMath/Stacks at ea58435: README, LICENSE, `formalization.yaml`, `lakefile.toml`, all of StacksCore and one StacksFrontier file; stacks/stacks-project at a04446e: `COPYING`, `tags/tags` and the 119 chapter files, and five pages of its site; the AXLE paper, arXiv 2606.26442v1, in part, its docs and its client repository; four pages on the company), what ikam already does the same way, five hypotheses, and what not to borrow.
+- Result: measured from the sources, no kernel run. The Stacks Project has 21,446 tags in 27.7 MB of LaTeX under the GFDL 1.2; attaching each `\ref` to the latest `\label` in its file gives 53,265 tag-to-tag edges over 19,135 tags (507 references unresolved). Axiom's library is Apache-2.0, Lean v4.36.0 on Mathlib 6c9a0a0, 64,213 Lean files: StacksCore, human-reviewed, is 441 files and 37,158 lines (205 `@[stacks]` tags, 362 Mathlib registrations); StacksFrontier, AI-written and not yet reviewed, is 63,769 files. AXLE is a hosted, free Lean service with an MIT client and 16 tools; its `extract_decls` gives type, value and syntactic dependencies and a stable type hash per declaration. Five hypotheses become planned experiments, each a spec field off by default with the data loaded at run time and never committed: E541 the Stacks text and the Lean library as one graph, E542 the Lean library as a dedup corpus, E543 a statement-to-declaration search task with the tags as ground truth, E544 checks as stored applied functions rerun by lineage (`verify.backend: none | lean | axle`), E545 fidelity claims as a review queue.
+- Verdict: **measured** (reading, no change).
+- Not measured: StacksFrontier's line and declaration counts (only its file list and one file fetched); Lean use edges, which need elaboration; the Stacks site's API; AXLE's terms of use.
+
+### E541 stacks-graph (the Stacks Project's text and Axiom's Lean Stacks library as one graph, from a build spec)
+- Branch / parent: exp/541-stacks-graph / E540 (exp/540-formal-math, 6ab42b0)
+- Question: E540's H1. Loaded from a YAML build spec, with the loaders a run-time list, can the Stacks Project's chapters and a Lean library tagged with Stacks tags become one ikam graph whose citation, import and formalization edges answer what a tag rests on, and which Lean declarations to look at again when the text moves, faster than reading the chapters, and at what stored cost?
+- Change: no kernel change. `examples/e541_stacks_graph.rs` and `examples/e541_stacks.yaml`, a `Load` spec with two sources lowered onto one tree: `stacks` as `tagged-text` at `stacks/text`, and `lean` as `lean-tags` with `needs: [stacks]` at `stacks/joined`. The loaders are the example's own run-time list, and every word they read is a key with a default: the tags file's path, the file suffix, the label and reference commands, whether labels are qualified by file, node prefixes and edge names, the attributes `[stacks, stacks_fixed]`, the command `add_to_stacks`, and `spans: content | range` (default `content`), whether a tag's text is stored as its own content or kept as a range of its chapter. Tag nodes (`tag:<TAG>`) hold their span and `cites` edges, each reference belonging to the label seen last, as E540's script did. Module nodes (`mod:`) hold their file and `imports` edges; imports from outside the library point at module nodes with no content. Declaration nodes (`decl:`) hold their span of the Lean file, or nothing for an `add_to_stacks` registration of a Mathlib declaration, with `in` and `formalizes` edges, and each tag gets `formalized_by` edges back. Reads: a tag's closure along `cites` with `graph_hops`, against reading and parsing every chapter for the same closure; the move between two Stacks commits with `graph_diff_counted`. Data: stacks/stacks-project at a04446e and at a5811b2 (the commit the Lean library pins; 45 chapters differ, +1,818/-432 lines) and AxiomMath/stacks StacksCore at ea58435, read from local folders at run time and never committed. In-memory store, a cloud container, one run per mode; the older commit is loaded first into the same store.
+- Result:
+  - Counts: 21,437 tag nodes of the 21,446 tags; 53,265 citation edges and 507 unresolved references, E540's count exactly. 441 Lean files, 450 tagged declarations, 693 `add_to_stacks` registrations (E540's 362 was the 361 distinct tags they name, not the registrations), 1,155 `formalizes` edges over 507 tags, none missing from the text at either commit; 497 imported modules outside the library. Every span read back equal to its source bytes; fsck clean in both modes.
+  - Stored: inputs 30.5 MB plain, 7.44 MB stored, against 7.27 MB for zstd 3 with a dictionary trained on them (+2.4%). Text graph 0.73 MB with ranges, 1.22 MB with content spans; the joined graph 0.15 MB more. Content spans store 27.7 MB of span text in 2.79 MB more (of the 21,385 spans, 19,693 kept as derivations from their chapter, 1,465 as bytes and 227 already there), but lowering took 168 s against 13 s with ranges (the text loader 154 s against 0.45 s; most of the rest is the byte-exact check). Peak heap 98 MB.
+  - Moving the text from a5811b2 to a04446e on the same store: the new inputs cost 42.5 KB (7.27 MB fresh with a trained dictionary). With content spans the new text graph adds 46 KB and `graph_diff` reads 402 chunks in 35 ms: 201 changed nodes, 147 with changed text, 52 added, none removed, 2 with changed citations only. With ranges every tag in a changed chapter has a new range, so the diff (1,270 chunks, 79 ms) gives 12,939 nodes and reading their spans to set aside the 12,738 whose text is the same takes 1.0 s more; the same 147 remain. 12 of the 147 are formalized, by 26 declarations: the list a checker would look at again.
+  - Reads (ranges): following an edge needs a key-to-label index, since an edge holds the 8-byte key of a label, not the label (23,467 nodes, 26 ms, once). A tag's closure along `cites`: 00DV (Nakayama) 1 tag, 0.7 ms; 02QL 210 tags, 8 ms; 0301 (90th percentile of closure size) 4,044 tags, 109 ms; 0E9C (the largest: the moduli stack of stable curves is smooth and proper) 8,960 tags, 150 ms. Reading and parsing all 119 chapters for the same closure: 140-179 ms each, the same tag counts. The closure's text too, through one read session: 3.5, 33, 313 and 466 ms with ranges, 4.2, 24, 184 and 278 ms with content spans.
+- Verdict: **measured**. The graph answers what a tag rests on 18-190x faster than parsing the chapters for closures up to a few hundred tags, and 1.2-1.3x for the largest; moving the text between Stacks commits costs 42.5 KB and names 26 declarations to recheck. Ranges build 13x faster and keep a smaller graph; content spans make a text change visible to the diff without reading spans and read a closure's text faster. Neither goes into the kernel: each is a loader key a spec sets.
+- Not measured: StacksFrontier (its 63,769 files were still being fetched); a chapter as a render over its spans; `formalization.yaml` lowered into the graph; use edges between Lean declarations, which need elaboration (E544); an on-disk store; the Mac; the fixed bench, since nothing in the kernel changed.
+
+### E543 stacks-search (Stacks statements and their Lean declarations as a labeled search task)
+- Branch / parent: exp/543-stacks-search / E541 (exp/541-stacks-graph, 5522030)
+- Question: E540's H2. With E541's graph as ground truth, how well do BM25, vectors, their fusion and one step over the graph's edges find the Lean declaration that formalizes a Stacks statement, the statement a declaration formalizes, and the statements a proof cites?
+- Change: no kernel change. E541's two loaders move to `examples/stacks_common/mod.rs`, shared by both examples; `lean-tags` gains two keys, `decls: tagged | all` (default `tagged`, E541's behaviour) and `docs` (default false: a declaration's span starts at its doc comment). `examples/e543_stacks_search.rs` and `examples/e543_stacks.yaml` build E541's graph with ranges, every declaration of StacksCore and its doc comment, then read the tasks from the graph's edges. Statement to declaration: each tag with a formalizing declaration that has text (212 tags, 465 answers, up to 11 a tag) against all 2,670 declarations with text. Declaration to statement: each declaration with text that formalizes a tag (453, up to 2 answers) against all 21,437 tags. Citation: every 10th tag that cites (1,610 queries, 5,295 answers, up to 35) against all tags but itself. A tag's text is its statement: its span up to `\begin{proof}` or the end of its environment, `\label{}` and `\ref{}` cut. A declaration's text has its attribute lists, links, every tag string and the words just before one ("Stacks Project, Tag") cut. The spec's `search.*` keys, each with a default, set the statement environments, the commands cut, the split analyzer (`porter`), list depth (1,000), the convex weight (0.7, WordLlama's range from E535), RRF's k (60), the graph step's weight (0.2) and how many hits it follows (10), the citation sample (every 10th) and `search.decl.texts: [whole, signature]`, the Lean text each arm reads: the whole declaration, or its doc comment and signature (up to the first `:=`, `where` or line-starting `|` that is code at bracket depth 0). Methods: BM25 on the text as it is; BM25 with names also split at dots, underscores and case changes and Porter stems (`bm25_split`); with the `embed` feature and a model folder, WordLlama vectors (brute-force dot product), convex fusion of `bm25_split` and vectors, RRF of the same, and the convex list plus one step over edges (`convex_graph`): for a statement, declarations in the modules that formalize the tags it cites (its own declarations left out); for a declaration, the tags its module's other declarations formalize (its own answers left out) and their citation neighbours; for the citation task, what the 10 best rows cite, by their score. The citation task also has a baseline that reads no text, the tags just before the query in its chapter, nearest first (`same_chapter_before`), and that baseline fused by RRF with `convex_graph`. Data: E541's (Stacks a04446e, StacksCore ea58435) and WordLlama l2 supercat at 256 dimensions, the files the wordllama 0.4.0.post1 wheel ships, all read from local folders and never committed. In-memory store, a 4-core cloud container, one run with vectors and one without; the keyword numbers are the same in both.
+- Result:
+  - Texts: 0 declarations keep a tag string after the cut; 65 still say "Stacks", in module names (`StacksCore.…`) or "as in the Stacks project". 3,309 declaration nodes, 2,670 with text; 453 with text formalize a tag (450 in E541, which read only tagged declarations). Statements 9.96 MB; declarations 1.29 MB whole, 0.76 MB as signatures. Reading the graph and every node's text: 1.06 s for 25,684 nodes.
+
+    | Task (queries / pool) | Method | Whole: hit@1, R@10, R@100, MRR | Signature: hit@1, R@10, R@100, MRR |
+    |---|---|---|---|
+    | statement to declaration (212 / 2,670) | bm25 | 0.420, 0.551, 0.783, 0.517 | 0.415, 0.551, 0.768, 0.521 |
+    | | bm25_split | 0.377, 0.577, 0.846, 0.497 | 0.429, 0.578, 0.842, 0.535 |
+    | | vectors | 0.269, 0.437, 0.707, 0.360 | 0.307, 0.488, 0.744, 0.411 |
+    | | rrf | 0.401, 0.595, 0.862, 0.513 | 0.448, 0.600, 0.858, 0.545 |
+    | | convex | 0.453, 0.606, 0.865, 0.559 | **0.500**, 0.621, 0.861, 0.591 |
+    | | convex_graph | 0.453, 0.630, 0.877, 0.564 | 0.495, **0.634**, 0.864, **0.592** |
+    | declaration to statement (453 / 21,437) | bm25 | 0.163, 0.439, 0.624, 0.253 | 0.205, 0.491, 0.703, 0.304 |
+    | | bm25_split | 0.143, 0.430, 0.674, 0.243 | 0.221, 0.541, 0.783, 0.339 |
+    | | vectors | 0.108, 0.247, 0.437, 0.152 | 0.133, 0.294, 0.520, 0.188 |
+    | | rrf | 0.179, 0.490, 0.692, 0.279 | 0.243, 0.584, 0.776, 0.354 |
+    | | convex | 0.197, 0.503, 0.714, 0.300 | 0.298, 0.621, 0.800, 0.410 |
+    | | convex_graph | 0.207, 0.530, 0.736, 0.316 | **0.302, 0.639, 0.809, 0.419** |
+
+    hit@1: the first row is an answer; R@k: the share of a query's answers in its first k rows, averaged.
+  - Citation (1,610 / 21,437; hit@1, R@10, R@100, MRR): bm25 0.172, 0.239, 0.448, 0.266; bm25_split 0.162, 0.226, 0.442, 0.255; vectors 0.168, 0.199, 0.373, 0.251; rrf 0.183, 0.242, 0.475, 0.281; convex 0.180, 0.252, 0.477, 0.282; convex_graph 0.183, 0.288, 0.561, 0.297; same_chapter_before, with no text, 0.319, 0.330, 0.493, 0.408; it and convex_graph by RRF **0.305, 0.421, 0.670, 0.436**.
+  - Time: a BM25 query 0.2-0.3 ms over the declarations and 0.7-1.4 ms over the tags; a vector query by brute force 0.5 ms and 4.1-4.7 ms; convex fusion of two 1,000-row lists about 1 ms more (string keys); the graph step 0.2-1.4 ms more; the chapter baseline 0.2-0.5 ms. Queries reuse stored vectors: WordLlama embedded the 21,437 statements in 3.2 s and the 2,670 declarations in 0.28 s (signatures) and 0.46 s (whole). Indexes: the BM25 index over the tags 7.4-7.8 s plain and 0.8-1.1 s split (0.95 and 0.91 MB stored), over the declarations 0.09-0.17 s (0.10-0.14 MB). Storing the 21,437 statements as database rows took 138-141 s as they are and 14 s with names split (7.3 and 9.7 MB stored); not looked into.
+  - E541 on this branch: the same counts and bytes, the lock 23 B larger (the two new keys' defaults).
+- Verdict: **measured**. H2's guess was wrong on two counts. BM25 is the strongest single method across the two notations and vectors the weakest, but their convex fusion is best on both directions: the true declaration first for half the statements (0.500 against BM25's 0.420) and in the first 10 rows for 62%, and a statement found from its declaration's signature at 0.30 first and 0.64 in 10. Cutting a declaration to its doc comment and signature helps declaration to statement most (convex_graph 0.207 to 0.302 hit@1, 0.736 to 0.809 R@100), since the proof is noise in the query. The graph step adds 1-3 points of R@10 to matching and 8 points of R@100 to citation. For citation the text barely helps: where a statement sits in its chapter finds more cited tags first than any text method, and the two together are best after the first row (R@10 0.421, R@100 0.670, against the baseline's 0.330 and 0.493). So E545's condition, the true declaration first for most tags, is not met: about half would go to review. Every choice is a spec key; nothing goes into the kernel.
+- Not measured: other embedders (bge, MiniLM, WordLlama l3): the model hub is refused from this container, so only the wheel's model was at hand; a reranker; Lean signatures with elaborated types or use edges (E544); StacksFrontier's declarations as more queries (E542, E545); why plain statements take 10x longer to store as rows than split ones; an on-disk store; the Mac; the fixed bench, since nothing in the kernel changed.
+- Run: `cargo run --release --example e543_stacks_search -- examples/e543_stacks.yaml ROOT`, with ROOT laid out as E541's (`stacks-project/`, `lean/`); vectors with `--features embed` and a third argument, a WordLlama folder (`tokenizer.json` and one `.safetensors`).
+
+### E550 project-split (what drawing project lines costs: one store against one per case, industry, size or file type)
+- Branch / parent: exp/550-project-layout / main 154a378 (E126, E313)
+- Question: a project is its own store (`ikam host`, E313: each project its own store; a second project on the same store is refused), and an agent's `ikam mcp` serves one store. When business cases are put into projects through the MCP, how much do the project lines cost in bytes, and does it matter where they fall?
+- Hypothesis: every store trains its own dictionaries (E003) and forms its own groups (E016) and slice bases, so cases that share templates compress together only inside one store. E126 measured 2.81 times for one store per case with the images, nearly all of it identical images; without them the cost should come from near-duplicate documents instead.
+- Change: none to the kernel. `experiments/project-layout/make_layouts.py` lays `tests/fixtures/cases` (24 cases, 4 sizes by 6 industries) out as hard links; `layouts.py` ingests each top-level folder as its own store with `ikam ingest` (which repacks, verifies every file and fscks) and sums the stores.
+- Result (cloud, 4 CPUs shared with builds; one run each; the documents are the 813 files that are not images, 4,674,142 distinct bytes; every store exact, fsck clean):
+
+  | projects | stores | stored bytes | x one store | largest store |
+  | --- | --- | --- | --- | --- |
+  | one for all 24 cases | 1 | 385,045 | 1.00 | 385,045 |
+  | one per size (6 cases each) | 4 | 538,839 | 1.40 | 146,278 |
+  | one per industry (4 cases each) | 6 | 638,668 | 1.66 | 130,262 |
+  | one per case | 24 | 1,289,489 | 3.35 | 74,995 |
+  | one per file type | 9 | 386,177 | 1.003 | 80,834 |
+  | with images (1,393 files): one store | 1 | 229,119,194 | 1.00 | |
+  | with images: one per case | 24 | 644,020,933 | 2.81 | |
+
+- Findings:
+  1. Without images the cases hold almost no identical files across cases (7,861 bytes counted twice when split by case), so the 3.35 times is near-duplicate compression lost, not dedup: the one store holds 127 dictionary-compressed contents (152,911 B), 958 contents in 16 groups (99,541 B of groups) and 400 slice records (68,179 B) shared by every case; one case alone (37 files, 335,656 B) takes 74,995 B with groups and dictionaries of its own.
+  2. What compresses together is files of the same kind, wherever their case is: nine stores split by file type cost 0.3% more than one (E077 found the same on its parent: one store per type was 3.7% smaller then), while four split by size cost 40% more. A store learns a template once; every store that holds the template learns it again.
+  3. With the images the split costs 2.81 times, the same as E126 found on its parent (644.0 MB against 229.1 MB here, 644.1 against 229.2 then): the diagram images that several cases hold identically are stored once per store. Images make the split dearer in bytes, documents in ratio.
+- Verdict: **measurement**. Draw project lines where access must differ, and keep cases that share templates and assets inside one project as folders; one project per case costs 3.35 times the bytes here (2.8 times with images). Hard isolation stays the default for separate projects (E126: storage objects cross tenants, so one store for two tenants needs checks at the file layer).
+- Run: `python3 -I experiments/project-layout/make_layouts.py ../../tests/fixtures/cases OUT`; `python3 -I experiments/project-layout/layouts.py IKAM STORES OUT/all OUT/percase OUT/perindustry OUT/persize OUT/bytype OUT/img-all OUT/img-percase`.
+
+### E551 folder-layout (folders inside one project: by case, by file type, or none)
+- Branch / parent: exp/550-project-layout / E550
+- Question: inside one project, does it matter how files are foldered?
+- Hypothesis: `repack` groups and frames contents by what they hold, not where they sit (E151, E460), so folders should cost only their trees.
+- Change: none. The same 813 documents ingested as one store three ways: by case (`case/...`, E550's one store), by file type then case (`xlsx/case/...`), and flat (`case__path` names in one folder).
+- Result (one run each, every file read back, fsck clean):
+
+  | folders | stored bytes | x by case | trees | contents, groups and slices |
+  | --- | --- | --- | --- | --- |
+  | by case | 385,045 | 1.000 | 76 trees, 21,105 B | 363,896 B |
+  | by file type, then case | 391,110 | 1.016 | 299 trees, 28,864 B | 362,202 B |
+  | none (flat) | 375,139 | 0.974 | 1 tree, 12,893 B | 362,202 B |
+
+- Findings: the content bytes are the same within 0.5% (by type and flat store exactly the same contents; by case's plan differs by one group), and the rest is trees: 3 to 7% of a store of small documents, less for larger files.
+- Verdict: **measurement**. Fold for people, shares and search: a share's scope and a permission are paths (share.rs `Path`, `Section`), so put what is shared or restricted together under one folder; the bytes barely move.
+- Run: `ikam --store S ingest OUT/all/all`; `ikam --store S ingest OUT/bytype`; `ikam --store S ingest OUT/flat/flat` (E550's layouts).
+
+### E552 versions-as-commits (a document's versions as commits on one path, as copies side by side, or only the newest)
+- Branch / parent: exp/550-project-layout / E550 (E397)
+- Question: an agent keeping a document's history can commit each version over the same path, or keep `v1.md`, `v2.md` side by side. What does each cost in bytes, and what does it do to search through the MCP?
+- Hypothesis: the store dedups and frames versions either way, so bytes should be close; side-by-side copies put every version in the working tree, where `rank` and `passages` see them all.
+- Change: none to the kernel. `fetch_readmes.py` drew 30,000 PyPI projects (8,585 kept: OSI licence, a 5 to 30 word summary, a README of 600 to 60,000 mostly ASCII bytes) and the READMEs of up to six recent releases of 600 of them (596 with three or more). `readme_layouts.py` lays them out; `versions.py` stores each layout in a fresh store, repacks, gcs, fscks and checks out every commit against its folder; `search_eval.py` asks each project's summary through `ikam mcp --rank-files --passage-index` (`rank` k 10, `passages` k 10) and scores its README.
+- Result (596 projects, 3,325 versions; one run each; every checkout exact, fsck clean):
+
+  | layout | stored after `repack` and `gc` | x newest only | `rank` recall@1 / @10 | projects in a top 10 | `passages` p50 |
+  | --- | --- | --- | --- | --- | --- |
+  | six commits over `t/<name>.md` | 1,784,346 | 1.46 | 0.914 / 0.972 | 10.0 | 0.96 ms |
+  | copies side by side (`t/<name>/v<k>.md`, one commit) | 1,757,757 | 1.44 | 0.923 / 0.945 (any version) | 2.37 | 5.07 ms |
+  | newest only, one commit | 1,220,137 | 1.00 | 0.914 / 0.972 | 10.0 | 0.96 ms |
+
+- Findings:
+  1. Bytes are the same within 1.5% either way (copies a little smaller, one tree against six); the history costs 0.46 times the newest versions for six releases.
+  2. Search is not: with copies a top 10 holds 2.4 projects on average, the rest older versions of the same ones, and when the right project ranked first, the version first was the newest of those listed at most 66 times in 550 (BM25's length norm favours the shorter, older READMEs). Commits leave the working tree with one version, and search answers exactly as for a store holding only the newest (every figure equal); `history`, `diff` and `checkout` still reach the rest. `passages` reads 5.3 times as much text with copies.
+- Verdict: **measurement**. Keep one file per document and commit its versions; keep copies side by side only when they are different documents (a template and its filled-in copies).
+- Run: `python3 -I experiments/project-layout/fetch_readmes.py readmes.jsonl 30000 600 simple.json`; `python3 -I experiments/project-layout/readme_layouts.py readmes.jsonl R`; `python3 -I experiments/project-layout/versions.py IKAM STORES R`; `python3 -I experiments/project-layout/search_eval.py IKAM STORES/versions-copies R/queries.tsv copies 1000` (and `versions-commits` and `versions-latest` with `hist`).
+
+### E553 names-in-search (what a file's name does for `rank` and `passages`, and `--rank-paths`)
+- Branch / parent: exp/550-project-layout / E550 (E388, E378)
+- Question: the MCP's `rank` (E388) scores each file's text by BM25 and never reads its path; `passages` (`text.rs`) multiplies a passage's score by 1 + 0.2 for each query word found in its path. Does a file's name matter to an agent's search, and should `rank` read it?
+- Change (option, off by default): `ikam mcp --rank-paths` (spec key `mcp.rank.paths`, E555) has the file ranker index each file's path as words before its text (`live::ranked_text`: every run of letters and digits, so `invoices/2026-q1.xlsx` adds `invoices 2026 q1 xlsx`), at build, on every change and for a share's scope. Off, the ranker is unchanged. Test `rank_paths_lets_a_file_rank_by_the_words_of_its_name`. The fixed bench drives the library, which this branch does not change, so it was not rerun.
+- Method: two known-item sets through `ikam mcp --rank-files --passage-index`, with and without `--rank-paths` (`rank` k 10; `passages` read until 10 files).
+  - Business cases (`name_eval.py`): E550's one store of the 24 cases' 813 documents; each distinct file name of two or more words is a query (368: "brand guide", "accounts receivable 2026 09", "change order log desert vista"), and its answers are every file with that name.
+  - READMEs (`search_eval.py`): E552's 8,585 READMEs stored once as `<project>.md` and once under 8 hex digits of a hash of the name (so its name says nothing); each of 3,000 projects' summary is a query, its README the answer.
+- Result (one run each):
+
+  | set | names | `--rank-paths` | `rank` hit@1 | `rank` recall@10 | `passages` hit@1 | `passages` recall@10 |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | cases, 368 queries | the cases' own | off | 0.049 | 0.572 | 0.587 | 0.771 |
+  | cases, 368 queries | the cases' own | on | 0.361 | 0.924 | 0.587 | 0.771 |
+  | READMEs, 3,000 queries | the project's name | off | 0.838 | 0.930 | 0.845 | 0.933 |
+  | READMEs, 3,000 queries | the project's name | on | 0.839 | 0.930 | 0.845 | 0.933 |
+  | READMEs, 3,000 queries | a hash | off | 0.838 | 0.930 | 0.835 | 0.926 |
+
+- Findings:
+  1. A business file's text rarely says what the file is: a sheet of figures, a slide deck, a generated report. Asked for "accounts receivable 2026 09", `rank` without paths puts first the notes and generator scripts that mention the file (`idea.md`, `generate_artifacts.py`), and finds the file itself in its top 10 for 57% of names; reading paths takes that to 92%, at the same speed (p50 0.29 to 0.31 ms). The describers still come first often (hit@1 0.36), since they repeat the name.
+  2. A README names its project in its own text, so reading paths changes nothing there (0.838 to 0.839).
+  3. `passages` already reads paths (its 1.2 factor), so the flag leaves it as it was. With hashes for names it finds the README first 1 point less often (0.845 to 0.835); `rank`, which reads no path, is the same but for ties. Hashed names stored 0.2% fewer bytes (14,117,859 against 14,151,310: shorter trees).
+- Verdict: **kept** as an option (off: `rank` unchanged). Name files for what they hold, and turn `mcp.rank.paths` on for projects of office files, tables and generated documents.
+- Run: `python3 -I experiments/project-layout/name_eval.py IKAM STORE [--rank-paths]`; `python3 -I experiments/project-layout/search_eval.py IKAM STORE R/queries.tsv desc|opaque 3000 [--rank-paths]`.
+
+### E554 mcp-writes-vs-ingest (filling a project through `ikam mcp`, against `ikam ingest`, and when to repack)
+- Branch / parent: exp/550-project-layout / E550 (E397, E461)
+- Question: an agent can fill a project file by file through the MCP's `write` and `commit`, or load it with `ikam ingest`. What does each leave in the store, and what does `repack` and `gc` recover?
+- Hypothesis: MCP writes are planned one at a time without a repack (E461: the store grows to twice what a repack leaves); `ingest` repacks at the end.
+- Change: none to the kernel. `experiments/project-layout/mcp_writes.py` writes the 531 text files of the 24 cases (1,791,936 B) through one `ikam mcp` process (`mcpc.py`, line-delimited JSON-RPC), one commit per case, then `repack`, `gc`, `fsck` and a checkout compared with the source; `layouts.py` ingests the same folder.
+- Result (one run each; every checkout equal to the source, fsck clean):
+
+  | load | stored before repack | x ingest | after `repack` and `gc` | x ingest |
+  | --- | --- | --- | --- | --- |
+  | `ikam ingest` (repacks) | | | 187,597 | 1.00 |
+  | MCP `write` + `commit`, options off | 806,263 | 4.30 | 200,878 | 1.07 |
+  | the same, `--write-frames` | 733,322 | 3.91 | 200,878 | 1.07 |
+  | the same, `--write-frames=seeds` | 753,103 | 4.01 | 200,878 | 1.07 |
+
+- Findings:
+  1. Writing a project through the MCP leaves 4.3 times what an ingest stores, until a repack; `repack` and `gc` bring it to 1.07 times. Of the 7% left, 2 KB is the 24 commits and their trees; the rest is a different plan (127 dictionary-compressed contents and 3 groups against the ingest's 13 and 2): repack keeps a plan only if it is smaller than what is stored, so the order contents arrived in still shows. A second repack changes nothing.
+  2. Write-time frames cut the pre-repack store by 7 to 9%, as in E461; after a repack the three are byte-identical.
+- Verdict: **measurement**. Load what already exists with `ikam ingest`, then let the agent edit through the MCP; after a burst of MCP writes (a new project filled file by file), run `ikam repack` and `ikam gc`. `--write-frames` helps only between repacks.
+- Run: `python3 -I experiments/project-layout/layouts.py IKAM STORES TEXT_PARENT`; `python3 -I experiments/project-layout/mcp_writes.py IKAM STORES TEXT [--write-frames[=seeds]]`.
+
+### E555 mcp-spec (`ikam mcp --spec FILE`: the agent server's settings as a build spec kept with the project)
+- Branch / parent: exp/550-project-layout / E550 (E510 to E515, E501)
+- Question: the settings E550 to E554 point to (`--passage-index`, `--rank-files`, E553's `--rank-paths`, `--write-frames`) are flags each agent client must repeat in its server command. Can a project keep them as one spec file, in the format of E510 to E515, as `db serve --search-spec` does (E501)?
+- Change (option, off by default): `bin/ikam/mcpspec.rs`. `ikam mcp --spec FILE` reads a YAML spec (`kind: Build`) whose keys are `mcp.index.passages`, `mcp.rank.files`, `mcp.rank.paths` (booleans, default false) and `mcp.write.frames` (`off`, `sketch` or `seeds`, default off), nested or dotted, each typed in `MCP_KEYS` with today's behaviour as its default. An unknown key, a wrong type or another kind is refused before the server starts. The spec is locked in memory with `spec::lock` (nothing is written to the store) and the lock's id is logged (`mcp spec <id>`), so a session names the settings it ran with. A flag given as well turns its setting on whatever the spec says. Without `--spec`, `ikam mcp` is unchanged.
+- Checks: `an_empty_spec_is_every_default_and_keys_nest_or_dot` (an empty spec is every default; nested and dotted keys lock alike; the id follows the settings), `unknown_keys_wrong_types_and_other_kinds_are_refused`; run by hand, a spec turning on passages, ranked files and paths served E553's ranking, and `mcp.rank.path` (a typo) was refused with `unknown keys: mcp.rank.path`. `cargo test --release`: 680 pass, 0 fail; clippy `-D warnings` clean.
+- Verdict: **kept** (off: without `--spec` nothing changes). An example for business-case projects is `experiments/project-layout/specs/cases.yaml`.
+- Not done: `ikam host` projects do not read a spec yet (they set `share-rank` and `file-vectors` in the host config); keys for the passage analyzer and BM25 weights, which E501's search spec has for `db serve`.
+
+### E560 view-specs (views, designs and data outputs as specs, drawn in ikam)
+- Branch / parent: exp/560-view-specs / main (E510 to E516 build specs, E440 explorer)
+- Question: a project kept on ikam is seen as a list of files; a chart means a web app outside the store that knows nothing of its history, dedup or specs. The owner asked for views that "incorporate something like claude design", replay of runs that "should be in ikam (can make use of dedup, database capabilities, etc)", "generic and configurable data outputs", and a dataflow model "for streaming / batch storage / scalable storage / fast storage" (Rama's). Can a view and an output be specs like a build spec, drawn by ikam itself, with no code per project?
+- Hypothesis: three spec kinds cover it: a View (what to read, how to draw it), a Design (the tokens a view is drawn with, Claude Design's design system) and an Output (an append-only log of segments and the projections kept over it). Drawing in Rust to SVG makes a view the same bytes for the same spec, inputs and frame, so it can be keyed and cached like any other derived object; and folding a log's new segments onto a projection's kept state answers the same table as folding the whole log, in time that grows with the new segments only.
+- Change (all behind `ikam live --view-specs`, or `view-specs NAME` in an `ikam host` config; off by default):
+  - `SpecKind::View`, `Design` and `Output` in `spec.rs` (E514 layout); `spec::lock` refuses them, since a view is read where it is drawn.
+  - `src/bin/ikam/viewspec.rs`: a key registry per kind (type and help for every key; an unknown key or wrong type is refused and named). Views read CSV, TSV, JSON lines, a corpus folder or an Output; `where` filters, `limit`; marks line, point, bar, area and table; `color` series; `layer.<name>` marks over the same axes; `y.aggregate` sum, mean, count, min, max; `knob.<name>` sliders bound to numeric keys; `replay.field` (rows up to, or at, each value) and `replay.over: versions` (each committed version of the data file), with axes and colors fixed over the frames. Designs hold tokens (colors, an 8-color palette, fonts, sizes, spacing, grid), `use:` other designs (8 deep), take tokens from a CSS file's custom properties (`css.from`, `css.<token>`, `var()` followed), and a view overrides one with `style.<token>`; every color and font is checked before it is drawn and all text is escaped. Outputs: `log: corpus:DIR` (JSON-lines segments in name order), `dataflow: stream | batch` (default stream), `projection.<name>.as: series | latest | group` with `fields`, `by`, `sum`, `mean`, `count`, `where`.
+  - Stream folding: each projection's state is kept, in memory (256 at most), by a chain key over the log prefix it covers (the key after segment i is the id of the key after i - 1 and segment i's content id, seeded by the spec's canonical text and the projection's name), so a read finds the longest kept prefix and folds only the segments after it. Batch folds the whole log on every read.
+  - Render key: the id of the spec's canonical text, every input's content id and the frame; sent as the ETag. `as=vega-lite` gives a Vega-Lite v6 spec with the data inlined and the design as `config`; `as=spec` gives the spec with the slider values written in.
+  - `ui.rs`: a "draw" link on a View file's page; `GET view?path=P` (the drawing, a slider per replay frame and knob, a line per output's dataflow, a spec editor with preview); `&as=svg|vega-lite|spec`, `&frame=N`, `&set.KEY=V`; `POST api/view` (needs `X-Ikam`) draws posted text without saving it. SVG answers carry `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'`. With the flag off every view route answers 404 and names the flag.
+- Result (a 4-core cloud Xeon, release; `dataflow_bench`, synthetic: a log of 200 JSON-lines segments of 500 records, a `group` projection by 8 keys with a sum and a mean, then one segment more):
+
+  | read | segments folded | ms |
+  |---|---|---|
+  | stream, first read | 200 | 95.9 |
+  | stream, after one new segment | 1 | 1.9 |
+  | batch, after one new segment | 201 | 96.3 |
+
+  The stream and batch tables were the same text, row for row. A debug build took 474, 5.4 and 442.6 ms.
+- Checks: `cargo test --release` 688 pass, 0 fail; clippy `-D warnings` clean. `viewspec` tests: a line per series, the same bytes twice and a new key after an input changes; designs from YAML, from CSS with `var()`, chained, and overridden by `style`; knobs set numeric keys and report whether the key was set; field replay with the axes kept still (`mode: at` draws the frame's points only; a misspelt `mark.x` is refused by name); replay over a file's commits; bar aggregates and tables; outputs through series, latest and group; stream after 0 and 1 new segments folds 0 and 1, and agrees with batch; Vega-Lite carries the data and the design; text is escaped and mistakes name the key. `ui::view_specs_over_http`: off gives 404 and no draw link; on: the page, `as=svg` with `set.y.max` and an ETag, `as=vega-lite`, `as=spec`, a POST without `X-Ikam` refused (403), a preview that saves nothing, a bad mark answered 422. `host` reads `view-specs`; `tests/spec.rs` parses the three kinds and refuses to lock them.
+- Verdict: **kept as an option** (off; `--view-specs`).
+- Not measured: an Apple silicon run; a log of many thousand segments or one segment of millions of rows (`MAX_SEGMENTS` 4,096, `MAX_ROWS` 200,000 a source); kept states after a restart (in memory only, E564); a browser other than through the tests' HTTP client; the draw time of a large table view.
+- Run: `cargo test --release --bin ikam viewspec`, `cargo test --release --bin ikam view_specs_over_http`, `cargo test --release --bin ikam dataflow_bench -- --ignored --nocapture`, `cargo test --release --test spec`; `ikam live --view-specs` and open a View file's "draw" link. Plan: docs/plans/2026-11-30-view-specs.md.
+
+### E561 graph-history-pages (a stored graph and a file's history drawn as pages)
+- Branch / parent: exp/561-graph-history-pages / exp/560-view-specs (E560)
+- Question: `ikam live` lists a file's commits and shows a graph's nodes as text. Can a stored graph (a Petri net, a derivation, a fragment graph) and a file's versions be drawn from the store, as SVG with no layout library, and stay readable as they grow?
+- Change (planned): `mark: graph` (nodes and edges from a stored graph, layered layout, groups collapsed past a size) and `mark: history` (a file's versions with what changed in each, linked to the commit), both View marks, linked from the file page.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: draw time and bytes against graph size (100, 1,000, 10,000 nodes); edge crossings of the layered layout; that the same graph draws the same bytes.
+
+### E562 views-in-claude (the same views inside Claude)
+- Branch / parent: exp/562-views-in-claude / exp/560-view-specs (E560)
+- Question: an agent can edit a View file through `ikam mcp` today, but cannot see what it drew. Can the same views be shown in a chat?
+- Change (planned): MCP tools `view_draw` (a View's SVG and Vega-Lite, by path or posted text) and `view_set` (set keys, return the drawing and the new spec text), and an MCP App (an MCP UI resource) that serves the view page with its sliders.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: tool round trip; that an edit, a preview and a save are three calls; bytes returned per drawing.
+
+### E563 sheet-view (spreadsheet view and edit)
+- Branch / parent: exp/563-sheet-view / exp/560-view-specs (E560)
+- Question: a table view is read-only. Can a View show a CSV or TSV as cells that can be edited and written back, a commit per save?
+- Change (planned): `mark: sheet`, cells edited in the page and written back in the file's own format and quoting; formulas as in E510's workbook plan.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: edit to commit time; that a save with nothing changed leaves the file byte for byte; dedup of a one-cell edit against the old version.
+
+### E564 dataflow-store (appends, stored projections and fast reads)
+- Branch / parent: exp/564-dataflow-store / exp/560-view-specs (E560)
+- Question: E560's projection states live in memory, so a restart folds the whole log again, and a reader of one key gets the whole state. Can states be stored in ikam, keyed by the log prefix they cover, so a restart or another reader folds nothing old, and one key be read alone? And can runs (simulation, robotics, any program) append to an Output through ikam?
+- Change (planned): `POST api/append?output=P` and an MCP tool that writes one segment; states stored as fragments under the E560 chain key; point reads of one key from a stored state; compaction of small segments into one.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: append to visible time; read time after a restart against E560's cold fold; bytes of states against the log's; that a replay of a run's frames reads its stored states.
+
+### E565 dataflow-partitions (partitioned logs and states)
+- Branch / parent: exp/565-dataflow-partitions / exp/564-dataflow-store (E564)
+- Question: one log and one fold per projection runs on one thread. Does splitting segments and states by a hash of the key, folded in parallel and merged on read, scale with threads?
+- Change (planned): `partition: {by: FIELD, count: N}` on an Output.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: fold time against partitions and threads; that the merged table equals the unpartitioned one, row for row.
+
+### E566 render-chains (visual artifacts as render chains over shared fragments, in their own projects)
+- Branch / parent: exp/566-render-chains / main (E510 build specs, E155 render facts, E315 shares)
+- Question: the owner wants visual artifacts designed and edited through ikam's computational graphs, kept in the projects they belong to (corpora, possibly linked to other projects), "All decomposed into fragments that can be part of multiple render chains for artifacts", "So that information editing is efficient/consistent". A fact here is "a data point or a computational process or anything that can be behind a node or edge". Can an artifact be a stored graph over its project's fragments, so that an edit to any such fact is made once, redraws exactly the artifacts that show it, and gives what a draw from nothing gives?
+- Hypothesis: with each step's output a derivation in the ledger and the chain a stored graph, a redraw that diffs the old and new graph and recomputes only what the changed nodes reach equals a cold draw byte for byte, touches no artifact outside the reach, and costs a fraction of a cold draw.
+- Change: `kernel/src/artifacts.rs` (new). A `kind: Render` spec (new `SpecKind::Render`, YAML, not lockable) names nodes and artifacts; `lower` turns it into an ikam graph: `src/` nodes (the fragment a source selects from a project file at `main` or, through a resolver, a linked project's share: `whole`, `block:N`, `lines:A-B`, `header`, `row:KEY`), `op/` nodes (target: the op's text, itself a fragment), `wasm/` nodes (target: a pure module), `join/` nodes (a render fact) and `out/` nodes (target: the artifact's path); inputs are edges `in/000`, `in/001`, .... `draw` evaluates in dependency order through the ledger; `redraw` reads `graph_diff` of the old and new graph, replans the changed nodes, and recomputes what they reach, stopping where an output is unchanged; `changed` lists artifacts whose id moved; `place` writes changed artifacts into the project tree and removes gone ones, optionally with the chain graph beside them. A cycle, an input naming a node that is gone, a bad select, or a source outside a share's scope is refused. Off by default: nothing runs unless a caller lowers a Render spec or draws a chain graph.
+- Tests: `tests/artifacts.rs`, 10 tests, each edit followed by three checks (the redraw's root and every artifact equal a cold draw in a fresh store; a full draw agrees; exactly the expected artifacts changed). Edits: a data point (one CSV cell), a paragraph, an op's parameter, a template, a WASM module, an edge rewired, added and removed, a node and artifact added and removed (placed and removed from the tree), the same rewire as a direct `graph_edit`, a dangling input and a cycle (refused), a decomposed artifact's words and layout (E567), ten options, and a linked project's file read through a share (a file outside its scope refused; `Local` cannot resolve a share). Full suite: 689 pass, 0 fail; clippy `-D warnings` clean.
+- Result (`examples/e566_render_chains.rs`, synthetic project on a 4-core cloud Xeon, median of 7 runs: 200 sales rows, 20 paragraphs, 61 artifacts from 390 nodes: a report page in 10 design options, each a table, a bar chart and a total over all rows and a paragraph; 50 cards, one row each with its name through a WASM step; a deck joining the cards; filled templates kept as bytes, E567 has parts):
+
+  | edit | looked at | ran | artifacts changed | redraw ms | cold ms | bytes written | plain copies bytes |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | data point (one sales cell) | 32 | 18 | 12 | 8.02 | 16.1 | 12,011 | 11,307 |
+  | paragraph (the intro) | 22 | 11 | 10 | 6.86 | 15.8 | 10,577 | 3,922 |
+  | op parameter (chart width) | 21 | 11 | 10 | 7.56 | 15.7 | 8,853 | 5,976 |
+  | template (the card design) | 103 | 51 | 51 | 1.91 | 16.1 | 17,473 | 3,613 |
+  | template (one option's design) | 3 | 1 | 1 | 1.48 | 16.0 | 1,364 | 206 |
+  | WASM module (the name step) | 152 | 101 | 51 | 2.80 | 15.9 | 18,098 | 3,613 |
+  | edge rewired (card 7 reads row 8) | 6 | 3 | 2 | 0.86 | 15.5 | 2,603 | 232 |
+  | node and artifact added (an option) | 3 | 0 | 1 | 0.94 | 15.6 | 4,566 | 0 |
+  | node and artifact removed (card 49) | 2 | 1 | 2 | 1.28 | 15.5 | 4,315 | 164 |
+
+  Every edit: 0 stale artifacts, 0 changed outside the edit's reach, the redraw equal to the cold draw. Re-lowering the spec took 4.1 to 5.6 ms an edit on top of the redraw (YAML, sources, graph). A full draw of the new graph after the redraw, every step recorded, took 1.2 to 1.8 ms. The first draw took 16.3 ms and wrote 80,646 bytes beyond the project's files (fragments, op texts, graph, ledger); the same 61 artifacts as plain copies in an ikam store wrote 10,589, since their chunks dedup. "Plain copies bytes" is the same edit made by rewriting each artifact that shows the fact.
+- Trade-off: consistency holds for every kind of edit, and a redraw costs 5 to 50% of a cold draw; the large redraws are the ones that rewrite ten 30 KB report pages. The chain writes more than ikam's deduped plain copies on most edits (the graph's changed chunks and the ledger's records) and about 5 ms of re-lowering each time; copies made by hand would need every artifact that shows the fact found and rewritten, which the chain does and checks. Hypothesis confirmed for consistency and time; bytes per edit higher than deduped copies.
+- Verdict: **kept as an option** (off by default; nothing reads a Render spec unless a caller lowers it). Next: E567's parts to cut the page rewrites, edits straight to the chain graph to skip re-lowering, then E568 and E569.
+- Not measured: an Apple silicon run; a real business case's artifacts; a store on disk or packs; a chain of thousands of nodes; serving the artifacts (E560's routes could).
+- Run: `cargo run --release --example e566_render_chains 7`; `cargo test --release --test artifacts`.
+
+### E567 render-ops (render ops as graph nodes: fill, table, chart, compose, and how a filled page is kept)
+- Branch / parent: exp/566-render-chains / E566
+- Question: can the steps that make an artifact be nodes in its chain, memoized by their inputs so a step drawn once is reused by every chain and option; can an existing page be decomposed into fragments and composed back byte for byte, so edits to its words and layout are fragment edits; and can a filled template be kept without storing the whole page again on each edit?
+- Hypothesis: (1) ops as one builtin over an op-text fragment and inputs reuse across options and chains through the ledger; (2) `markup::split` gives a skeleton and text lines that compose back exactly; (3) a filled template kept as a render of the template's literal pieces and its inputs (the same bytes and id) cuts the redraw and the bytes of edits that rewrite many pages, with reads still well under a millisecond.
+- Change: one builtin appended to `BUILTINS`, `artifact-op/1`: its first argument is the op's text (name, sorted `with` parameters, slot names), the rest the inputs. Ops: `slots` (fill `{{name}}`; a slot with no input refused), `escape-html`, `md-html` (headings, lists, paragraphs, all escaped), `table-html` (CSV or TSV), `field`, `sum`, `svg-bars` (fill colour checked), `markup-build`. Any other step is a `wasm/` node: a pure module from the project (`exec.rs`). `decompose(name, path, bytes)` splits HTML or SVG into `src/<name>_skeleton`, one `src/<name>_tNNNN` per text line, a join of the lines and a `markup-build` op; other bytes into blocks and a join. Option `slots` `with: {keep: bytes | parts}` (default bytes): with parts, the chain derives `render` over ranges of the template and the slot inputs, recorded as a fact, so no new bytes are stored for the page; the same op text with bytes runs the op. A keep other than bytes or parts is refused.
+- Tests (`tests/artifacts.rs`): ops draw what they say (unit); ten options run the shared table, chart and total once (19 ops for 10 pages, a data edit runs 3 + 1 + 10); a decomposed HTML page, an SVG, a plain file, a file with a 0x00 byte and an empty file compose back byte for byte, a second draw runs nothing, a text line two pages share is stored once, a one-word edit looks at 4 nodes, a skeleton edit redraws its page only; `kept_as_parts_draws_the_same_bytes_and_writes_less`: the same artifact ids as bytes, fewer bytes written, the laws after a data point, a template's words, a slot added, and turning parts off (no artifact changes; the three slots ops run once as bytes); a missing slot and a bad keep refused.
+- Result (E566's bench, median of 7, `E566_KEEP=parts` against the default bytes):
+
+  | edit | redraw ms bytes, parts | bytes written bytes, parts | cold ms bytes, parts |
+  | --- | --- | --- | --- |
+  | data point (one sales cell) | 8.02, 2.99 | 12,011, 9,328 | 16.1, 11.4 |
+  | paragraph (the intro) | 6.86, 1.50 | 10,577, 7,951 | 15.8, 11.3 |
+  | op parameter (chart width) | 7.56, 2.61 | 8,853, 6,356 | 15.7, 11.1 |
+  | template (the card design) | 1.91, 1.73 | 17,473, 14,272 | 16.1, 11.3 |
+  | template (one option's design) | 1.48, 0.80 | 1,364, 1,114 | 16.0, 11.0 |
+  | WASM module (the name step) | 2.80, 2.49 | 18,098, 14,895 | 15.9, 11.1 |
+  | edge rewired | 0.86, 0.93 | 2,603, 2,539 | 15.5, 11.2 |
+  | node and artifact added | 0.94, 0.90 | 4,566, 4,566 | 15.6, 10.8 |
+  | node and artifact removed | 1.28, 1.49 | 4,315, 4,315 | 15.5, 11.4 |
+
+  First draw 16.3 and 11.2 ms; written beyond the files 80,646 and 75,000 bytes; reading all 61 artifacts back 0.62 and 0.80 ms. Same artifact ids in both, 0 stale, 0 outside reach.
+- Trade-off: parts take the data point's redraw from 8.0 to 3.0 ms, the paragraph's from 6.9 to 1.5 and a cold draw from 16 to 11, and write 18 to 25% less on those edits, for reads about 0.2 ms slower over 61 artifacts (pages are assembled from their pieces). With parts the data point writes less than plain copies do (9,328 against 11,307); other edits still write more. A parts page needs its template and inputs kept, which they are in the chain's project. Hypotheses 1 to 3 confirmed.
+- Verdict: **kept as an option** (off by default with E566; within it, `keep: parts` an option of each `slots` op, bytes the default; parts suggested for templates filled with tables or charts that many artifacts show).
+- Not measured: an Apple silicon run; HTML rendered through a browser (PNG, PDF), which would be an optional op; deck and spreadsheet formats; a design system's ops (E568); reads of a parts page from a pack store.
+- Run: `cargo run --release --example e566_render_chains 7` and `E566_KEEP=parts cargo run --release --example e566_render_chains 7`; `cargo test --release --test artifacts`.
+
+### E568 design-fragments (design systems as fragments every chain can read)
+- Branch / parent: planned / E566, E567
+- Question: can a design system (tokens and components taken from a repo, CSS, files or a linked project) be fragments in the project, applied by ops in the chain, so one token edit redraws every artifact that uses it and checks keep artifacts on the system?
+- Hypothesis: tokens as fragments and "apply" and "check" as ops (contrast, overflow, text fit, colours off the system) keep E566's laws, and a token edit reaches only the artifacts that use the token.
+- Change (planned): token and component fragments read from sources; ops that apply them to templates; check ops whose output is a list of defects, a node like any other.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: how much of a target look's colours, type and spacing it recovers; defects per artifact with and without the checks; a token edit's redraw against a cold draw; artifacts still on the system after a run of edits.
+
+### E569 render-mcp (the same ops through ikam mcp)
+- Branch / parent: planned / E566, E567, E568
+- Question: can an agent design and edit artifacts through `ikam mcp` (lower, draw, redraw, place, decompose, edit a fragment, options as drafts), so artifacts are made in conversation and every edit keeps the chains consistent?
+- Hypothesis: the E566 and E567 functions as tools, with options as drafts (`draft_open`, `draft_promote`), give artifacts the owner picks over a plain prompt's, in less time per artifact.
+- Change (planned): tools over `artifacts.rs`; a skill describing Render specs.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: the owner's blind pairwise picks against a plain prompt on a fixed set of briefs; time per artifact; edits per artifact; stale artifacts after a session (target 0).

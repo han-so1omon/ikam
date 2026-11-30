@@ -90,9 +90,17 @@ pub fn train_table() -> Id {
     builtin("train-table/1")
 }
 
+/// A render op (E567, `artifacts.rs`): `artifact_op(text, inputs...)`, the
+/// op named by its text (`slots`, `table-html`, `svg-bars`, ...) run on
+/// its inputs. The text is content, so a changed parameter is an edit to
+/// one fragment. A pure derivation: repack may drop an output and rebuild it.
+pub fn artifact_op() -> Id {
+    builtin("artifact-op/1")
+}
+
 /// Builtins by index, for short derivation records (`abbrev.rs`). Stored
 /// records depend on this order: only append.
-const BUILTINS: [&str; 12] = [
+const BUILTINS: [&str; 13] = [
     "concat/1",
     "deflate-pack/1",
     "fill/1",
@@ -105,6 +113,7 @@ const BUILTINS: [&str; 12] = [
     "sample/1",
     "fragment-view/1",
     "train-table/1",
+    "artifact-op/1",
 ];
 
 pub(crate) fn builtin_index(func: &Id) -> Option<u8> {
@@ -168,6 +177,8 @@ pub fn run(
         ));
     } else if *func == train_table() {
         crate::train::run(args)?
+    } else if *func == artifact_op() {
+        crate::artifacts::run_op(args)?
     } else {
         let module = module.ok_or_else(|| Error::Exec(format!("{func}: no such function")))?;
         let (out, fuel) = wasm::run(module, args)?;

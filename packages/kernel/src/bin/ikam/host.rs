@@ -33,6 +33,8 @@
 //!   new bytes as body (write role, propose right), and `merge[?into=REF]`
 //!   (receiver owner, merge right). Every refusal of a share answers 404,
 //!   as if the share did not exist.
+//! - E560 (off): `view-specs NAME` draws NAME's files of kind View at
+//!   `view?path=` (as `ikam live --view-specs` does).
 //! - E416 (off): `share-rank NAME` lets NAME's folder (`path:`) shares
 //!   answer `GET /from/NAME/SHARE/rank?q=[&k=][&vector=X,Y,..][&fuse=rrf|
 //!   convex][&alpha=]`: the scope's files ranked as `ikam mcp`'s `rank`
@@ -132,6 +134,8 @@ pub struct ProjectConfig {
     pub share_rank: bool,
     /// E416: vectors for the project's files (`--file-vectors PREFIX`).
     pub file_vectors: Option<String>,
+    /// E560 (`view-specs NAME`, off): the project's View files are drawn.
+    pub view_specs: bool,
 }
 
 pub struct Config {
@@ -231,6 +235,7 @@ impl Config {
                         links: Vec::new(),
                         share_rank: false,
                         file_vectors: None,
+                        view_specs: false,
                     });
                 }
                 ["host", name, host] => {
@@ -295,6 +300,10 @@ impl Config {
                 ["share-rank", name] => {
                     let i = project(&mut projects, name)?;
                     projects[i].share_rank = true;
+                }
+                ["view-specs", name] => {
+                    let i = project(&mut projects, name)?;
+                    projects[i].view_specs = true;
                 }
                 ["file-vectors", name, prefix] => {
                     let i = project(&mut projects, name)?;
@@ -364,7 +373,17 @@ fn link_url(u: &str) -> bool {
         return u.len() > lower.find("//").unwrap() + 2;
     }
     let head = u.split(['/', '?', '#']).next().unwrap_or("");
-    !u.is_empty() && !u.starts_with("//") && !head.contains(':') && !u.contains('\\')
+    // A path inside the project is served under /p/NAME/, so a `.` or `..`
+    // segment (as a browser reads it, `%2e` included) could leave it.
+    let path = u.split(['?', '#']).next().unwrap_or("");
+    let dots = |seg: &str| {
+        matches!(
+            seg.to_ascii_lowercase().replace("%2e", ".").as_str(),
+            "." | ".."
+        )
+    };
+    let stays = u.starts_with('/') || !path.split('/').any(dots);
+    !u.is_empty() && !u.starts_with("//") && !head.contains(':') && !u.contains('\\') && stays
 }
 
 fn parse_role(s: &str) -> Option<Role> {
@@ -618,6 +637,7 @@ impl Host {
             }
             l.max_store = p.max_store;
             l.tree_cache_max = config.tree_cache;
+            l.view_specs = p.view_specs;
             l.index_all(false)?;
             if let Some(prefix) = &p.file_vectors {
                 l.load_file_vectors(prefix)?;
@@ -1487,14 +1507,14 @@ mod tests {
         let c = parse(
             "explorer Explorer.Example\ntitle a The  A project\nabout a What a is.\n\
              link a demo https://x.example/a Demo one\nlink a project file?path=a.md The file\n\
-             link a demo /projects/a Its page\n",
+             link a demo /projects/a Its page\nlink a demo file?path=../a.md A query with dots\n",
         )
         .unwrap();
         assert_eq!(c.explorers, ["explorer.example"]);
         let p = &c.projects[0];
         assert_eq!(p.title.as_deref(), Some("The A project"));
         assert_eq!(p.about.as_deref(), Some("What a is."));
-        assert_eq!(p.links.len(), 3);
+        assert_eq!(p.links.len(), 4);
         assert_eq!(p.links[1].label, "The file");
         for bad in [
             "explorer a.localhost",
@@ -1507,6 +1527,11 @@ mod tests {
             "link a Demo https://x.example/ x",
             "link a demo https://x.example/",
             "link b demo https://x.example/ x",
+            "link a demo ../b/file x",
+            "link a demo dir/../../b x",
+            "link a demo ./file x",
+            "link a demo %2E%2e/b x",
+            "link a demo .%2e/b?x=1 x",
             "title a",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
@@ -2231,6 +2256,12 @@ mod tests {
         assert_eq!(c.projects[0].file_vectors.as_deref(), Some("v"));
         let c = Config::parse(&format!("project a st\nuser a owner {owner}\n")).unwrap();
         assert!(!c.projects[0].share_rank && c.projects[0].file_vectors.is_none());
+        assert!(!c.projects[0].view_specs);
+        let c = Config::parse(&format!(
+            "project a st\nuser a owner {owner}\nview-specs a\n"
+        ))
+        .unwrap();
+        assert!(c.projects[0].view_specs);
         assert!(
             Config::parse(&format!(
                 "project a st\nuser a owner {owner}\nshare-rank b\n"

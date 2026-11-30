@@ -1,0 +1,18 @@
+# E541: the Stacks Project's text and a Lean library tagged with Stacks
+# tags, loaded as one graph. `local:` paths resolve against the folder the
+# example is given (see examples/e541_stacks_graph.rs); nothing here names
+# a machine or a download.
+apiVersion: ikam/v1
+kind: Load
+spec:
+  # A checkout of the Stacks Project (GFDL 1.2): its chapters and tags file.
+  source.stacks.from: corpus:local:stacks-project
+  source.stacks.as: tagged-text
+  source.stacks.at: stacks/text
+  # Lean files carrying `@[stacks TAG]` attributes, here Axiom's Lean
+  # Stacks library (Apache-2.0), joined to the text graph above.
+  source.lean.from: corpus:local:lean
+  source.lean.as: lean-tags
+  source.lean.root: StacksCore
+  source.lean.needs: [stacks]
+  source.lean.at: stacks/joined
