@@ -122,12 +122,14 @@ pub fn run(
     skills: Option<Option<String>>,
     frames: Option<bool>,
     render_tools: bool,
+    hand_edits: crate::render::HandEdits,
     input: impl BufRead,
     mut output: impl Write,
 ) -> Result<(), String> {
     let mut s = Session::open(store_dir, refname)?;
     s.skills = skills;
     s.live.render_tools = render_tools;
+    s.live.render_hand_edits = hand_edits;
     if let Some(sketch) = frames {
         write_frames(&mut s.live, sketch);
     }
@@ -359,7 +361,12 @@ impl<L: DerefMut<Target = Live>> Session<L> {
                     .into(),
             ),
             "render" => {
-                let t = render::render(&mut self.live, opt(a, "spec").as_deref(), &req(a, "graph")?)?;
+                let t = render::render(
+                    &mut self.live,
+                    opt(a, "spec").as_deref(),
+                    &req(a, "graph")?,
+                    flag(a, "overwrite"),
+                )?;
                 Ok(self.held(t))
             }
             "render_nodes" => {
@@ -379,6 +386,7 @@ impl<L: DerefMut<Target = Live>> Session<L> {
                     file: opt(a, "file"),
                     inputs: opt(a, "inputs"),
                     remove: flag(a, "remove"),
+                    overwrite: flag(a, "overwrite"),
                 };
                 let t = render::edit(&mut self.live, &req(a, "graph")?, e)?;
                 Ok(self.held(t))
@@ -391,6 +399,7 @@ impl<L: DerefMut<Target = Live>> Session<L> {
                     &req(a, "graph")?,
                     opt(a, "to").as_deref(),
                     flag(a, "design"),
+                    flag(a, "overwrite"),
                 )?;
                 Ok(self.held(t))
             }
@@ -1653,6 +1662,11 @@ fn render_tools() -> Vec<Json> {
                     "string",
                     "path to keep the chain graph at, e.g. render/report.graph",
                 ),
+                (
+                    "overwrite",
+                    "boolean",
+                    "replace artifact files someone changed since the last draw, where the project keeps or takes in such changes (default false)",
+                ),
             ],
             &["graph"],
         ),
@@ -1693,6 +1707,11 @@ fn render_tools() -> Vec<Json> {
                     "the node's inputs, labels in order, comma-separated",
                 ),
                 ("remove", "boolean", "remove the node"),
+                (
+                    "overwrite",
+                    "boolean",
+                    "replace artifact files someone changed since the last draw, where the project keeps or takes in such changes (default false)",
+                ),
             ],
             &["graph", "node"],
         ),
@@ -1716,6 +1735,11 @@ fn render_tools() -> Vec<Json> {
                     "design",
                     "boolean",
                     "share the page's <style> blocks as src/design_N nodes with the pages already in the graph, so one edit to a design node redraws every page that uses it (default false)",
+                ),
+                (
+                    "overwrite",
+                    "boolean",
+                    "replace artifact files someone changed since the last draw, where the project keeps or takes in such changes (default false)",
                 ),
             ],
             &["path", "name", "graph"],

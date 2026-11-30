@@ -184,6 +184,10 @@ pub struct Live {
     /// `render_nodes`, `render_edit`, `render_decompose`) draw Render
     /// chains into this tree.
     pub render_tools: bool,
+    /// `--render-hand-edits MODE` (E583, `replace` by default): what a
+    /// render tool's draw does with an artifact's file changed since its
+    /// last draw.
+    pub render_hand_edits: crate::render::HandEdits,
     /// Desktop metadata files (`is_junk`) a WebDAV client wrote: kept in
     /// memory for the client, never stored.
     pub junk: BTreeMap<String, (Vec<u8>, SystemTime)>,
@@ -306,6 +310,7 @@ impl Live {
             llm: false,
             view_specs: false,
             render_tools: false,
+            render_hand_edits: crate::render::HandEdits::Replace,
             junk: BTreeMap::new(),
             locks: HashMap::new(),
         };

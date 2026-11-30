@@ -38,6 +38,11 @@
 //! - E569 (off): `render-tools NAME` serves the render tools on NAME's
 //!   `/api/tool/` (as `ikam live --render-tools`): writers draw and edit
 //!   Render chains in the project; readers list a chain's nodes.
+//! - E583: `render-hand-edits NAME keep|absorb` keeps the project's hand
+//!   edits to drawn artifacts (a writer's edit, an accepted proposal) when
+//!   another writer's chain edit draws them again: `keep` refuses that
+//!   edit, `absorb` takes a decomposed page's changes into its fragments
+//!   first. The default, `replace`, replaces them (E569).
 //! - E416 (off): `share-rank NAME` lets NAME's folder (`path:`) shares
 //!   answer `GET /from/NAME/SHARE/rank?q=[&k=][&vector=X,Y,..][&fuse=rrf|
 //!   convex][&alpha=]`: the scope's files ranked as `ikam mcp`'s `rank`
@@ -141,6 +146,9 @@ pub struct ProjectConfig {
     pub view_specs: bool,
     /// E569 (`render-tools NAME`, off): the render tools are served.
     pub render_tools: bool,
+    /// E583 (`render-hand-edits NAME MODE`): what a draw does with hand
+    /// edits to its artifacts (default replace).
+    pub hand_edits: crate::render::HandEdits,
 }
 
 pub struct Config {
@@ -242,6 +250,7 @@ impl Config {
                         file_vectors: None,
                         view_specs: false,
                         render_tools: false,
+                        hand_edits: crate::render::HandEdits::Replace,
                     });
                 }
                 ["host", name, host] => {
@@ -314,6 +323,11 @@ impl Config {
                 ["render-tools", name] => {
                     let i = project(&mut projects, name)?;
                     projects[i].render_tools = true;
+                }
+                ["render-hand-edits", name, mode] => {
+                    let i = project(&mut projects, name)?;
+                    projects[i].hand_edits =
+                        crate::render::HandEdits::parse(mode).map_err(|e| bad(&e))?;
                 }
                 ["file-vectors", name, prefix] => {
                     let i = project(&mut projects, name)?;
@@ -649,6 +663,7 @@ impl Host {
             l.tree_cache_max = config.tree_cache;
             l.view_specs = p.view_specs;
             l.render_tools = p.render_tools;
+            l.render_hand_edits = p.hand_edits;
             l.index_all(false)?;
             if let Some(prefix) = &p.file_vectors {
                 l.load_file_vectors(prefix)?;
@@ -2278,6 +2293,18 @@ mod tests {
         ))
         .unwrap();
         assert!(c.projects[0].render_tools && !c.projects[0].view_specs);
+        assert_eq!(c.projects[0].hand_edits, crate::render::HandEdits::Replace);
+        let c = Config::parse(&format!(
+            "project a st\nuser a owner {owner}\nrender-hand-edits a absorb\n"
+        ))
+        .unwrap();
+        assert_eq!(c.projects[0].hand_edits, crate::render::HandEdits::Absorb);
+        assert!(
+            Config::parse(&format!(
+                "project a st\nuser a owner {owner}\nrender-hand-edits a always\n"
+            ))
+            .is_err()
+        );
         assert!(
             Config::parse(&format!(
                 "project a st\nuser a owner {owner}\nshare-rank b\n"
@@ -3077,6 +3104,77 @@ mod tests {
                 "round {round}: direct {d:.2} us, through the host {w:.2} us, one password check {a:.2} us"
             );
         }
+        done(dirs);
+    }
+
+    #[test]
+    fn an_accepted_proposal_to_a_drawn_page_survives_the_next_chain_edit() {
+        // E583: with `render-hand-edits a absorb`, a proposal accepted into
+        // a decomposed page goes into its fragments when a writer next
+        // edits the chain, instead of being drawn over.
+        let (h, dirs) = host_with("absorb", "render-tools a\nrender-hand-edits a absorb\n");
+        let r = |m: &str, p: &str, who: &str, path: &str, body: &str| {
+            h.handle(req(
+                m,
+                &format!("{p}.example-host"),
+                Some((who, "pw")),
+                path,
+                body.as_bytes(),
+            ))
+        };
+        let page = "<html><head><style>\nbody { color: #1a1a1a; }\n</style></head><body>\n<h1>Pricing</h1>\n<p>Three plans.</p>\n</body></html>\n";
+        {
+            let mut l = h.projects["a"].live.lock().unwrap();
+            l.apply(vec![live::Op::Put(
+                "pub/page.html".into(),
+                page.as_bytes().to_vec(),
+            )])
+            .unwrap();
+        }
+        let ok = |w: Response| {
+            let text = String::from_utf8_lossy(&w.body).to_string();
+            assert_eq!(w.status, 200, "{text}");
+            text
+        };
+        ok(r(
+            "POST",
+            "a",
+            "a-writer",
+            "/api/tool/render_decompose",
+            r#"{"path":"pub/page.html","name":"page","graph":"render/site.graph","design":true}"#,
+        ));
+        ok(r(
+            "POST",
+            "a",
+            "a-owner",
+            "/shares/issue?name=p&to=b&scope=path:pub&right=propose&expires=600",
+            "",
+        ));
+        let proposed = page.replace("Three plans.", "Three plans, and a free one.");
+        ok(r(
+            "POST",
+            "b",
+            "b-writer",
+            "/from/a/p/propose?path=pub/page.html",
+            &proposed,
+        ));
+        ok(r("POST", "a", "a-owner", "/shares/accept?name=p", ""));
+        let text = ok(r(
+            "POST",
+            "a",
+            "a-writer",
+            "/api/tool/render_edit",
+            r#"{"graph":"render/site.graph","node":"src/design_0","text":"<style>\nbody { color: #202830; }\n</style>"}"#,
+        ));
+        assert!(
+            text.contains("took changes made by hand into the chain: pub/page.html"),
+            "{text}"
+        );
+        let got = r("GET", "a", "a-reader", "/dav/pub/page.html", "");
+        assert_eq!(
+            String::from_utf8_lossy(&got.body),
+            proposed.replace("#1a1a1a", "#202830")
+        );
         done(dirs);
     }
 
