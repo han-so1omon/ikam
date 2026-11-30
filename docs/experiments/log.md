@@ -11307,3 +11307,22 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept as an option**, off by default, and not worth turning on with today's block coding: `search.postings.order: bisection` makes a blocks view no smaller and slower to build and search. It waits on a coding that rewards it. From `BITS=1`, patched gaps (PFor: a block packed at a narrower width, its few wide gaps stored after it) would cost 6.46 bits a posting with bisection against 6.98 in key order at the READMEs, and 9.99 against 13.96 on topic rows; row lengths, now stored with every posting, are 13 to 14 of about 25 bits a posting at the READMEs and could be kept once a row.
 - Not measured: an Apple silicon run; OfficeQA's pages (on the Mac); 1M rows; patched gaps or lengths kept once a row (above, not built); BP's order kept across folds (each fold orders afresh); a store on disk, where fewer, more alike blocks a query might matter more.
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `ORDERS=keys,bisection RECORDS=0 cargo run --release --example bm25_blocks -- readmes DIR`, `-- zipf 100000` and `-- topics 100000` (`QUERIES=100` for the synthetic sets, `BITS=1` for the bits table, `BLOCK_GROUPS`, `PRUNINGS` and `BISECTION` as its comment says); `cargo test --release --test bm25_blocks`.
+
+### E595 json-depth (a writer's deeply nested JSON stopped a host and every tenant on it)
+
+- Branch / parent: exp/595-json-depth / main 3d206fc
+- Question: on a host with several projects, can a caller with the write role on one project harm the others with an odd request?
+- Found (a run against `ikam host` with two projects): yes. A writer of the first project posted 100,000 `[` (100 KB) to `/api/tool/write`. The JSON parser recursed once per level, overflowed the connection thread's stack, and the runtime aborted the process ("stack overflow, aborting"): the second project stopped answering too. 1,000 levels were refused as bad JSON; the stack ran out somewhere above that. The same parser reads every tool body, render specs (`/api/tool/render` on the day-run branch), view and search spec lines, and the db server's requests.
+- Hypothesis: a bound on how deep arrays and objects nest, checked as the parser opens each one, turns the crash into a 400 for that request only. Real JSON here nests a handful of levels; serde_json's default bound is 128.
+- Change: `json::MAX_DEPTH` (512). `Parser` counts the arrays and objects open around the current value and refuses one more past the bound ("nested deeper than 512 at N"). Siblings do not add up. Nothing to configure.
+- Checks: `nesting_past_the_bound_is_an_error_not_a_crash` (100,000 `[` and 100,000 `{"a":` are errors; 512 levels parse, 513 do not; 10,000 siblings of depth 3 parse). `cargo test --bin ikam` 113 pass, clippy clean.
+  - The run, before and after:
+
+  | step (writer of project A, host with A and B) | main 3d206fc | E595 |
+  |---|---|---|
+  | POST 1,000 `[` to `/api/tool/write` | 400 bad JSON | 400 bad JSON |
+  | POST 100,000 `[` | host aborted (stack overflow), B unreachable | 400 "nested deeper than 512", B answers |
+
+- Verdict: **kept** (a fix: one tenant's writer could stop every tenant).
+- Not done: see E596 for the other deep input found the same way (a very deep file path).
+- Run: `cargo test --bin ikam nesting_past_the_bound`.
