@@ -1000,8 +1000,10 @@ impl Host {
         if req.path == dav::PREFIX || req.path.starts_with("/dav/") {
             dav::handle(&mut p.live.lock().unwrap(), req)
         } else if post && req.path == "/api/tool/render" {
-            let shared = self.render_shares(p, req);
-            crate::render::with_shared(shared, || ui::handle(&p.live, req))
+            match self.render_shares(p, req) {
+                Ok(shared) => crate::render::with_shared(shared, || ui::handle(&p.live, req)),
+                Err(r) => r,
+            }
         } else {
             ui::handle(&p.live, req)
         }
@@ -1012,20 +1014,25 @@ impl Host {
     /// bytes are stored in `p`, as a merge stores them). Each project is
     /// locked on its own, one after the other, so a render never holds
     /// two projects at once; a ref that cannot be read is left out and the
-    /// render refuses it.
-    fn render_shares(&self, p: &Project, req: &Request) -> BTreeMap<String, Vec<u8>> {
+    /// render refuses it. Each read takes the source's share rate for `p`
+    /// (E581), as a read through `/from/` does.
+    fn render_shares(
+        &self,
+        p: &Project,
+        req: &Request,
+    ) -> Result<BTreeMap<String, Vec<u8>>, Response> {
         let mut out = BTreeMap::new();
         let body = String::from_utf8_lossy(&req.body);
         let Some(spec) = crate::json::parse(&body)
             .ok()
             .and_then(|j| j.get("spec").and_then(|v| v.as_str().map(live::norm)))
         else {
-            return out;
+            return Ok(out);
         };
         let text = {
             let mut l = p.live.lock().unwrap();
             if !l.render_tools {
-                return out;
+                return Ok(out);
             }
             match l.stat(&spec) {
                 Ok(Some((Kind::File, id))) => l.read(&id).ok(),
@@ -1033,12 +1040,15 @@ impl Host {
             }
         };
         let Some(text) = text.and_then(|b| String::from_utf8(b.to_vec()).ok()) else {
-            return out;
+            return Ok(out);
         };
         for (src, name, path) in crate::render::share_refs(&text) {
             let Some(s) = self.projects.get(&src).filter(|s| s.name != p.name) else {
                 continue;
             };
+            if let Some(r) = throttled(s, p) {
+                return Err(r);
+            }
             let mut sl = s.live.lock().unwrap();
             let Some(share) = checked(&mut sl, s, &name, &p.name, Right::Merge) else {
                 continue;
@@ -1047,7 +1057,7 @@ impl Host {
                 out.insert(format!("share:{src}/{name}/{path}"), b);
             }
         }
-        out
+        Ok(out)
     }
 
     fn list(&self, p: &Project) -> Response {
@@ -1242,18 +1252,8 @@ impl Host {
         let Some(s) = self.projects.get(src).filter(|s| s.name != p.name) else {
             return no_share();
         };
-        // E581: the source's rate for this receiver, when it sets one.
-        if let Some((rate, buckets)) = &s.share_rate {
-            let at = std::time::Instant::now();
-            let mut buckets = buckets.lock().unwrap();
-            let b = buckets
-                .entry(p.name.clone())
-                .or_insert_with(|| Bucket::new(*rate, at));
-            if let Err(wait) = b.take(at) {
-                let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
-                return Response::text(429, "too many requests through that project's shares")
-                    .with("Retry-After", secs.to_string());
-            }
+        if let Some(r) = throttled(s, p) {
+            return r;
         }
         let need = match (req.method.as_str(), action) {
             ("POST", "propose") => (Role::Write, Right::Propose),
@@ -1516,6 +1516,23 @@ fn stat_at(l: &mut Live, commit: Id, path: &str) -> Result<Option<(Kind, Id)>, S
 }
 
 /// The logged share `name` of `s`, if it lets project `to` use `right` now.
+/// E581: the source `s`'s rate for receiver `p`, when it sets one: a 429
+/// once `p` has used it up.
+fn throttled(s: &Project, p: &Project) -> Option<Response> {
+    let (rate, buckets) = s.share_rate.as_ref()?;
+    let at = std::time::Instant::now();
+    let mut buckets = buckets.lock().unwrap();
+    let b = buckets
+        .entry(p.name.clone())
+        .or_insert_with(|| Bucket::new(*rate, at));
+    let wait = b.take(at).err()?;
+    let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
+    Some(
+        Response::text(429, "too many requests through that project's shares")
+            .with("Retry-After", secs.to_string()),
+    )
+}
+
 fn checked(l: &mut Live, s: &Project, name: &str, to: &str, right: Right) -> Option<Share> {
     let share = l.repo.share_named(name).ok()??;
     if share.from != s.name {
@@ -3802,6 +3819,35 @@ mod tests {
             r#"{"graph":"render/n.graph"}"#,
         ));
         assert_eq!(st, 200, "{t}");
+        done(dirs);
+    }
+
+    #[test]
+    fn render_reads_through_a_share_take_its_rate() {
+        // E584 with E581: each source a render reads through a share takes
+        // one of the source's requests for the receiver.
+        let (h, dirs) = host_with("rshare-rate", "render-tools b\nshare-rate a 2/m\n");
+        let spec = "apiVersion: ikam/v1\nkind: Render\nmetadata:\n  name: n\nspec:\n  node:\n    one: {from: file:share:a/m/pub/one.md}\n    two: {from: file:share:a/m/pub/two.md}\n    both: {join: [one, two]}\n  artifact:\n    both: {node: both, to: out/both.md}\n";
+        h.projects["b"]
+            .live
+            .lock()
+            .unwrap()
+            .apply(vec![live::Op::Put(
+                "render/n.yaml".into(),
+                spec.as_bytes().to_vec(),
+            )])
+            .unwrap();
+        let post = |host: &str, who: &str, path: &str, body: &str| {
+            h.handle(req("POST", host, Some((who, "pw")), path, body.as_bytes()))
+        };
+        let issue = "/shares/issue?name=m&to=b&scope=path:pub&right=merge&expires=600";
+        assert_eq!(post("a.example-host", "a-owner", issue, "").status, 200);
+        let body = r#"{"spec":"render/n.yaml","graph":"render/n.graph"}"#;
+        let w = post("b.example-host", "b-writer", "/api/tool/render", body);
+        assert_eq!(w.status, 200, "{}", String::from_utf8_lossy(&w.body));
+        let w = post("b.example-host", "b-writer", "/api/tool/render", body);
+        assert_eq!(w.status, 429);
+        assert!(w.headers.iter().any(|(k, _)| k == "Retry-After"));
         done(dirs);
     }
 
