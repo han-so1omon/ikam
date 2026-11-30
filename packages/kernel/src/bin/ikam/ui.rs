@@ -11,7 +11,7 @@ use ikam_kernel::{Id, Kind};
 
 use crate::http::{Request, Response, enc, esc};
 use crate::json::{Json, quote};
-use crate::live::{Live, humantime, norm};
+use crate::live::{self, Live, humantime, norm};
 use crate::{ask, corpus, json as jsonfmt, mcp, serve, text, viewspec};
 
 const PREVIEW: usize = 256 * 1024;
@@ -358,10 +358,22 @@ fn ask_page(live: &Mutex<Live>, q: &str, llm: bool) -> Result<Response, String> 
 fn log_page(l: &mut Live) -> Result<Response, String> {
     let mut body = format!("<p>{} change(s) not yet committed.</p>", l.pending());
     for (id, msg, changes) in l.history(50)? {
+        // E590: the callers a commit names show under its message.
+        let by: Vec<&str> = msg
+            .lines()
+            .filter_map(|x| x.strip_prefix(live::CHANGED_BY))
+            .map(str::trim)
+            .collect();
+        let (head, by) = if l.attribute && !by.is_empty() {
+            let head = msg.lines().next().unwrap_or("");
+            (head, format!("<p>changed by {}</p>", esc(&by.join(", "))))
+        } else {
+            (msg.as_str(), String::new())
+        };
         body += &format!(
-            "<h3><code>{}</code> {}</h3><pre>",
+            "<h3><code>{}</code> {}</h3>{by}<pre>",
             &id.to_hex()[..12],
-            esc(&msg)
+            esc(head)
         );
         for c in changes.iter().take(100) {
             body += &esc(c);
