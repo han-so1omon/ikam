@@ -975,7 +975,7 @@ impl Host {
             l.flush(true)?;
             // E580: the project's own ref, never a draft that is open.
             let commit = home_head(&l)?.ok_or("the project has no commit yet")?;
-            let scope = parse_scope(&mut l, &param("scope")?)?;
+            let scope = parse_scope(&mut l, &param("scope")?, commit)?;
             let share = Share {
                 name,
                 from: p.name.clone(),
@@ -1244,6 +1244,24 @@ fn home_head(l: &Live) -> Result<Option<Id>, String> {
     ikam_kernel::Store::get_ref(l.repo.store(), &l.home).map_err(|e| e.to_string())
 }
 
+/// E580: the entry at `path` in `commit`'s tree.
+fn stat_at(l: &mut Live, commit: Id, path: &str) -> Result<Option<(Kind, Id)>, String> {
+    let mut cur = match l.repo.get(&commit).map_err(|e| e.to_string())? {
+        ikam_kernel::Object::Commit(c) => (Kind::Tree, c.tree),
+        _ => return Err("the project's ref names no commit".into()),
+    };
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        if cur.0 != Kind::Tree {
+            return Ok(None);
+        }
+        match l.entries(&cur.1)?.iter().find(|e| e.name == part) {
+            Some(e) => cur = (e.kind, e.id),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(cur))
+}
+
 /// The logged share `name` of `s`, if it lets project `to` use `right` now.
 fn checked(l: &mut Live, s: &Project, name: &str, to: &str, right: Right) -> Option<Share> {
     let share = l.repo.share_named(name).ok()??;
@@ -1288,14 +1306,16 @@ fn parse_range(s: &str) -> Option<std::ops::Range<u64>> {
     (a <= b).then_some(a..b)
 }
 
-fn parse_scope(l: &mut Live, s: &str) -> Result<Scope, String> {
+/// `commit` is the commit the share pins: a section's file is the one there
+/// (E580), not the working tree's.
+fn parse_scope(l: &mut Live, s: &str, commit: Id) -> Result<Scope, String> {
     let (kind, rest) = s.split_once(':').ok_or("scope is KIND:VALUE")?;
     Ok(match kind {
         "path" => Scope::Path(live::norm(rest)),
         "section" => {
             let (path, ranges) = rest.split_once('@').ok_or("section:PATH@A-B,..")?;
             let path = live::norm(path);
-            let id = match l.stat(&path)? {
+            let id = match stat_at(l, commit, &path)? {
                 Some((Kind::File, id)) => id,
                 _ => return Err(format!("no file {path}")),
             };
@@ -2705,6 +2725,16 @@ mod tests {
             get("a.localhost", OA, "/dav/pub/one.md").body,
             b"unreviewed\n"
         );
+        // A section is cut from the project's ref too: on main, the draft's
+        // file was granted and every read of the share answered 404.
+        let sec = "/shares/issue?name=sec&to=b&scope=section:pub/one.md@0-5&right=read&expires=600";
+        assert_eq!(post("a.localhost", OA, sec, b"").status, 200);
+        let r = get(
+            "b.localhost",
+            OB,
+            "/from/a/sec/read?path=pub/one.md&range=0-5",
+        );
+        assert_eq!((r.status, r.body), (200, b"alpha".to_vec()));
         // A share issued now pins the project's ref, not the draft.
         let iss = post(
             "a.localhost",
