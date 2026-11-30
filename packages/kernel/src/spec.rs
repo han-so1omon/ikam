@@ -335,15 +335,19 @@ pub enum SpecKind {
     Case,
     /// A resolved spec: what locking writes.
     Lock,
+    /// A render chain (E566, `artifacts.rs`): artifacts drawn from
+    /// fragments by steps; lowered to a graph and drawn, not locked.
+    Render,
 }
 
 impl SpecKind {
-    const ALL: [(SpecKind, &'static str); 5] = [
+    const ALL: [(SpecKind, &'static str); 6] = [
         (SpecKind::Build, "Build"),
         (SpecKind::Load, "Load"),
         (SpecKind::Template, "Template"),
         (SpecKind::Case, "Case"),
         (SpecKind::Lock, "Lock"),
+        (SpecKind::Render, "Render"),
     ];
 
     pub fn name(self) -> &'static str {
@@ -440,7 +444,7 @@ impl Spec {
             Some(Node::Scalar(k, _, line)) => SpecKind::parse(&k).ok_or_else(|| {
                 bad(
                     line,
-                    format!("kind {k} is not one of Build, Load, Template, Case, Lock"),
+                    format!("kind {k} is not one of Build, Load, Template, Case, Lock, Render"),
                 )
             })?,
             Some(n) => return Err(bad(n.line(), "kind is a word such as Build")),
@@ -1170,6 +1174,12 @@ pub fn lock_with<S: Store>(
     if head.kind == SpecKind::Template {
         return Err(Error::Spec(
             "a Template is filled in by a spec that uses it, not locked itself".into(),
+        ));
+    }
+    if head.kind == SpecKind::Render {
+        return Err(Error::Spec(
+            "a Render spec is lowered to a chain graph and drawn (artifacts.rs), not locked"
+                .into(),
         ));
     }
 
