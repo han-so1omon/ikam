@@ -22,9 +22,14 @@
 //! Every change goes through the live tree as one edit (journal, pending,
 //! commit), like `write`. A chain that does not draw (a missing input, a
 //! cycle, a bad op) is refused and nothing changes. A file at an
-//! artifact's path that a person changed since the last draw is replaced
-//! by the new draw and named in the answer; a file left from an artifact
-//! that is gone is removed only if it is still the artifact's output.
+//! artifact's path that a person changed since the last draw (a hand
+//! edit, a proposal accepted from a share) is, by default, replaced by the
+//! new draw and named in the answer. E583 (off): a project may keep such
+//! files instead (the call is refused, naming them) or take their changes
+//! into the chain first (a decomposed page's words and layout go back
+//! into its fragments, then the edit draws over them); see [`HandEdits`].
+//! A file left from an artifact that is gone is removed only if it is
+//! still the artifact's output.
 //! Spec sources read the working tree (`file:PATH`), a revision
 //! (`file:PATH@REV`) or the store (`file:id:HEX`); `local:` files, urls
 //! not yet stored and `share:` refs are refused here.
@@ -39,6 +44,46 @@ use crate::live::{self, Live};
 
 /// The render tools, all off unless `Live::render_tools`.
 pub const RENDER_TOOLS: &[&str] = &["render", "render_nodes", "render_edit", "render_decompose"];
+
+/// E583: what a draw does with an artifact's file that someone changed
+/// since its last draw (a hand edit, a proposal accepted from a share).
+/// `--render-hand-edits MODE`, `mcp.render.hand_edits`, a host's
+/// `render-hand-edits NAME MODE`; a call's `overwrite: true` replaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HandEdits {
+    /// Replace the file and name it in the answer (E569; the default).
+    #[default]
+    Replace,
+    /// Refuse the call, naming the files; nothing changes.
+    Keep,
+    /// Take the change into the chain's fragments first (a decomposed
+    /// page's words and layout), so the draw keeps it; refuse as `Keep`
+    /// what cannot be taken back.
+    Absorb,
+}
+
+impl HandEdits {
+    pub fn parse(s: &str) -> Result<HandEdits, String> {
+        match s {
+            "replace" => Ok(HandEdits::Replace),
+            "keep" => Ok(HandEdits::Keep),
+            "absorb" => Ok(HandEdits::Absorb),
+            _ => Err(format!("{s}: hand edits are replace, keep or absorb")),
+        }
+    }
+    /// Take `--render-hand-edits MODE` out of `args`.
+    pub fn take(args: &mut Vec<String>) -> Result<Option<HandEdits>, String> {
+        let Some(i) = args.iter().position(|a| a == "--render-hand-edits") else {
+            return Ok(None);
+        };
+        if i + 1 >= args.len() {
+            return Err("--render-hand-edits replace|keep|absorb".into());
+        }
+        let mode = HandEdits::parse(&args.remove(i + 1))?;
+        args.remove(i);
+        Ok(Some(mode))
+    }
+}
 
 /// A spec's sources, read from the working tree: `file:PATH` without a
 /// revision is the file as it is now; every other ref resolves as
@@ -89,18 +134,26 @@ struct Plan {
     removed: Vec<String>,
     left: Vec<String>,
     replaced: Vec<String>,
+    absorbed: Vec<String>,
+    /// E583: files changed by hand that this draw does not change, left
+    /// as they are (keep and absorb modes).
+    kept: Vec<String>,
     same: usize,
 }
 
 /// The edits that put `new`'s artifacts and graph in the working tree,
 /// after `old` (the graph's previous draw, if any). `guard` holds paths no
-/// artifact may write (the spec itself).
+/// artifact may write (the spec itself). `absorbed` holds files whose hand
+/// edits went into the chain; with `keep`, a file changed by hand whose
+/// artifact this draw does not change is left as it is.
 fn plan(
     l: &mut Live,
     graph: &str,
     old: Option<&Drawn>,
     new: &Drawn,
     guard: &[String],
+    absorbed: &BTreeSet<String>,
+    keep: bool,
 ) -> Result<Plan, String> {
     let now = new.artifacts();
     let before = old.map(Drawn::artifacts).unwrap_or_default();
@@ -134,7 +187,11 @@ fn plan(
                 continue;
             }
             Some((Kind::File, cur)) => {
-                if !ours.contains(&(path.clone(), cur)) {
+                if !absorbed.contains(path) && !ours.contains(&(path.clone(), cur)) {
+                    if keep && before.get(name) == Some(&(path.clone(), *id)) {
+                        p.kept.push(path.clone());
+                        continue;
+                    }
                     p.replaced.push(path.clone());
                 }
             }
@@ -173,6 +230,18 @@ fn plan(
     Ok(p)
 }
 
+/// How a draw is placed: paths no artifact may write (the spec itself),
+/// the words for the journal, and what it does with hand edits.
+struct Place<'a> {
+    guard: &'a [String],
+    what: String,
+    /// The call's `overwrite: true`: replace hand edits whatever the mode.
+    overwrite: bool,
+    /// The graph is edited, not lowered from a spec, so hand edits can go
+    /// into its fragments.
+    graph_edit: bool,
+}
+
 /// Draw the chain graph `root` (after `old_root`, the graph at `graph`
 /// now, if any) and place it. Nothing changes if it does not draw.
 fn draw_and_place(
@@ -180,12 +249,79 @@ fn draw_and_place(
     graph: &str,
     old_root: Option<Id>,
     root: Id,
-    guard: &[String],
-    what: &str,
+    how: Place,
 ) -> Result<String, String> {
     // A graph already placed was drawn when it was placed, so its draw is
     // in the ledger; one that no longer draws is drawn afresh.
     let old = old_root.and_then(|r| artifacts::draw(&mut l.repo, r).ok().map(|(d, _)| d));
+    let mode = if how.overwrite {
+        HandEdits::Replace
+    } else {
+        l.render_hand_edits
+    };
+    let mut root = root;
+    let mut absorbed = BTreeSet::new();
+    let mut why: BTreeMap<String, String> = BTreeMap::new();
+    if let (HandEdits::Absorb, Some(o), Some(or)) = (mode, &old, old_root) {
+        let mut take: BTreeMap<String, Option<Node>> = BTreeMap::new();
+        for (name, (path, id)) in o.artifacts() {
+            let Some((Kind::File, cur)) = l.stat(&path)? else {
+                continue;
+            };
+            if cur == id {
+                continue;
+            }
+            if !how.graph_edit {
+                why.insert(
+                    path,
+                    "the chain is drawn from a spec; edit its sources".into(),
+                );
+                continue;
+            }
+            let bytes = l.read(&cur)?;
+            let edits = match artifacts::absorb(&mut l.repo, &or, o, &name, &bytes) {
+                Ok(e) => e,
+                Err(e) => {
+                    why.insert(path, e.to_string().trim_start_matches("spec: ").to_string());
+                    continue;
+                }
+            };
+            // Taken back, the old chain must draw the file exactly as it
+            // is now, or the change would be lost on the way.
+            let back = l
+                .repo
+                .graph_edit(&or, edits.clone())
+                .map_err(|e| e.to_string())?;
+            let same = artifacts::redraw(&mut l.repo, o, back)
+                .ok()
+                .and_then(|(d, _)| d.artifacts().get(&name).map(|(_, i)| *i))
+                == Some(cur);
+            if !same {
+                why.insert(
+                    path,
+                    "taken back, its chain would not draw it as it is".into(),
+                );
+                continue;
+            }
+            for (label, n) in edits {
+                let mine = l
+                    .repo
+                    .graph_node(&root, &label)
+                    .map_err(|e| e.to_string())?;
+                let was = l.repo.graph_node(&or, &label).map_err(|e| e.to_string())?;
+                if mine != was {
+                    return Err(format!(
+                        "{path} was changed by hand and this call changes {label} too; nothing changed"
+                    ));
+                }
+                take.insert(label, n);
+            }
+            absorbed.insert(path);
+        }
+        if !take.is_empty() {
+            root = l.repo.graph_edit(&root, take).map_err(|e| e.to_string())?;
+        }
+    }
     let drawn = match &old {
         Some(o) => artifacts::redraw(&mut l.repo, o, root),
         None => artifacts::draw(&mut l.repo, root),
@@ -194,10 +330,26 @@ fn draw_and_place(
     if !l.has_room(0) {
         return Err("the store is full (--max-store); nothing changed".into());
     }
-    let mut p = plan(l, graph, old.as_ref(), &new, guard)?;
+    let keep = mode != HandEdits::Replace;
+    let mut p = plan(l, graph, old.as_ref(), &new, how.guard, &absorbed, keep)?;
+    p.absorbed = absorbed.into_iter().collect();
+    if keep && !p.replaced.is_empty() {
+        let list: Vec<String> = p
+            .replaced
+            .iter()
+            .map(|path| match why.get(path) {
+                Some(w) => format!("{path} ({w})"),
+                None => path.clone(),
+            })
+            .collect();
+        return Err(format!(
+            "changed since the last draw, and this draw would replace: {}; nothing changed (overwrite: true replaces them)",
+            list.join("; ")
+        ));
+    }
     let edits = std::mem::take(&mut p.edits);
     let n = edits.len();
-    l.apply_edits(edits, &format!("{what} {graph}"))?;
+    l.apply_edits(edits, &format!("{} {graph}", how.what))?;
     Ok(answer(graph, &work, &p, n, old_root.is_some()))
 }
 
@@ -215,10 +367,22 @@ fn answer(graph: &str, w: &Work, p: &Plan, edits: usize, had: bool) -> String {
     for path in &p.removed {
         out.push(format!("removed {path} (its artifact is gone)"));
     }
+    if !p.absorbed.is_empty() {
+        out.push(format!(
+            "took changes made by hand into the chain: {}",
+            p.absorbed.join(", ")
+        ));
+    }
     if !p.replaced.is_empty() {
         out.push(format!(
             "replaced changes made by hand since the last draw: {}",
             p.replaced.join(", ")
+        ));
+    }
+    if !p.kept.is_empty() {
+        out.push(format!(
+            "kept changes made by hand (this draw does not change them): {}",
+            p.kept.join(", ")
         ));
     }
     if !p.left.is_empty() {
@@ -238,7 +402,12 @@ fn answer(graph: &str, w: &Work, p: &Plan, edits: usize, had: bool) -> String {
 
 /// `render`: lower the spec at `spec_path` (or take the graph at `graph`)
 /// and draw it into the tree.
-pub fn render(l: &mut Live, spec_path: Option<&str>, graph: &str) -> Result<String, String> {
+pub fn render(
+    l: &mut Live,
+    spec_path: Option<&str>,
+    graph: &str,
+    overwrite: bool,
+) -> Result<String, String> {
     let graph = graph_path(graph)?;
     let old_root = graph_at(l, &graph)?;
     let mut guard = Vec::new();
@@ -260,7 +429,18 @@ pub fn render(l: &mut Live, spec_path: Option<&str>, graph: &str) -> Result<Stri
         None => old_root
             .ok_or_else(|| format!("{graph}: no chain graph there; give spec to make one"))?,
     };
-    draw_and_place(l, &graph, old_root, root, &guard, "rendered")
+    draw_and_place(
+        l,
+        &graph,
+        old_root,
+        root,
+        Place {
+            guard: &guard,
+            what: "rendered".into(),
+            overwrite,
+            graph_edit: spec_path.is_none(),
+        },
+    )
 }
 
 fn role(label: &str) -> &'static str {
@@ -361,6 +541,8 @@ pub struct NodeEdit {
     pub file: Option<String>,
     pub inputs: Option<String>,
     pub remove: bool,
+    /// E583: replace hand edits whatever the mode.
+    pub overwrite: bool,
 }
 
 /// `render_edit`: change, add or remove one node of the chain graph at
@@ -454,8 +636,12 @@ pub fn edit(l: &mut Live, graph: &str, e: NodeEdit) -> Result<String, String> {
         &graph,
         Some(old_root),
         root,
-        &[],
-        &format!("edited {label} in"),
+        Place {
+            guard: &[],
+            what: format!("edited {label} in"),
+            overwrite: e.overwrite,
+            graph_edit: true,
+        },
     )
 }
 
@@ -490,6 +676,7 @@ pub fn decompose(
     graph: &str,
     to: Option<&str>,
     design: bool,
+    overwrite: bool,
 ) -> Result<String, String> {
     let graph = graph_path(graph)?;
     let path = live::norm(path);
@@ -543,8 +730,12 @@ pub fn decompose(
         &graph,
         old_root,
         root,
-        &[],
-        &format!("decomposed {path} into"),
+        Place {
+            guard: &[],
+            what: format!("decomposed {path} into"),
+            overwrite,
+            graph_edit: true,
+        },
     )
 }
 
@@ -1096,6 +1287,223 @@ spec:
             "{a}"
         );
         assert!(file(&mut s, "checks/b.txt").starts_with("1 defect\ncontrast 2.28"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hand_edits_are_replaced_kept_or_taken_into_the_chain() {
+        use crate::render::HandEdits;
+        let (dir, mut s) = session("hand");
+        s.live.render_tools = true;
+        let style = "<style>\nbody { color: #1a1a1a; }\n</style>";
+        let page = |words: &str| {
+            format!(
+                "<html><head>{style}</head><body>\n<h1>{words}</h1>\n<p>More words.</p>\n</body></html>\n"
+            )
+        };
+        let sg = ("graph", "render/site.graph");
+        for name in ["a", "b"] {
+            let path = format!("site/{name}.html");
+            let html = page(&name.to_uppercase());
+            call(&mut s, "write", &[("path", &path), ("content", &html)]).unwrap();
+            call(
+                &mut s,
+                "render_decompose",
+                &[("path", &path), ("name", name), sg, ("design", "true")],
+            )
+            .unwrap();
+        }
+        let runs = call(&mut s, "render_nodes", &[sg, ("prefix", "src/b_t")]).unwrap();
+        let b_run = runs
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split("  ")
+            .next()
+            .unwrap()
+            .to_string();
+        let ink = |s: &mut Session, from: &str, to: &str| {
+            let css = style.replace("#1a1a1a", from);
+            call(
+                s,
+                "render_edit",
+                &[
+                    sg,
+                    ("node", "src/design_0"),
+                    ("text", &css.replace(from, to)),
+                ],
+            )
+        };
+        let hand = |s: &mut Session, from: &str, to: &str| {
+            let now = file(s, "site/a.html");
+            assert!(now.contains(from), "{now}");
+            call(
+                s,
+                "write",
+                &[("path", "site/a.html"), ("content", &now.replace(from, to))],
+            )
+            .unwrap();
+        };
+        // Replace (the default, E569): the hand edit is replaced and named.
+        hand(&mut s, "<h1>A</h1>", "<h1>A, by hand</h1>");
+        let a = ink(&mut s, "#1a1a1a", "#202020").unwrap();
+        assert!(
+            a.contains("replaced changes made by hand since the last draw: site/a.html"),
+            "{a}"
+        );
+        assert!(!file(&mut s, "site/a.html").contains("by hand"));
+        // Keep: an edit that does not change page a leaves its hand edit;
+        // one that does is refused and nothing changes, unless it says
+        // overwrite.
+        s.live.render_hand_edits = HandEdits::Keep;
+        hand(&mut s, "<h1>A</h1>", "<h1>A, by hand</h1>");
+        let a = call(
+            &mut s,
+            "render_edit",
+            &[sg, ("node", &b_run), ("text", "B, edited")],
+        )
+        .unwrap();
+        assert!(
+            a.contains("wrote site/b.html")
+                && a.contains(
+                    "kept changes made by hand (this draw does not change them): site/a.html"
+                ),
+            "{a}"
+        );
+        assert!(file(&mut s, "site/a.html").contains("A, by hand"));
+        let b_before = file(&mut s, "site/b.html");
+        let e = ink(&mut s, "#202020", "#303030").unwrap_err();
+        assert!(
+            e.contains("this draw would replace: site/a.html") && e.contains("nothing changed"),
+            "{e}"
+        );
+        assert_eq!(file(&mut s, "site/b.html"), b_before);
+        assert!(file(&mut s, "site/a.html").contains("A, by hand"));
+        let css = style.replace("#1a1a1a", "#303030");
+        let a = call(
+            &mut s,
+            "render_edit",
+            &[
+                sg,
+                ("node", "src/design_0"),
+                ("text", &css),
+                ("overwrite", "true"),
+            ],
+        )
+        .unwrap();
+        assert!(a.contains("replaced changes made by hand"), "{a}");
+        assert!(!file(&mut s, "site/a.html").contains("by hand"));
+        // Absorb: the hand edit goes into page a's fragments first, so the
+        // design edit draws over it.
+        s.live.render_hand_edits = HandEdits::Absorb;
+        hand(
+            &mut s,
+            "<p>More words.</p>",
+            "<p class=\"lede\">More words, by hand.</p>",
+        );
+        let a = ink(&mut s, "#303030", "#404040").unwrap();
+        assert!(
+            a.contains("took changes made by hand into the chain: site/a.html")
+                && !a.contains("replaced"),
+            "{a}"
+        );
+        let now = file(&mut s, "site/a.html");
+        assert_eq!(
+            now,
+            page("A").replace("#1a1a1a", "#404040").replace(
+                "<p>More words.</p>",
+                "<p class=\"lede\">More words, by hand.</p>"
+            )
+        );
+        let words = call(&mut s, "render_nodes", &[sg, ("prefix", "src/a_t")]).unwrap();
+        assert!(words.contains("More words, by hand."), "{words}");
+        // The same fragment changed by hand and by the call: refused.
+        hand(&mut s, "<h1>A</h1>", "<h1>A, by hand</h1>");
+        let runs = call(&mut s, "render_nodes", &[sg, ("prefix", "src/a_t")]).unwrap();
+        let a_run = runs
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split("  ")
+            .next()
+            .unwrap()
+            .to_string();
+        let e = call(
+            &mut s,
+            "render_edit",
+            &[sg, ("node", &a_run), ("text", "A, by call")],
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("site/a.html was changed by hand and this call changes")
+                && e.contains("nothing changed"),
+            "{e}"
+        );
+        assert!(file(&mut s, "site/a.html").contains("A, by hand"));
+        call(
+            &mut s,
+            "render_edit",
+            &[sg, ("node", &b_run), ("text", "B, again")],
+        )
+        .unwrap();
+        // A change to the shared stylesheet by hand cannot go back into one
+        // page: kept while no edit draws page a, refused when one does.
+        hand(&mut s, "#404040", "#505050");
+        let a = call(
+            &mut s,
+            "render_edit",
+            &[sg, ("node", &b_run), ("text", "B, third")],
+        )
+        .unwrap();
+        assert!(a.contains("kept changes made by hand"), "{a}");
+        let e = ink(&mut s, "#404040", "#606060").unwrap_err();
+        assert!(
+            e.contains(
+                "site/a.html (a: its stylesheet was changed, and src/design_0 may be shared"
+            ),
+            "{e}"
+        );
+        assert!(file(&mut s, "site/a.html").contains("#505050"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_spec_drawn_chain_keeps_hand_edits_but_does_not_take_them_in() {
+        use crate::render::HandEdits;
+        let (dir, mut s) = session("hand-spec");
+        s.live.render_tools = true;
+        s.live.render_hand_edits = HandEdits::Absorb;
+        project(&mut s);
+        let spec = [
+            ("spec", "render/quarter.yaml"),
+            ("graph", "render/quarter.graph"),
+        ];
+        call(&mut s, "render", &spec).unwrap();
+        let report = file(&mut s, "out/report.html");
+        call(
+            &mut s,
+            "write",
+            &[
+                ("path", "out/report.html"),
+                ("content", &report.replace("Report", "Report, by hand")),
+            ],
+        )
+        .unwrap();
+        call(
+            &mut s,
+            "write",
+            &[
+                ("path", "data/sales.csv"),
+                ("content", &SALES.replace("east,3,2", "east,3,9")),
+            ],
+        )
+        .unwrap();
+        let e = call(&mut s, "render", &spec).unwrap_err();
+        assert!(
+            e.contains("out/report.html (the chain is drawn from a spec; edit its sources)"),
+            "{e}"
+        );
+        assert!(file(&mut s, "out/report.html").contains("by hand"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
