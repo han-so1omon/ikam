@@ -26,7 +26,8 @@
 //! - `GET views` and `GET view?name=V`: kept groups and indexes read from
 //!   `--views FILE` (E361, `dbviews.rs`).
 //! - `GET search?q=TEXT&prefix=P`, `POST vsearch?prefix=VP` and their
-//!   fusion: ranked and vector search (E358, `dbsearch.rs`).
+//!   fusion: ranked and vector search (E358, `dbsearch.rs`); vector
+//!   searches take `filter=F` (E534).
 //!
 //! `GET /db/` lists the databases. Add `format=json` to a scan or a get for
 //! `[["key","value"],...]` (values must be UTF-8: another value is refused
@@ -1561,6 +1562,161 @@ pub(crate) mod tests {
         assert_eq!(status("/db/s/vsearch?prefix=t/&spec=all", &queries[0]), 422);
         append(&[Event::upsert("v/zz", b"abc", "bad")]);
         assert_eq!(status("/db/s/vsearch?prefix=v/&spec=all", &queries[0]), 422);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_filter_keeps_vector_searches_to_passing_items() {
+        // E534: `filter=F` on vsearch and fused search. A cluster index read
+        // whole inside the filter answers as scoring every passing item
+        // does, keys and scores, through appends that change rows and the
+        // filter's keys, for one prefix and two; filtering after search
+        // (no spec) returns only passing items; fused search keeps both
+        // lists to passing items; a filter without vectors is refused.
+        let dir = std::env::temp_dir().join(format!("ikam-e534-serve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let head = "apiVersion: ikam/v1\nkind: Build\nspec:\n";
+        for (name, body) in [
+            (
+                "inside",
+                "  search.vectors: {index: clusters, list_rows: 16, probes: 1000000, rescore: 100000}\n  search.filter: {plan: auto, exact_below: 0, choose: count}\n",
+            ),
+            (
+                "passing",
+                "  search.vectors: {index: clusters, list_rows: 16, probes: 1000000, rescore: 100000}\n  search.filter: {plan: auto, exact_below: 0, choose: count, lists: passing}\n",
+            ),
+            ("exact", "  search.filter.plan: exact\n"),
+        ] {
+            std::fs::write(dir.join(format!("{name}.yaml")), format!("{head}{body}")).unwrap();
+        }
+        let store = ikam_kernel::SharedStore::new(MemStore::default());
+        let st = Server::new(Repo::new(store.clone()), None);
+        for name in ["inside", "passing", "exact"] {
+            let src = crate::searchspec::read(&format!(
+                "{name}={}",
+                dir.join(format!("{name}.yaml")).display()
+            ))
+            .unwrap();
+            st.search
+                .add_spec(crate::searchspec::put(&mut Repo::new(store.clone()), &src).unwrap());
+        }
+        let mut seed = 534u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) % 2001) as f32 / 1000.0 - 1.0
+        };
+        let mut vec8 = || {
+            let v: Vec<f32> = (0..8).map(|_| rnd()).collect();
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            vec_body(&v.iter().map(|x| x / n).collect::<Vec<_>>())
+        };
+        let ct = [("content-type", EVENTS)];
+        let row = |i: usize, v: Vec<u8>, id: &str| {
+            let mark = |p: &str, on: bool| {
+                let k = format!("m/{p}/{i:03}");
+                let id = format!("{id}.{p}");
+                if on {
+                    Event::upsert(&k, b"", &id)
+                } else {
+                    Event::remove(&k, false, &id)
+                }
+            };
+            vec![
+                Event::upsert(&format!("v/{i:03}"), &v, id),
+                mark("odd", i % 2 == 1),
+                mark("x", i % 10 == 3 || i.is_multiple_of(7)),
+            ]
+        };
+        let mut ev = Vec::new();
+        for i in 0..300 {
+            ev.extend(row(i, vec8(), &format!("v{i}")));
+            let text = if i % 3 == 0 {
+                "red apple"
+            } else {
+                "green pear"
+            };
+            ev.push(Event::upsert(
+                &format!("t/{i:03}"),
+                text.as_bytes(),
+                &format!("t{i}"),
+            ));
+        }
+        let append = |ev: &[Event]| {
+            assert_eq!(
+                handle(&st, &req("POST", "/db/s/append", &encode_events(ev), &ct)).status,
+                200
+            )
+        };
+        append(&ev);
+        let queries: Vec<Vec<u8>> = (0..6).map(|_| vec8()).collect();
+        let body = |q: &str, v: &[u8]| {
+            let r = handle(&st, &req("POST", q, v, &[]));
+            assert_eq!(r.status, 200, "{q}: {}", String::from_utf8_lossy(&r.body));
+            r.body
+        };
+        let passes = |key: &str, filters: &[&str]| {
+            let n: usize = key.rsplit('/').next().unwrap().parse().unwrap();
+            filters.iter().all(|f| match *f {
+                "m/odd/" => n % 2 == 1,
+                _ => n % 10 == 3 || n.is_multiple_of(7),
+            })
+        };
+        let same = |round: &str| {
+            for v in &queries {
+                for fs in [&["m/odd/"][..], &["m/x/"], &["m/odd/", "m/x/"]] {
+                    let f: String = fs.iter().map(|f| format!("&filter={f}")).collect();
+                    let q = format!("/db/s/vsearch?prefix=v/&k=10{f}");
+                    let want = body(&format!("{q}&spec=exact"), v);
+                    let keys = keys_of(&Response {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: want.clone(),
+                    });
+                    assert_eq!(keys.len(), 10, "{round} {fs:?}");
+                    assert!(keys.iter().all(|k| passes(k, fs)), "{round} {fs:?}");
+                    assert_eq!(body(&format!("{q}&spec=inside"), v), want, "{round} {fs:?}");
+                    assert_eq!(
+                        body(&format!("{q}&spec=passing"), v),
+                        want,
+                        "{round} {fs:?}"
+                    );
+                    // No spec: after search, only passing items.
+                    let post = keys_of(&handle(&st, &req("POST", &q, v, &[])));
+                    assert!(post.iter().all(|k| passes(k, fs)), "{round} {fs:?}");
+                    // Fused: both lists kept to passing items.
+                    let fq = format!("/db/s/search?q=apple&prefix=t/&vectors=v/&k=10{f}");
+                    for sp in ["", "&spec=exact", "&spec=inside"] {
+                        let got = keys_of(&handle(&st, &req("POST", &format!("{fq}{sp}"), v, &[])));
+                        assert!(!got.is_empty(), "{round} {fs:?}");
+                        assert!(got.iter().all(|k| passes(k, fs)), "{round} {fs:?} {sp}");
+                    }
+                }
+            }
+        };
+        same("built");
+        for round in 0..3 {
+            let mut ev = Vec::new();
+            for j in 0..45 {
+                let id = format!("u{round}.{j}");
+                match j % 3 {
+                    0 => ev.push(Event::remove(
+                        &format!("v/{:03}", (j * 7 + round) % 300),
+                        false,
+                        &id,
+                    )),
+                    1 => ev.extend(row((j * 11 + round) % 300, vec8(), &id)),
+                    _ => ev.extend(row(300 + round * 45 + j, vec8(), &id)),
+                }
+            }
+            append(&ev);
+            same(&format!("round {round}"));
+        }
+        let status = |q: &str| handle(&st, &req("POST", q, &queries[0], &[])).status;
+        assert_eq!(status("/db/s/vsearch?prefix=v/&filter="), 400);
+        assert_eq!(status("/db/s/search?q=apple&prefix=t/&filter=m/odd/"), 400);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

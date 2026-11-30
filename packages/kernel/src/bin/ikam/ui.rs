@@ -12,7 +12,7 @@ use ikam_kernel::{Id, Kind};
 use crate::http::{Request, Response, enc, esc};
 use crate::json::{Json, quote};
 use crate::live::{Live, humantime, norm};
-use crate::{ask, corpus, json as jsonfmt, mcp, serve, text};
+use crate::{ask, corpus, json as jsonfmt, mcp, serve, text, viewspec};
 
 const PREVIEW: usize = 256 * 1024;
 
@@ -52,6 +52,7 @@ pub fn handle(live: &Mutex<Live>, req: &Request) -> Response {
         ),
         ("GET", "log") => log_page(&mut live.lock().unwrap()),
         ("GET", "stats") => stats_page(&live.lock().unwrap()),
+        ("GET", "view") => return view_route(live, req),
         ("GET", "api") => return api(live, rest, req),
         ("POST", "api") => return api(live, rest, req),
         _ => return Response::text(404, "no such page"),
@@ -192,8 +193,13 @@ fn file_page(l: &mut Live, path: Option<&str>, id: Id) -> Result<Response, Strin
     let bytes = l.read(&id)?;
     let mut body = String::new();
     if let Some(path) = path {
+        let draw = if l.view_specs && viewspec::is_view(&bytes) {
+            format!(" · <a href=\"view?path={}\">draw</a>", enc(path))
+        } else {
+            String::new()
+        };
         body += &format!(
-            "<p class=bar>{} bytes · <a href=\"dav/{p}\">download</a> · <a href=\"edit?path={p}\">edit</a> \
+            "<p class=bar>{} bytes · <a href=\"dav/{p}\">download</a> · <a href=\"edit?path={p}\">edit</a>{draw} \
 <button onclick='mv({j})'>move</button> <button onclick='rm({j})'>delete</button></p>",
             bytes.len(),
             p = enc(path),
@@ -539,6 +545,7 @@ fn api(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
                     None => Response::text(200, "nothing to commit"),
                 }
             }
+            ("POST", "view") => return Ok(view_api(live, req)),
             ("POST", "repack") => Response::text(200, live.lock().unwrap().repack()?),
             ("POST", "gc") => Response::text(200, live.lock().unwrap().gc()?),
             ("POST", "fsck") => {
@@ -553,9 +560,202 @@ fn api(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
     r.unwrap_or_else(|e| Response::text(500, e))
 }
 
+const VIEWS_OFF: &str = "view specs are off; start ikam live with --view-specs (E560)";
+
+/// `set.KEY=VALUE` pairs of a query (a page's sliders), and `frame=N`.
+fn view_query(req: &Request) -> (Vec<(String, String)>, Option<usize>) {
+    let mut set = Vec::new();
+    for kv in req.query.split('&') {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        let k = crate::http::decode(k, true);
+        if let Some(key) = k.strip_prefix("set.") {
+            set.push((key.to_string(), crate::http::decode(v, true)));
+        }
+    }
+    let frame = req.param("frame").and_then(|f| f.parse().ok());
+    (set, frame)
+}
+
+fn view_text(l: &mut Live, path: &str) -> Result<String, String> {
+    match l.stat(path)? {
+        Some((Kind::File, id)) => {
+            String::from_utf8(l.read(&id)?.to_vec()).map_err(|_| format!("{path} is not text"))
+        }
+        _ => Err(format!("no file {path}")),
+    }
+}
+
+fn svg_response(d: &viewspec::Drawn) -> Response {
+    Response::new(200)
+        .body("image/svg+xml", d.svg.clone())
+        .with("ETag", format!("\"{}\"", d.key.to_hex()))
+        .with(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'",
+        )
+}
+
+/// `GET view?path=P[&as=svg|vega-lite|spec][&frame=N][&set.KEY=V]...`: a
+/// View file drawn (E560). The page has the drawing, a slider per replay
+/// frame and per knob, and the spec in an editor whose Preview draws the
+/// unsaved text and whose Save writes it back.
+fn view_route(live: &Mutex<Live>, req: &Request) -> Response {
+    let mut l = live.lock().unwrap();
+    if !l.view_specs {
+        return Response::text(404, VIEWS_OFF);
+    }
+    let path = norm(&req.param("path").unwrap_or_default());
+    let (set, frame) = view_query(req);
+    let r = (|| -> Result<Response, String> {
+        let text = view_text(&mut l, &path)?;
+        Ok(match req.param("as").as_deref() {
+            Some("svg") => svg_response(&viewspec::draw(&mut l, &text, &set, frame)?),
+            Some("vega-lite") => Response::new(200).body(
+                "application/json",
+                viewspec::vega_lite(&mut l, &text, &set, frame)?,
+            ),
+            Some("spec") => Response::new(200).body(
+                "text/yaml; charset=utf-8",
+                viewspec::with_values(&text, &set)?,
+            ),
+            Some(other) => return Err(format!("as={other}: svg, vega-lite or spec")),
+            None => view_page(&mut l, &path, &text, &set, frame),
+        })
+    })();
+    r.unwrap_or_else(|e| Response::text(422, e))
+}
+
+fn view_page(
+    l: &mut Live,
+    path: &str,
+    text: &str,
+    set: &[(String, String)],
+    frame: Option<usize>,
+) -> Response {
+    let (chart, controls, title) = match viewspec::draw(l, text, set, frame) {
+        Ok(d) => {
+            let mut c = String::new();
+            if !d.frames.is_empty() {
+                let labels = Json::Arr(d.frames.iter().map(|f| Json::Str(f.clone())).collect());
+                c += &format!(
+                    "<label>replay <input type=range id=frame min=0 max={} value={} data-labels=\"{}\" oninput='redraw()'> \
+<span id=framelabel>{}</span></label>",
+                    d.frames.len() - 1,
+                    d.frame,
+                    esc(&labels.encode()),
+                    esc(&d.frames[d.frame]),
+                );
+            }
+            for k in &d.knobs {
+                c += &format!(
+                    "<label>{} <input type=range class=knob data-key=\"{}\" min={} max={} step={} value={} oninput='this.dataset.moved=1;redraw()'> \
+<output>{}</output></label>",
+                    esc(&k.label),
+                    esc(&k.key),
+                    k.min,
+                    k.max,
+                    k.step,
+                    k.value,
+                    if k.set {
+                        k.value.to_string()
+                    } else {
+                        "auto".into()
+                    },
+                );
+            }
+            for (source, flow, folded, segments) in &d.flows {
+                c += &format!(
+                    "<span class=ev>{}: {flow}, folded {folded} of {segments} log segment(s)</span>",
+                    esc(source)
+                );
+            }
+            (d.svg, c, d.title)
+        }
+        Err(e) => (
+            format!("<p>{}</p>", esc(&e)),
+            String::new(),
+            path.to_string(),
+        ),
+    };
+    let body = format!(
+        "<p class=bar><a href=\"file?path={p}\">{name}</a> · <a href=\"view?path={p}&amp;as=svg\">svg</a> · \
+<a href=\"view?path={p}&amp;as=vega-lite\">vega-lite</a></p>\
+<div id=chart>{chart}</div><div class=bar id=controls>{controls}</div>\
+<details><summary>spec</summary><textarea id=body rows=24>{src}</textarea>\
+<p class=bar><button onclick='preview()'>Preview</button> <button onclick='knobsIn()'>Write the sliders into the spec</button> \
+<button onclick='save({j})'>Save</button></p><pre class=ev>{help}</pre></details>\
+<script>const VIEW={j};{VIEW_SCRIPT}</script>",
+        p = enc(path),
+        name = esc(path),
+        src = esc(text),
+        j = js(path),
+        help = esc(&viewspec::keys_help()),
+    );
+    html(&title, &body)
+}
+
+const VIEW_SCRIPT: &str = r#"
+function sets() {
+  const q = [];
+  for (const k of document.querySelectorAll('.knob')) {
+    if (k.nextElementSibling.value == 'auto' && !k.dataset.moved) continue;
+    k.nextElementSibling.value = k.value;
+    q.push('set.' + encodeURIComponent(k.dataset.key) + '=' + encodeURIComponent(k.value));
+  }
+  const f = document.getElementById('frame');
+  if (f) {
+    document.getElementById('framelabel').textContent = JSON.parse(f.dataset.labels)[f.value];
+    q.push('frame=' + f.value);
+  }
+  return q.join('&');
+}
+async function redraw() {
+  const r = await fetch('view?path=' + encodeURIComponent(VIEW) + '&as=svg&' + sets());
+  document.getElementById('chart').innerHTML = r.ok ? await r.text() : '<p>' + r.status + '</p>';
+}
+async function preview() {
+  const r = await fetch('api/view?path=' + encodeURIComponent(VIEW) + '&' + sets(),
+    {method: 'POST', body: document.getElementById('body').value, headers: {'X-Ikam': '1'}});
+  const t = await r.text();
+  const c = document.getElementById('chart');
+  if (r.ok) c.innerHTML = t; else { c.textContent = t; }
+}
+async function knobsIn() {
+  const r = await fetch('api/view?canon=1&' + sets(),
+    {method: 'POST', body: document.getElementById('body').value, headers: {'X-Ikam': '1'}});
+  const t = await r.text();
+  if (r.ok) document.getElementById('body').value = t; else alert(t);
+}
+"#;
+
+/// `POST api/view[?canon=1][&frame=N][&set.KEY=V]...` with a View spec as
+/// the body: the spec drawn against the served tree without saving it, or
+/// with `canon=1` its text with the values written in.
+fn view_api(live: &Mutex<Live>, req: &Request) -> Response {
+    let mut l = live.lock().unwrap();
+    if !l.view_specs {
+        return Response::text(404, VIEWS_OFF);
+    }
+    let Ok(text) = std::str::from_utf8(&req.body) else {
+        return Response::text(422, "a View spec is UTF-8 text");
+    };
+    let (set, frame) = view_query(req);
+    if req.param("canon").is_some() {
+        return match viewspec::with_values(text, &set) {
+            Ok(t) => Response::new(200).body("text/yaml; charset=utf-8", t),
+            Err(e) => Response::text(422, e),
+        };
+    }
+    match viewspec::draw(&mut l, text, &set, frame) {
+        Ok(d) => svg_response(&d),
+        Err(e) => Response::text(422, e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live::Op;
 
     fn call(live: &Mutex<Live>, method: &str, target: &str, body: &str) -> (u16, Json) {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -577,6 +777,92 @@ mod tests {
             .and_then(Json::as_str)
             .unwrap_or("")
             .to_string()
+    }
+
+    fn send(live: &Mutex<Live>, method: &str, target: &str, body: &str, header: bool) -> Response {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let req = Request {
+            method: method.into(),
+            path: path.into(),
+            query: query.into(),
+            headers: if header {
+                vec![("X-Ikam".into(), "1".into())]
+            } else {
+                Vec::new()
+            },
+            body: body.as_bytes().to_vec(),
+        };
+        handle(live, &req)
+    }
+
+    /// E560: View files are drawn only with `--view-specs`; the page, the
+    /// SVG, the Vega-Lite form, slider values and an unsaved preview.
+    #[test]
+    fn view_specs_over_http() {
+        let dir = std::env::temp_dir().join(format!("ikam-ui-views-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut l = Live::open(dir.to_str().unwrap(), "main").unwrap();
+        l.index_all(false).unwrap();
+        let view = "apiVersion: ikam/v1\nkind: View\nmetadata:\n  name: sales\nspec:\n  title: Units by month\n  \
+            source:\n    s:\n      from: file:data/s.csv\n  mark: bar\n  x: {field: month}\n  y: {field: units}\n  \
+            knob:\n    top: {key: y.max, min: 10, max: 100}\n";
+        l.apply(vec![
+            Op::Put("data/s.csv".into(), b"month,units\njan,4\nfeb,9\n".to_vec()),
+            Op::Put("views/sales.yaml".into(), view.as_bytes().to_vec()),
+        ])
+        .unwrap();
+        let live = Mutex::new(l);
+        let page = |t: &str| String::from_utf8(send(&live, "GET", t, "", false).body).unwrap();
+        // Off: no page, and no draw link on the file.
+        let r = send(&live, "GET", "/view", "", false);
+        assert_eq!(r.status, 404);
+        assert!(String::from_utf8_lossy(&r.body).contains("--view-specs"));
+        assert!(!page("/file?path=views/sales.yaml").contains(">draw<"));
+        live.lock().unwrap().view_specs = true;
+        assert!(page("/file?path=views/sales.yaml").contains("view?path=views/sales.yaml\">draw<"));
+        let p = page("/view?path=views/sales.yaml");
+        assert!(
+            p.contains("<svg")
+                && p.contains("class=knob")
+                && p.contains("<title>Units by month</title>")
+        );
+        let svg = send(
+            &live,
+            "GET",
+            "/view?path=views/sales.yaml&as=svg&set.y.max=50",
+            "",
+            false,
+        );
+        assert_eq!(svg.status, 200);
+        let body = String::from_utf8(svg.body).unwrap();
+        assert!(body.starts_with("<svg") && body.contains(">50<"));
+        assert!(svg.headers.iter().any(|(k, _)| k == "ETag"));
+        let vl = page("/view?path=views/sales.yaml&as=vega-lite");
+        assert!(
+            vl.contains("vega-lite/v6.json") && vl.contains("\"field\":\"units\""),
+            "{vl}"
+        );
+        let spec = page("/view?path=views/sales.yaml&as=spec&set.y.max=50");
+        assert!(spec.contains("y.max: 50"));
+        // A preview draws the posted text, which needs X-Ikam; nothing is saved.
+        let edited = view.replace("Units by month", "Units, edited");
+        assert_eq!(send(&live, "POST", "/api/view", &edited, false).status, 403);
+        let pre = send(&live, "POST", "/api/view", &edited, true);
+        assert_eq!(pre.status, 200);
+        assert!(
+            String::from_utf8(pre.body)
+                .unwrap()
+                .contains(">Units, edited<")
+        );
+        assert!(page("/view?path=views/sales.yaml&as=svg").contains(">Units by month<"));
+        let bad = send(
+            &live,
+            "POST",
+            "/api/view",
+            &view.replace("mark: bar", "mark: pie"),
+            true,
+        );
+        assert_eq!(bad.status, 422);
     }
 
     /// E360: drafts, commit messages, history and reads at a commit over
