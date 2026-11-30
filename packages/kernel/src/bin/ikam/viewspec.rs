@@ -461,10 +461,10 @@ impl Design {
         if token == "font.family" {
             safe_font(&text_of(&v).unwrap_or_default())?;
         }
-        if let Value::Num(n) = v {
-            if n < 0.0 || n > 10_000.0 {
-                return Err(format!("{token}: {n} is out of range"));
-            }
+        if let Value::Num(n) = v
+            && !(0.0..=10_000.0).contains(&n)
+        {
+            return Err(format!("{token}: {n} is out of range"));
         }
         self.tokens.insert(token.into(), v);
         Ok(())
@@ -685,12 +685,10 @@ impl Cell {
         if s.bytes()
             .all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b))
             && s.bytes().any(|b| b.is_ascii_digit())
+            && let Ok(n) = s.parse::<f64>()
+            && n.is_finite()
         {
-            if let Ok(n) = s.parse::<f64>() {
-                if n.is_finite() {
-                    return Cell::Num(n);
-                }
-            }
+            return Cell::Num(n);
         }
         Cell::Text(s.to_string())
     }
@@ -993,8 +991,11 @@ struct Fold {
     rows: Table,
     at: BTreeMap<String, usize>,
     order: Vec<(String, Cell)>,
-    acc: BTreeMap<String, (f64, Vec<f64>, Vec<(f64, f64)>)>,
+    acc: BTreeMap<String, Acc>,
 }
+
+/// A group's running count, its sums and its (sum, count) means.
+type Acc = (f64, Vec<f64>, Vec<(f64, f64)>);
 
 impl Fold {
     fn add(&mut self, seg: Table, p: Option<&Projection>) {
@@ -1903,10 +1904,10 @@ fn prepare(
                     })
                 })
                 .collect();
-            if let Some((Kind::File, now)) = live.stat(&path)? {
-                if vs.last().map(|(_, id)| *id) != Some(now) {
-                    vs.push(("now (not committed)".into(), now));
-                }
+            if let Some((Kind::File, now)) = live.stat(&path)?
+                && vs.last().map(|(_, id)| *id) != Some(now)
+            {
+                vs.push(("now (not committed)".into(), now));
             }
             if vs.len() > MAX_VERSIONS {
                 vs.drain(..vs.len() - MAX_VERSIONS);
