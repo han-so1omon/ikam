@@ -11,10 +11,14 @@
 //!   array of numbers. The server holds no embedding model: the client
 //!   embeds rows and queries with its own.
 //! - `POST /db/NAME/search?q=TEXT&prefix=P&vectors=VP[&k=N][&alpha=A]
-//!   [&fuse=rrf]`, the query vector as body: both lists fused, convex
-//!   with `A` on the keyword list (default `fusion::DEFAULT_ALPHA`), or
-//!   reciprocal rank fusion. A row `P` + `S` and a vector `VP` + `S` are
-//!   the same item.
+//!   [&fuse=rrf|dbsf]`, the query vector as body: both lists fused, convex
+//!   with `A` on the keyword list (default `fusion::DEFAULT_ALPHA`),
+//!   reciprocal rank fusion or (E535) distribution-based score fusion. A
+//!   row `P` + `S` and a vector `VP` + `S` are the same item. A search
+//!   spec's `search.fusion.*` keys (E535) set the method, its weights, how
+//!   deep each list is read and a window of fused rows scored again with
+//!   their exact vector scores; `fuse=` and `alpha=` win over them, and
+//!   the default spec fuses as no spec does.
 //!
 //! Answers are `[{"key":"...","score":S},...]`, best first, at the head
 //! (no `at=`). An index is built on the first query of its database and
@@ -49,15 +53,28 @@
 //! one per database, prefix and the keys that change it. It is not kept
 //! across restarts (one is built again). A spec that leaves vectors to the
 //! server's index, or no spec, searches vectors as before.
+//!
+//! E534: `vsearch` and fused `search` take `filter=F`, repeated for more
+//! than one: only items whose suffix is under every `F` are returned (a
+//! vector `VP` + S passes when `F` + S is set; empty marker rows file items
+//! under a value). How is the spec's `search.filter.*` (`ikam_kernel::
+//! filters`): by default `post`, the top `k` times `widen_cap` (8) kept
+//! where they pass; `exact` and `auto` as the spec says, `auto` searching
+//! inside the filter only on a cluster index (on the server's own index it
+//! is `post` when more than `exact_below` pass). Fused search keeps the
+//! keyword list to passing rows the same way as `post`. Without `filter=`
+//! nothing changes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use ikam_kernel::bm25::{Bm25Live, Bm25Spec};
 use ikam_kernel::clusters::{ClusterIndex, ClusterSpec, Clusters, Codes};
+use ikam_kernel::filters::{Filter, FilterSpec, Plan};
+use ikam_kernel::fusion::{FusionSpec, Method};
 use ikam_kernel::hnsw::HnswIndex;
 use ikam_kernel::rotq::RotqIndex;
-use ikam_kernel::{Db, Error, Repo, Store, fusion, vectors};
+use ikam_kernel::{Db, Error, Repo, Store, vectors};
 
 use crate::http::{Request, Response};
 use crate::json::{self, Json, quote};
@@ -65,9 +82,6 @@ use crate::searchspec::Loaded;
 
 /// The most rows one query may ask for.
 const MAX_K: usize = 1000;
-
-/// Rows taken from each list before fusing.
-const FUSE_DEPTH: usize = 100;
 
 /// HNSW settings E332 suggests: m 16, ef_build 100, search beam 80.
 const HNSW_M: usize = 16;
@@ -632,6 +646,38 @@ impl Kept {
         }
         Ok(kept.vecs.top(q, k, dim))
     }
+
+    /// E534: `vector_top` among the items passing `f`, on the server's own
+    /// index, which is not read a list at a time: `Exact`, and `Auto` with
+    /// at most `exact_below` passing, score the passing rows (none of them
+    /// from the index); `Post`, and `Auto` with more passing, keep what
+    /// passes of the index's top `k` times `widen_cap`.
+    #[allow(clippy::too_many_arguments)]
+    fn vector_filtered<S: Store>(
+        &self,
+        r: &Repo<S>,
+        name: &str,
+        vp: &str,
+        db: &Db,
+        q: &[f32],
+        k: usize,
+        f: &Filter,
+        fs: &FilterSpec,
+    ) -> Result<Vec<(String, f32)>, Response> {
+        let exact = match fs.plan {
+            Plan::Post => false,
+            Plan::Exact => true,
+            Plan::Auto => r.filter_count(db, f).map_err(fail)? <= fs.exact_below,
+        };
+        if exact {
+            // Rows not of the query's length are left out, unread by an
+            // index.
+            return Ok(r.vectors_filtered_exact(db, vp, f, q, k).map_err(fail)?.0);
+        }
+        let wide = k.saturating_mul(fs.widen_cap.max(1));
+        let got = self.vector_top(r, name, vp, db, q, wide)?;
+        r.filter_keep(db, f, vp, got, k).map_err(fail)
+    }
 }
 
 /// A search request's parameters.
@@ -645,6 +691,9 @@ pub struct Query {
     vsearch: bool,
     /// The search spec named by `spec=` (E501).
     spec: Option<String>,
+    /// E534: the items a vector search keeps to (`filter=F`, repeated:
+    /// under every one).
+    filter: Option<Filter>,
 }
 
 impl Query {
@@ -665,6 +714,21 @@ impl Query {
             None => None,
         };
         let spec = req.param("spec");
+        let fs = req.params("filter");
+        let filter = if fs.is_empty() {
+            None
+        } else {
+            Some(
+                Filter::new(fs)
+                    .map_err(|_| Response::text(400, "filter=F is a key prefix, not empty"))?,
+            )
+        };
+        if filter.is_some() && vectors.is_none() {
+            return Err(Response::text(
+                400,
+                "filter= is for vector searches: vsearch, or search with vectors=",
+            ));
+        }
         Ok(Query {
             k,
             prefix,
@@ -672,6 +736,7 @@ impl Query {
             vectors,
             vsearch,
             spec,
+            filter,
         })
     }
 
@@ -709,14 +774,48 @@ impl Kept {
         req: &Request,
     ) -> Response {
         let fused = q.vectors.is_some() && !q.vsearch;
-        let depth = if fused { FUSE_DEPTH.max(q.k) } else { q.k };
+        // E535: the spec's fusion, `fuse=` and `alpha=` over it. `alpha=`
+        // is read with convex and dbsf only: with rrf it never was.
+        let mut fusion = spec.map_or(FusionSpec::default(), |l| l.fusion);
+        if fused {
+            if let Some(m) = req.param("fuse") {
+                fusion.method = match Method::from_name(&m) {
+                    Some(m) => m,
+                    None => return Response::text(400, "fuse=convex, fuse=rrf or fuse=dbsf"),
+                };
+            }
+            if fusion.method != Method::Rrf {
+                match req.param("alpha").map(|a| a.parse::<f32>()) {
+                    None => {}
+                    Some(Ok(a)) if (0.0..=1.0).contains(&a) => fusion.alpha = a,
+                    Some(_) => return Response::text(400, "alpha is 0 to 1"),
+                }
+            }
+            fusion.depth = fusion.depth.max(q.k);
+        }
+        let depth = if fused { fusion.depth } else { q.k };
         let plain = Bm25Spec::default();
         let s = spec.map_or(&plain, |l| &l.spec);
+        // E534: how a filter is searched (post unless the spec says).
+        let fs = spec.map_or(FilterSpec::default(), |l| l.filter);
+        let wide = depth.saturating_mul(fs.widen_cap.max(1));
         let keyword = match (&bm25, &q.q) {
-            (Some(v), Some(text)) => match r.bm25_live_search_spec(v, text, depth, s) {
-                Ok(l) => l,
-                Err(e) => return fail(e),
-            },
+            (Some(v), Some(text)) => {
+                // A filter keeps the keyword list to passing rows too, after
+                // search.
+                let at = if q.filter.is_some() { wide } else { depth };
+                let l = match r.bm25_live_search_spec(v, text, at, s) {
+                    Ok(l) => l,
+                    Err(e) => return fail(e),
+                };
+                match &q.filter {
+                    None => l,
+                    Some(f) => match r.filter_keep(db, f, &q.prefix, l, depth) {
+                        Ok(l) => l,
+                        Err(e) => return fail(e),
+                    },
+                }
+            }
             _ => Vec::new(),
         };
         let Some((vp, qv)) = &q.vectors else {
@@ -730,14 +829,26 @@ impl Kept {
                         format!("the query has {} numbers, rows {}", qv.len(), idx.dim()),
                     );
                 }
-                match idx.search(r, db, qv, depth, cs) {
+                let got = match &q.filter {
+                    None => idx.search(r, db, qv, depth, cs),
+                    Some(f) => idx
+                        .search_filtered(r, db, vp, qv, depth, cs, f, &fs)
+                        .map(|x| x.0),
+                };
+                match got {
                     Ok(l) => l,
                     Err(e) => return fail(e),
                 }
             }
-            _ => match self.vector_top(r, name, vp, db, qv, depth) {
-                Ok(l) => l,
-                Err(resp) => return resp,
+            _ => match &q.filter {
+                None => match self.vector_top(r, name, vp, db, qv, depth) {
+                    Ok(l) => l,
+                    Err(resp) => return resp,
+                },
+                Some(f) => match self.vector_filtered(r, name, vp, db, qv, depth, f, &fs) {
+                    Ok(l) => l,
+                    Err(resp) => return resp,
+                },
             },
         };
         if q.vsearch {
@@ -750,21 +861,26 @@ impl Kept {
                 Some((format!("{}{}", q.prefix, key.strip_prefix(vp.as_str())?), s))
             })
             .collect();
-        let fused = match req.param("fuse").as_deref() {
-            Some("rrf") => {
-                let keys = |l: &[(String, f32)]| l.iter().map(|x| x.0.clone()).collect();
-                fusion::rrf(&[keys(&keyword), keys(&near)], 60.0)
-            }
-            Some("convex") | None => {
-                let alpha = match req.param("alpha").map(|a| a.parse::<f32>()) {
-                    None => fusion::DEFAULT_ALPHA,
-                    Some(Ok(a)) if (0.0..=1.0).contains(&a) => a,
-                    Some(_) => return Response::text(400, "alpha is 0 to 1"),
-                };
-                fusion::convex(&keyword, &near, alpha)
-            }
-            Some(_) => return Response::text(400, "fuse=convex or fuse=rrf"),
+        // The window's rows the vector list missed are scored by their own
+        // vectors, read in one call; the keyword list is not filled (the
+        // live view keeps no score by row).
+        let fill = |keys: &[String]| -> Result<Vec<Option<f32>>, Error> {
+            let at = |k: &String| Some(format!("{vp}{}", k.strip_prefix(q.prefix.as_str())?));
+            let want: BTreeSet<String> = keys.iter().filter_map(at).collect();
+            let rows: HashMap<String, Vec<f32>> = (r.db_get_many(db, &want)?.into_iter())
+                .filter_map(|(key, v)| f32s(&v).map(|v| (key, v)))
+                .collect();
+            Ok(keys
+                .iter()
+                .map(|k| {
+                    let v = rows.get(&at(k)?)?;
+                    (v.len() == qv.len()).then(|| vectors::dot_lanes(qv, v))
+                })
+                .collect())
         };
-        hits(&fused, q.k)
+        match fusion.fuse_filled(&keyword, &near, None, Some(&fill)) {
+            Ok(fused) => hits(&fused, q.k),
+            Err(e) => fail(e),
+        }
     }
 }

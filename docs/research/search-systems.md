@@ -18,7 +18,7 @@ What do Kosha, turbopuffer, OpenSearch and similar engines do that ikam's search
 
 - **BM25** (`bm25.rs`): Lucene's idf, `K1` 0.9 and `B` 0.4, or other weights per query (E349; search specs, E501, unmerged). The whole index stores postings as row-number deltas and tf. `Bm25View` keeps one graph node per term whose postings content is `{ key tf dl }` sorted by key. `Bm25Live` adds a delta graph folded into the base past `merge_rows` (E329). Every posting of every query term is scored; there is no WAND or MaxScore.
 - **Vectors** (`vectors.rs`, `hnsw.rs`): an IVF view with int8 codes, exact rescoring of the best `rescore`, and centroids that stay as trained (E253, E325); HNSW in memory with optional int8 codes (E332, E334); exact scoring below about 20,000 rows. Embeddings are cached by content id (E255).
-- **Fusion** (`fusion.rs`): `convex` (min-max, alpha) and `rrf` (k). The served fused route takes the top 100 of each list (`FUSE_DEPTH` in `dbsearch.rs`).
+- **Fusion** (`fusion.rs`): `convex` (min-max, alpha) and `rrf` (k). The served fused route takes the top 100 of each list (`FUSE_DEPTH` in `dbsearch.rs`; since E535 a spec's `search.fusion.depth`, 100 by default).
 - **Storage:** content-addressed objects and refs moved by compare-and-swap, on files, packs or key-value engines (`backends.rs`).
 
 ## Sources read
@@ -94,15 +94,16 @@ Each would be a search-spec field (E501), off by default with today's results bi
 - Result: 56 bytes a row at 384. At 16 probes, int8's recall needs 100 rescored on LSA text vectors (0.971 against 0.974, 4.7 against 8.1 ms, 43% of the bytes read) and 200 on E389's rows (0.985 both, 15.4 against 19.3 ms); with int8's 20 rescored, recall falls 0.1 to 0.45. 256-wide vectors lose a little more at 100 rescored, nothing at 200. The store holds 25% more, since the int8 lists stay for splits and merges. The RaBitQ paper itself was not read.
 - Status: kept as an option, off by default. Open: keeping only the 1-bit codes (lists a seventh of the bytes; splits would read exact rows), the popcount scorer in the index (3 to 33% faster in flat scans), and real embeddings on the Mac.
 
-**H5. Filters planned per query (sources 1, 2, 4; exp/259 note, hypothesis 6).** Planned as **E534**.
-- Change: `search.filter.plan: post | auto | exact`, with `exact_below` and `widen_cap` thresholds and a per-list bitmap of each filter value.
-- Expected: recall@10 near exact from 50% down to 0.1% of rows passing, where post-filtering falls toward zero.
-- Status: open.
+**H5. Filters planned per query (sources 1, 2, 4; exp/259 note, hypothesis 6).** Measured in **E534**.
+- Change: `search.filter.plan: post | exact | auto` (default `post`), with `exact_below`, `choose: count | bytes`, `widen_cap` and `lists: nearest | passing`; a filter is one or more key prefixes that must all hold, given to `vsearch` and fused `search` as `filter=`. `auto` scores the passing rows exactly when few pass or when their vectors are no more bytes than the codes a search inside would read, else searches E532's cluster index with wider probes, admitting only passing rows. The planned per-list bitmaps were not stored: `lists: passing` finds the lists holding a passing row from the index's graph of rows instead.
+- Result: on E389's rows (200,000), recall@10 0.989 to 1.000 from 50% to 0.1% passing, where `post` falls from 0.991 and 0.906 to 0.009; 2.5 times `post`'s time at half the rows, 9.7 times at 10%, 1.6 times at 1% and 5 times faster at 0.1%. On LSA text vectors (11,000) all plans but `post` reach 1.000, faster than `post` below 10%. Wider probes alone fall to 0.90 at 0.1%; a fixed count of 2,000 chose the slower plan at 2,073 rows, while the bytes rule chose the faster plan, or one within 15% of it with full recall, at every share.
+- Status: kept as an option, off by default. Open: per-list bitmaps stored with the lists, conditions other than prefixes, 1M rows and real vectors on the Mac.
 
-**H6. More fusion methods and a rescore window (sources 1, 2, 4; exp/259 note, hypothesis 5).** Planned as **E535**.
-- Change: `search.fusion.method: convex | rrf | dbsf | weighted-rrf`, with `weights`, `rrf_k`, `depth` (today's fixed 100) and `search.rank.rescore_window`.
+**H6. More fusion methods and a rescore window (sources 1, 2, 4; exp/259 note, hypothesis 5).** Measured in **E535**.
+- Change: `search.fusion.method: convex | rrf | dbsf` (rrf weighted by `alpha`, which replaces the planned `weighted-rrf` and `weights`), with `alpha`, `rrf_k`, `depth` (the old fixed 100) and `window` (in place of `search.rank.rescore_window`). The default fuses as before, byte for byte.
 - Expected: one DBSF or weighted-RRF setting lands closer to each task's tuned convex result than one alpha did in E259.
-- Status: open.
+- Result: on 12,000 PyPI READMEs with LSA vectors (weak against BM25), the weight mattered far more than the method: best alpha 0.6 to 0.9, and one convex alpha (0.9) came within 0.009 nDCG@10 of each case's tuned convex, as close as one DBSF setting (0.010) and closer than weighted RRF (0.019). Depth and a window moved means by 0.006 or less.
+- Status: kept as an option; with real embeddings (the Mac) still open.
 
 **H7. Fewer round trips on a cold query (sources 1, 2, 7; `store-backends.md` S6, S9).**
 - Change: a small footer object per index view (term ranges, list offsets, centroids) named in the view's root, and ranged reads with verified ranges.

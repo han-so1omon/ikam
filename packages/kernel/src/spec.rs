@@ -335,15 +335,31 @@ pub enum SpecKind {
     Case,
     /// A resolved spec: what locking writes.
     Lock,
+    /// A chart or a table drawn from sources (E560, `ikam live
+    /// --view-specs`): drawn, not locked.
+    View,
+    /// Design tokens (colors, type, spacing) that views are drawn with
+    /// (E560).
+    Design,
+    /// A data output: an append-only log and the projections kept over it,
+    /// which views draw (E560, E564).
+    Output,
+    /// A render chain (E566, `artifacts.rs`): artifacts drawn from
+    /// fragments by steps; lowered to a graph and drawn, not locked.
+    Render,
 }
 
 impl SpecKind {
-    const ALL: [(SpecKind, &'static str); 5] = [
+    const ALL: [(SpecKind, &'static str); 9] = [
         (SpecKind::Build, "Build"),
         (SpecKind::Load, "Load"),
         (SpecKind::Template, "Template"),
         (SpecKind::Case, "Case"),
         (SpecKind::Lock, "Lock"),
+        (SpecKind::View, "View"),
+        (SpecKind::Design, "Design"),
+        (SpecKind::Output, "Output"),
+        (SpecKind::Render, "Render"),
     ];
 
     pub fn name(self) -> &'static str {
@@ -392,7 +408,7 @@ const MAX_NEST: usize = 64;
 fn envelope_hint() -> Error {
     Error::Spec(format!(
         "a spec starts with apiVersion: {API_VERSION} and a kind (Build, Load, \
-         Template or Case), then its keys under spec:"
+         Template, Case, View, Design or Output), then its keys under spec:"
     ))
 }
 
@@ -440,7 +456,10 @@ impl Spec {
             Some(Node::Scalar(k, _, line)) => SpecKind::parse(&k).ok_or_else(|| {
                 bad(
                     line,
-                    format!("kind {k} is not one of Build, Load, Template, Case, Lock"),
+                    format!(
+                        "kind {k} is not one of Build, Load, Template, Case, Lock, View, \
+                         Design, Output, Render"
+                    ),
                 )
             })?,
             Some(n) => return Err(bad(n.line(), "kind is a word such as Build")),
@@ -1170,6 +1189,21 @@ pub fn lock_with<S: Store>(
     if head.kind == SpecKind::Template {
         return Err(Error::Spec(
             "a Template is filled in by a spec that uses it, not locked itself".into(),
+        ));
+    }
+    if matches!(
+        head.kind,
+        SpecKind::View | SpecKind::Design | SpecKind::Output
+    ) {
+        return Err(Error::Spec(format!(
+            "a {} is read where it is drawn (E560), not locked",
+            head.kind.name()
+        )));
+    }
+    if head.kind == SpecKind::Render {
+        return Err(Error::Spec(
+            "a Render spec is lowered to a chain graph and drawn (artifacts.rs), not locked"
+                .into(),
         ));
     }
 

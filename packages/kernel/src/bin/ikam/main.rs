@@ -25,9 +25,11 @@ mod http;
 mod json;
 mod live;
 mod mcp;
+mod mcpspec;
 mod netcmd;
 mod searchspec;
 mod serve;
+mod viewspec;
 mod text;
 mod tokens;
 mod ui;
@@ -112,7 +114,7 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
        [--allow-host NAME]... [--log-requests] [--public]
        [--max-body BYTES] [--max-store BYTES] [--max-conns N] [--gc-every N]
        [--deferred-sync] [--no-object-templates] [--passage-index] [--keep-on-hangup]
-       [--rank-files] [--file-vectors PREFIX] [--edit-journal]
+       [--rank-files] [--file-vectors PREFIX] [--edit-journal] [--view-specs]
                                    run REF (default main) as a live filesystem:
                                    WebDAV at http://127.0.0.1:PORT/dav/ (mount it
                                    in Finder: Go > Connect to Server), a web page
@@ -158,6 +160,10 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    Ask, /api/ask, the passages tool) from an
                                    index of words kept as files change: same
                                    answers, more memory (E378, off).
+                                   --view-specs draws files of kind View (charts
+                                   and tables from data in the tree, styled by a
+                                   Design, replayed by field or by commit) at
+                                   /view?path=P, with a spec editor (E560, off).
   passwd USER                      read a password from stdin, print the
                                    IKAM_AUTH line for it
   token                            a new host token (E363): the config's
@@ -165,8 +171,8 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
   write PATH [FILE|-]              store FILE (or stdin) at PATH in REF, commit
   rm PATH | mkdir PATH             remove a file or folder / make a folder in REF
   mv FROM TO | cp FROM TO          rename or copy a file or folder in REF
-  mcp [--passage-index] [--rank-files] [--file-vectors PREFIX] [--skills [PATH]]
-      [--write-frames[=seeds]]
+  mcp [--passage-index] [--rank-files] [--rank-paths] [--file-vectors PREFIX]
+      [--skills [PATH]] [--write-frames[=seeds]] [--spec FILE]
                                    the store as tools for an AI agent: a Model
                                    Context Protocol server on stdin/stdout (list,
                                    read, search, write, edit, commit with a
@@ -189,6 +195,11 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    found by a sketch index (=seeds: the seed
                                    index); smaller between repacks, slower
                                    writes (E460, E461, off)
+                                   --rank-paths has `rank` read each file's path
+                                   as words too (E553, off)
+                                   --spec FILE sets these from a build spec in
+                                   YAML (mcp.index.passages, mcp.rank.files,
+                                   mcp.rank.paths, mcp.write.frames; E555)
   search TEXT                      files of REF whose text contains TEXT (also the
                                    text inside docx, xlsx, pdf and tar members)
   ask QUESTION [--llm]             the passages of REF that answer QUESTION best;
@@ -1066,11 +1077,18 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
         Some("mcp") => {
             drop(repo);
             let stdin = std::io::stdin();
-            let passage_index = args.iter().any(|a| a == "--passage-index");
             let mut rest = args.to_vec();
-            let rank = mcp::RankFlags::take(&mut rest)?;
+            // E555: settings from a spec; a flag turns its setting on too.
+            let spec = mcpspec::take(&mut rest)?.unwrap_or_default();
+            let passage_index = spec.passages || rest.iter().any(|a| a == "--passage-index");
+            let mut rank = mcp::RankFlags::take(&mut rest)?;
+            rank.rank_files |= spec.rank_files;
+            rank.rank_paths |= spec.rank_paths;
             let skills = mcp::take_skills(&mut rest);
-            let frames = mcp::take_write_frames(&mut rest)?;
+            let frames = mcp::take_write_frames(&mut rest)?.or(spec.frames);
+            if !spec.id.is_empty() {
+                say!("mcp spec {}", spec.id);
+            }
             mcp::run(
                 store_dir,
                 &refname,
@@ -1243,6 +1261,9 @@ fn live_cmd(
     let before = args.len();
     args.retain(|a| a != "--passage-index");
     let passage_index = args.len() != before;
+    let before = args.len();
+    args.retain(|a| a != "--view-specs");
+    let view_specs = args.len() != before;
     let rank = mcp::RankFlags::take(&mut args)?;
     let before = args.len();
     args.retain(|a| a != "--public");
@@ -1289,6 +1310,7 @@ fn live_cmd(
         }
     }
     l.llm = llm;
+    l.view_specs = view_specs;
     if llm && !ask::key_available() {
         say!("--llm: ANTHROPIC_API_KEY is not set; questions will show sources only");
     }

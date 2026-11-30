@@ -1,0 +1,32 @@
+# E543: E541's graph as a labeled search task. Each Stacks statement that
+# a Lean declaration formalizes is a query over every declaration of the
+# library, and the other way round; a sample of statements is a query for
+# the statements their proofs cite. `local:` paths resolve against the
+# folder the example is given (see examples/e543_stacks_search.rs);
+# nothing here names a machine or a download.
+apiVersion: ikam/v1
+kind: Load
+spec:
+  # A checkout of the Stacks Project (GFDL 1.2), each tag a range of its
+  # chapter (E541's faster default for this corpus).
+  source.stacks.from: corpus:local:stacks-project
+  source.stacks.as: tagged-text
+  source.stacks.spans: range
+  source.stacks.at: stacks/text
+  # Axiom's Lean Stacks library (Apache-2.0): every declaration, tagged or
+  # not, with its doc comment, so the untagged ones are in the pool.
+  source.lean.from: corpus:local:lean
+  source.lean.as: lean-tags
+  source.lean.root: StacksCore
+  source.lean.decls: all
+  source.lean.docs: true
+  source.lean.needs: [stacks]
+  source.lean.at: stacks/joined
+  # How the tasks are read and ranked. Each key has a default; the ones
+  # below are written out to show where a run changes them.
+  search.decl.texts: [whole, signature]
+  search.split.stem: porter
+  search.depth: 1000
+  search.alpha: 0.7
+  search.graph.beta: 0.2
+  search.cite.every: 10
