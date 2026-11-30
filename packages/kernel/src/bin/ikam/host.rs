@@ -25,6 +25,17 @@
 //!   is seconds from now.
 //! - `GET /shares`, `POST /shares/revoke?name=`, `POST /shares/accept?name=`
 //!   (source owner; accept merges a proposal branch into the project).
+//! - E582: `GET /shares/proposals` (source owner) lists each proposal
+//!   branch: the share's name, who it was issued to (if it is still
+//!   logged), the branch's head, whether it waits (is not yet in the
+//!   project's ref) and the paths it changes (`+`, `-`, `~`) against the
+//!   project's ref. `POST /shares/reject?name=` deletes a proposal branch.
+//!   `/shares/issue` refuses (409) a name whose proposal waits unless the
+//!   share is issued again to the same project, so a re-issued name never
+//!   hands one project's unreviewed proposal to another's accept. `GET
+//!   /from/` on a receiving project (read role) lists the shares other
+//!   projects have issued to it that it may use now: source, name, right,
+//!   scope and expiry.
 //! - `/from/SOURCE/SHARE/ACTION` on the receiving project: `files`,
 //!   `read?path=[&range=A-B]`, `search?q=`, `records?start=&end=` (pairs
 //!   `[key, value]`; a value that is not UTF-8 is `{"base64":"..."}`, E434),
@@ -880,6 +891,19 @@ impl Host {
             }
             return match (req.method.as_str(), rest) {
                 ("GET", "" | "/") => self.list(p),
+                ("GET", "/proposals") => self.proposals(p),
+                ("POST", "/reject") => {
+                    let name = req.param("name").unwrap_or_default();
+                    let mut l = p.live.lock().unwrap();
+                    match l.repo.share_reject(&name) {
+                        Ok(true) => {
+                            l.log(format!("rejected the proposal on {name}"));
+                            Response::text(200, format!("rejected the proposal on {name}"))
+                        }
+                        Ok(false) => Response::text(404, "no such proposal"),
+                        Err(e) => Response::text(500, e.to_string()),
+                    }
+                }
                 ("POST", "/issue") => self.issue(p, req),
                 ("POST", "/revoke") => {
                     let name = req.param("name").unwrap_or_default();
@@ -894,6 +918,9 @@ impl Host {
             };
         }
         if let Some(rest) = req.path.strip_prefix("/from/") {
+            if rest.is_empty() && matches!(req.method.as_str(), "GET" | "HEAD") {
+                return self.inbound(p);
+            }
             return self.from(p, role, req, rest);
         }
         let admin = post && matches!(req.path.as_str(), "/api/repack" | "/api/gc" | "/api/fsck");
@@ -994,6 +1021,15 @@ impl Host {
             l.flush(true)?;
             // E580: the project's own ref, never a draft that is open.
             let commit = home_head(&l)?.ok_or("the project has no commit yet")?;
+            // E582: a waiting proposal stays with the project it came from.
+            let waiting = waiting_proposal(&mut l, &name)?;
+            let same = l.repo.share_named(&name).map_err(|e| e.to_string())?;
+            if waiting && same.is_none_or(|s| s.to != to) {
+                return Ok(Response::text(
+                    409,
+                    format!("a proposal waits on {name}; accept or reject it first"),
+                ));
+            }
             let scope = parse_scope(&mut l, &param("scope")?)?;
             let share = Share {
                 name,
@@ -1016,6 +1052,87 @@ impl Host {
             ])))
         })();
         r.unwrap_or_else(|e| Response::text(400, e))
+    }
+
+    /// E582: the project's proposal branches, for its owner to review.
+    fn proposals(&self, p: &Project) -> Response {
+        let mut l = p.live.lock().unwrap();
+        let r = (|| -> Result<Vec<Json>, String> {
+            l.flush(true)?;
+            let home =
+                ikam_kernel::Store::get_ref(l.repo.store(), &l.home).map_err(|e| e.to_string())?;
+            let rows = l.repo.share_proposals().map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for (name, head) in rows {
+                let to = l
+                    .repo
+                    .share_named(&name)
+                    .map_err(|e| e.to_string())?
+                    .map(|s| s.to);
+                let base = match home {
+                    Some(h) => l.repo.merge_base(head, h).map_err(|e| e.to_string())?,
+                    None => None,
+                };
+                let tree = |l: &Live, c: Option<Id>| -> Result<Option<Id>, String> {
+                    match c {
+                        Some(c) => match l.repo.get(&c).map_err(|e| e.to_string())? {
+                            ikam_kernel::Object::Commit(c) => Ok(Some(c.tree)),
+                            _ => Err("a proposal ref names no commit".into()),
+                        },
+                        None => Ok(None),
+                    }
+                };
+                let (a, b) = (tree(&l, base)?, tree(&l, Some(head))?);
+                let mut paths = Vec::new();
+                l.diff(a, b, "", &mut paths)?;
+                out.push(Json::Obj(vec![
+                    ("name".into(), Json::Str(name)),
+                    ("to".into(), to.map_or(Json::Null, Json::Str)),
+                    ("head".into(), Json::Str(head.to_hex())),
+                    ("waiting".into(), Json::Bool(base != Some(head))),
+                    (
+                        "paths".into(),
+                        Json::Arr(paths.into_iter().map(Json::Str).collect()),
+                    ),
+                ]));
+            }
+            Ok(out)
+        })();
+        match r {
+            Ok(rows) => ok_json(Json::Arr(rows)),
+            Err(e) => Response::text(500, e),
+        }
+    }
+
+    /// E582: the shares other projects issued to `p` that it may use now.
+    /// Each source is locked in turn, never two at once.
+    fn inbound(&self, p: &Project) -> Response {
+        let mut out = Vec::new();
+        for s in self.projects.values().filter(|s| s.name != p.name) {
+            let mut sl = s.live.lock().unwrap();
+            let rows = match sl.repo.shares() {
+                Ok(r) => r,
+                Err(e) => return Response::text(500, e.to_string()),
+            };
+            for share in rows.iter().filter_map(|(_, b)| Share::decode(b)) {
+                if share.to != p.name
+                    || checked(&mut sl, s, &share.name, &p.name, Right::Read).is_none()
+                {
+                    continue;
+                }
+                out.push(Json::Obj(vec![
+                    ("from".into(), Json::Str(s.name.clone())),
+                    ("name".into(), Json::Str(share.name)),
+                    (
+                        "right".into(),
+                        Json::Str(format!("{:?}", share.right).to_lowercase()),
+                    ),
+                    ("scope".into(), Json::Str(format!("{:?}", share.scope))),
+                    ("expires".into(), Json::Num(share.expires as f64)),
+                ]));
+            }
+        }
+        ok_json(Json::Arr(out))
     }
 
     /// Merge the proposal branch of share `name` into the source project.
@@ -1283,6 +1400,22 @@ fn rank(l: &mut Live, cache: &Ranked, share: &Share, req: &Request) -> Result<Re
 /// working tree is on.
 fn home_head(l: &Live) -> Result<Option<Id>, String> {
     ikam_kernel::Store::get_ref(l.repo.store(), &l.home).map_err(|e| e.to_string())
+}
+
+/// E582: whether share `name` has a proposal branch not yet in the
+/// project's ref.
+fn waiting_proposal(l: &mut Live, name: &str) -> Result<bool, String> {
+    let err = |e: ikam_kernel::Error| e.to_string();
+    let store = l.repo.store();
+    let Some(head) =
+        ikam_kernel::Store::get_ref(store, &format!("proposals/{name}")).map_err(err)?
+    else {
+        return Ok(false);
+    };
+    let Some(home) = ikam_kernel::Store::get_ref(store, &l.home).map_err(err)? else {
+        return Ok(true);
+    };
+    Ok(l.repo.merge_base(head, home).map_err(err)? != Some(head))
 }
 
 /// The logged share `name` of `s`, if it lets project `to` use `right` now.
@@ -2230,6 +2363,108 @@ mod tests {
         assert_eq!(get("b.localhost", OB, "/api/status").status, 200);
         // Without the line, as before: b sets no share rate.
         assert!(Config::parse("project b st\nshare-rate b 0/m\n").is_err());
+        drop(h);
+        done(dirs);
+    }
+
+    #[test]
+    fn proposals_are_reviewed_and_stay_with_the_project_that_made_them() {
+        // E582: list, reject, re-issue and the receiver's list of shares.
+        let (h, dirs) = host("proposals");
+        let post =
+            |host: &str, who, path: &str, body: &[u8]| h.handle(req("POST", host, who, path, body));
+        let get = |host: &str, who, path: &str| h.handle(req("GET", host, who, path, b""));
+        let text = |r: Response| (r.status, String::from_utf8_lossy(&r.body).into_owned());
+        let oc = Some(("c-owner", "pw"));
+        let issue = |to: &str| {
+            format!("/shares/issue?name=p&to={to}&scope=path:pub&right=propose&expires=600")
+        };
+        assert_eq!(post("a.localhost", OA, &issue("b"), b"").status, 200);
+        let bw = Some(("b-writer", "pw"));
+        let p = post(
+            "b.localhost",
+            bw,
+            "/from/a/p/propose?path=pub/two.md",
+            b"from b\n",
+        );
+        assert_eq!(p.status, 200);
+        // a's owner sees what waits, from whom and what it changes.
+        let (st, list) = text(get("a.localhost", OA, "/shares/proposals"));
+        assert_eq!(st, 200);
+        for part in [
+            r#""name":"p""#,
+            r#""to":"b""#,
+            r#""waiting":true"#,
+            r#""paths":["~ pub/two.md"]"#,
+        ] {
+            assert!(list.contains(part), "{part} in {list}");
+        }
+        assert_eq!(
+            get("a.localhost", Some(("a-writer", "pw")), "/shares/proposals").status,
+            403
+        );
+        assert_eq!(
+            post(
+                "a.localhost",
+                Some(("a-writer", "pw")),
+                "/shares/reject?name=p",
+                b""
+            )
+            .status,
+            403
+        );
+        // While it waits, the name is not issued to another project, even
+        // once its share is revoked; to b again (a longer share) it is.
+        assert_eq!(post("a.localhost", OA, &issue("c"), b"").status, 409);
+        assert_eq!(post("a.localhost", OA, &issue("b"), b"").status, 200);
+        assert_eq!(
+            post("a.localhost", OA, "/shares/revoke?name=p", b"").status,
+            200
+        );
+        assert_eq!(post("a.localhost", OA, &issue("c"), b"").status, 409);
+        // The owner says no: the branch goes, and accept has nothing to take.
+        assert_eq!(
+            post("a.localhost", OA, "/shares/reject?name=p", b"").status,
+            200
+        );
+        assert_eq!(
+            post("a.localhost", OA, "/shares/reject?name=p", b"").status,
+            404
+        );
+        assert_eq!(text(get("a.localhost", OA, "/shares/proposals")).1, "[]");
+        assert_eq!(
+            post("a.localhost", OA, "/shares/accept?name=p", b"").status,
+            404
+        );
+        // Now c may have the name, and only c's proposal is accepted.
+        assert_eq!(post("a.localhost", OA, &issue("c"), b"").status, 200);
+        let p = post(
+            "c.localhost",
+            oc,
+            "/from/a/p/propose?path=pub/one.md",
+            b"from c\n",
+        );
+        assert_eq!(p.status, 200);
+        assert_eq!(
+            post("a.localhost", OA, "/shares/accept?name=p", b"").status,
+            200
+        );
+        assert_eq!(get("a.localhost", OA, "/dav/pub/one.md").body, b"from c\n");
+        assert_eq!(get("a.localhost", OA, "/dav/pub/two.md").body, b"beta\n");
+        let (_, list) = text(get("a.localhost", OA, "/shares/proposals"));
+        assert!(list.contains(r#""waiting":false"#), "{list}");
+        // Accepted, it waits no more, so the name may move on.
+        assert_eq!(post("a.localhost", OA, &issue("b"), b"").status, 200);
+        // Each receiver lists the shares it may use now, and no others.
+        let gone = "/shares/issue?name=gone&to=c&scope=path:pub&right=read&expires=0";
+        assert_eq!(post("a.localhost", OA, gone, b"").status, 200);
+        let (st, inbound) = text(get("b.localhost", Some(("b-reader", "pw")), "/from/"));
+        assert_eq!(st, 200);
+        assert!(
+            inbound.contains(r#""from":"a","name":"p","right":"propose""#),
+            "{inbound}"
+        );
+        assert_eq!(text(get("c.localhost", oc, "/from/")).1, "[]");
         drop(h);
         done(dirs);
     }
