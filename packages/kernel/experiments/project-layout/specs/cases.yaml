@@ -1,0 +1,15 @@
+# `ikam mcp --spec cases.yaml` for a project of business cases (E550 to E555).
+# Every key is off by default; these three are what the measurements point to.
+apiVersion: ikam/v1
+kind: Build
+metadata:
+  name: cases
+spec:
+  mcp:
+    index:
+      passages: true   # passages from an index kept as files change (E378)
+    rank:
+      files: true      # the rank index built at start (E388)
+      paths: true      # rank reads each file's path too: case files found by name, recall@10 0.57 to 0.92 (E553)
+    write:
+      frames: off      # smaller only between repacks; repack and gc after a burst instead (E554)

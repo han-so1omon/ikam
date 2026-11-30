@@ -113,6 +113,20 @@ pub fn doc_text(doc: &Doc) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The text the file ranker reads for `path`: its text, and with `paths`
+/// (E553) its path first, each run of letters and digits a word
+/// (`invoices/2026-q1.xlsx` adds `invoices 2026 q1 xlsx`).
+pub fn ranked_text<'a>(paths: bool, path: &str, doc: &'a Doc) -> std::borrow::Cow<'a, str> {
+    if !paths {
+        return doc_text(doc);
+    }
+    let words: Vec<&str> = path
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    std::borrow::Cow::Owned(format!("{}\n{}", words.join(" "), doc_text(doc)))
+}
+
 pub struct Live {
     pub repo: Repo<FsStore>,
     pub store_dir: PathBuf,
@@ -152,6 +166,10 @@ pub struct Live {
     /// as files change, and vectors supplied by content, for ranked and
     /// hybrid file search (the `rank` tool). Built on first use otherwise.
     pub ranker: Option<FileRanker>,
+    /// E553 (`mcp.rank.paths`, off): the ranker also reads each file's
+    /// path as words (`ranked_text`), so a name that says what a file is
+    /// counts toward `rank`, as it already does toward `passages`.
+    pub rank_paths: bool,
     extracted: HashMap<Id, Arc<Doc>>,
     /// Edit times by path (the store records none); start time otherwise.
     mtimes: HashMap<String, SystemTime>,
@@ -159,6 +177,9 @@ pub struct Live {
     /// Recent activity, newest last.
     pub events: VecDeque<String>,
     pub llm: bool,
+    /// `--view-specs` (E560, off): files of kind View are drawn at
+    /// `/view?path=P`.
+    pub view_specs: bool,
     /// Desktop metadata files (`is_junk`) a WebDAV client wrote: kept in
     /// memory for the client, never stored.
     pub junk: BTreeMap<String, (Vec<u8>, SystemTime)>,
@@ -268,6 +289,7 @@ impl Live {
             docs: HashMap::new(),
             passages: None,
             ranker: None,
+            rank_paths: false,
             extracted: HashMap::new(),
             mtimes: HashMap::new(),
             started: SystemTime::now(),
@@ -278,6 +300,7 @@ impl Live {
             measured: None,
             events: VecDeque::new(),
             llm: false,
+            view_specs: false,
             junk: BTreeMap::new(),
             locks: HashMap::new(),
         };
@@ -581,7 +604,7 @@ impl Live {
             let t = Instant::now();
             let mut bm25 = Bm25Mem::new();
             for (path, doc) in &self.docs {
-                bm25.put(path, &doc_text(doc));
+                bm25.put(path, &ranked_text(self.rank_paths, path, doc));
             }
             let (terms, postings) = bm25.size();
             self.log(format!(
@@ -681,7 +704,7 @@ impl Live {
                     &self.repo.read_content(id).map_err(err)?,
                 )),
             };
-            bm25.put(path, &doc_text(&doc));
+            bm25.put(path, &ranked_text(self.rank_paths, path, &doc));
         }
         Ok(bm25)
     }
@@ -772,7 +795,7 @@ impl Live {
                 idx.insert(path, &doc);
             }
             if let Some(r) = &mut self.ranker {
-                r.bm25.put(path, &doc_text(&doc));
+                r.bm25.put(path, &ranked_text(self.rank_paths, path, &doc));
             }
             self.docs.insert(path.clone(), doc);
         }
