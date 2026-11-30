@@ -390,6 +390,7 @@ impl<L: DerefMut<Target = Live>> Session<L> {
                     &req(a, "name")?,
                     &req(a, "graph")?,
                     opt(a, "to").as_deref(),
+                    flag(a, "design"),
                 )?;
                 Ok(self.held(t))
             }
@@ -1710,6 +1711,11 @@ fn render_tools() -> Vec<Json> {
                     "to",
                     "string",
                     "where the artifact is drawn (default: path)",
+                ),
+                (
+                    "design",
+                    "boolean",
+                    "share the page's <style> blocks as src/design_N nodes with the pages already in the graph, so one edit to a design node redraws every page that uses it (default false)",
                 ),
             ],
             &["path", "name", "graph"],
