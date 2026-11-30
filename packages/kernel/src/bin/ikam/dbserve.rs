@@ -1721,6 +1721,227 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fusion_specs_merge_as_they_say() {
+        // E535: with no spec and with the default one, fused search answers
+        // byte for byte as the fusion it always did (convex, alpha=, fuse=rrf
+        // with any alpha= unread) over the two lists read to 100; a spec's
+        // method, weights and depth fuse as `FusionSpec` does, `fuse=` and
+        // `alpha=` winning over them; a window fills the vector scores the
+        // vector list missed from the rows themselves.
+        use ikam_kernel::fusion::{self, FusionSpec, Method};
+        let dir = std::env::temp_dir().join(format!("ikam-e535-serve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let head = "apiVersion: ikam/v1\nkind: Build\nspec:\n";
+        let specs = [
+            ("plain", "  search.bm25.k1: 0.9\n"),
+            ("dbsf", "  search.fusion: {method: dbsf, alpha: 0.3}\n"),
+            (
+                "rrf3",
+                "  search.fusion: {method: rrf, alpha: 0.3, rrf_k: 10}\n",
+            ),
+            ("deep", "  search.fusion.depth: 5\n"),
+            ("window", "  search.fusion.window: 20\n"),
+        ];
+        let store = ikam_kernel::SharedStore::new(MemStore::default());
+        let st = Server::new(Repo::new(store.clone()), None);
+        for (name, body) in specs {
+            let path = dir.join(format!("{name}.yaml"));
+            std::fs::write(&path, format!("{head}{body}")).unwrap();
+            let src = crate::searchspec::read(&format!("{name}={}", path.display())).unwrap();
+            st.search
+                .add_spec(crate::searchspec::put(&mut Repo::new(store.clone()), &src).unwrap());
+        }
+        let mut seed = 535u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let words = [
+            "red", "apple", "green", "pear", "ripe", "sweet", "tart", "fig",
+        ];
+        let unit = |rnd: &mut dyn FnMut() -> u32| {
+            let v: Vec<f32> = (0..8)
+                .map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0)
+                .collect();
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.iter().map(|x| x / n).collect::<Vec<f32>>()
+        };
+        let mut ev = Vec::new();
+        let mut rows: HashMap<String, Vec<f32>> = HashMap::new();
+        for i in 0..300 {
+            let v = unit(&mut rnd);
+            ev.push(Event::upsert(
+                &format!("v/{i:03}"),
+                &vec_body(&v),
+                &format!("v{i}"),
+            ));
+            rows.insert(format!("t/{i:03}"), v);
+            let n = 1 + rnd() as usize % 6;
+            let text: Vec<&str> = (0..n)
+                .map(|_| words[rnd() as usize % words.len()])
+                .collect();
+            ev.push(Event::upsert(
+                &format!("t/{i:03}"),
+                text.join(" ").as_bytes(),
+                &format!("t{i}"),
+            ));
+        }
+        let ct = [("content-type", EVENTS)];
+        let r = handle(&st, &req("POST", "/db/s/append", &encode_events(&ev), &ct));
+        assert_eq!(r.status, 200);
+        let call = |m: &str, q: &str, v: &[u8]| {
+            let r = handle(&st, &req(m, q, v, &[]));
+            assert_eq!(r.status, 200, "{q}: {}", String::from_utf8_lossy(&r.body));
+            String::from_utf8(r.body).unwrap()
+        };
+        // Keys from the JSON; scores parsed from their own text as f32.
+        let list = |body: &str| -> Vec<(String, f32)> {
+            let j = crate::json::parse(body).unwrap();
+            let scores = body.split("\"score\":").skip(1).map(|s| {
+                let end = s.find('}').unwrap();
+                s[..end].parse::<f32>().unwrap()
+            });
+            (j.as_arr().iter())
+                .map(|h| h.get("key").unwrap().as_str().unwrap().to_string())
+                .zip(scores)
+                .collect()
+        };
+        // As `dbsearch::hits` writes an answer.
+        let body_of = |l: &[(String, f32)], k: usize| {
+            let items: Vec<String> = (l.iter().take(k))
+                .map(|(key, s)| format!("{{\"key\":{},\"score\":{s}}}", quote(key)))
+                .collect();
+            format!("[{}]", items.join(","))
+        };
+        let keys = |l: &[(String, f32)]| l.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
+        let mut windowed = 0;
+        for (qi, text) in [
+            "apple",
+            "red pear",
+            "sweet fig tart",
+            "green",
+            "ripe apple fig",
+            "pear",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let qv = unit(&mut rnd);
+            let qb = vec_body(&qv);
+            // The two lists, as fused search reads them, to `n` rows.
+            let lists = |n: usize| {
+                let kw = list(&call(
+                    "GET",
+                    &format!("/db/s/search?q={text}&prefix=t/&k={n}"),
+                    b"",
+                ));
+                let near: Vec<(String, f32)> = list(&call(
+                    "POST",
+                    &format!("/db/s/vsearch?prefix=v/&k={n}"),
+                    &qb,
+                ))
+                .into_iter()
+                .map(|(k, s)| (k.replacen("v/", "t/", 1), s))
+                .collect();
+                (kw, near)
+            };
+            let (kw, near) = lists(100);
+            let fused = |extra: &str, k: usize| {
+                call(
+                    "POST",
+                    &format!("/db/s/search?q={text}&prefix=t/&vectors=v/&k={k}{extra}"),
+                    &qb,
+                )
+            };
+            // Today's fusion, with and without the default spec.
+            let convex = body_of(&fusion::convex(&kw, &near, fusion::DEFAULT_ALPHA), 10);
+            let rrf = body_of(&fusion::rrf(&[keys(&kw), keys(&near)], 60.0), 10);
+            let at3 = body_of(&fusion::convex(&kw, &near, 0.3), 10);
+            for spec in ["", "&spec=plain"] {
+                assert_eq!(fused(spec, 10), convex, "{qi} {spec}");
+                assert_eq!(fused(&format!("{spec}&fuse=convex"), 10), convex);
+                assert_eq!(fused(&format!("{spec}&alpha=0.3"), 10), at3);
+                assert_eq!(fused(&format!("{spec}&fuse=rrf"), 10), rrf);
+                assert_eq!(fused(&format!("{spec}&fuse=rrf&alpha=abc"), 10), rrf);
+            }
+            // DBSF, by parameter and by spec.
+            let dbsf3 = body_of(&fusion::dbsf(&kw, &near, 0.3), 10);
+            assert_eq!(
+                fused("&fuse=dbsf", 10),
+                body_of(&fusion::dbsf(&kw, &near, 0.5), 10)
+            );
+            assert_eq!(fused("&fuse=dbsf&alpha=0.3", 10), dbsf3);
+            assert_eq!(fused("&spec=dbsf", 10), dbsf3);
+            assert_eq!(
+                fused("&spec=dbsf&alpha=0.8", 10),
+                body_of(&fusion::dbsf(&kw, &near, 0.8), 10)
+            );
+            assert_eq!(fused("&spec=dbsf&fuse=convex", 10), at3);
+            // Weighted RRF: the spec's alpha and k, also under fuse=rrf.
+            let weighted = FusionSpec {
+                method: Method::Rrf,
+                alpha: 0.3,
+                rrf_k: 10.0,
+                ..FusionSpec::default()
+            };
+            let w = body_of(&weighted.fuse(&kw, &near), 10);
+            assert_eq!(fused("&spec=rrf3", 10), w);
+            assert_eq!(fused("&spec=rrf3&fuse=rrf&alpha=0.9", 10), w);
+            assert_ne!(w, rrf, "{qi}: the weights move rows");
+            // Depth: each list read to 5 rows, or to k when k is more.
+            for k in [3, 10] {
+                let (kw, near) = lists(k.max(5));
+                assert_eq!(
+                    fused("&spec=deep", k),
+                    body_of(&fusion::convex(&kw, &near, 0.5), k),
+                    "{qi} k {k}"
+                );
+            }
+            // A window: the vector scores of its rows, from their vectors.
+            let fill = |ks: &[String]| -> Result<Vec<Option<f32>>, Error> {
+                Ok(ks
+                    .iter()
+                    .map(|k| rows.get(k).map(|v| ikam_kernel::vectors::dot_lanes(&qv, v)))
+                    .collect())
+            };
+            let spec = FusionSpec {
+                window: 20,
+                ..FusionSpec::default()
+            };
+            let want = body_of(
+                &spec.fuse_filled(&kw, &near, None, Some(&fill)).unwrap(),
+                10,
+            );
+            assert_eq!(fused("&spec=window", 10), want, "{qi}");
+            assert_eq!(
+                fused("&spec=window&fuse=rrf", 10),
+                rrf,
+                "no window with rrf"
+            );
+            windowed += usize::from(want != convex);
+        }
+        assert!(windowed > 0, "a window changed no answer");
+        // Refusals.
+        let status = |q: &str| handle(&st, &req("POST", q, &vec_body(&[1.0; 8]), &[])).status;
+        assert_eq!(
+            status("/db/s/search?q=fig&prefix=t/&vectors=v/&fuse=max"),
+            400
+        );
+        assert_eq!(
+            status("/db/s/search?q=fig&prefix=t/&vectors=v/&fuse=dbsf&alpha=2"),
+            400
+        );
+        assert_eq!(
+            status("/db/s/search?q=fig&prefix=t/&vectors=v/&spec=dbsf&alpha=-1"),
+            400
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_blocks_spec_serves_the_records_answer() {
         // E531: a spec whose postings are blocks answers as the same spec
         // kept as records, scores and all, through updates, a restart and

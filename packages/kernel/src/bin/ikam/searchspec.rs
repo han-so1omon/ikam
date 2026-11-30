@@ -88,6 +88,7 @@ use std::path::{Path, PathBuf};
 use ikam_kernel::bm25::{Analyzer, Blocks, Bm25Spec, Layout, Pruning, Split, Writes};
 use ikam_kernel::clusters::{ClusterSpec, Codes};
 use ikam_kernel::filters::{Choose, FilterSpec, Lists, Plan};
+use ikam_kernel::fusion::{FusionSpec, Method};
 use ikam_kernel::spec::{self, Key, Loc, Local, RefKind, Spec, SpecKind, Ty, Value};
 use ikam_kernel::{Id, Object, Repo, Store};
 
@@ -304,6 +305,41 @@ pub const SEARCH_KEYS: &[Key] = &[
         doc: "with auto and clusters, which lists a search inside a filter reads: nearest, or only those holding a passing item (listed from the filter's keys)",
         since: "E534",
     },
+    Key {
+        name: "search.fusion.method",
+        ty: Ty::Word(&["convex", "rrf", "dbsf"]),
+        default: "convex",
+        doc: "how fused search merges the keyword and vector lists: convex (each list scaled by its lowest and highest score), rrf (reciprocal rank, each list weighted by alpha) or dbsf (each list scaled by its mean and three standard deviations); a fuse= parameter wins",
+        since: "E535",
+    },
+    Key {
+        name: "search.fusion.alpha",
+        ty: Ty::Float,
+        default: "0.5",
+        doc: "the keyword list's share of fused search, 0 to 1 (with rrf, 0.5 is plain rrf); an alpha= parameter wins with convex and dbsf",
+        since: "E535",
+    },
+    Key {
+        name: "search.fusion.rrf_k",
+        ty: Ty::Float,
+        default: "60",
+        doc: "with rrf, the k added to each rank (more than 0, at most 1000000)",
+        since: "E535",
+    },
+    Key {
+        name: "search.fusion.depth",
+        ty: Ty::Int,
+        default: "100",
+        doc: "rows fused search reads from each list, or k when k is more (1 to 10000)",
+        since: "E535",
+    },
+    Key {
+        name: "search.fusion.window",
+        ty: Ty::Int,
+        default: "0",
+        doc: "with convex or dbsf, how many of the fused rows are scored again with the exact vector score of each one the vector list missed (0: none; 0 to 10000)",
+        since: "E535",
+    },
 ];
 
 /// A spec ready to serve: its name, id and what it says.
@@ -321,6 +357,8 @@ pub struct Loaded {
     pub vectors: Option<ClusterSpec>,
     /// E534: how vector searches with `filter=` run.
     pub filter: FilterSpec,
+    /// E535: how fused search merges its two lists.
+    pub fusion: FusionSpec,
 }
 
 /// A spec read from a file, waiting to be locked into the store.
@@ -406,8 +444,15 @@ fn defaults() -> BTreeMap<String, Value> {
 }
 
 /// What a lock says: the BM25 spec, the view it gives, the cluster index
-/// vector searches use (E532) and how filtered ones run (E534).
-type Built = (Bm25Spec, Option<String>, Option<ClusterSpec>, FilterSpec);
+/// vector searches use (E532), how filtered ones run (E534) and how fused
+/// search merges (E535).
+type Built = (
+    Bm25Spec,
+    Option<String>,
+    Option<ClusterSpec>,
+    FilterSpec,
+    FusionSpec,
+);
 
 /// The spec, view and cluster index `entries` (a lock's, every key set)
 /// give, data read from `repo`.
@@ -524,7 +569,13 @@ fn build<S: Store>(repo: &Repo<S>, entries: &BTreeMap<String, Value>) -> Result<
         context.map(|(id, _)| id),
         s.layout,
     );
-    Ok((s, view, vectors(&num, &word)?, filter(&num, &word)?))
+    Ok((
+        s,
+        view,
+        vectors(&num, &word)?,
+        filter(&num, &word)?,
+        fusion(&num, &word)?,
+    ))
 }
 
 /// E534: how vector searches with `filter=` run.
@@ -548,6 +599,37 @@ fn filter(
         widen_cap: int("search.filter.widen_cap", 1.0, 1024.0)?,
         lists: Lists::from_name(&word("search.filter.lists")?)
             .ok_or("search.filter.lists is nearest or passing")?,
+    })
+}
+
+/// E535: how fused search merges, from the `search.fusion.*` keys.
+fn fusion(
+    num: &dyn Fn(&str) -> Result<f64, String>,
+    word: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<FusionSpec, String> {
+    let method = Method::from_name(&word("search.fusion.method")?)
+        .ok_or("search.fusion.method is convex, rrf or dbsf")?;
+    let alpha = num("search.fusion.alpha")?;
+    if !(0.0..=1.0).contains(&alpha) {
+        return Err("search.fusion.alpha is 0 to 1".into());
+    }
+    let rrf_k = num("search.fusion.rrf_k")?;
+    if !(rrf_k > 0.0 && rrf_k <= 1e6) {
+        return Err("search.fusion.rrf_k is more than 0, at most 1000000".into());
+    }
+    let int = |k: &str, lo: f64, hi: f64| -> Result<usize, String> {
+        let n = num(k)?;
+        if n.fract() != 0.0 || !(lo..=hi).contains(&n) {
+            return Err(format!("{k} is a whole number, {lo} to {hi}"));
+        }
+        Ok(n as usize)
+    };
+    Ok(FusionSpec {
+        method,
+        alpha: alpha as f32,
+        rrf_k: rrf_k as f32,
+        depth: int("search.fusion.depth", 1.0, 10000.0)?,
+        window: int("search.fusion.window", 0.0, 10000.0)?,
     })
 }
 
@@ -663,7 +745,7 @@ pub fn put<S: Store>(w: &mut Repo<S>, src: &Source) -> Result<Loaded, String> {
         &mut Local,
     )
     .map_err(|e| e.to_string())?;
-    let (spec, view, vectors, filter) = build(w, &lock_entries(&lock.text)?)?;
+    let (spec, view, vectors, filter, fusion) = build(w, &lock_entries(&lock.text)?)?;
     lock.commit(w, &lock_name(&src.name))
         .map_err(|e| e.to_string())?;
     Ok(Loaded {
@@ -673,6 +755,7 @@ pub fn put<S: Store>(w: &mut Repo<S>, src: &Source) -> Result<Loaded, String> {
         view,
         vectors,
         filter,
+        fusion,
     })
 }
 
@@ -707,7 +790,8 @@ pub fn load<S: Store>(r: &Repo<S>, name: &str) -> Result<Option<Loaded>, String>
         return Err(format!("{rf}: unknown keys: {}", unknown.join(", ")));
     }
     entries.extend(kept);
-    let (spec, view, vectors, filter) = build(r, &entries).map_err(|e| format!("{rf}: {e}"))?;
+    let (spec, view, vectors, filter, fusion) =
+        build(r, &entries).map_err(|e| format!("{rf}: {e}"))?;
     Ok(Some(Loaded {
         name: name.to_string(),
         id: lock.id,
@@ -715,6 +799,7 @@ pub fn load<S: Store>(r: &Repo<S>, name: &str) -> Result<Option<Loaded>, String>
         view,
         vectors,
         filter,
+        fusion,
     }))
 }
 
@@ -1009,6 +1094,21 @@ mod tests {
                 "search.vectors.code_seed: -1",
                 "search.vectors.code_seed is a whole number",
             ),
+            ("search.fusion.method: max", "max is not one of"),
+            ("search.fusion.alpha: 1.5", "search.fusion.alpha is 0 to 1"),
+            (
+                "search.fusion.rrf_k: 0",
+                "search.fusion.rrf_k is more than 0",
+            ),
+            (
+                "search.fusion.depth: 0",
+                "search.fusion.depth is a whole number, 1 to 10000",
+            ),
+            (
+                "search.fusion.window: -1",
+                "search.fusion.window is a whole number, 0 to 10000",
+            ),
+            ("search.fusion.window: 2.5", "2.5 is not a Int"),
             (
                 "search.postings.layout: blocks\nsearch.postings.block: 0",
                 "search.postings.block is a whole number, 1 to 65536",
@@ -1201,6 +1301,51 @@ mod tests {
     /// E531: the postings layout is part of the view: blocks keep a view
     /// of their own (one for each block size), records add nothing to a
     /// view's name, and a lock kept before the keys reads as records.
+    #[test]
+    fn fusion_keys_are_read_back_from_the_lock() {
+        // E535: the default spec fuses as today's server; each key is kept
+        // in the lock and read back; fusion keys leave the view alone.
+        let d = temp("fusion");
+        let mut repo = Repo::new(MemStore::default());
+        let mut put_body =
+            |name: &str, body: &str| put_text(&mut repo, &d, name, &build_yaml(body)).unwrap();
+        let plain = put_body("plain", "search.bm25.k1: 0.9");
+        assert_eq!(plain.fusion, FusionSpec::default());
+        assert_eq!(
+            (plain.fusion.method, plain.fusion.alpha, plain.fusion.rrf_k),
+            (Method::Convex, ikam_kernel::fusion::DEFAULT_ALPHA, 60.0)
+        );
+        assert_eq!((plain.fusion.depth, plain.fusion.window), (100, 0));
+        let dbsf = put_body(
+            "dbsf",
+            "search.fusion:\n  method: dbsf\n  alpha: 0.3\n  depth: 200\n  window: 20",
+        );
+        assert_eq!(
+            dbsf.fusion,
+            FusionSpec {
+                method: Method::Dbsf,
+                alpha: 0.3,
+                rrf_k: 60.0,
+                depth: 200,
+                window: 20,
+            }
+        );
+        assert!(dbsf.view.is_none());
+        let rrf = put_body(
+            "rrf",
+            "search.fusion.method: rrf\nsearch.fusion.rrf_k: 10\nsearch.fusion.alpha: 0.7",
+        );
+        assert_eq!(
+            (rrf.fusion.method, rrf.fusion.rrf_k, rrf.fusion.alpha),
+            (Method::Rrf, 10.0, 0.7)
+        );
+        assert_ne!(rrf.id, plain.id);
+        for l in [&plain, &dbsf, &rrf] {
+            let back = load(&repo, &l.name).unwrap().unwrap();
+            assert_eq!((back.fusion, back.id), (l.fusion, l.id));
+        }
+    }
+
     #[test]
     fn a_blocks_spec_keeps_a_view_of_its_own() {
         let d = temp("blocks");
