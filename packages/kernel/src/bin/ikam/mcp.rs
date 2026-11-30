@@ -27,6 +27,10 @@ use crate::live::{self, Live, Op};
 use crate::render;
 use crate::text;
 
+/// E588: how many hex digits of a file's content id `read` shows as its
+/// version, which a write's `expect` names.
+pub const VERSION_HEX: usize = 12;
+
 /// Characters of text a tool returns at most.
 pub const MAX_TEXT: usize = 64 * 1024;
 
@@ -313,6 +317,7 @@ impl<L: DerefMut<Target = Live>> Session<L> {
             "write" => {
                 let path = req(a, "path")?;
                 let content = req(a, "content")?;
+                self.expected(&path, a)?;
                 self.apply(
                     Op::Put(path.clone(), content.into_bytes()),
                     &format!("wrote {path}"),
@@ -326,15 +331,23 @@ impl<L: DerefMut<Target = Live>> Session<L> {
             ),
             "remove" => {
                 let path = live::norm(&req(a, "path")?);
-                if self.live.stat(&path)?.is_none() {
+                if self.live.stat(&path)?.is_none() && opt(a, "expect").is_none() {
                     return Err(format!("{path}: no such file or folder"));
                 }
+                self.expected(&path, a)?;
                 self.apply(Op::Remove(path.clone()), &format!("removed {path}"))
             }
             "move" => {
                 let (from, to) = (req(a, "from")?, req(a, "to")?);
-                if self.live.stat(&live::norm(&from))?.is_none() {
+                if self.live.stat(&live::norm(&from))?.is_none() && opt(a, "expect").is_none() {
                     return Err(format!("{from}: no such file or folder"));
+                }
+                if opt(a, "expect").is_some() {
+                    self.expected(&from, a)?;
+                    let to = live::norm(&to);
+                    if self.live.stat(&to)?.is_some() {
+                        return Err(format!("{to} is already there, so nothing moved"));
+                    }
                 }
                 self.apply(
                     Op::Rename(from.clone(), to.clone()),
@@ -466,6 +479,8 @@ impl<L: DerefMut<Target = Live>> Session<L> {
             return Err(format!("{path}: no such file"));
         };
         let bytes = self.live.read(&id)?;
+        // E588: the version a write's `expect` names.
+        let ver = format!(" (version {})", &id.to_hex()[..VERSION_HEX]);
         let (head, body) = match std::str::from_utf8(&bytes) {
             Ok(t) => (String::new(), t.to_string()),
             Err(_) => {
@@ -492,7 +507,7 @@ impl<L: DerefMut<Target = Live>> Session<L> {
         let last = end.unwrap_or(lines.len()).min(lines.len());
         if lines.is_empty() || first > last {
             return Ok(format!(
-                "{head}{path}: {} line(s), none in that range",
+                "{head}{path}: {} line(s), none in that range{ver}",
                 lines.len()
             ));
         }
@@ -521,7 +536,7 @@ impl<L: DerefMut<Target = Live>> Session<L> {
                 }
                 let next = skip + line[..cut].chars().count() + 1;
                 return Ok(format!(
-                    "{head}{path}: line {first} of {} (from character {})\n{}\n(line {first} is cut; read on with start_line={first} and start_char={next})",
+                    "{head}{path}: line {first} of {} (from character {}){ver}\n{}\n(line {first} is cut; read on with start_line={first} and start_char={next})",
                     lines.len(),
                     skip + 1,
                     &line[..cut]
@@ -531,7 +546,7 @@ impl<L: DerefMut<Target = Live>> Session<L> {
             shown += 1;
         }
         let mut msg = format!(
-            "{head}{path}: lines {first}-{shown} of {}\n{out}",
+            "{head}{path}: lines {first}-{shown} of {}{ver}\n{out}",
             lines.len()
         );
         if shown < last {
@@ -666,6 +681,38 @@ impl<L: DerefMut<Target = Live>> Session<L> {
 
     /// Replace `old` with `new` in a text file: once (it must occur once)
     /// or, with `all`, everywhere.
+    /// E588: with `expect` in `a`, refuse unless `path` is still the
+    /// version `read` showed (its first [`VERSION_HEX`] hex digits, or the
+    /// whole id as a WebDAV ETag gives it), or, for `new`, unless nothing is
+    /// there. Without `expect`, nothing is checked.
+    fn expected(&mut self, path: &str, a: &Json) -> Result<(), String> {
+        let Some(want) = opt(a, "expect") else {
+            return Ok(());
+        };
+        let path = live::norm(path);
+        let want = want.trim().trim_matches('"').to_ascii_lowercase();
+        let now = self.live.stat(&path)?.map(|(_, id)| id.to_hex());
+        if want == "new" {
+            return match now {
+                None => Ok(()),
+                Some(_) => Err(format!("{path} is already there, so nothing was written")),
+            };
+        }
+        if want.len() < 8 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("expect is the version read showed (8 or more hex digits), or new".into());
+        }
+        match now {
+            Some(h) if h.starts_with(&want) => Ok(()),
+            Some(h) => Err(format!(
+                "{path} changed since you read it (it is now version {}), so nothing was done; read it again",
+                &h[..VERSION_HEX]
+            )),
+            None => Err(format!(
+                "{path} is gone since you read it, so nothing was done"
+            )),
+        }
+    }
+
     fn edit(&mut self, path: &str, old: &str, new: &str, all: bool) -> Result<String, String> {
         let path = live::norm(path);
         let Some((Kind::File, id)) = self.live.stat(&path)? else {
@@ -1562,10 +1609,15 @@ fn tools() -> Vec<Json> {
         ),
         tool(
             "write",
-            "Create or replace a file with text content. Pending until commit.",
+            "Create or replace a file with text content. Pending until commit. Give expect, the version read showed, so the write is refused if someone changed the file since.",
             &[
                 ("path", "string", "file"),
                 ("content", "string", "the whole new text"),
+                (
+                    "expect",
+                    "string",
+                    "optional: the version read showed; refused if the file changed since (new: refused if it exists)",
+                ),
             ],
             &["path", "content"],
         ),
@@ -1583,13 +1635,28 @@ fn tools() -> Vec<Json> {
         tool(
             "remove",
             "Remove a file or folder. Pending until commit.",
-            &[("path", "string", "file or folder")],
+            &[
+                ("path", "string", "file or folder"),
+                (
+                    "expect",
+                    "string",
+                    "optional: the version read showed; refused if it changed since",
+                ),
+            ],
             &["path"],
         ),
         tool(
             "move",
             "Rename or move a file or folder. Pending until commit.",
-            &[("from", "string", "path"), ("to", "string", "new path")],
+            &[
+                ("from", "string", "path"),
+                ("to", "string", "new path"),
+                (
+                    "expect",
+                    "string",
+                    "optional: the version read showed; refused if from changed since or to is there",
+                ),
+            ],
             &["from", "to"],
         ),
         tool(
@@ -1852,6 +1919,138 @@ mod tests {
         s.call(name, &json::parse(args).unwrap())
     }
 
+    /// E588: `read` shows each file's version, and `write`, `remove` and
+    /// `move` given `expect` refuse when the file changed since, so an
+    /// agent's whole-file write does not replace a person's save made after
+    /// the agent read the file.
+    #[test]
+    fn writes_given_expect_refuse_a_file_changed_since_it_was_read() {
+        let (dir, mut s) = session("expect");
+        let version = |s: &mut Session, p: &str| {
+            let r = call(s, "read", &format!(r#"{{"path":"{p}"}}"#)).unwrap();
+            let head = r.lines().next().unwrap().to_string();
+            let v = head
+                .rsplit_once("version ")
+                .map(|(_, v)| v.trim_end_matches(')').to_string());
+            (head, v)
+        };
+        call(&mut s, "write", r#"{"path":"plan.md","content":"one\n"}"#).unwrap();
+        let (head, v1) = version(&mut s, "plan.md");
+        let v1 = v1.unwrap_or_else(|| panic!("no version in {head}"));
+        assert_eq!(head, format!("plan.md: lines 1-1 of 1 (version {v1})"));
+        assert_eq!(v1.len(), VERSION_HEX);
+        // A person saves (over WebDAV or the explorer) after the agent read.
+        s.live
+            .apply(vec![Op::Put(
+                "plan.md".into(),
+                b"one\nperson's line\n".to_vec(),
+            )])
+            .unwrap();
+        let w = call(
+            &mut s,
+            "write",
+            &format!(r#"{{"path":"plan.md","content":"one\nagent's line\n","expect":"{v1}"}}"#),
+        );
+        let e = w.unwrap_err();
+        assert!(e.contains("changed since you read it"), "{e}");
+        let back = call(&mut s, "read", r#"{"path":"plan.md"}"#).unwrap();
+        assert!(back.ends_with("person's line\n"), "{back}");
+        // Read again, and the write from the new version goes through.
+        let (_, v2) = version(&mut s, "plan.md");
+        let v2 = v2.unwrap();
+        assert!(e.contains(&v2), "{e}");
+        call(
+            &mut s,
+            "write",
+            &format!(r#"{{"path":"plan.md","content":"one\nboth\n","expect":"{v2}"}}"#),
+        )
+        .unwrap();
+        // A full id (a WebDAV ETag) names the version as well.
+        let Some((_, id)) = s.live.stat("plan.md").unwrap() else {
+            unreachable!()
+        };
+        call(
+            &mut s,
+            "write",
+            &format!(
+                r#"{{"path":"plan.md","content":"three\n","expect":"{}"}}"#,
+                id.to_hex()
+            ),
+        )
+        .unwrap();
+        // `new` creates only.
+        let e = call(
+            &mut s,
+            "write",
+            r#"{"path":"plan.md","content":"x","expect":"new"}"#,
+        );
+        assert!(e.unwrap_err().contains("is already there"));
+        call(
+            &mut s,
+            "write",
+            r#"{"path":"b.md","content":"b\n","expect":"new"}"#,
+        )
+        .unwrap();
+        // Removes and moves from a stale version are refused too, and a
+        // move with `expect` will not replace a file at `to`.
+        let e = call(
+            &mut s,
+            "remove",
+            &format!(r#"{{"path":"plan.md","expect":"{v2}"}}"#),
+        );
+        assert!(e.unwrap_err().contains("changed since you read it"));
+        let e = call(
+            &mut s,
+            "move",
+            &format!(r#"{{"from":"plan.md","to":"c.md","expect":"{v2}"}}"#),
+        );
+        assert!(e.unwrap_err().contains("changed since you read it"));
+        let (_, v3) = version(&mut s, "plan.md");
+        let v3 = v3.unwrap();
+        let e = call(
+            &mut s,
+            "move",
+            &format!(r#"{{"from":"plan.md","to":"b.md","expect":"{v3}"}}"#),
+        );
+        assert!(e.unwrap_err().contains("b.md is already there"));
+        assert!(
+            call(&mut s, "read", r#"{"path":"b.md"}"#)
+                .unwrap()
+                .ends_with("b\n")
+        );
+        call(
+            &mut s,
+            "move",
+            &format!(r#"{{"from":"plan.md","to":"c.md","expect":"{v3}"}}"#),
+        )
+        .unwrap();
+        let (_, vb) = version(&mut s, "b.md");
+        call(
+            &mut s,
+            "remove",
+            &format!(r#"{{"path":"b.md","expect":"{}"}}"#, vb.unwrap()),
+        )
+        .unwrap();
+        // A file that is gone, and an expect that names no version.
+        let e = call(
+            &mut s,
+            "write",
+            &format!(r#"{{"path":"b.md","content":"x","expect":"{v3}"}}"#),
+        );
+        assert!(e.unwrap_err().contains("b.md is gone"));
+        for bad in ["abc", "zzzzzzzzzz", ""] {
+            let e = call(
+                &mut s,
+                "write",
+                &format!(r#"{{"path":"c.md","content":"x","expect":"{bad}"}}"#),
+            );
+            assert!(e.unwrap_err().contains("expect is"), "{bad}");
+        }
+        // Without expect, as before.
+        call(&mut s, "write", r#"{"path":"c.md","content":"plain\n"}"#).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Plain stored bytes and "Q" frames in the store under `dir`.
     fn stored(dir: &std::path::Path) -> (u64, usize) {
         let store = ikam_kernel::FsStore::open(dir).unwrap();
@@ -1995,7 +2194,11 @@ mod tests {
         );
         // A handshake-era read sees the modern write: one store, one session.
         let r = ss.handle(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read","arguments":{"path":"a.txt"}}}"#).unwrap();
-        assert!(r.encode().contains(r"lines 1-1 of 1\nx"), "{}", r.encode());
+        assert!(
+            r.encode().contains(r"lines 1-1 of 1 (version "),
+            "{}",
+            r.encode()
+        );
         assert!(r.get("result").unwrap().get("resultType").is_none());
         // Errors: an unknown version names the supported ones; capabilities
         // are required; ping and initialize are not in the modern era.
