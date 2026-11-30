@@ -364,7 +364,17 @@ fn link_url(u: &str) -> bool {
         return u.len() > lower.find("//").unwrap() + 2;
     }
     let head = u.split(['/', '?', '#']).next().unwrap_or("");
-    !u.is_empty() && !u.starts_with("//") && !head.contains(':') && !u.contains('\\')
+    // A path inside the project is served under /p/NAME/, so a `.` or `..`
+    // segment (as a browser reads it, `%2e` included) could leave it.
+    let path = u.split(['?', '#']).next().unwrap_or("");
+    let dots = |seg: &str| {
+        matches!(
+            seg.to_ascii_lowercase().replace("%2e", ".").as_str(),
+            "." | ".."
+        )
+    };
+    let stays = u.starts_with('/') || !path.split('/').any(dots);
+    !u.is_empty() && !u.starts_with("//") && !head.contains(':') && !u.contains('\\') && stays
 }
 
 fn parse_role(s: &str) -> Option<Role> {
@@ -1487,14 +1497,14 @@ mod tests {
         let c = parse(
             "explorer Explorer.Example\ntitle a The  A project\nabout a What a is.\n\
              link a demo https://x.example/a Demo one\nlink a project file?path=a.md The file\n\
-             link a demo /projects/a Its page\n",
+             link a demo /projects/a Its page\nlink a demo file?path=../a.md A query with dots\n",
         )
         .unwrap();
         assert_eq!(c.explorers, ["explorer.example"]);
         let p = &c.projects[0];
         assert_eq!(p.title.as_deref(), Some("The A project"));
         assert_eq!(p.about.as_deref(), Some("What a is."));
-        assert_eq!(p.links.len(), 3);
+        assert_eq!(p.links.len(), 4);
         assert_eq!(p.links[1].label, "The file");
         for bad in [
             "explorer a.localhost",
@@ -1507,6 +1517,11 @@ mod tests {
             "link a Demo https://x.example/ x",
             "link a demo https://x.example/",
             "link b demo https://x.example/ x",
+            "link a demo ../b/file x",
+            "link a demo dir/../../b x",
+            "link a demo ./file x",
+            "link a demo %2E%2e/b x",
+            "link a demo .%2e/b?x=1 x",
             "title a",
         ] {
             assert!(parse(bad).is_err(), "{bad}");

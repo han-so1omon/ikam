@@ -26,16 +26,29 @@
 //! them, merges) read each row's code (its vector to 1/127), not its exact
 //! vector, so no row is read from the database to keep the index balanced.
 //!
+//! E533: with `codes: Codes::Rabitq`, each list is also kept as 1-bit
+//! codes (`rabitq.rs`: 56 bytes a row at 384 dimensions, against its
+//! int8 code's 384), written with the list, and a query reads those in
+//! place of the int8 codes; its changes in the log are still scored by
+//! their int8 codes. The int8 codes stay for keeping the lists balanced,
+//! so the lists are the same either way; a spec with int8 codes searches
+//! such an index by its int8 codes.
+//!
 //! Opt-in: nothing indexes vectors this way unless a caller asks
 //! (`search.vectors.index: clusters` in a search spec for `db serve`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::bm25::Writes;
+use crate::rabitq::{Block, Query, Rotation, code_len};
 use crate::vectors::{Assign, code_dot_lanes, dot, dot_lanes, kmeans_with, quantize, to_f32s};
 use crate::{Arg, Db, Error, Id, Keys, Node, Repo, Store, Target};
 
 const MAGIC: &[u8; 16] = b"ikam-clusters/1\n";
+
+/// A table whose lists may have 1-bit codes too (E533); an index without
+/// them is still written as `MAGIC`.
+const MAGIC_BITS: &[u8; 16] = b"ikam-clusters/2\n";
 
 /// Rows read at a time while an index is first built.
 const PAGE: usize = 4096;
@@ -45,6 +58,29 @@ const ITERS: usize = 8;
 
 /// 2-means rounds when a list splits.
 const SPLIT_ITERS: usize = 6;
+
+/// What a query scores a list's rows by (E533).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Codes {
+    /// Their int8 codes (E532).
+    #[default]
+    Int8,
+    /// Their 1-bit codes against the list's mean, turned by the rotation
+    /// `seed` gives (`rabitq.rs`), kept beside the int8 codes.
+    Rabitq { seed: u64 },
+}
+
+impl Codes {
+    /// The seed `Codes::Rabitq` takes unless one is given.
+    pub const SEED: u64 = 533;
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Codes::Int8 => "int8",
+            Codes::Rabitq { .. } => "rabitq",
+        }
+    }
+}
 
 /// How a cluster index is built, kept and searched. A spec that changes
 /// only `probes` or `rescore` searches the same index.
@@ -77,6 +113,8 @@ pub struct ClusterSpec {
     pub writes: Writes,
     /// Threads that place rows in a first build (never changes a result).
     pub threads: usize,
+    /// What a query scores rows by (E533): int8 codes by default.
+    pub codes: Codes,
 }
 
 impl Default for ClusterSpec {
@@ -91,6 +129,7 @@ impl Default for ClusterSpec {
             fold: 0.1,
             writes: Writes::Plain,
             threads: 1,
+            codes: Codes::Int8,
         }
     }
 }
@@ -135,11 +174,14 @@ struct Entry {
     /// the log holds for it).
     edits: u32,
     content: Id,
+    /// The list's 1-bit codes (E533), written with `content`.
+    bits: Option<Id>,
 }
 
 fn encode_table(dim: usize, next: u64, lists: &[Entry]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32 + lists.len() * 48);
-    out.extend_from_slice(MAGIC);
+    let bits = lists.iter().any(|e| e.bits.is_some());
+    let mut out = Vec::with_capacity(32 + lists.len() * if bits { 81 } else { 48 });
+    out.extend_from_slice(if bits { MAGIC_BITS } else { MAGIC });
     out.extend_from_slice(&(dim as u32).to_le_bytes());
     out.extend_from_slice(&next.to_le_bytes());
     out.extend_from_slice(&(lists.len() as u32).to_le_bytes());
@@ -148,6 +190,15 @@ fn encode_table(dim: usize, next: u64, lists: &[Entry]) -> Vec<u8> {
         out.extend_from_slice(&e.rows.to_le_bytes());
         out.extend_from_slice(&e.edits.to_le_bytes());
         out.extend_from_slice(e.content.as_bytes());
+        if bits {
+            match e.bits {
+                Some(b) => {
+                    out.push(1);
+                    out.extend_from_slice(b.as_bytes());
+                }
+                None => out.push(0),
+            }
+        }
     }
     out
 }
@@ -173,9 +224,11 @@ impl<'a> Reader<'a> {
 
 fn decode_table(b: &[u8]) -> Result<(usize, u64, Vec<Entry>), Error> {
     let mut r = Reader(b);
-    if r.take(16)? != MAGIC {
-        return Err(Error::Decode("cluster table"));
-    }
+    let bits = match r.take(16)? {
+        m if m == MAGIC => false,
+        m if m == MAGIC_BITS => true,
+        _ => return Err(Error::Decode("cluster table")),
+    };
     let dim = r.u32()? as usize;
     let next = r.u64()?;
     let n = r.u32()? as usize;
@@ -185,11 +238,20 @@ fn decode_table(b: &[u8]) -> Result<(usize, u64, Vec<Entry>), Error> {
         let rows = r.u32()?;
         let edits = r.u32()?;
         let content = Id::from_bytes(r.take(32)?.try_into().unwrap());
+        let bits = match bits {
+            true => match r.take(1)?[0] {
+                0 => None,
+                1 => Some(Id::from_bytes(r.take(32)?.try_into().unwrap())),
+                _ => return Err(Error::Decode("cluster table")),
+            },
+            false => None,
+        };
         lists.push(Entry {
             id,
             rows,
             edits,
             content,
+            bits,
         });
     }
     Ok((dim, next, lists))
@@ -222,6 +284,39 @@ fn decode_list(b: &[u8], dim: usize) -> Result<(Vec<String>, &[u8]), Error> {
     }
     let codes = r.take(n * dim)?;
     Ok((keys, codes))
+}
+
+/// A list's 1-bit codes (E533): its row count and keys as in its content,
+/// then its rows' codes (from their int8 codes) against their mean.
+fn encode_bits(rows: &BTreeMap<String, Vec<u8>>, rot: &Rotation) -> Vec<u8> {
+    let vs: Vec<Vec<f32>> = rows.values().map(|c| unquantize(c)).collect();
+    let block = Block::of(rot, vs.iter().map(Vec::as_slice));
+    let keys: usize = rows.keys().map(|k| 4 + k.len()).sum();
+    let mut out = Vec::with_capacity(12 + keys + rot.dim() * 4 + block.codes.len());
+    out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    for k in rows.keys() {
+        out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        out.extend_from_slice(k.as_bytes());
+    }
+    block.encode(&mut out);
+    out
+}
+
+/// A list's keys and its 1-bit codes.
+fn decode_bits(b: &[u8], dim: usize) -> Result<(Vec<String>, Block), Error> {
+    let mut r = Reader(b);
+    let n = r.u32()? as usize;
+    let mut keys = Vec::with_capacity(n);
+    for _ in 0..n {
+        let len = r.u32()? as usize;
+        let k = std::str::from_utf8(r.take(len)?).map_err(|_| Error::Decode("cluster key"))?;
+        keys.push(k.to_string());
+    }
+    let (block, rest) = Block::decode(r.0, dim, n)?;
+    if !rest.is_empty() {
+        return Err(Error::Decode("bit codes"));
+    }
+    Ok((keys, block))
 }
 
 fn list_ids(b: &[u8]) -> Result<Vec<u64>, Error> {
@@ -434,6 +529,8 @@ struct Work {
     /// and its changes in the stored log.
     rows: HashMap<u64, u32>,
     content: HashMap<u64, Id>,
+    /// Their 1-bit codes, where they have them (E533).
+    bits: HashMap<u64, Id>,
     edits: HashMap<u64, u32>,
     /// Lists read: row key to code, changes here applied.
     open: HashMap<u64, BTreeMap<String, Vec<u8>>>,
@@ -804,11 +901,24 @@ impl Work {
                 }
             }
         }
+        let rot = match spec.codes {
+            Codes::Rabitq { seed } => Some(Rotation::new(self.dim, seed)),
+            Codes::Int8 => None,
+        };
         for &l in &whole {
             self.list(repo, l)?;
             let id = repo.put_derived(&encode_list(&self.open[&l], self.dim))?;
             self.content.insert(l, id);
             self.edits.insert(l, 0);
+            match &rot {
+                Some(rot) => {
+                    let b = repo.put_derived(&encode_bits(&self.open[&l], rot))?;
+                    self.bits.insert(l, b);
+                }
+                None => {
+                    self.bits.remove(&l);
+                }
+            }
         }
         for &l in &dirty {
             if whole.contains(&l) {
@@ -846,6 +956,7 @@ impl Work {
                 rows: self.rows[&id],
                 edits: self.edits[&id],
                 content: self.content[&id],
+                bits: self.bits.get(&id).copied(),
             })
             .collect();
         let table = repo.put_derived(&encode_table(self.dim, self.next, &table))?;
@@ -970,6 +1081,7 @@ impl<S: Store> Repo<S> {
             cents: Vec::new(),
             rows: HashMap::new(),
             content: HashMap::new(),
+            bits: HashMap::new(),
             edits: HashMap::new(),
             open: HashMap::new(),
             pending: HashMap::new(),
@@ -1061,6 +1173,7 @@ impl<S: Store> Repo<S> {
             cents: to_f32s(&self.read_content(&c.centroids)?),
             rows: table.iter().map(|e| (e.id, e.rows)).collect(),
             content: table.iter().map(|e| (e.id, e.content)).collect(),
+            bits: table.iter().filter_map(|e| Some((e.id, e.bits?))).collect(),
             edits: table.iter().map(|e| (e.id, e.edits)).collect(),
             open: HashMap::new(),
             pending: HashMap::new(),
@@ -1198,6 +1311,13 @@ impl<S: Store> Repo<S> {
                     e.rows
                 ));
             }
+            match (e.bits, spec.codes) {
+                (Some(b), _) => bad.extend(self.bits_check(e, &b, dim, spec)?),
+                (None, Codes::Rabitq { .. }) => {
+                    bad.push(format!("list {} has no 1-bit codes", e.id))
+                }
+                (None, Codes::Int8) => {}
+            }
             let most = spec.list_rows.max(1) * 2;
             if rows.len() > most || (table.len() > 1 && rows.len() < spec.list_rows / 4) {
                 bad.push(format!("list {} holds {} rows", e.id, rows.len()));
@@ -1241,6 +1361,40 @@ impl<S: Store> Repo<S> {
             }
         }
         bad.dedup();
+        Ok(bad)
+    }
+
+    /// What is wrong with list `e`'s 1-bit codes `bits`: other rows than
+    /// its content's, codes that are not those rows' (from their int8
+    /// codes), or another seed than `spec`'s.
+    fn bits_check(
+        &self,
+        e: &Entry,
+        bits: &Id,
+        dim: usize,
+        spec: &ClusterSpec,
+    ) -> Result<Vec<String>, Error> {
+        let mut bad = Vec::new();
+        let stored = self.read_content(bits)?;
+        let (keys, block) = decode_bits(&stored, dim)?;
+        let content = self.read_content(&e.content)?;
+        let (ckeys, codes) = decode_list(&content, dim)?;
+        if keys != ckeys {
+            bad.push(format!("list {}: 1-bit codes of other rows", e.id));
+            return Ok(bad);
+        }
+        let rows: BTreeMap<String, Vec<u8>> = ckeys
+            .into_iter()
+            .zip(codes.chunks_exact(dim.max(1)).map(<[u8]>::to_vec))
+            .collect();
+        if encode_bits(&rows, &Rotation::new(dim, block.seed)) != stored {
+            bad.push(format!("list {}: 1-bit codes that are not its rows'", e.id));
+        }
+        if let Codes::Rabitq { seed } = spec.codes
+            && seed != block.seed
+        {
+            bad.push(format!("list {}: 1-bit codes of seed {}", e.id, block.seed));
+        }
         Ok(bad)
     }
 }
@@ -1291,12 +1445,25 @@ impl ClusterIndex {
             .collect();
         order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         order.truncate(spec.probes.max(1));
-        let ids: Vec<Id> = order.iter().map(|&(_, c)| self.lists[c].content).collect();
+        // E533: lists with 1-bit codes are read by them when the spec asks;
+        // int8 scores are then put on the same scale (a code is 127 times
+        // its vector), and are kept as they are otherwise.
+        let bits = matches!(spec.codes, Codes::Rabitq { .. });
+        let by_bits = |e: &Entry| if bits { e.bits } else { None };
+        let ids: Vec<Id> = order
+            .iter()
+            .map(|&(_, c)| {
+                let e = &self.lists[c];
+                by_bits(e).unwrap_or(e.content)
+            })
+            .collect();
+        let int8 = if bits { 1.0 / 127.0 } else { 1.0 };
+        let mut turned: HashMap<u64, Query> = HashMap::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut scored: Vec<(f32, String)> = Vec::new();
-        let mut score = |key: String, code: &[u8]| {
+        let mut score = |key: String, s: f32| {
             if !seen.contains(&key) {
-                scored.push((code_dot_lanes(q, code), key.clone()));
+                scored.push((s, key.clone()));
                 seen.insert(key);
             }
         };
@@ -1307,15 +1474,31 @@ impl ClusterIndex {
             } else {
                 HashMap::new()
             };
-            let (keys, codes) = decode_list(&bytes, dim)?;
-            for (key, code) in keys.into_iter().zip(codes.chunks_exact(dim)) {
-                if !log.contains_key(&key) {
-                    score(key, code);
+            if by_bits(e).is_some() {
+                let (keys, block) = decode_bits(&bytes, dim)?;
+                let qy = turned
+                    .entry(block.seed)
+                    .or_insert_with(|| Query::new(&Rotation::new(dim, block.seed), q));
+                let cq = dot_lanes(&block.centre, q);
+                for (key, code) in keys
+                    .into_iter()
+                    .zip(block.codes.chunks_exact(code_len(dim)))
+                {
+                    if !log.contains_key(&key) {
+                        score(key, qy.estimate(cq, code));
+                    }
+                }
+            } else {
+                let (keys, codes) = decode_list(&bytes, dim)?;
+                for (key, code) in keys.into_iter().zip(codes.chunks_exact(dim)) {
+                    if !log.contains_key(&key) {
+                        score(key, code_dot_lanes(q, code) * int8);
+                    }
                 }
             }
             for (key, code) in log {
                 if let Some(code) = code {
-                    score(key, &code);
+                    score(key, code_dot_lanes(q, &code) * int8);
                 }
             }
         }

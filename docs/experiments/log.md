@@ -10779,13 +10779,56 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Run: `cargo run --release --example vector_clusters -- 100000 384` and `-- 1000000 384` (`LIST_ROWS=500,1000,2000`, `PROBES=4,8,16,32,64`; `DRIFT=0 IVF=0` at 1M except for the 1,000-row line); `python3 -I experiments/vectors-1m/vec_1m.py WORK OUT.jsonl 100000,1000000 "exact=BIN:;clusters=BIN:--search-spec clusters=experiments/vectors-1m/clusters.yaml" 200`; `cargo test --release --test vector_clusters`.
 
 ### E533 rabitq-codes (1-bit codes with exact rescoring)
-- Branch / parent: exp/533-rabitq-codes / main
+- Branch / parent: exp/533-rabitq-codes / exp/532-vector-clusters (E532)
 - Question: int8 codes take one byte a dimension (384 bytes a row at 384 dimensions). Do RaBitQ's 1-bit codes with exact rescoring of the best candidates keep int8's recall?
-- Hypothesis: after a randomized Hadamard rotation, 1-bit codes (about 56 bytes a row at 384 dimensions) with the top 1-5% rescored in f32 reach int8's recall@10 at a similar rescore count and score faster (popcount). Low-dimension vectors (WordLlama's 256) may lose more [inf]. (Source: search-systems.md sources 1 and 2: Kosha's `rabitq.rs`; turbopuffer's ANN v3 post, under 1% rescored. The RaBitQ paper was not read.)
-- Change (planned): `search.vectors.codes: f32 | int8 | rabitq` and `search.vectors.rescore`; the rotation's seed stored with the view so builds are repeatable.
-- Result: not yet run.
-- Verdict: planned.
-- Measure: bytes a row, recall@10 at rescore 20, 50, 100 and 200, scoring time, under exact, IVF and E532's clusters; 256- and 384-dimension sets.
+- Hypothesis: after a randomized Hadamard rotation, 1-bit codes (about 56 bytes a row at 384 dimensions) with the top 1-5% rescored in f32 reach int8's recall@10 at a similar rescore count and score faster (popcount). Low-dimension vectors (WordLlama's 256) may lose more [inf]. (Source: search-systems.md sources 1 and 2: Kosha's `rabitq.rs`; turbopuffer's ANN v3 post, under 1% rescored. The RaBitQ paper was not read: the estimator below is the one those sources describe, and its error bound was not checked against the paper's.)
+- Change (`src/rabitq.rs`, new, and E532's cluster index; off unless a spec asks):
+  - `rabitq::Rotation`: three rounds of random signs and a normalized fast Walsh-Hadamard transform, over the first and then the last power-of-two block of the vector, so any width turns (384 is not a power of two). Seeded with splitmix64, so the same seed gives the same codes.
+  - `rabitq::encode`: a row's residual from a centre, scaled to unit length and turned, kept as its signs (a bit a dimension) plus the residual's length and `f = Σ|u_i|/√D`, both f32: `⌈D/8⌉ + 8` bytes, 56 at 384 and 40 at 256. A score is estimated as `<c,q> + |r|·<x,Pq>/f`, where `<x,Pq>` is read from the bits.
+  - Two scorers. `rabitq::Query` builds a table of the 256 sums each code byte can select from the turned query and adds one entry a byte. `rabitq::Planes` rounds the turned query to `bits` bits and counts set bits plane by plane (popcount). The index uses the table; `Planes` is measured below and not wired in.
+  - `ClusterSpec.codes: Int8 | Rabitq { seed }` (default `Int8`). With `Rabitq`, each list written whole also gets a second content: its keys, the seed, its centre (the mean of its rows' int8 codes, decoded) and the rows' 1-bit codes, made from those int8 codes. A query reads that content in place of the int8 list, estimates every row's score and passes the best `rescore` to E532's exact rescoring; rows changed since the list was written are scored from their int8 codes in the log, as before.
+  - Splits, merges and reassignment still read the int8 codes, so the lists are the same with either code (tested, and checked at every size below). The table of lists gains a flag and a content id for each list only when some list has 1-bit codes (a second table version), so an int8 index is byte for byte E532's. `clusters_check` also checks each list's 1-bit content: its keys are the list's, there is a code for every row, and its seed is the spec's.
+  - Search-spec keys (E501's): `search.vectors.codes: int8 | rabitq` (default `int8`) and `search.vectors.code_seed` (default 533), read only with `search.vectors.index: clusters`. A `rabitq` spec builds an index of its own (the server keeps one for each set of shaping keys, now the codes and seed too). The plan's `f32` value was left out (the index rescores exactly already), and its `search.vectors.rescore` is E532's key. The seed is in the spec's lock and in every 1-bit content.
+- Tests: `rabitq.rs`: a rotation keeps lengths and dot products at widths that are not powers of two; the byte table scores as the sign vector does; estimates are unbiased and their error shrinks as the width grows; bit planes score what the table does up to their rounding (within 0.02 at 8 bits, 0.2 at 4); a block round-trips and a vector at the centre scores the centre. `tests/vector_clusters.rs`: every E532 check now runs with 1-bit codes too (reading every list answers as an exact scan, keys and score bits, after the build and after each of ten rounds of edits, with lists folded at every change, after a fifth of `list_rows` and never; the index checks clean; 3 probes find at least 150 of the exact 200, with 80 rescored against int8's 40). `one_bit_codes_keep_the_lists_and_answer_through_every_change`: the centroids, log and rows graph equal the int8 index's at every round and only the table differs; searched with an int8 spec, the 1-bit index answers as the int8 one; a check with another seed reports only codes of the other seed; an update with an int8 spec drops the 1-bit codes of the lists it writes, and the index checks clean as an int8 one. `searchspec`: `codes: rabitq` with the default seed and with one named, read back from the lock; `codes: f32` and a negative seed refused.
+- Result (a 4-core cloud Xeon, 15 GB; k=10; recall@10 against an exact f32 scan; `examples/vector_codes.rs`, the store in memory, one run each). Two sets: real text without a model (LSA: TF-IDF of E530's 11,000 READMEs reduced by a randomized SVD to 256 and 384 dimensions, 1,099 of their queries; their mean has length 0.44 to 0.48, so they lean one way as embeddings do; `experiments/vector-codes/lsa.py`), and E389's rows (200,000, unit vectors near 1,000 centres, noise 0.05 a value, 200 queries; their mean has length 0.02). A flat scan codes every row against the mean of all rows; "1-bit of int8" codes the int8-decoded rows, as the index does.
+
+  Flat scan, bytes a row, scoring time a row, and recall@10 with 20, 50, 100 and 200 rescored:
+
+  | set | codes | bytes a row | ns a row | 20 | 50 | 100 | 200 |
+  |---|---|---|---|---|---|---|---|
+  | LSA 384 (11k) | f32 | 1,536 | 57 | 1.000 | 1.000 | 1.000 | 1.000 |
+  | | int8 | 384 | 37 | 1.000 | 1.000 | 1.000 | 1.000 |
+  | | 1-bit, table | 56 | 32 | 0.889 | 0.980 | 0.995 | 0.999 |
+  | | 1-bit, query to 4 bits (popcount) | 56 | 22 | 0.882 | 0.978 | 0.994 | 0.999 |
+  | | 1-bit of int8, table | 56 | 28 | 0.886 | 0.979 | 0.995 | 0.999 |
+  | LSA 256 (11k) | f32 | 1,024 | 43 | 1.000 | 1.000 | 1.000 | 1.000 |
+  | | int8 | 256 | 26 | 1.000 | 1.000 | 1.000 | 1.000 |
+  | | 1-bit, table | 40 | 21 | 0.855 | 0.962 | 0.989 | 0.998 |
+  | | 1-bit, query to 4 bits | 40 | 20 | 0.850 | 0.959 | 0.989 | 0.998 |
+  | E389 384 (200k) | f32 | 1,536 | 166 | 1.000 | 1.000 | 1.000 | 1.000 |
+  | | int8 | 384 | 70 | 1.000 | 1.000 | 1.000 | 1.000 |
+  | | 1-bit, table | 56 | 32 | 0.533 | 0.809 | 0.968 | 1.000 |
+  | | 1-bit, query to 4 bits | 56 | 21 | 0.524 | 0.806 | 0.966 | 1.000 |
+  | E389 256 (200k) | f32 | 1,024 | 115 | 1.000 | 1.000 | 1.000 | 1.000 |
+  | | int8 | 256 | 27 | 1.000 | 1.000 | 1.000 | 1.000 |
+  | | 1-bit, table | 40 | 19 | 0.498 | 0.779 | 0.947 | 1.000 |
+  | | 1-bit, query to 4 bits | 40 | 15 | 0.493 | 0.777 | 0.950 | 1.000 |
+
+  E532's cluster index, built with each code (`list_rows` 500 for LSA, 1,000 for E389's rows; the same lists both ways at every size), 16 probes; int8's recall does not change with `rescore` here, so it is shown once:
+
+  | set | int8: recall, p50, KB read (rescore 20) | 1-bit, rescore 50 | 1-bit, rescore 100 | 1-bit, rescore 200 | stored, int8 / 1-bit | build |
+  |---|---|---|---|---|---|---|
+  | LSA 384 | 0.974, 8.1 ms, 2,052 | 0.956, 3.9 ms, 728 | 0.971, 4.7 ms, 885 | 0.973, 6.0 ms, 1,125 | 2.7 / 3.4 MB | 0.4 / 0.6 s |
+  | LSA 256 | 0.977, 6.0 ms, 1,420 | 0.952, 3.7 ms, 549 | 0.970, 4.4 ms, 684 | 0.975, 5.5 ms, 878 | 1.9 / 2.4 MB | 0.3 / 0.5 s |
+  | E389 384 | 0.985, 19.3 ms, 5,018 | 0.808, 11.2 ms, 1,587 | 0.953, 12.8 ms, 1,816 | 0.985, 15.4 ms, 2,255 | 64 / 81 MB | 8.8 / 12.3 s |
+  | E389 256 | 0.997, 17.6 ms, 3,494 | 0.774, 13.8 ms, 1,170 | 0.954, 15.2 ms, 1,375 | 0.997, 17.5 ms, 1,767 | 44 / 56 MB | 7.1 / 10.3 s |
+
+  At 8 and 32 probes: on LSA 384, 1-bit with 100 rescored gives 0.866 against int8's 0.868 at 8 probes (3.4 against 4.5 ms) and 0.996 against 1.000 at 32 (5.4 against 10.3 ms); on E389's rows at 384, 200 rescored matches int8 at 8, 16 and 32 probes (0.979, 0.985, 0.996) in 106%, 80% and 62% of int8's time. The more lists a query reads, the more the smaller codes save, while each row rescored is one more read. With 20 rescored, 1-bit loses about 0.1 of recall on LSA and 0.45 on E389's rows.
+- Found: how many candidates 1-bit codes need depends on how close the true neighbours' scores are. E389's rows put the top 10 among the 200 rows of a query's centre, whose scores differ by less than a bit a dimension can tell apart: 200 rescored (about 1% of the rows the 16 lists hold) is needed there, where LSA's text vectors need 50 to 100. Coding from the int8 rows instead of the f32 ones costs nothing measurable (0.886 against 0.889 at 20 rescored on LSA 384). At 200,000 rows a flat scan is bound by memory: f32 takes 166 ns a row, int8 70 and 1-bit 21 to 32. At 11,000 rows, in cache, the gap is smaller (57, 37 and 22 to 32).
+- Trade-off: at 16 probes and int8's recall, a query with 1-bit codes reads 43 to 55% of int8's bytes (the lists' codes are 7 times smaller, and the extra rows rescored are read from the database) and takes 58 to 99% of its time, provided `rescore` is raised: 100 holds int8's recall within 0.003 to 0.007 on the text vectors (58 and 73% of the time), and E389's rows need 200 (80 and 99%). For that the store holds 25% more, since the int8 lists stay for splits and merges, and the build takes 40 to 70% longer. Scoring by popcount with the query rounded to 4 bits was a further 3 to 33% faster than the table in the flat scans, at recall within 0.01 of it. Hypothesis: 56 bytes a row at 384 is met; int8's recall with about 1% of the scanned rows rescored is met on both sets (100 of the 8,000 rows 16 lists hold on LSA, 200 of about 21,000 on E389's rows), not at a similar rescore count to int8's, which needs only 20; faster is met at 16 probes and more, by little at 256 dimensions on E389's rows; the 256-wide vectors lost more at 100 rescored (in the index 0.007 under int8 on LSA against 0.003 at 384, 0.043 on E389's rows against 0.032) and nothing at 200.
+- Verdict: **kept as an option** (`search.vectors.codes: rabitq` in a search spec with `search.vectors.index: clusters`; int8 by default): for a cluster index where query time and bytes read matter more than 25% more store, with `search.vectors.rescore` raised to 100 to 200. Next: keep only the 1-bit codes (an index about a seventh of the lists' bytes, but splits and merges would then read the exact rows from the database), the popcount scorer in the index, and real embeddings on the Mac.
+- Not measured: the Mac; real embeddings (OfficeQA's WordLlama page vectors, E500, on the Mac; LSA stands in for them here); an IVF view or the server's exact index with 1-bit codes (the plan's other two), since only the cluster index reads codes a list at a time; 1M rows; the server (`db serve`) with a 1-bit spec; more than one run each (LSA 384 was run twice, since part of the first shared the machine with another run: the second's timings were within 10% of the first's, the recall the same).
+- Run: `python3 -I experiments/vector-codes/lsa.py READMES OUT 256,384` (READMES from `experiments/bm25-pruning/readmes.py`); `cargo run --release --example vector_codes -- files OUT/384 384` and `-- files OUT/256 256` with `LIST_ROWS=500`; `-- synthetic 200000 384` and `-- synthetic 200000 256`; `cargo test --release --test vector_clusters`, `cargo test --release --lib rabitq`.
 
 ### E534 filtered-vectors (vector search inside a filter, not after it)
 - Branch / parent: exp/534-filtered-vectors / main
@@ -10826,6 +10869,25 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept as an option** (planned by default): `search.view.writes: slices` for a search spec on a server not started with `--live` or `--no-object-templates`; nothing to change under `--live`. Plain only where store size does not matter.
 - Not measured: an Apple silicon run; a store on disk or a pack store (`--live`'s `--packs`); a server's many views at once; why a template search costs 47 ms a chunk here (E229 measured it on appends), which may matter to other graphs a server rewrites with templates on.
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `cargo run --release --example bm25_fold -- readmes DIR` and `cargo run --release --example bm25_fold -- zipf 100000` (`REPOS`, `LAYOUTS` and `WRITES` as its comment says); `cargo test --release --test bm25_writes`.
+
+### E537 needed-index-default (keep the needed index by default for a one-off `ingest` or `commit`)
+- Branch / parent: exp/537-needed-index-default / main (E390, E129)
+- Question: E390 found enwik9's load spent 6.6 h re-reading the whole store each time a new page superseded a stored copy (`is_needed`), and that `--needed-index` (E129) took it to 924.8 s on the Mac with an exact rebuild. Can a one-off `ingest` or `commit` keep that index by default, safely?
+- Hypothesis: a one-off command is the store's only writer while it runs, so the index gives the same store in less time; and the one case it can get wrong, another process writing an encoding that names a copy this run then drops, can be found by one pass at the end.
+- Change: in the CLI, `ingest` and `commit` turn `Repo::needed_index` on unless `--no-needed-index` is given (the old full scan per drop); `--needed-index` still turns it on for any command, and `db serve`, `live` and the library keep their defaults (off). `Repo::dropped` records each copy dropped with the index on, shared by siblings. `Repo::lost_drops` reads every object's header once, fresh, and returns the dropped ids that a stored encoding names and the store no longer holds; after `ingest` or `commit` the CLI fails with the count and the first id if there are any, and says to run `ikam fsck` and use `--no-needed-index` while other writers are open.
+- Result (cloud, one run each, `towns.py` census-stub pages as in E390):
+
+  | run | default (index on) | `--no-needed-index` |
+  | --- | --- | --- |
+  | `commit`, 20,000 pages | 38.0 s (user 11.2, sys 4.1), 34 MB | 63.9 s (user 29.8, sys 22.9), 34 MB |
+  | `ingest`, 5,000 pages | 82.2 s, ingest 18.9 s, repack 62.4 s | 93.8 s, ingest 29.8 s, repack 63.1 s |
+
+  Both stores are identical file for file in each pair; new bytes 19,020,311 at 20,000 pages; the ingest stored 856,375 bytes with fsck clean. The end check is inside the default's times. The ingest pair ran beside the test suite, so its times are good to about a fifth.
+- Checks: `lost_drops_names_a_dropped_copy_another_writer_still_needs` (nothing named: none lost; a "Q" encoding written by another handle naming a dropped copy: that copy lost; stored again: none lost). `cargo test --release`: 671 pass, 0 fail; clippy `-D warnings` clean. The fixed benchmark drives the library, whose default is unchanged, so it was not rerun.
+- Trade-off: the run trusts that nothing else writes the store while it is open, as `db serve` with the index does. If something does, a needed copy can be deleted before the end check sees it: the check reports it rather than prevents it. `--no-needed-index` keeps the old behaviour.
+- Verdict: **kept** (default for a one-off `ingest` and `commit`; `--no-needed-index` off).
+- Not measured: the Mac on this branch (E390 measured the same index there: 924.8 s for enwik9's load); a second writer during a run in practice; making the drop itself safe under another writer (deferring drops to the end would change what later pages can be planned against).
+- Run: `python3 -I experiments/enwik-speed/towns.py PAGES 20000`; `ikam [--no-needed-index] --store S commit PAGES -m t`; `ikam [--no-needed-index] --store S ingest PAGES -m t`; `cargo test --release --lib lost_drops`.
 
 ### E540 formal-math (what Axiom Math's Lean Stacks Project, AXLE and the Stacks Project give ikam)
 - Branch / parent: exp/540-formal-math / main (c3f305d)

@@ -9,6 +9,7 @@ pub mod answers;
 pub mod backends;
 pub mod bm25;
 pub mod clusters;
+pub mod rabitq;
 mod chunk_delta;
 mod chunk_refs;
 mod claims;
