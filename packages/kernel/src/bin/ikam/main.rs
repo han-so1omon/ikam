@@ -26,6 +26,7 @@ mod json;
 mod live;
 mod mcp;
 mod mcpspec;
+mod render;
 mod netcmd;
 mod searchspec;
 mod serve;
@@ -115,6 +116,7 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
        [--max-body BYTES] [--max-store BYTES] [--max-conns N] [--gc-every N]
        [--deferred-sync] [--no-object-templates] [--passage-index] [--keep-on-hangup]
        [--rank-files] [--file-vectors PREFIX] [--edit-journal] [--view-specs]
+       [--render-tools]
                                    run REF (default main) as a live filesystem:
                                    WebDAV at http://127.0.0.1:PORT/dav/ (mount it
                                    in Finder: Go > Connect to Server), a web page
@@ -164,6 +166,9 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    and tables from data in the tree, styled by a
                                    Design, replayed by field or by commit) at
                                    /view?path=P, with a spec editor (E560, off).
+                                   --render-tools serves the render tools at
+                                   /api/tool/ (as `mcp --render-tools`; E569,
+                                   off).
   passwd USER                      read a password from stdin, print the
                                    IKAM_AUTH line for it
   token                            a new host token (E363): the config's
@@ -172,7 +177,7 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
   rm PATH | mkdir PATH             remove a file or folder / make a folder in REF
   mv FROM TO | cp FROM TO          rename or copy a file or folder in REF
   mcp [--passage-index] [--rank-files] [--rank-paths] [--file-vectors PREFIX]
-      [--skills [PATH]] [--write-frames[=seeds]] [--spec FILE]
+      [--skills [PATH]] [--write-frames[=seeds]] [--render-tools] [--spec FILE]
                                    the store as tools for an AI agent: a Model
                                    Context Protocol server on stdin/stdout (list,
                                    read, search, write, edit, commit with a
@@ -197,9 +202,14 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    writes (E460, E461, off)
                                    --rank-paths has `rank` read each file's path
                                    as words too (E553, off)
+                                   --render-tools adds render, render_nodes,
+                                   render_edit and render_decompose: Render
+                                   chains drawn into REF's tree, edited node by
+                                   node (E569, off)
                                    --spec FILE sets these from a build spec in
                                    YAML (mcp.index.passages, mcp.rank.files,
-                                   mcp.rank.paths, mcp.write.frames; E555)
+                                   mcp.rank.paths, mcp.write.frames,
+                                   mcp.render.tools; E555)
   search TEXT                      files of REF whose text contains TEXT (also the
                                    text inside docx, xlsx, pdf and tar members)
   ask QUESTION [--llm]             the passages of REF that answer QUESTION best;
@@ -1086,6 +1096,7 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
             rank.rank_paths |= spec.rank_paths;
             let skills = mcp::take_skills(&mut rest);
             let frames = mcp::take_write_frames(&mut rest)?.or(spec.frames);
+            let render_tools = spec.render_tools || rest.iter().any(|a| a == "--render-tools");
             if !spec.id.is_empty() {
                 say!("mcp spec {}", spec.id);
             }
@@ -1096,6 +1107,7 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
                 &rank,
                 skills,
                 frames,
+                render_tools,
                 stdin.lock(),
                 std::io::stdout().lock(),
             )?;
@@ -1264,6 +1276,9 @@ fn live_cmd(
     let before = args.len();
     args.retain(|a| a != "--view-specs");
     let view_specs = args.len() != before;
+    let before = args.len();
+    args.retain(|a| a != "--render-tools");
+    let render_tools = args.len() != before;
     let rank = mcp::RankFlags::take(&mut args)?;
     let before = args.len();
     args.retain(|a| a != "--public");
@@ -1311,6 +1326,7 @@ fn live_cmd(
     }
     l.llm = llm;
     l.view_specs = view_specs;
+    l.render_tools = render_tools;
     if llm && !ask::key_available() {
         say!("--llm: ANTHROPIC_API_KEY is not set; questions will show sources only");
     }
