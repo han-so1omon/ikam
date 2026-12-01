@@ -8,6 +8,7 @@ mod abbrev;
 pub mod answers;
 pub mod artifacts;
 pub mod backends;
+pub mod backup;
 pub mod bm25;
 pub mod clusters;
 pub mod rabitq;

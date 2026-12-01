@@ -13,6 +13,7 @@ macro_rules! say {
 
 mod ask;
 mod auth;
+mod backupcmd;
 mod corpus;
 mod dav;
 mod dbsearch;
@@ -47,6 +48,11 @@ use corpus::{err, lookup};
 const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] [--slow-codec-max BYTES] [--group-size BYTES] [--needed-index] [--no-needed-index] [--read-memo] [--screen-trials] [--trial-threads N|all] [--trial-log FILE] <command>
   ingest DIR [-m MSG] [--ref REF]  commit DIR, repack, verify; print what it cost
   ls [REV[:PATH]] [-r]             list a directory of REV (default main)
+  backup --to DEST [--keep N] [--verify new|all|fsck|none] [--repack] [--spec FILE]
+                                   copy the store into DEST as a new snapshot of its
+                                   refs, adding only objects DEST lacks (E579,
+                                   backupcmd.rs); backup list --from DEST; backup
+                                   restore --from DEST [--snapshot N] --to NEWDIR [--prune]
   grep TEXT [REV]                  files of REV containing TEXT, with lines
   stats [REV]                      objects and bytes the store holds
   db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]... [--keep-on-hangup] [PORT]
@@ -243,6 +249,15 @@ fn main() -> ExitCode {
     }
     if args.first().map(String::as_str) == Some("net") {
         return match netcmd::net_cmd(&store_dir, &args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                say!("{msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.first().map(String::as_str) == Some("backup") {
+        return match backupcmd::backup_cmd(&store_dir, &args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => {
                 say!("{msg}");
