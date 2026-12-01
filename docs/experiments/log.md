@@ -11308,6 +11308,35 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Not measured: an Apple silicon run; OfficeQA's pages (on the Mac); 1M rows; patched gaps or lengths kept once a row (above, not built); BP's order kept across folds (each fold orders afresh); a store on disk, where fewer, more alike blocks a query might matter more.
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `ORDERS=keys,bisection RECORDS=0 cargo run --release --example bm25_blocks -- readmes DIR`, `-- zipf 100000` and `-- topics 100000` (`QUERIES=100` for the synthetic sets, `BITS=1` for the bits table, `BLOCK_GROUPS`, `PRUNINGS` and `BISECTION` as its comment says); `cargo test --release --test bm25_blocks`.
 
+### E580 host-drafts (a draft in `ikam host` is the whole project's, and shares never see one)
+
+- Branch / parent: exp/580-host-drafts / main 3d206fc
+- Question: `ikam host` keeps one working tree per project, shared by all its users. The draft tools (E266, E360) were made for one agent's `ikam mcp` session, but any writer can call them over `/api/tool/`. What happens to the project's other users, and to other projects, when one writer opens a draft?
+- Found (a test of the flow on main, two projects a and b): a's writer opened a draft and committed unreviewed text to `pub/one.md`; a's reader then read that text; a's owner issued a share of `pub/` to b, which pinned the draft's commit (`/shares/issue` pinned `Live::head()`, the head of whatever ref the tree is on); b read the unreviewed text through the share. `/shares/accept` and a share's `merge` also wrote into whatever draft was open, not the project's ref.
+- Hypothesis: a draft over a host is a state of the whole project, so it is the owner's to open, and a share is a promise about the project's own ref: pinning the ref the config names, and merging into it, keeps a draft out of every share whatever ref the tree is on.
+- Change (host only; `ikam live` and `ikam mcp` as before):
+  - `/api/tool/draft_open` and `/api/tool/draft_discard` need the owner, as `draft_promote` already did (E360); a writer gets 403. `drafts` (the list) stays a read.
+  - `/shares/issue` pins the head of the project's own ref (`Live::home`), not the draft's, and a `section:` scope takes its file from that commit (it took the working tree's, so with a draft open the share granted the draft's file and every read of it answered 404); `/shares/accept` merges into that ref; `/from/SOURCE/SHARE/merge` merges into the receiver's own ref unless `into=` names another.
+  - While the owner has a draft open, every user of the project reads and writes it (documented in `host.rs`).
+- Checks: `drafts_are_the_owners_and_shares_never_see_one`: a writer's `draft_open`, `draft_promote` and `draft_discard` answer 403 and `drafts` 200; the owner's draft holds unreviewed text while a share issued then pins the project's ref (its commit is the ref's head) and b reads the reviewed text; a section share issued then reads the ref's bytes (`alpha`), not 404; a proposal accepted while the draft is open lands on the project's ref and the draft keeps its text; b's owner on a draft merges a share and it lands on b's ref, not the draft. The same test fails on main's pin (checked by putting `Live::head()` back) and on main's section lookup (`Live::stat`). `cargo test --bin ikam host::` 19 pass, 3 ignored.
+- Verdict: **kept** (a fix: a writer can no longer open or discard a draft in a host; with no draft open, every route answers as before).
+- Not measured: per-caller drafts (one working tree per user or token), which would let writers draft without moving the project; reads of `proposals/*` and the share log's ref by readers through `/api/tool/...?at=` (they can list and read them; noted, not changed here).
+- Run: `cargo test --bin ikam drafts_are_the_owners_and_shares_never_see_one`.
+
+### E581 share-limits (a proposal through a share meets the source's limits; `share-rate`, off)
+
+- Branch / parent: exp/581-share-limits / main 3d206fc
+- Question: a share lets another project on the same `ikam host` read a scope and propose changes into it. Do the source project's own limits (`max-body`, `max-store`, `rate`) hold for what comes through its shares?
+- Found (a test of the flow on main, projects a and b): with `max-body a 1K`, a's writer's 4 KiB PUT got 413 but b's writer proposed the same 4 KiB into a through a share and got 200 (the body limit taken was b's, which had none); a's `max-store` was never checked on a proposal, though a share merge already checks the receiver's (`has_room`); with `rate a 3/m`, b made ten share searches of a and all ten answered 200 (only b's rates are taken).
+- Hypothesis: a proposal is a write into the source, so the source's body and store limits should refuse it as they refuse its own users; a share's reads are work for the source, so its owner should be able to bound them per receiving project, without changing hosts that set nothing.
+- Change (host only):
+  - `/from/SOURCE/SHARE/propose` answers 413 when the body is over the source's `max-body`, and 507 when the source's store has no room for it (`Live::has_room`, as merges check the receiver). Always on: these enforce limits the source's config already sets.
+  - `share-rate NAME N/s` (off, new config line): each project that reads NAME's shares gets its own bucket at that rate; over it, every `/from/NAME/...` request from that project gets 429 with `Retry-After`. Without the line, share requests take only the receiver's rates, as before. A bucket per receiver keeps one busy receiver from starving the others; the total is bounded by the number of projects in the config.
+- Checks: `shares_hold_the_sources_limits`: a 2 KiB proposal from b into a (`max-body a 1K`) gets 413, as a's own writer's PUT does; a small one gets 200; with a's store limit set just above its use, a 100-byte proposal gets 507; with `share-rate a 4/m`, b's fifth request through a's shares gets 429 with `Retry-After`; c's request (no share) is not counted against b's bucket and still gets 404; a's own reads and b's own routes are not counted; `share-rate b 0/m` is refused. Each of the three checks fails with its line removed (three mutants). Host tests pass.
+- Verdict: **kept** (a fix for propose; `share-rate` is an option, off by default).
+- Not measured: a total rate across all receivers (one bucket for the source), proposals' count (each is a commit on `proposals/NAME`; the store limit bounds their bytes, not their number), and rates for share merges beyond the request itself (a merge's work is the size of the scope).
+- Run: `cargo test --bin ikam shares_hold_the_sources_limits`.
+
 ### E582 share-review (a source's owner lists and rejects proposals; a re-issued name keeps its proposal; receivers list their shares)
 
 - Branch / parent: exp/582-share-review / main 3d206fc
