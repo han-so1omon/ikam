@@ -11307,3 +11307,24 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept as an option**, off by default, and not worth turning on with today's block coding: `search.postings.order: bisection` makes a blocks view no smaller and slower to build and search. It waits on a coding that rewards it. From `BITS=1`, patched gaps (PFor: a block packed at a narrower width, its few wide gaps stored after it) would cost 6.46 bits a posting with bisection against 6.98 in key order at the READMEs, and 9.99 against 13.96 on topic rows; row lengths, now stored with every posting, are 13 to 14 of about 25 bits a posting at the READMEs and could be kept once a row.
 - Not measured: an Apple silicon run; OfficeQA's pages (on the Mac); 1M rows; patched gaps or lengths kept once a row (above, not built); BP's order kept across folds (each fold orders afresh); a store on disk, where fewer, more alike blocks a query might matter more.
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `ORDERS=keys,bisection RECORDS=0 cargo run --release --example bm25_blocks -- readmes DIR`, `-- zipf 100000` and `-- topics 100000` (`QUERIES=100` for the synthetic sets, `BITS=1` for the bits table, `BLOCK_GROUPS`, `PRUNINGS` and `BISECTION` as its comment says); `cargo test --release --test bm25_blocks`.
+
+### E600 merge-locks (a share merge held the receiving project while the source finished a long job)
+
+- Branch / parent: exp/600-merge-locks / main 3d206fc
+- Question: on a host with several projects, does one project's long job (a repack, a big search or draw) ever hold up another project's own readers?
+- Found (a run against `ikam host` built from main: project z with 6,000 files, project b with one file and a reader polling it every 50 ms; z's owner starts a repack, and while it runs b's owner merges a one-file share from z): yes. `Host::merge` took the two projects' locks in name order and held the first while it waited for the second. With b before z, b was held for the whole of z's repack, and b's reader waited 102.6 s for one file. With no merge during the repack (the control below), b's reader never waited past 0.01 s. Name order kept two merges from waiting on each other, but at the cost of holding one project idle for as long as the other was busy, and the order depends only on the names.
+- Hypothesis: taking both locks without ever waiting for one while holding the other (wait for one, try the other, and if it is taken let go and wait for that one instead) keeps two opposite merges from deadlocking and leaves the receiver free for its own readers until both are free.
+- Change: `lock_both` in `host.rs` (the classic wait-then-try loop, alternating which lock it waits on); `Host::merge` uses it. Nothing to configure.
+- Result (the same probe, release builds, one run each):
+
+  | | main 3d206fc, merge | E600, merge | E600, no merge (control) |
+  |---|---|---|---|
+  | z's repack | 102.9 s | 104.7 s | 103.4 s |
+  | b's merge from z | 200 after 102.6 s | 200 after 104.5 s | none |
+  | b's reader: reads, longest wait, over 1 s | 50, 102.6 s, 1 | 2,081, 0.24 s, 0 | 2,055, 0.01 s, 0 |
+
+- The 0.24 s with E600 is the merge itself, once z's repack has ended and both projects are held; before, b was held from the moment the merge was asked for.
+- Checks: `a_merge_does_not_hold_the_receiver_while_the_source_is_busy` (host: the test holds c's lock, b's owner merges c's share, b's reader is answered within 5 s, then the merge finishes with 200 and the file is in b; it fails with the old locking) and `merges_in_both_directions_at_once_finish` (a merges b's share and b merges a's, 30 times each at once; each answers 200 or 409 and none hangs). `cargo test --bin ikam` 114 pass, clippy clean.
+- Verdict: **kept** (a fix: one tenant's long job froze another tenant's readers whenever a merge between them was asked for).
+- Not done: the merge still waits for the source's job to end (it needs the source's last commit); a time limit on that wait, with 503, would free the owner who asked. Other places that hold two projects (render-shares, E584, on the day-run branch) lock one project at a time already.
+- Run: `cargo test --bin ikam merge_does_not`, `cargo test --bin ikam merges_in_both`; the probe seeds z with 6,000 files of 700 words, issues a one-file merge share to b, polls b's file every 50 ms as b's reader, starts z's repack, and half a second later has b's owner merge the share.

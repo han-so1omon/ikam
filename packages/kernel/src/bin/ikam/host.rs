@@ -1097,16 +1097,10 @@ impl Host {
         r.unwrap_or_else(refused)
     }
 
-    /// Merge share `name` of `s` into `p`, holding both projects; they are
-    /// locked in name order so two merges cannot wait on each other.
+    /// Merge share `name` of `s` into `p`, holding both projects (E600:
+    /// taken by [`lock_both`], so neither waits on the other's work).
     fn merge(&self, s: &Project, p: &Project, name: &str, req: &Request) -> Response {
-        let (mut sl, mut pl) = if s.name < p.name {
-            let a = s.live.lock().unwrap();
-            (a, p.live.lock().unwrap())
-        } else {
-            let b = p.live.lock().unwrap();
-            (s.live.lock().unwrap(), b)
-        };
+        let (mut sl, mut pl) = lock_both(&s.live, &p.live);
         let Some(share) = checked(&mut sl, s, name, &p.name, Right::Merge) else {
             return no_share();
         };
@@ -1217,6 +1211,43 @@ fn rank(l: &mut Live, cache: &Ranked, share: &Share, req: &Request) -> Result<Re
 }
 
 /// The logged share `name` of `s`, if it lets project `to` use `right` now.
+/// E600: both locks, never waiting for one while holding the other: wait
+/// for one, try the other, and if it is held, let go and wait for that one
+/// instead. Two merges in opposite directions cannot wait on each other,
+/// and a project is not held while the other one finishes a long job (a
+/// repack, a big search or draw): before, a merge took the two locks in
+/// name order and held the first while it waited, so the receiver's own
+/// readers waited for the source's job too.
+fn lock_both<'a>(
+    a: &'a Mutex<Live>,
+    b: &'a Mutex<Live>,
+) -> (
+    std::sync::MutexGuard<'a, Live>,
+    std::sync::MutexGuard<'a, Live>,
+) {
+    use std::sync::TryLockError;
+    let mut a_first = true;
+    loop {
+        if a_first {
+            let ga = a.lock().unwrap();
+            match b.try_lock() {
+                Ok(gb) => return (ga, gb),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Poisoned(e)) => panic!("{e}"),
+            }
+        } else {
+            let gb = b.lock().unwrap();
+            match a.try_lock() {
+                Ok(ga) => return (ga, gb),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Poisoned(e)) => panic!("{e}"),
+            }
+        }
+        a_first = !a_first;
+        std::thread::yield_now();
+    }
+}
+
 fn checked(l: &mut Live, s: &Project, name: &str, to: &str, right: Right) -> Option<Share> {
     let share = l.repo.share_named(name).ok()??;
     if share.from != s.name {
@@ -1663,6 +1694,85 @@ mod tests {
         r.headers
             .push(("Authorization".into(), format!("Bearer {token}")));
         r
+    }
+
+    #[test]
+    fn a_merge_does_not_hold_the_receiver_while_the_source_is_busy() {
+        // E600: c (the source) is held, as by a long repack, while b's owner
+        // merges c's share; b's reader must still be answered meanwhile.
+        let (h, dirs) = host("merge-locks");
+        let c_owner = Some(("c-owner", "pw"));
+        let rb = Some(("b-reader", "pw"));
+        put_files(&h, "c", &[("pub/c.md", b"from c\n")]);
+        put_files(&h, "b", &[("own.md", b"b's own\n")]);
+        let issue = "/shares/issue?name=s&to=b&scope=path:pub&right=merge&expires=600";
+        assert_eq!(
+            h.handle(req("POST", "c.localhost", c_owner, issue, b""))
+                .status,
+            200
+        );
+        let held = h.projects["c"].live.lock().unwrap();
+        let h = &h;
+        std::thread::scope(|sc| {
+            let merge = sc.spawn(|| {
+                h.handle(req("POST", "b.localhost", OB, "/from/c/s/merge", b""))
+                    .status
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let (tx, rx) = std::sync::mpsc::channel();
+            sc.spawn(move || {
+                let _ = tx.send(h.handle(req("GET", "b.localhost", rb, "/dav/own.md", b"")));
+            });
+            let r = rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(held);
+            let r = r.expect("b's reader waited for c's lock");
+            assert_eq!((r.status, r.body.as_slice()), (200, &b"b's own\n"[..]));
+            assert_eq!(merge.join().unwrap(), 200);
+        });
+        assert_eq!(
+            h.handle(req("GET", "b.localhost", rb, "/dav/pub/c.md", b""))
+                .body,
+            b"from c\n"
+        );
+        done(dirs);
+    }
+
+    #[test]
+    fn merges_in_both_directions_at_once_finish() {
+        // E600: a takes b's share while b takes a's, many times over.
+        let (h, dirs) = host("merge-both");
+        put_files(&h, "b", &[("pub/b.md", b"from b\n")]);
+        for (from, to, who) in [("a", "b", OA), ("b", "a", OB)] {
+            let issue =
+                format!("/shares/issue?name=s&to={to}&scope=path:pub&right=merge&expires=600");
+            assert_eq!(
+                h.handle(req("POST", &format!("{from}.localhost"), who, &issue, b""))
+                    .status,
+                200
+            );
+        }
+        std::thread::scope(|sc| {
+            let one = sc.spawn(|| {
+                (0..30)
+                    .map(|_| {
+                        h.handle(req("POST", "b.localhost", OB, "/from/a/s/merge", b""))
+                            .status
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let two = sc.spawn(|| {
+                (0..30)
+                    .map(|_| {
+                        h.handle(req("POST", "a.localhost", OA, "/from/b/s/merge", b""))
+                            .status
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for st in one.join().unwrap().into_iter().chain(two.join().unwrap()) {
+                assert!(st == 200 || st == 409, "{st}");
+            }
+        });
+        done(dirs);
     }
 
     #[test]
