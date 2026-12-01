@@ -355,10 +355,29 @@ impl<L: DerefMut<Target = Live>> Session<L> {
                 )
             }
             "status" => self.status(),
-            "commit" => match self.live.flush_with(true, Some(&req(a, "message")?))? {
-                Some(c) => Ok(format!("committed {c} on {}", self.live.refname)),
-                None => Ok("nothing to commit".into()),
-            },
+            "commit" => {
+                // E590: say when the commit holds someone else's edits too,
+                // so its message is not read as covering only the caller's.
+                let me = live::caller();
+                let others: Vec<String> = self
+                    .live
+                    .authors()
+                    .iter()
+                    .filter(|n| Some(*n) != me.as_ref())
+                    .cloned()
+                    .collect();
+                match self.live.flush_with(true, Some(&req(a, "message")?))? {
+                    Some(c) if others.is_empty() => {
+                        Ok(format!("committed {c} on {}", self.live.refname))
+                    }
+                    Some(c) => Ok(format!(
+                        "committed {c} on {}; it also holds edits by {}",
+                        self.live.refname,
+                        others.join(", ")
+                    )),
+                    None => Ok("nothing to commit".into()),
+                }
+            }
             "history" => self.history(opt(a, "path").as_deref(), num(a, "limit").unwrap_or(20)),
             "diff" => self.diff(
                 opt(a, "from").as_deref(),
@@ -774,10 +793,12 @@ impl<L: DerefMut<Target = Live>> Session<L> {
                 let what = at.map_or("removed".into(), |id| {
                     format!("content {}", &id.to_hex()[..12])
                 });
+                let msg = live::listed(&msg, self.live.attribute);
                 out.push(format!("{c} {msg}: {what}"));
             }
         } else {
             for (c, msg, changes) in self.live.history(limit)? {
+                let msg = live::listed(&msg, self.live.attribute);
                 out.push(format!("{c} {msg}\n  {}", changes.join("\n  ")));
             }
         }
@@ -883,12 +904,19 @@ impl<L: DerefMut<Target = Live>> Session<L> {
     fn draft_promote(&mut self, message: Option<&str>) -> Result<String, String> {
         let draft = self.on_draft()?;
         let msg = message.map_or_else(|| format!("promote {draft}"), String::from);
+        if self.live.attribute {
+            live::own_message(&msg)?;
+        }
         self.live.flush_with(true, Some(&msg))?;
         let target = self.live.home.clone();
+        // E590: the promotion is the promoter's.
+        let signed = self
+            .live
+            .signed(&msg, &live::caller().into_iter().collect::<Vec<_>>());
         let merged = self
             .live
             .repo
-            .promote_draft(&target, &draft, &msg)
+            .promote_draft(&target, &draft, &signed)
             .map_err(err)?;
         let out = match merged {
             Merged::Conflicts(c) => {

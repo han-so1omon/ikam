@@ -13,7 +13,14 @@
 //!   content or tree id so they cannot go stale: file sizes (also kept on
 //!   disk in `<store>/cache/sizes`), tree entries, recently read bytes, and
 //!   each file's extracted text for search and questions.
+//! - E590 (`attribute`, off): each commit names who made its edits, in a
+//!   `Changed-by:` line per caller added after the message. The caller is
+//!   whoever the request that made the edit came from ([`as_caller`]); an
+//!   edit with none (a restart's recovered edits) is named `unknown`. A
+//!   caller's own message may not hold such a line, so a writer cannot put
+//!   an edit on someone else.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -29,6 +36,63 @@ use crate::text::{self, Doc};
 
 /// Bytes of recently read content kept in memory.
 const BYTE_CACHE: usize = 256 << 20;
+
+/// E590: the trailer naming a commit's callers.
+pub const CHANGED_BY: &str = "Changed-by:";
+
+thread_local! {
+    /// E590: who the request this thread serves came from.
+    static CALLER: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// E590: run `f` as `caller`: the edits it makes are theirs. The caller is
+/// put back when `f` returns or panics.
+pub fn as_caller<T>(caller: Option<String>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CALLER.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(CALLER.with(|c| c.replace(caller)));
+    f()
+}
+
+/// E590: the caller set by [`as_caller`] on this thread, if any.
+pub fn caller() -> Option<String> {
+    CALLER.with(|c| c.borrow().clone())
+}
+
+/// E590: refuse a caller's commit message that names callers itself.
+pub fn own_message(message: &str) -> Result<(), String> {
+    let named = message.lines().any(|l| {
+        l.trim_start()
+            .get(..CHANGED_BY.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(CHANGED_BY))
+    });
+    if named {
+        return Err(format!(
+            "a commit message here may not have a {CHANGED_BY} line; one is added naming who made the edits"
+        ));
+    }
+    Ok(())
+}
+
+/// E590: `message` on one line for a listing, with the callers its
+/// `Changed-by:` lines name after it in brackets; `attribute` off, or no
+/// such lines, the message as it is.
+pub fn listed(message: &str, attribute: bool) -> String {
+    let by: Vec<&str> = message
+        .lines()
+        .filter_map(|l| l.strip_prefix(CHANGED_BY))
+        .map(str::trim)
+        .collect();
+    if !attribute || by.is_empty() {
+        return message.to_string();
+    }
+    let head = message.lines().next().unwrap_or("");
+    format!("{head} [changed by {}]", by.join(", "))
+}
 
 /// E388: how `rank_files` fuses its keyword and vector lists.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -138,6 +202,10 @@ pub struct Live {
     base: Option<Id>,
     base_tree: Option<Id>,
     pending: Vec<Edit>,
+    /// E590: who made the pending edits, in order, once each.
+    authors: Vec<String>,
+    /// E590 (off): commits name who made their edits.
+    pub attribute: bool,
     /// Current tree: `base_tree` with `pending` applied.
     pub work: Id,
     last_edit: Instant,
@@ -282,6 +350,8 @@ impl Live {
             base: None,
             base_tree: None,
             pending: Vec::new(),
+            authors: Vec::new(),
+            attribute: false,
             work: Id::of(b""),
             last_edit: Instant::now(),
             commit_after: Duration::from_millis(1500),
@@ -358,6 +428,7 @@ impl Live {
     /// being discarded).
     pub fn switch_ref_dropping(&mut self, refname: &str) -> Result<(), String> {
         self.pending.clear();
+        self.authors.clear();
         self.journal_clear()?;
         self.hold_until = None;
         let base = self.repo.store().get_ref(refname).map_err(err)?;
@@ -571,6 +642,7 @@ impl Live {
         self.journal_edits(&edits)?;
         self.work = work;
         self.pending.extend(edits);
+        self.note_caller();
         cost.tree_ms = t.elapsed().as_secs_f64() * 1e3;
         self.last_edit = Instant::now();
         let t = Instant::now();
@@ -613,6 +685,7 @@ impl Live {
         self.journal_edits(&edits)?;
         self.work = work;
         self.pending.extend(edits);
+        self.note_caller();
         cost.tree_ms = t.elapsed().as_secs_f64() * 1e3;
         self.last_edit = Instant::now();
         let t = Instant::now();
@@ -1014,6 +1087,41 @@ impl Live {
         self.pending.len()
     }
 
+    /// E590: who made the pending edits (empty with `attribute` off).
+    pub fn authors(&self) -> &[String] {
+        &self.authors
+    }
+
+    /// E590: count this thread's caller among the pending edits' makers.
+    fn note_caller(&mut self) {
+        if !self.attribute {
+            return;
+        }
+        let who = caller().unwrap_or_else(|| "unknown".into());
+        if !self.authors.contains(&who) {
+            self.authors.push(who);
+        }
+    }
+
+    /// E590: `message` with a `Changed-by:` line for each of `names` (or
+    /// `unknown` when there are none); `attribute` off, `message` as it is.
+    pub fn signed(&self, message: &str, names: &[String]) -> String {
+        if !self.attribute {
+            return message.to_string();
+        }
+        let unknown = ["unknown".to_string()];
+        let names = if names.is_empty() {
+            &unknown[..]
+        } else {
+            names
+        };
+        let mut out = format!("{message}\n");
+        for n in names {
+            out.push_str(&format!("\n{CHANGED_BY} {n}"));
+        }
+        out
+    }
+
     /// Commit pending edits if the last was `commit_after` ago (or `now`).
     pub fn flush(&mut self, now: bool) -> Result<Option<Id>, String> {
         self.flush_with(now, None)
@@ -1030,13 +1138,20 @@ impl Live {
         }
         self.hold_until = None;
         self.sync()?;
+        if self.attribute
+            && let Some(m) = message
+        {
+            own_message(m)?;
+        }
         if Some(self.work) == self.base_tree {
             self.pending.clear();
+            self.authors.clear();
             self.journal_clear()?;
             return Ok(None);
         }
         let n = self.pending.len();
         let message = message.map_or_else(|| format!("live: {n} change(s)"), String::from);
+        let message = self.signed(&message, &self.authors);
         let commit = self
             .repo
             .commit(&self.refname, self.work, &message)
@@ -1044,6 +1159,7 @@ impl Live {
         self.base = Some(commit);
         self.base_tree = Some(self.work);
         self.pending.clear();
+        self.authors.clear();
         self.journal_clear()?;
         self.log(format!(
             "committed {n} change(s) as {}",
@@ -1561,6 +1677,41 @@ mod tests {
             assert!(e.contains("edit journal"), "{e}");
         }
         assert!(dir.join(JOURNAL).is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_caller_is_put_back_and_listings_read_the_trailer() {
+        // E590: a request's caller ends with it, even when it panics.
+        assert_eq!(caller(), None);
+        as_caller(Some("alice".into()), || {
+            assert_eq!(caller().as_deref(), Some("alice"));
+            let _ = std::panic::catch_unwind(|| {
+                as_caller(Some("bob".into()), || panic!("a failed request"))
+            });
+            assert_eq!(caller().as_deref(), Some("alice"));
+        });
+        assert_eq!(caller(), None);
+        let m = "raise it\n\nChanged-by: alice\nChanged-by: token 0011";
+        assert_eq!(listed(m, true), "raise it [changed by alice, token 0011]");
+        assert_eq!(listed(m, false), m);
+        assert_eq!(listed("plain", true), "plain");
+        assert!(own_message("x\n  CHANGED-BY: bob").is_err());
+        assert!(own_message("changed by bob, see Changed-by").is_ok());
+        // Off, nothing is named; an edit with no caller is `unknown`.
+        let dir = std::env::temp_dir().join(format!("ikam-live-attr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut l = Live::open(dir.to_str().unwrap(), "main").unwrap();
+        l.apply(vec![Op::Put("a".into(), b"a".to_vec())]).unwrap();
+        l.flush(true).unwrap();
+        assert_eq!(l.history(1).unwrap()[0].1, "live: 1 change(s)");
+        l.attribute = true;
+        l.apply(vec![Op::Put("b".into(), b"b".to_vec())]).unwrap();
+        l.flush(true).unwrap();
+        assert_eq!(
+            l.history(1).unwrap()[0].1,
+            "live: 1 change(s)\n\nChanged-by: unknown"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
