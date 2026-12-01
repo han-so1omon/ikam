@@ -72,6 +72,9 @@ thread_local! {
     /// manages its shares (`GET /shares/page`); set by the host for the
     /// call. Outside a host, and for other users, the nav has no link.
     static OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// E609: whether the page is drawn for a project on a host, whose
+    /// users see what other projects share with it (`GET /shared`).
+    static HOSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// E608: run `f` with the nav linking the shares page when `owner`.
@@ -86,15 +89,32 @@ pub fn with_owner<T>(owner: bool, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// E609: run `f` with the nav linking what other projects share.
+pub fn hosted<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HOSTED.with(|o| o.set(self.0));
+        }
+    }
+    let _reset = Reset(HOSTED.with(|o| o.replace(true)));
+    f()
+}
+
 pub fn page(title: &str, body: &str) -> Vec<u8> {
     let shares = if OWNER.with(|o| o.get()) {
         " · <a href=\"shares/page\">shares</a>"
     } else {
         ""
     };
+    let shared = if HOSTED.with(|o| o.get()) {
+        " · <a href=\"shared\">shared with us</a>"
+    } else {
+        ""
+    };
     format!(
         "<!doctype html><meta charset=utf-8><base href=\"/\"><meta name=viewport content=\"width=device-width\"><title>{t}</title><style>{}{EXTRA}</style>\
-<nav><a href=\"./\">files</a> · <a href=\"log\">changes</a> · <a href=\"stats\">store</a>{shares}\
+<nav><a href=\"./\">files</a> · <a href=\"log\">changes</a> · <a href=\"stats\">store</a>{shares}{shared}\
 <form action=\"search\"><input name=q placeholder=\"search text\"></form>\
 <form action=\"ask\"><input name=q placeholder=\"ask a question\" size=30></form></nav><h1>{t}</h1>{body}<script>{SCRIPT}</script>",
         serve::STYLE,
@@ -722,9 +742,22 @@ fn view_route(live: &Mutex<Live>, req: &Request) -> Response {
 
 /// E604: the first spec of a new view at `path` over the data file `data`.
 fn new_view(l: &mut Live, path: &str, data: &str) -> Result<String, String> {
-    let bytes = match l.stat(data)? {
-        Some((Kind::File, id)) => l.read(&id)?,
-        _ => return Err(format!("no file {data}")),
+    // E609: or over a file another project shares, as the host read it.
+    let bytes = if data.starts_with("share:") {
+        match viewspec::shared_bytes(data) {
+            Some(Some(b)) => std::sync::Arc::new(b),
+            Some(None) => {
+                return Err(format!(
+                    "{data}: not readable through this project's shares"
+                ));
+            }
+            None => return Err(format!("{data}: shared files are read only on a host")),
+        }
+    } else {
+        match l.stat(data)? {
+            Some((Kind::File, id)) => l.read(&id)?,
+            _ => return Err(format!("no file {data}")),
+        }
     };
     let file = path.rsplit('/').next().unwrap_or(path);
     let name = file.split('.').next().unwrap_or(file);
