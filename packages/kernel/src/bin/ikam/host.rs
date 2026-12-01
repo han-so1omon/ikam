@@ -30,9 +30,11 @@
 //!   `[key, value]`; a value that is not UTF-8 is `{"base64":"..."}`, E434),
 //!   `fragment?id=`, `content?id=` (a records-content share), `nodes?prefix=`
 //!   (read role), `propose?path=` with the
-//!   new bytes as body (write role, propose right), and `merge[?into=REF]`
-//!   (receiver owner, merge right). Every refusal of a share answers 404,
-//!   as if the share did not exist.
+//!   new bytes as body (write role, propose right), and
+//!   `merge[?into=REF][&at=FOLDER]` (receiver owner, merge right; E598:
+//!   `at` puts what the share brings under FOLDER, so a project's own
+//!   files at the same paths do not conflict). Every refusal of a share
+//!   answers 404, as if the share did not exist.
 //! - E560 (off): `view-specs NAME` draws NAME's files of kind View at
 //!   `view?path=` (as `ikam live --view-specs` does).
 //! - E416 (off): `share-rank NAME` lets NAME's folder (`path:`) shares
@@ -87,7 +89,7 @@ use std::time::{Duration, SystemTime};
 
 use ikam_kernel::bm25::Bm25Mem;
 use ikam_kernel::merge::{MergeOptions, Merged};
-use ikam_kernel::share::{Refused, Right, SHARES_REF, Scope, Share, import_share_with};
+use ikam_kernel::share::{Refused, Right, SHARES_REF, Scope, Share, import_share_at};
 use ikam_kernel::{Id, Kind};
 
 use crate::auth::{self, Auth};
@@ -1128,9 +1130,26 @@ impl Host {
             Err(Refused::Store(e)) => return Response::text(500, e),
             Err(_) => return no_share(),
         }
-        let msg = format!("merge {name} from {}", s.name);
+        // E598: `at=FOLDER` puts what the share brings under that folder.
+        let at = live::norm(&req.param("at").unwrap_or_default());
+        if !at.is_empty() {
+            if ikam_kernel::worktree::split_path(&at).is_err() {
+                return Response::text(400, "at= is a folder in this project, such as from/acme");
+            }
+            if matches!(share.scope, Scope::Records { .. }) {
+                return Response::text(
+                    400,
+                    "a records share goes to the project's records: leave at= out",
+                );
+            }
+        }
+        let msg = if at.is_empty() {
+            format!("merge {name} from {}", s.name)
+        } else {
+            format!("merge {name} from {} at {at}", s.name)
+        };
         let opts = merge_options(req);
-        let out = import_share_with(&mut sl.repo, &share, &mut pl.repo, &into, &msg, opts);
+        let out = import_share_at(&mut sl.repo, &share, &mut pl.repo, &into, &msg, opts, &at);
         let _ = pl.sync();
         match out {
             Ok(m) => merged(Ok(m)),
@@ -2438,6 +2457,62 @@ mod tests {
             .collect();
         l.apply(ops).unwrap();
         l.flush(true).unwrap();
+    }
+
+    #[test]
+    fn a_merge_at_a_folder_keeps_clear_of_the_receivers_own_files() {
+        // E598: both projects have pub/notes.md; b takes a's in at from/a.
+        let (h, dirs) = host("merge-at");
+        let post = |host: &str, who, path: &str| {
+            let r = h.handle(req("POST", host, who, path, b""));
+            (r.status, String::from_utf8_lossy(&r.body).into_owned())
+        };
+        let put = |host: &str, who, path: &str, body: &[u8]| {
+            let r = h.handle(req("PUT", host, who, path, body));
+            assert!(r.status < 300, "{path}: {}", r.status);
+        };
+        let get = |host: &str, who, path: &str| h.handle(req("GET", host, who, path, b""));
+        put("a.localhost", OA, "/dav/pub/notes.md", b"a's notes\n");
+        put_files(&h, "b", &[("pub/notes.md", b"b's notes\n")]);
+        let issue = "/shares/issue?name=pub&to=b&scope=path:pub&right=merge&expires=600";
+        assert_eq!(post("a.localhost", OA, issue).0, 200);
+        let (st, body) = post("b.localhost", OB, "/from/a/pub/merge");
+        assert_eq!(st, 409, "{body}");
+        for bad in ["..", "x/../y", "x/./.."] {
+            let (st, body) = post("b.localhost", OB, &format!("/from/a/pub/merge?at={bad}"));
+            assert_eq!(st, 400, "{bad}: {body}");
+        }
+        let (st, body) = post("b.localhost", OB, "/from/a/pub/merge?at=from/a");
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            get("b.localhost", OB, "/dav/pub/notes.md").body,
+            b"b's notes\n"
+        );
+        assert_eq!(
+            get("b.localhost", OB, "/dav/from/a/pub/notes.md").body,
+            b"a's notes\n"
+        );
+        // a changes its notes and shares again; b takes them in again there.
+        put("a.localhost", OA, "/dav/pub/notes.md", b"a's notes v2\n");
+        assert_eq!(post("a.localhost", OA, issue).0, 200);
+        assert_eq!(
+            post("b.localhost", OB, "/from/a/pub/merge?at=from/a").0,
+            200
+        );
+        assert_eq!(
+            get("b.localhost", OB, "/dav/from/a/pub/notes.md").body,
+            b"a's notes v2\n"
+        );
+        assert_eq!(
+            get("b.localhost", OB, "/dav/pub/notes.md").body,
+            b"b's notes\n"
+        );
+        // A records share refuses a folder.
+        let rec = "/shares/issue?name=rows&to=b&scope=records:a..&right=merge&expires=600";
+        assert_eq!(post("a.localhost", OA, rec).0, 200);
+        let (st, body) = post("b.localhost", OB, "/from/a/rows/merge?at=from/a");
+        assert_eq!(st, 400, "{body}");
+        done(dirs);
     }
 
     #[test]

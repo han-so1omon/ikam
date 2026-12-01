@@ -766,9 +766,44 @@ pub fn import_share_with<S: Store, T: Store>(
     message: &str,
     opts: MergeOptions,
 ) -> Result<Merged, Refused> {
+    import_share_at(src, share, dst, into, message, opts, "")
+}
+
+/// E598: `import_share_with`, with what the share brings put under folder
+/// `at` of `dst` (`""`: where it is in the source, as before). Two projects
+/// that both have a `docs/`, say, can then take each other's in without a
+/// conflict on every file: `at = "from/acme"` puts acme's `docs/x.md` at
+/// `from/acme/docs/x.md`. Merging again with another `at` moves what came
+/// before, as a three-way merge against the last import. A records scope
+/// goes to the project's records, not a folder, so it refuses an `at`
+/// (`NotMergeable`); an `at` that is not a valid path is refused as a
+/// store error.
+pub fn import_share_at<S: Store, T: Store>(
+    src: &mut Repo<S>,
+    share: &Share,
+    dst: &mut Repo<T>,
+    into: &str,
+    message: &str,
+    opts: MergeOptions,
+    at: &str,
+) -> Result<Merged, Refused> {
     if share.right != Right::Merge {
         return Err(Refused::Right);
     }
+    let at = at.trim_matches('/');
+    if !at.is_empty() {
+        split_path(at)?;
+        if matches!(share.scope, Scope::Records { .. }) {
+            return Err(Refused::NotMergeable);
+        }
+    }
+    let put_at = |path: &str| {
+        if at.is_empty() {
+            path.to_string()
+        } else {
+            format!("{at}/{}", path.trim_start_matches('/'))
+        }
+    };
     let import = format!("import/{}/{}", share.from, share.name);
     let prev = dst.store.get_ref(&import)?;
     let note = format!(
@@ -791,7 +826,10 @@ pub fn import_share_with<S: Store, T: Store>(
             }
             for (path, id) in files {
                 let id = dst.put_content(&src.read_content(&id)?)?.id;
-                edits.push(Edit::Put { path, id });
+                edits.push(Edit::Put {
+                    path: put_at(&path),
+                    id,
+                });
             }
             let tree = dst.edit_tree(root, &edits)?;
             dst.commit(&import, tree, &note)?
@@ -843,7 +881,7 @@ pub fn import_share_with<S: Store, T: Store>(
             }
             let id = dst.put_content(&bytes)?.id;
             let edits = [Edit::Put {
-                path: path.clone(),
+                path: put_at(path),
                 id,
             }];
             let tree = dst.edit_tree(None, &edits)?;
@@ -854,7 +892,7 @@ pub fn import_share_with<S: Store, T: Store>(
             for f in ids {
                 let id = dst.put_content(&src.share_fragment(share, f)?)?.id;
                 edits.push(Edit::Put {
-                    path: format!("fragments/{}", f.to_hex()),
+                    path: put_at(&format!("fragments/{}", f.to_hex())),
                     id,
                 });
             }
@@ -864,7 +902,7 @@ pub fn import_share_with<S: Store, T: Store>(
         Scope::Graph { path, .. } => {
             let graph = copy_nodes(src, &src.share_nodes(share, "")?, dst)?;
             let empty = dst.edit_tree(None, &[])?;
-            let tree = put_entry(dst, empty, &split_path(path)?, Kind::Graph, graph)?;
+            let tree = put_entry(dst, empty, &split_path(&put_at(path))?, Kind::Graph, graph)?;
             dst.commit(&import, tree, &note)?
         }
     };
