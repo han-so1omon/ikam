@@ -11954,3 +11954,16 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Merge note: the day run's later pages (the design page, new-view link, shares and shared-with-us pages) follow the same rule on the reference branch.
 - Not done: Preview on a View page draws without saving but is a POST, so the host refuses it for readers; letting readers preview would be a change to what a reader may do, left as a decision. A writer limited to some paths (E593) is still offered controls for the others.
 - Run: `python3 probe2.py IKAM WORK PORT` (in the run's scratch folder): writes a CSV, a View over it and a text file as the owner, fetches five pages as each user, counts the controls each page offers and sends the request behind each one as the writer and the reader.
+
+### E612 shared-page-wait (one project's long job held every tenant's shared-with-us page)
+
+- Branch / parent: exp/612-shared-page-wait / exp/609-shared-page 1c69523 (E609, PR #206, which contains E603, E604, E605 and E607)
+- Question: the shared-with-us page (E609) opens every other project on the host to find what each shares with the visitor. If one of those projects is busy with a long job (a repack, a big commit), does the visitor's page wait for it, even when that project shares nothing with them?
+- Found: yes. The page takes each other project's lock in turn with a plain `lock()`, so while project c is held, b's `/shared` does not answer until c's job ends, though c shares nothing with b. With three tenants and c held for 3 s, b's page did not answer until c was released; a repack holds a project for as long as the repack runs, so every tenant's page stalls for that long.
+- Change: the page gives all the other projects together 500 ms (`SHARED_PAGE_WAIT`), taking each lock with `try_lock` in short steps until then. A project still held at the deadline is passed over and counted, not named (it may share nothing with the visitor), and the page says "Some other projects were busy, so what they share with this one may be missing. Try again in a minute." in place of "Nothing is shared with this project." Shares from the projects it could open are listed as before. Nothing to configure: the wait is short and only drops entries the page could not have shown in time.
+- Result: with c held for 3 s, b's reader gets the page in well under 2 s (the test's bound), with a's share listed and the busy line, and no mention of c; with nothing held the page is unchanged and has no busy line. With the wait set to 60 s the same test fails (the page waits for c, as before).
+- Checks: `the_shared_page_does_not_wait_for_a_busy_project` (host). `cargo test --bin ikam` passes; clippy clean.
+- Verdict: **kept** (a fix: a page for one tenant could be held by another tenant's job).
+- Merge note: on top of E609 (PR #206). On the day-run branch, 46e35e9 adds the share-rate check inside the same loop (a source over its rate is left out with its own line); keep both, the rate check after the lock is taken.
+- Not done: other pages that read another project (a view over a share, building from a share, merging) still wait for that project's lock; those read one named source the person asked for, so waiting is expected there, but a long job still delays them.
+- Run: `cargo test --bin ikam the_shared_page_does_not_wait`.
