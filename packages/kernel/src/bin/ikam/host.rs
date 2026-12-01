@@ -891,7 +891,7 @@ impl Host {
             return std::thread::scope(|s| {
                 s.spawn(|| {
                     set_nice(n);
-                    ui::handle(&p.live, req)
+                    ui::with_rights(true, true, || ui::handle(&p.live, req))
                 })
                 .join()
                 .unwrap_or_else(|e| std::panic::resume_unwind(e))
@@ -900,7 +900,10 @@ impl Host {
         if req.path == dav::PREFIX || req.path.starts_with("/dav/") {
             dav::handle(&mut p.live.lock().unwrap(), req)
         } else {
-            ui::handle(&p.live, req)
+            // E611: pages leave off the controls this user may not use.
+            ui::with_rights(role >= Role::Write, role == Role::Owner, || {
+                ui::handle(&p.live, req)
+            })
         }
     }
 
@@ -1466,6 +1469,79 @@ mod tests {
 
     const OA: Option<(&str, &str)> = Some(("a-owner", "pw"));
     const OB: Option<(&str, &str)> = Some(("b-owner", "pw"));
+
+    /// E611: each role's pages offer only what the role may do. A reader's
+    /// pages have no control the host would refuse, a writer's have no
+    /// Repack (the owner's maintenance), and the host still refuses a
+    /// reader's writes.
+    #[test]
+    fn pages_offer_only_what_the_user_may_do() {
+        let (h, dirs) = host_with("e611", "view-specs a\n");
+        for (path, body) in [
+            ("/dav/pub/u.csv", &b"region,units\nnorth,4\n"[..]),
+            (
+                "/dav/pub/u.view.yaml",
+                b"source: u.csv\nmark: bar\nx: region\ny: units\n",
+            ),
+        ] {
+            assert!(
+                h.handle(req("PUT", "a.example-host", OA, path, body))
+                    .status
+                    < 300
+            );
+        }
+        let controls = [
+            "Upload</button>",
+            "Commit now",
+            "Repack</button>",
+            ">move</button>",
+            ">delete</button>",
+            "href=\"edit?path=",
+            ">Save</button>",
+            ">Preview</button>",
+        ];
+        let pages = [
+            "/",
+            "/?dir=pub",
+            "/file?path=pub/one.md",
+            "/edit?path=pub/one.md",
+            "/view?path=pub/u.view.yaml",
+        ];
+        let shown = |who: &str| {
+            let mut found: Vec<&str> = Vec::new();
+            let mut all = String::new();
+            for target in pages {
+                let r = h.handle(req("GET", "a.example-host", Some((who, "pw")), target, b""));
+                assert_eq!(r.status, 200, "{who} {target}");
+                all += &String::from_utf8(r.body).unwrap();
+            }
+            for c in controls {
+                if all.contains(c) {
+                    found.push(c);
+                }
+            }
+            (found, all)
+        };
+        let (owner, _) = shown("a-owner");
+        assert_eq!(owner, controls);
+        let (writer, _) = shown("a-writer");
+        assert_eq!(writer.len(), controls.len() - 1);
+        assert!(!writer.contains(&"Repack</button>"));
+        let (reader, page) = shown("a-reader");
+        assert!(reader.is_empty(), "{reader:?}");
+        assert!(page.contains("You may read this project but not change it."));
+        assert!(page.contains("You may move the sliders but not change or save the spec."));
+        assert!(page.contains("<textarea id=body rows=30 readonly>alpha shared"));
+        let put = req(
+            "PUT",
+            "a.example-host",
+            Some(("a-reader", "pw")),
+            "/dav/pub/one.md",
+            b"x",
+        );
+        assert_eq!(h.handle(put).status, 403);
+        done(dirs);
+    }
 
     #[test]
     fn config_refuses_what_would_join_projects() {

@@ -66,6 +66,34 @@ pub fn handle(live: &Mutex<Live>, req: &Request) -> Response {
     }
 }
 
+thread_local! {
+    /// E611: what the user a page is drawn for may do: change the project,
+    /// and run its maintenance (repack). A host sets both for each call
+    /// from the user's role; outside a host the one user does both.
+    static RIGHTS: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((true, true)) };
+}
+
+/// E611: run `f` with pages drawn for a user who may `write` and
+/// `maintain`; controls the user may not use are left off the pages.
+pub fn with_rights<T>(write: bool, maintain: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset((bool, bool));
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RIGHTS.with(|r| r.set(self.0));
+        }
+    }
+    let _reset = Reset(RIGHTS.with(|r| r.replace((write, maintain))));
+    f()
+}
+
+/// E611: whether the page's user may change the project.
+fn may_write() -> bool {
+    RIGHTS.with(|r| r.get().0)
+}
+
+/// E611: what a page says in place of the controls a reader may not use.
+const READ_ONLY: &str = "<p class=ev>You may read this project but not change it.</p>";
+
 fn page(title: &str, body: &str) -> Vec<u8> {
     format!(
         "<!doctype html><meta charset=utf-8><base href=\"/\"><meta name=viewport content=\"width=device-width\"><title>{t}</title><style>{}{EXTRA}</style>\
@@ -149,19 +177,34 @@ fn dir_page(l: &mut Live, dir: &str) -> Result<Response, String> {
         acc = join(&acc, part);
         crumbs += &format!(" <a href=\"?dir={}\">{}</a> /", enc(&acc), esc(part));
     }
-    let mut body = format!(
-        "<p>{crumbs}</p><div class=bar><label><button onclick=\"this.nextElementSibling.click()\">Upload</button><input type=file multiple hidden onchange='upload({d},this)'></label>\
+    let (write, maintain) = RIGHTS.with(|r| r.get());
+    let repack = if maintain {
+        "<button onclick=\"api('repack')\">Repack</button>"
+    } else {
+        ""
+    };
+    let bar = if write {
+        format!(
+            "<div class=bar><label><button onclick=\"this.nextElementSibling.click()\">Upload</button><input type=file multiple hidden onchange='upload({d},this)'></label>\
 <button onclick='newfile({d})'>New file</button><button onclick='newdir({d})'>New folder</button>\
-<button onclick=\"api('commit')\">Commit now ({})</button><button onclick=\"api('repack')\">Repack</button></div><table>",
-        l.pending(),
-        d = js(&dir),
-    );
+<button onclick=\"api('commit')\">Commit now ({})</button>{repack}</div>",
+            l.pending(),
+            d = js(&dir),
+        )
+    } else {
+        READ_ONLY.to_string()
+    };
+    let mut body = format!("<p>{crumbs}</p>{bar}<table>");
     for e in entries.iter() {
         let path = join(&dir, &e.name);
-        let actions = format!(
-            "<button onclick='mv({p})'>move</button> <button onclick='rm({p})'>delete</button>",
-            p = js(&path)
-        );
+        let actions = if write {
+            format!(
+                "<button onclick='mv({p})'>move</button> <button onclick='rm({p})'>delete</button>",
+                p = js(&path)
+            )
+        } else {
+            String::new()
+        };
         match e.kind {
             Kind::Tree => {
                 body += &format!(
@@ -198,12 +241,21 @@ fn file_page(l: &mut Live, path: Option<&str>, id: Id) -> Result<Response, Strin
         } else {
             String::new()
         };
+        let (edit, actions) = if may_write() {
+            (
+                format!(" · <a href=\"edit?path={}\">edit</a>", enc(path)),
+                format!(
+                    " <button onclick='mv({j})'>move</button> <button onclick='rm({j})'>delete</button>",
+                    j = js(path)
+                ),
+            )
+        } else {
+            (String::new(), String::new())
+        };
         body += &format!(
-            "<p class=bar>{} bytes · <a href=\"dav/{p}\">download</a> · <a href=\"edit?path={p}\">edit</a>{draw} \
-<button onclick='mv({j})'>move</button> <button onclick='rm({j})'>delete</button></p>",
+            "<p class=bar>{} bytes · <a href=\"dav/{p}\">download</a>{edit}{draw}{actions}</p>",
             bytes.len(),
             p = enc(path),
-            j = js(path),
         );
     }
     body += &serve::storage(&l.repo, &id)?;
@@ -263,11 +315,18 @@ fn edit_page(l: &mut Live, path: &str) -> Result<Response, String> {
     };
     Ok(html(
         &format!("edit {path}"),
-        &format!(
-            "<textarea id=body rows=30>{}</textarea><p><button onclick='save({})'>Save</button></p>",
-            esc(&text),
-            js(&path)
-        ),
+        &if may_write() {
+            format!(
+                "<textarea id=body rows=30>{}</textarea><p><button onclick='save({})'>Save</button></p>",
+                esc(&text),
+                js(&path)
+            )
+        } else {
+            format!(
+                "{READ_ONLY}<textarea id=body rows=30 readonly>{}</textarea>",
+                esc(&text)
+            )
+        },
     ))
 }
 
@@ -681,13 +740,24 @@ fn view_page(
         "<p class=bar><a href=\"file?path={p}\">{name}</a> · <a href=\"view?path={p}&amp;as=svg\">svg</a> · \
 <a href=\"view?path={p}&amp;as=vega-lite\">vega-lite</a></p>\
 <div id=chart>{chart}</div><div class=bar id=controls>{controls}</div>\
-<details><summary>spec</summary><textarea id=body rows=24>{src}</textarea>\
-<p class=bar><button onclick='preview()'>Preview</button> <button onclick='knobsIn()'>Write the sliders into the spec</button> \
-<button onclick='save({j})'>Save</button></p><pre class=ev>{help}</pre></details>\
+<details><summary>spec</summary>{spec}<pre class=ev>{help}</pre></details>\
 <script>const VIEW={j};{VIEW_SCRIPT}</script>",
+        spec = if may_write() {
+            format!(
+                "<textarea id=body rows=24>{src}</textarea>\
+<p class=bar><button onclick='preview()'>Preview</button> <button onclick='knobsIn()'>Write the sliders into the spec</button> \
+<button onclick='save({j})'>Save</button></p>",
+                src = esc(text),
+                j = js(path),
+            )
+        } else {
+            format!(
+                "<p class=ev>You may move the sliders but not change or save the spec.</p><textarea id=body rows=24 readonly>{}</textarea>",
+                esc(text)
+            )
+        },
         p = enc(path),
         name = esc(path),
-        src = esc(text),
         j = js(path),
         help = esc(&viewspec::keys_help()),
     );

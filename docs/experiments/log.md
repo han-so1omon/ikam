@@ -11307,3 +11307,23 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept as an option**, off by default, and not worth turning on with today's block coding: `search.postings.order: bisection` makes a blocks view no smaller and slower to build and search. It waits on a coding that rewards it. From `BITS=1`, patched gaps (PFor: a block packed at a narrower width, its few wide gaps stored after it) would cost 6.46 bits a posting with bisection against 6.98 in key order at the READMEs, and 9.99 against 13.96 on topic rows; row lengths, now stored with every posting, are 13 to 14 of about 25 bits a posting at the READMEs and could be kept once a row.
 - Not measured: an Apple silicon run; OfficeQA's pages (on the Mac); 1M rows; patched gaps or lengths kept once a row (above, not built); BP's order kept across folds (each fold orders afresh); a store on disk, where fewer, more alike blocks a query might matter more.
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `ORDERS=keys,bisection RECORDS=0 cargo run --release --example bm25_blocks -- readmes DIR`, `-- zipf 100000` and `-- topics 100000` (`QUERIES=100` for the synthetic sets, `BITS=1` for the bits table, `BLOCK_GROUPS`, `PRUNINGS` and `BISECTION` as its comment says); `cargo test --release --test bm25_blocks`.
+
+### E611 read-only-pages (a reader's pages offered every control, and the host refused each one)
+
+- Branch / parent: exp/611-read-only-pages / main 3d206fc
+- Question: a hosted project has an owner, a writer and a reader. Each opens the folder page, a file, its edit page and a View page, and uses what the page offers. Does a page offer each user only what the host lets that user do?
+- Found (`ikam host` built from main, one project with the three users, `view-specs` on; each page fetched as each user, then the request behind each control sent as that user): no. Every user got the owner's pages. Over five pages the reader was offered 21 controls (Upload, New file, New folder, Commit now, Repack, move, delete, the edit link, Save, Preview, Write the sliders into the spec) and the host answered 403 "this user may only read" to all 21, which the page shows as an alert with the bare status. The writer was offered Repack twice, which only the owner may run. The host's checks held: nothing a reader sent changed the project.
+- Change: `ui::with_rights(write, maintain, f)` draws pages for what the user may do; the host sets it from the user's role for every page (`write` from write up, `maintain` for the owner), and outside a host the one user does both, as before. With `write` off, the folder page has no bar and no move or delete buttons and says "You may read this project but not change it."; a file page has no edit link, move or delete; the edit page shows the text read-only with no Save; a View page keeps its sliders and replay (which only read) and shows the spec read-only with no Preview, Write the sliders or Save. Without `maintain` the folder page has no Repack. The host's checks are unchanged. Nothing to configure: a page offering what the host refuses is a fault, not a setting.
+- Result (the probe below, debug builds):
+
+  | user | main 3d206fc: offered / refused | E611: offered / refused |
+  |---|---|---|
+  | owner | 21 / 0 | 21 / 0 |
+  | writer | 21 / 2 (Repack) | 19 / 0 |
+  | reader | 21 / 21 | 0 / 0 |
+
+- Checks: `pages_offer_only_what_the_user_may_do` (host: the owner is offered all eight kinds of control, the writer all but Repack, the reader none and reads the read-only lines, and a reader's PUT is still 403; it fails on main, where the writer is offered Repack). `cargo test --bin ikam` 113 passed, 4 ignored; clippy `--bin ikam --tests -D warnings` clean.
+- Verdict: **kept** (a fix: pages drawn for each role).
+- Merge note: the day run's later pages (the design page, new-view link, shares and shared-with-us pages) follow the same rule on the reference branch.
+- Not done: Preview on a View page draws without saving but is a POST, so the host refuses it for readers; letting readers preview would be a change to what a reader may do, left as a decision. A writer limited to some paths (E593) is still offered controls for the others.
+- Run: `python3 probe2.py IKAM WORK PORT` (in the run's scratch folder): writes a CSV, a View over it and a text file as the owner, fetches five pages as each user, counts the controls each page offers and sends the request behind each one as the writer and the reader.
