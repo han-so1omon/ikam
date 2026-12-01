@@ -11735,3 +11735,24 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept as an option**, off by default (`reload-auth SECS`).
 - Not done: other lines (hosts, limits, rates, shares' settings) still take a restart; a reload by signal (SIGHUP stops the host unless `--keep-on-hangup`); an endpoint to reload, which would need an admin above the projects. A request already under way when a token is taken out finishes with it.
 - Run: `cargo test --bin ikam reload_auth`; the run starts the host with six projects, puts a file in each, starts the readers and the writer, takes the token out of the file (and restarts the host on main), polls the leaked and new tokens every 50 ms, writes a broken line, then restarts once more and reads back every answered edit.
+### E602 view-page (the View page's sliders, Preview and "write the sliders into the spec" never ran)
+
+- Branch / parent: exp/602-view-page / main 3d206fc
+- Question: a person opens a View file's page in a hosted project (`view-specs` on) and edits the view: moves a knob or the replay slider, edits the spec and presses Preview, writes the sliders into the spec, saves. Does each of these do what it says?
+- Found (`ikam host` built from main and from the day-run branch, one project with a bar chart view over a CSV; each page's inline scripts checked with `node --check`, then the View page's own scripts run in node against the host with a stub page, pressing each control in turn): no. Every other page's scripts parse, but the View page's second script starts `const VIEW=&quot;views/sales.yaml&quot;;`: the path was escaped for an HTML attribute, and a `<script>` element does not decode character references, so the script is a syntax error and `redraw`, `preview`, `knobsIn` and `sets` are never defined. The sliders, Preview and "Write the sliders into the spec" did nothing; only Save (an attribute handler from the page's other script) ran. With conditional saves (E587, PR #183, on the day-run branch) Save also failed: the page did not pass the version it showed, so `save` sent `If-None-Match: *` for a file that exists and every save of a view was refused as "changed after you opened it".
+- Change (`ui.rs`): `js_in_script` writes a string for use inside `<script>` (JSON with `<`, `>`, `&` and the two line separators escaped as `\u` sequences, so no text can close the element); the View page uses it for `VIEW`. `view_text` returns the file's version with its text, and the page's Save passes it (`save(path, version)`), as the edit page does with E587; on main, where `save` takes only the path, the extra argument is ignored and saves stay as they were. Nothing to configure.
+- Result (the same drive, one run each):
+
+  | control | main 3d206fc / day-run before | E602 |
+  |---|---|---|
+  | page script | syntax error (`Unexpected token '&'`) | parses |
+  | knob y.max to 50 | nothing (`redraw is not defined`) | chart redrawn with 50 |
+  | edit title, Preview | nothing (`preview is not defined`) | edited chart drawn, nothing saved |
+  | Write the sliders into the spec | nothing (`knobsIn is not defined`) | `y.max: 50` written into the text |
+  | Save | main: saved; day-run (E587): refused 412 | saved, then the file page |
+
+- Checks: `script_strings_cannot_leave_the_script` (ui: `</script>`, `<!--`, `&`, quotes and U+2028 come out with none of `<`, `>`, `&` or U+2028, and parse back as the same string) and `view_specs_over_http` now also checks that the page's script starts `const VIEW="views/sales.yaml";` and that Save passes the version the page shows. `cargo test --bin ikam ui::` 3 pass; clippy clean.
+- Verdict: **kept** (a fix: the View page's controls for editing a view did nothing in a browser since E560).
+- Merge note: PR #183 (E587) without this change makes the View page's Save refuse every save; merge this one first or with it.
+- Not done: the other pages' handlers are attributes (where `js` is right) and parse; there is no browser test in the suite, so a page script that does not parse is caught only by the string checks above.
+- Run: `cargo test --bin ikam ui::`; the probe writes `data/s.csv` and `views/sales.yaml` over WebDAV, fetches each page, checks its inline scripts with `node --check`, and runs the View page's scripts in node with `fetch` pointed at the host.
