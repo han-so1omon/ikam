@@ -208,3 +208,54 @@ fn untouched_subtrees_keep_their_ids() {
         root
     );
 }
+
+#[test]
+fn paths_past_the_depth_bound_are_refused() {
+    // E596: a path 4,000 names deep overflowed the stack as its tree was
+    // written; a bound on names in a path keeps every edit within it.
+    use ikam_kernel::worktree::MAX_TREE_DEPTH;
+    let mut repo = Repo::new(MemStore::default());
+    let id = repo.put_content(b"x").unwrap().id;
+    let at = |n: usize| format!("{}x.md", "d/".repeat(n - 1));
+    assert!(
+        repo.edit_tree(
+            None,
+            &[Edit::Put {
+                path: at(MAX_TREE_DEPTH),
+                id
+            }]
+        )
+        .is_ok()
+    );
+    for n in [MAX_TREE_DEPTH + 1, 100_000] {
+        let e = repo
+            .edit_tree(None, &[Edit::Put { path: at(n), id }])
+            .unwrap_err();
+        assert!(e.to_string().contains("nested deeper than 512"), "{e}");
+        let e = repo
+            .edit_tree(None, &[Edit::Mkdir { path: at(n) }])
+            .unwrap_err();
+        assert!(e.to_string().contains("nested deeper than 512"), "{e}");
+    }
+    let root = repo
+        .edit_tree(
+            None,
+            &[Edit::Put {
+                path: "a/x.md".into(),
+                id,
+            }],
+        )
+        .unwrap();
+    for e in [
+        Edit::Rename {
+            from: "a".into(),
+            to: at(MAX_TREE_DEPTH + 1),
+        },
+        Edit::Copy {
+            from: "a".into(),
+            to: at(MAX_TREE_DEPTH + 1),
+        },
+    ] {
+        assert!(repo.edit_tree(Some(root), &[e]).is_err());
+    }
+}
