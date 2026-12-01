@@ -908,7 +908,9 @@ impl Host {
 
     /// E603: for a View drawn (`GET view`) or previewed (`POST api/view`),
     /// the `share:` sources its spec names (and its designs' shared files,
-    /// E605), read through `p`'s shares with any right. Each project is locked on its own, one after the other,
+    /// E605), read through `p`'s shares with any right: a whole file of a
+    /// path share, only the granted part of a section or fragments share
+    /// (E607). Each project is locked on its own, one after the other,
     /// so a drawing never holds two projects at once. `None`: not a view
     /// request, views are off, or the spec names no share.
     fn view_shares(&self, p: &Project, req: &Request) -> Option<BTreeMap<String, Option<Vec<u8>>>> {
@@ -949,7 +951,10 @@ impl Host {
                 let s = self.projects.get(src).filter(|s| s.name != p.name)?;
                 let mut sl = s.live.lock().unwrap();
                 let share = checked(&mut sl, s, name, &p.name, Right::Read)?;
-                sl.repo.share_read(&share, &live::norm(path), None).ok()
+                // E607: a section share gives its granted ranges, joined,
+                // and a fragments share its `fragments/<id>`, as a merge
+                // of the share would; nothing else of the file.
+                sl.repo.share_bytes(&share, &live::norm(path)).ok()
             },
         );
         (!out.is_empty()).then_some(out)
@@ -2697,6 +2702,94 @@ mod tests {
         );
         assert_eq!(post("a.localhost", "/shares/revoke?name=s"), 200);
         let (st, e) = svg("b", rb, "mine");
+        assert!(st == 422 && e.contains("not readable"), "{st} {e}");
+        done(dirs);
+    }
+
+    #[test]
+    fn views_draw_the_part_of_a_file_a_section_gives() {
+        // E607: a section share draws its granted rows and nothing past
+        // them; a fragments share draws its fragment; not another file
+        // through either share, not after revoke.
+        let (h, dirs) = host_with("sectionview", "view-specs b\n");
+        let get = |path: &str| {
+            let r = h.handle(req("GET", "b.localhost", OB, path, b""));
+            (r.status, String::from_utf8(r.body).unwrap())
+        };
+        let post = |path: &str| h.handle(req("POST", "a.localhost", OA, path, b"")).status;
+        let (head, open) = ("region,units\n", "north,4\nsouth,9\n");
+        let units = format!("{head}{open}east,777\nwest,888\n");
+        put_files(
+            &h,
+            "a",
+            &[
+                ("pub/units.csv", units.as_bytes()),
+                ("pub/q4.csv", b"region,units\nnorth,5\nsouth,6\n"),
+                ("pub/other.csv", b"region,units\nnorth,555\n"),
+            ],
+        );
+        let q4 = match h.projects["a"].live.lock().unwrap().stat("pub/q4.csv") {
+            Ok(Some((_, id))) => id.to_hex(),
+            _ => panic!("no pub/q4.csv"),
+        };
+        let end = head.len() + open.len();
+        for (name, scope) in [
+            ("sec", format!("section:pub/units.csv@0-{end}")),
+            ("frag", format!("fragments:{q4}")),
+        ] {
+            let issue =
+                format!("/shares/issue?name={name}&to=b&scope={scope}&right=read&expires=600");
+            assert_eq!(post(&issue), 200);
+        }
+        let view = |src: &str| {
+            format!(
+                "apiVersion: ikam/v1\nkind: View\nspec:\n  title: Partner units\n  source:\n    s:\n      \
+                 from: file:share:{src}\n  mark: bar\n  x: {{field: region}}\n  y: {{field: units}}\n"
+            )
+        };
+        // A fragment has no file name, so its view says how to read it.
+        let frag = view(&format!("a/frag/fragments/{q4}"))
+            .replace("\n  mark:", "\n      as: csv\n  mark:");
+        let views = [
+            view("a/sec/pub/units.csv"),
+            frag,
+            view("a/sec/pub/other.csv"),
+            view("a/frag/pub/q4.csv"),
+        ];
+        put_files(
+            &h,
+            "b",
+            &[
+                ("views/sec.yaml", views[0].as_bytes()),
+                ("views/frag.yaml", views[1].as_bytes()),
+                ("views/other.yaml", views[2].as_bytes()),
+                ("views/path.yaml", views[3].as_bytes()),
+            ],
+        );
+        let vl = |v: &str| get(&format!("/view?path=views/{v}.yaml&as=vega-lite"));
+        let (st, sec) = vl("sec");
+        assert!(
+            st == 200
+                && sec.contains("\"units\":4")
+                && sec.contains("\"units\":9")
+                && !sec.contains("777")
+                && !sec.contains("888"),
+            "{st} {sec}"
+        );
+        let (st, frag) = vl("frag");
+        assert!(
+            st == 200 && frag.contains("\"units\":5") && frag.contains("\"units\":6"),
+            "{st} {frag}"
+        );
+        for v in ["other", "path"] {
+            let (st, e) = vl(v);
+            assert!(
+                st == 422 && e.contains("not readable") && !e.contains("555"),
+                "{v} {st} {e}"
+            );
+        }
+        assert_eq!(post("/shares/revoke?name=sec"), 200);
+        let (st, e) = vl("sec");
         assert!(st == 422 && e.contains("not readable"), "{st} {e}");
         done(dirs);
     }

@@ -11353,3 +11353,23 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Merge note: contains E603's commit (PR #200) and replaces its `share_refs`; open after #200 or with it. On the day-run branch, `view_shares` calls `throttled` (E581/E584) before each read; with E605 that goes in the `shared` closure.
 - Not done: a share is pinned at its commit, so a design change shows in other projects when the share is issued again; the View editor does not list shared designs to pick from.
 - Run: `cargo test --release --bin ikam designs`; the probe writes the three projects' files over WebDAV, issues, re-issues and revokes the share, and fetches each view's SVG as the owner.
+
+### E607 section-views (a View over a section or fragments share drew nothing)
+
+- Branch / parent: exp/607-section-views / exp/605-shared-designs 5cb809e (E605, PR #202, on E603 PR #200, on main 3d206fc)
+- Question: a project grants a partner some rows of a file, not the whole file: a section share of a CSV's first rows, or a fragments share of one piece of content. Can the partner chart what it was given, and only that?
+- Found (`ikam host` built from the day-run branch, which has E603 and E605; project a writes `pub/units.csv` with two open rows and two private ones and shares the open rows with b as `section:pub/units.csv@0-29`, read only, and the whole folder as a second share for comparison): no. b's view over the section share answered 422 "not readable through this project's shares", the message for a file outside the scope, while the same view over the whole-folder share drew all four rows. E603 reads a share with `share_read(share, path, None)`, which refuses a section share without a byte range, and a fragments share's `fragments/<id>` is not a path at all. A partner given part of a file could only chart it by being given all of it.
+- Change: the host reads each shared file a drawing needs (`view_shares`, E603/E605) with `Repo::share_bytes`, which E586 added for builds: a path share gives the file, a section share gives its granted ranges joined in order (refused if the file changed since the grant), and a fragments share gives `fragments/<id>` for a listed fragment. Anything else is refused with the same one message. A fragment has no file name, so its view says how to read it (`source.NAME.as: csv`). The read right, the share's commit, the source project's own lock and the one-project-at-a-time order are as before. Nothing to configure: the share is the permission.
+- Result (the probe, one run each):
+
+  | case | day-run (E603, E605) | E607 |
+  |---|---|---|
+  | b's view over the section share (rows 1-2 of 4) | 422 "not readable" | 200, values 4, 9; not 777 or 888 |
+  | b's view over the whole-folder share | 200, values 4, 9, 777, 888 | the same |
+
+  The host check adds: a fragments share drawn through `fragments/<id>`; another file named through the section share, and a file path named through the fragments share, refused without its values; the section share refused after revoke.
+- Checks: `views_draw_the_part_of_a_file_a_section_gives` (host). `cargo test --release --bin ikam` 117 pass; clippy clean.
+- Verdict: **kept** (a fix: section and fragments shares are the finer scopes, and a view could read neither).
+- Merge note: contains E603's and E605's commits (PRs #200, #202); open after them or with them. `Repo::share_bytes` is added here with the same text as E586 (PR #182) adds it, so the two merge cleanly in either order; E586's other changes are not needed. On the day-run branch the design page (E606) reads shared files through the same closure, so it draws granted sections too.
+- Not done: a section share is pinned at its file version, so a view over it shows the granted rows until the share is issued again; the View editor does not offer shared sources or fragments to pick from.
+- Run: `cargo test --release --bin ikam views_draw`; the probe writes a's file and b's views over WebDAV, issues the two shares and fetches each view's Vega-Lite as b's owner.
