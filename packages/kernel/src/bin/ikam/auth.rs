@@ -87,6 +87,11 @@ impl Auth {
         Ok(format!("{user}:{salt_hex}:{}", digest(&salt, password)))
     }
 
+    /// E590: the user this line lets in.
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
     fn accepts(&self, user: &str, password: &str) -> bool {
         // blake3::Hash compares in constant time; the user check is not
         // secret enough to need it.
