@@ -405,7 +405,8 @@ fn num(x: f64) -> Json {
 /// with `"error": true`. Drafts move the whole served session onto the
 /// draft until it is promoted or discarded.
 fn tool(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
-    let known = mcp::tool_list();
+    let render = live.lock().unwrap().render_tools;
+    let known = mcp::tool_list_for(render);
     let known = known
         .as_arr()
         .iter()
@@ -551,7 +552,7 @@ fn api(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
                 }
                 json(Json::Obj(fields))
             }
-            ("GET", "tools") => json(mcp::tool_list()),
+            ("GET", "tools") => json(mcp::tool_list_for(live.lock().unwrap().render_tools)),
             (_, t) if t.starts_with("tool/") => tool(live, &t["tool/".len()..], req),
             ("POST", "commit") => {
                 // E360: `?message=` names the commit.
