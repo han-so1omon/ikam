@@ -11980,3 +11980,16 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Merge note: with E612 (PR #209) both add the same `lock_until` helper; keep one. E612 names its wait `SHARED_PAGE_WAIT`, this one `INBOUND_WAIT`; both are 500 ms.
 - Not done: calls that read one named source (a read through a share, building from a share, merging) still wait for that project, since the caller asked for it.
 - Run: `cargo test --bin ikam the_shares_in_list`.
+
+### E614 error-reasons (a refused edit on the pages showed only a status code)
+
+- Branch / parent: exp/614-error-reasons / main 3d206fc
+- Question: when the host refuses an edit made from the pages (upload, new file, save, move, delete), does the person learn why?
+- Found: no. The pages' `dav()` helper showed `METHOD PATH: STATUS` and nothing else, though the host answers each refusal with a short reason: a reader's save gives "403" where the host said "this user may only read", and a body over the project's limit, a rate limit, a version clash or a missing file look the same apart from the number. Run in node against a stubbed host answer of 403 "this user may only read" (the host's text for a reader's write), main's helper alerts `PUT notes/a.md: 403`.
+- Change: on a refused request the helper reads the answer's text and shows it after the status, trimmed and cut to 300 characters. Successful requests are unchanged; the alert still stops the page's next step as before. Nothing to configure.
+- Result: the same node run alerts `PUT notes/a.md: 403 this user may only read`. The API buttons (repack, gc, fsck) and the View page already showed the host's text.
+- Checks: `refused_edits_show_the_hosts_reason` (ui). `cargo test --bin ikam` passes; clippy clean.
+- Verdict: **kept** (a fix: a person editing from the pages could not tell a missing right from a clash or a limit).
+- Merge note: with E587 (PR #183) the same helper also takes the statuses a caller handles itself (`also`); keep both: the reason is read only when the alert is shown.
+- Not done: a refusal's text is plain text from the host; the pages do not suggest what to do next.
+- Run: `cargo test --bin ikam refused_edits`; the node probe evaluates the page's `SCRIPT` with a stubbed `fetch` and `alert`.
