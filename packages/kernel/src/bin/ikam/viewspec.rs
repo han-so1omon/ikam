@@ -42,11 +42,20 @@
 //! same table, bit for bit, because a fold over segments one by one is a
 //! fold over them as one.
 //!
+//! Share sources (E603): on `ikam host`, a source may be
+//! `file:share:SOURCE/SHARE/PATH`, a file another project shares with this
+//! one (any right, `read` included). The host reads it through the share
+//! before drawing, so the drawing shows what the share gives (its commit,
+//! its scope) and nothing is stored in this project; a share that is
+//! revoked, expired, given to another project or that does not cover the
+//! path is refused. Outside a host such a source is refused.
+//!
 //! The same spec, the same input bytes and the same frame give the same SVG
 //! bytes; the render key is the content id of the spec's canonical text,
 //! each input's content id and the frame, so a stored drawing can be named
 //! by what it was drawn from.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -851,10 +860,67 @@ fn jsonl(text: &str) -> Result<Table, String> {
     Ok(t)
 }
 
+thread_local! {
+    /// E603: a host's reads of a view's `share:` sources, keyed by the ref
+    /// (`share:SOURCE/SHARE/PATH`); `None` for one the project may not read.
+    static SHARED: RefCell<Option<BTreeMap<String, Option<Vec<u8>>>>> =
+        const { RefCell::new(None) };
+}
+
+/// E603: run `f` (a drawing) with `shared`, a host's reads of the view's
+/// `share:` sources through the drawing project's shares.
+pub fn with_shared<R>(shared: BTreeMap<String, Option<Vec<u8>>>, f: impl FnOnce() -> R) -> R {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            SHARED.with(|s| *s.borrow_mut() = None);
+        }
+    }
+    SHARED.with(|s| *s.borrow_mut() = Some(shared));
+    let _clear = Clear;
+    f()
+}
+
+/// E603: the `share:` refs a View's sources name, as (source project,
+/// share, path); none if the text does not parse.
+pub fn share_refs(text: &str) -> Vec<(String, String, String)> {
+    let Ok(spec) = Spec::parse(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, v) in &spec.entries {
+        let Value::Ref(r) = v else { continue };
+        if let (true, Loc::Share { alias, share, path }) =
+            (k.starts_with("source.") && k.ends_with(".from"), &r.loc)
+        {
+            let t = (alias.clone(), share.clone(), path.clone());
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
 /// A file a reference names in the served tree: its bytes, content id and
-/// path.
+/// path (a `share:` source's ref, E603).
 fn read_file(live: &mut Live, r: &Ref, what: &str) -> Result<(Vec<u8>, Id, String), String> {
     match (&r.kind, &r.loc) {
+        (RefKind::File, Loc::Share { alias, share, path }) => {
+            let key = format!("share:{alias}/{share}/{path}");
+            match SHARED.with(|s| s.borrow().as_ref().map(|m| m.get(&key).cloned())) {
+                None => Err(format!(
+                    "{what}: {r}: share sources are read only on a host, through this project's shares"
+                )),
+                Some(Some(Some(b))) => {
+                    let id = Id::of_content(&b);
+                    Ok((b, id, key))
+                }
+                Some(_) => Err(format!(
+                    "{what}: {r}: not readable through this project's shares (no such share to this project, revoked or expired, or the path is outside its scope)"
+                )),
+            }
+        }
         (RefKind::File, Loc::Path { path, rev: None }) => {
             let path = norm(path);
             match live.stat(&path)? {
@@ -1219,7 +1285,7 @@ fn load_source(live: &mut Live, name: &str, e: &BTreeMap<String, Value>) -> Resu
         _ => "jsonl",
     };
     let path_of = |r: &Ref| match &r.loc {
-        Loc::Path { path, .. } => norm(path),
+        Loc::Path { path, .. } | Loc::Share { path, .. } => norm(path),
         _ => String::new(),
     };
     let loader = key("as")
@@ -1363,7 +1429,9 @@ fn load_source(live: &mut Live, name: &str, e: &BTreeMap<String, Value>) -> Resu
             }
             _ => {
                 let (b, id, p) = read_file(live, from, &what)?;
-                (b, Some(p.clone()), (format!("file:{p}"), id))
+                // E603: a share source has no commits of its own here.
+                let versioned = (!matches!(from.loc, Loc::Share { .. })).then(|| p.clone());
+                (b, versioned, (format!("file:{p}"), id))
             }
         };
         ids.push(id);
@@ -1890,7 +1958,7 @@ fn prepare(
             .ok_or_else(|| format!("replay.data: no source {data}"))?;
         if over == "versions" {
             let path = s.versioned.clone().ok_or_else(|| {
-                format!("replay.over: versions walks one file's commits; source {data} is a folder")
+                format!("replay.over: versions walks one file's commits; source {data} is a folder or a share")
             })?;
             let mut vs: Vec<(String, Id)> = live
                 .versions(&path)?
@@ -3292,6 +3360,44 @@ mod tests {
             .and_then(|r| r.get("category"))
             .unwrap();
         assert_eq!(cat.as_arr()[0].as_str(), Some("#2f6fdd"));
+    }
+
+    #[test]
+    fn share_sources_read_what_a_host_gives() {
+        // E603: a source may name a share; outside a host it is refused,
+        // on a host it draws the bytes the host read, keyed by content.
+        let mut l = live("share-src", &[]);
+        let view = VIEW.replace(
+            "file:data/curves.tsv",
+            "file:share:lab/runs/data/curves.tsv",
+        );
+        assert_eq!(
+            share_refs(&view),
+            vec![("lab".into(), "runs".into(), "data/curves.tsv".into())]
+        );
+        assert!(share_refs(VIEW).is_empty());
+        let e = draw(&mut l, &view, &[], None).err().unwrap();
+        assert!(e.contains("only on a host"), "{e}");
+        let key = "share:lab/runs/data/curves.tsv".to_string();
+        let refused = with_shared(BTreeMap::from([(key.clone(), None)]), || {
+            draw(&mut l, &view, &[], None).err().unwrap()
+        });
+        assert!(refused.contains("not readable"), "{refused}");
+        let a = with_shared(BTreeMap::from([(key.clone(), Some(CURVES.into()))]), || {
+            draw(&mut l, &view, &[], None).unwrap()
+        });
+        let local = {
+            put(&mut l, &[("data/curves.tsv", CURVES)]);
+            draw(&mut l, VIEW, &[], None).unwrap()
+        };
+        assert_eq!(points(&a.svg), points(&local.svg));
+        let more = CURVES.replace("390", "400");
+        let b = with_shared(BTreeMap::from([(key, Some(more.into()))]), || {
+            draw(&mut l, &view, &[], None).unwrap()
+        });
+        assert_ne!(a.key, b.key);
+        // The bytes are gone after the call.
+        assert!(draw(&mut l, &view, &[], None).is_err());
     }
 
     #[test]
