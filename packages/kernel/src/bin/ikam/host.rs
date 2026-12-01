@@ -617,6 +617,25 @@ fn ok_json(j: Json) -> Response {
     Response::new(200).body("application/json", j.encode())
 }
 
+/// E612: how long the shared-with-us page waits, in all, for the other
+/// projects it opens.
+const SHARED_PAGE_WAIT: Duration = Duration::from_millis(500);
+
+/// E612: `m` locked, or `None` if another call still holds it at `until`.
+fn lock_until<T>(m: &Mutex<T>, until: std::time::Instant) -> Option<std::sync::MutexGuard<'_, T>> {
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Some(m.lock().unwrap()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if std::time::Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn no_share() -> Response {
     Response::text(404, "no such share")
 }
@@ -989,8 +1008,18 @@ impl Host {
     fn shared_page(&self, p: &Project) -> Response {
         const LISTED: usize = 200;
         let mut found: Vec<(String, Share, Vec<String>)> = Vec::new();
+        // E612: every other project is opened to find what it shares with
+        // this one, so a project held by a long job (a repack, a commit)
+        // is passed over after a short wait rather than holding the page
+        // until the job ends. Its name is not shown: it may share nothing
+        // with this project.
+        let until = std::time::Instant::now() + SHARED_PAGE_WAIT;
+        let mut busy = 0;
         for s in self.projects.values().filter(|s| s.name != p.name) {
-            let mut sl = s.live.lock().unwrap();
+            let Some(mut sl) = lock_until(&s.live, until) else {
+                busy += 1;
+                continue;
+            };
             let Ok(rows) = sl.repo.shares() else {
                 continue;
             };
@@ -1022,7 +1051,12 @@ impl Host {
             "<p class=s>Files other projects of this host share with this one, as they were \
              when shared. Chart starts a view here over a data file; nothing is saved until Save.</p>",
         );
-        if found.is_empty() {
+        if busy > 0 {
+            body.push_str(
+                "<p>Some other projects were busy, so what they share with this one may be \
+                 missing. Try again in a minute.</p>",
+            );
+        } else if found.is_empty() {
             body.push_str("<p>Nothing is shared with this project.</p>");
         }
         for (src, share, files) in &found {
@@ -2924,6 +2958,52 @@ mod tests {
         assert_eq!(post("/shares/revoke?name=sec"), 200);
         let (st, e) = vl("sec");
         assert!(st == 422 && e.contains("not readable"), "{st} {e}");
+        done(dirs);
+    }
+
+    #[test]
+    fn the_shared_page_does_not_wait_for_a_busy_project() {
+        // E612: c is held by a long job; b's shared-with-us page still
+        // answers soon, lists a's share, and says some projects were busy
+        // without naming c.
+        let (h, dirs) = host_with("sharedbusy", "view-specs b\n");
+        let call = |p: &str, who: &str, method: &str, path: &str| {
+            let r = h.handle(req(
+                method,
+                &format!("{p}.localhost"),
+                Some((who, "pw")),
+                path,
+                b"",
+            ));
+            (r.status, String::from_utf8(r.body).unwrap())
+        };
+        let issue = "/shares/issue?name=s&to=b&scope=path:pub&right=read&expires=600";
+        assert_eq!(call("a", "a-owner", "POST", issue).0, 200);
+        let (_, page) = call("b", "b-reader", "GET", "/shared");
+        assert!(
+            page.contains("s from a") && !page.contains("busy"),
+            "{page}"
+        );
+        let held = std::sync::Barrier::new(2);
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                let _job = h.projects["c"].live.lock().unwrap();
+                held.wait();
+                std::thread::sleep(Duration::from_secs(3));
+            });
+            held.wait();
+            let t0 = std::time::Instant::now();
+            let (st, page) = call("b", "b-reader", "GET", "/shared");
+            let took = t0.elapsed();
+            assert!(took < Duration::from_secs(2), "{took:?}");
+            assert!(
+                st == 200
+                    && page.contains("s from a")
+                    && page.contains("Some other projects were busy")
+                    && !page.contains("from c"),
+                "{st} {page}"
+            );
+        });
         done(dirs);
     }
 
