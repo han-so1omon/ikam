@@ -220,6 +220,13 @@ fn file_page(l: &mut Live, path: Option<&str>, id: Id) -> Result<Response, Strin
     if let Some(path) = path {
         let draw = if l.view_specs && viewspec::is_view(&bytes) {
             format!(" · <a href=\"view?path={}\">draw</a>", enc(path))
+        } else if l.view_specs && viewspec::is_data(path) {
+            // E604: a new view over this file, next to it, not saved yet.
+            format!(
+                " · <a href=\"view?path={}&amp;from={}\">new view</a>",
+                enc(&free_view_path(l, path)?),
+                enc(path)
+            )
         } else {
             String::new()
         };
@@ -650,7 +657,16 @@ fn view_route(live: &Mutex<Live>, req: &Request) -> Response {
     let path = norm(&req.param("path").unwrap_or_default());
     let (set, frame) = view_query(req);
     let r = (|| -> Result<Response, String> {
-        let (text, version) = view_text(&mut l, &path)?;
+        // E604: `from=DATA` on a view that does not exist yet starts one
+        // over that file (a new file: no version); an existing view is shown
+        // as it is.
+        let from = req
+            .param("from")
+            .filter(|_| matches!(l.stat(&path), Ok(None)));
+        let (text, version) = match &from {
+            Some(data) => (new_view(&mut l, &path, &norm(data))?, String::new()),
+            None => view_text(&mut l, &path)?,
+        };
         Ok(match req.param("as").as_deref() {
             Some("svg") => svg_response(&viewspec::draw(&mut l, &text, &set, frame)?),
             Some("vega-lite") => Response::new(200).body(
@@ -662,10 +678,47 @@ fn view_route(live: &Mutex<Live>, req: &Request) -> Response {
                 viewspec::with_values(&text, &set)?,
             ),
             Some(other) => return Err(format!("as={other}: svg, vega-lite or spec")),
-            None => view_page(&mut l, &path, (&text, &version), &set, frame),
+            None => view_page(
+                &mut l,
+                &path,
+                (&text, &version),
+                &set,
+                frame,
+                from.is_some(),
+            ),
         })
     })();
     r.unwrap_or_else(|e| Response::text(422, e))
+}
+
+/// E604: the first spec of a new view at `path` over the data file `data`.
+fn new_view(l: &mut Live, path: &str, data: &str) -> Result<String, String> {
+    let bytes = match l.stat(data)? {
+        Some((Kind::File, id)) => l.read(&id)?,
+        _ => return Err(format!("no file {data}")),
+    };
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let name = file.split('.').next().unwrap_or(file);
+    viewspec::starter(name, data, &bytes)
+}
+
+/// E604: where a new view over `data` goes: next to it (the folder exists),
+/// `NAME.view.yaml`, or `NAME-2.view.yaml` and on when that is taken.
+fn free_view_path(l: &mut Live, data: &str) -> Result<String, String> {
+    let (dir, file) = data.rsplit_once('/').unwrap_or(("", data));
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    for n in 1..100 {
+        let name = if n == 1 {
+            format!("{stem}.view.yaml")
+        } else {
+            format!("{stem}-{n}.view.yaml")
+        };
+        let p = join(dir, &name);
+        if l.stat(&p)?.is_none() {
+            return Ok(p);
+        }
+    }
+    Err(format!("no free name for a view of {data}"))
 }
 
 fn view_page(
@@ -674,6 +727,7 @@ fn view_page(
     (text, version): (&str, &str),
     set: &[(String, String)],
     frame: Option<usize>,
+    fresh: bool,
 ) -> Response {
     let (chart, controls, title) = match viewspec::draw(l, text, set, frame) {
         Ok(d) => {
@@ -720,16 +774,32 @@ fn view_page(
             path.to_string(),
         ),
     };
+    // E604: a new view says where Save will write it, with its spec open.
+    let (head, open) = if fresh {
+        (
+            format!(
+                "<p class=bar>New view, not saved: Save writes {name}. Change the spec, Preview, then Save.</p>",
+                name = esc(path)
+            ),
+            " open",
+        )
+    } else {
+        (
+            format!(
+                "<p class=bar><a href=\"file?path={p}\">{name}</a> · <a href=\"view?path={p}&amp;as=svg\">svg</a> · \
+<a href=\"view?path={p}&amp;as=vega-lite\">vega-lite</a></p>",
+                p = enc(path),
+                name = esc(path)
+            ),
+            "",
+        )
+    };
     let body = format!(
-        "<p class=bar><a href=\"file?path={p}\">{name}</a> · <a href=\"view?path={p}&amp;as=svg\">svg</a> · \
-<a href=\"view?path={p}&amp;as=vega-lite\">vega-lite</a></p>\
-<div id=chart>{chart}</div><div class=bar id=controls>{controls}</div>\
-<details><summary>spec</summary><textarea id=body rows=24>{src}</textarea>\
+        "{head}<div id=chart>{chart}</div><div class=bar id=controls>{controls}</div>\
+<details{open}><summary>spec</summary><textarea id=body rows=24>{src}</textarea>\
 <p class=bar><button onclick='preview()'>Preview</button> <button onclick='knobsIn()'>Write the sliders into the spec</button> \
 <button onclick='save({j}, {v})'>Save</button></p><pre class=ev>{help}</pre></details>\
 <script>const VIEW={s};{VIEW_SCRIPT}</script>",
-        p = enc(path),
-        name = esc(path),
         src = esc(text),
         j = js(path),
         v = js(version),
@@ -902,6 +972,81 @@ mod tests {
             assert!(!j.contains(['<', '>', '&', '\u{2028}']), "{j}");
             assert_eq!(crate::json::parse(&j).unwrap().as_str(), Some(s));
         }
+    }
+
+    /// E604: a data file's page links to a new view next to it; the page
+    /// draws a first spec and saves nothing until Save writes the file.
+    #[test]
+    fn a_new_view_starts_from_a_data_file() {
+        let dir = std::env::temp_dir().join(format!("ikam-ui-newview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut l = Live::open(dir.to_str().unwrap(), "main").unwrap();
+        l.index_all(false).unwrap();
+        l.apply(vec![
+            Op::Put("data/s.csv".into(), b"month,units\njan,4\nfeb,9\n".to_vec()),
+            Op::Put("notes/a.md".into(), b"# a\n".to_vec()),
+        ])
+        .unwrap();
+        let live = Mutex::new(l);
+        let page = |t: &str| String::from_utf8(send(&live, "GET", t, "", false).body).unwrap();
+        assert!(!page("/file?path=data/s.csv").contains("new view"));
+        live.lock().unwrap().view_specs = true;
+        let f = page("/file?path=data/s.csv");
+        assert!(
+            f.contains("view?path=data/s.view.yaml&amp;from=data/s.csv\">new view<"),
+            "{f}"
+        );
+        assert!(!page("/file?path=notes/a.md").contains("new view"));
+        let p = page("/view?path=data/s.view.yaml&from=data/s.csv");
+        assert!(
+            p.contains("New view, not saved: Save writes data/s.view.yaml"),
+            "{p}"
+        );
+        assert!(
+            p.contains("<details open>") && p.contains(">units by month<"),
+            "{p}"
+        );
+        assert!(p.contains("from: file:data/s.csv"), "{p}");
+        assert!(
+            live.lock()
+                .unwrap()
+                .stat("data/s.view.yaml")
+                .unwrap()
+                .is_none()
+        );
+        // Saved (as the page's Save does), the file is drawn, and the next
+        // new view over the same data gets the next free name.
+        let text = page("/view?path=data/s.view.yaml&from=data/s.csv&as=spec");
+        live.lock()
+            .unwrap()
+            .apply(vec![Op::Put("data/s.view.yaml".into(), text.into_bytes())])
+            .unwrap();
+        let f = page("/file?path=data/s.view.yaml");
+        assert!(f.contains(">draw<"), "{f}");
+        assert!(page("/file?path=data/s.csv").contains("view?path=data/s-2.view.yaml&amp;from="));
+        // An existing view is shown as it is, `from` or not.
+        let p = page("/view?path=data/s.view.yaml&from=notes/a.md");
+        assert!(
+            !p.contains("New view") && p.contains(">units by month<"),
+            "{p}"
+        );
+        let r = send(
+            &live,
+            "GET",
+            "/view?path=data/t.view.yaml&from=notes/a.md",
+            "",
+            false,
+        );
+        assert_eq!(r.status, 422);
+        assert!(String::from_utf8_lossy(&r.body).contains(".csv, .tsv or .jsonl"));
+        let r = send(
+            &live,
+            "GET",
+            "/view?path=data/t.view.yaml&from=data/none.csv",
+            "",
+            false,
+        );
+        assert_eq!(r.status, 422);
     }
 
     /// E560: View files are drawn only with `--view-specs`; the page, the
