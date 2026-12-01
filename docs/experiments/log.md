@@ -11865,3 +11865,30 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Merge note: contains E603's and E605's commits (PRs #200, #202); open after them or with them. `Repo::share_bytes` is added here with the same text as E586 (PR #182) adds it, so the two merge cleanly in either order; E586's other changes are not needed. On the day-run branch the design page (E606) reads shared files through the same closure, so it draws granted sections too.
 - Not done: a section share is pinned at its file version, so a view over it shows the granted rows until the share is issued again; the View editor does not offer shared sources or fragments to pick from.
 - Run: `cargo test --release --bin ikam views_draw`; the probe writes a's file and b's views over WebDAV, issues the two shares and fetches each view's Vega-Lite as b's owner.
+
+### E608 share-page (an owner could not see or change shares in the browser, and issuing a section again could give a new private row)
+
+- Branch / parent: exp/608-share-page / main 3d206fc
+- Question: the owner of a hosted project gives other projects parts of it (a folder, some rows of a file). Can the owner see in the browser who has what, until when, and whether each share still gives what the owner sees, then revoke one or bring it up to date? Is bringing a section share up to date safe?
+- Found (`ikam host` built from a day-run branch with every earlier PR of this run; project a shares rows 1-2 of `pub/units.csv` with b as `section:pub/units.csv@0-29`, and `path:pub`):
+  - No page: the web pages have no link to shares, `/shares/page` is 404, and `GET /shares` answers JSON whose scope is Rust debug text (`Section { path: "pub/units.csv", id: Id(…), ranges: [0..29] }`), which neither a person nor `/shares/issue` can read back.
+  - A share gives the project as it was when issued, so after a changes the file, b's view still shows the old rows. The owner's way to bring it up to date is to issue the same name with the same scope. a had added a private row at the top (`board-pay,999`); the re-issued share gave bytes 0-29 of the new file, and b's view drew `board-pay` and a row cut in half (`no`), with no warning. A section is byte ranges of one version of a file, so the same ranges of the next version can be other rows.
+- Change:
+  - `GET /shares` adds `scope_text` (the scope as `/shares/issue` takes it: `path:P`, `section:P@A-B,..`, `fragments:ID,..`, `records:A..B`, `records-content:A..B`, `graph:P:PREFIX`), `expired`, `behind` (the project has commits since the share's) and `changed` (a section share whose file is another version now). The fields already there are as they were.
+  - `GET /shares/page` (owner only, as every `/shares` route): a table of the shares with name, receiving project, scope, right, when it ends, and its state (current; gives an older version; its file changed; expired). A section share also shows the first 160 characters it gives, and when its file changed, what the same ranges would give if issued again. Each row has Revoke (asks first) and Edit (fills the issue form). The form takes a name, the project, the right, the scope and a time (1 hour to 30 days), and shows the host's own message on a refusal. Every web page of the project links "shares" for its owner only.
+  - `/shares/issue` with the name of a section share whose file changed answers 409 ("the same byte ranges now cover other bytes") unless the request has `checked=1`. The page asks before sending that. A new name, or a section of an unchanged file, is issued as before.
+- Result (the probe, one run each):
+
+  | case | day-run | E608 |
+  |---|---|---|
+  | owner looks for the shares in the browser | no link; `/shares/page` 404; JSON with debug scopes | link on every page; page lists both shares with issue-form scopes |
+  | after the private row, the page | (none) | sec: "its file changed", gives `north,4 ⏎ south,9`, would give `board-pay,999 ⏎ no`; whole: "gives an older version" |
+  | owner issues `sec` again, same scope | 200; b draws `board-pay` and `no` | 409; b's share unchanged |
+  | the same with `checked=1` | (200) | 200 |
+  | b's owner's pages | no link | link to b's own shares page |
+
+- Checks: `owners_see_and_change_shares_on_a_page` (host: `scope_text` for path, section, fragments and records shares, expired, behind and changed; the page's rows, section text and states; 403 and no link for a writer and a reader; the 409, the share still giving its old bytes, `checked=1` and a new name issued; revoke). The page's script passes `node --check`, and run in node against a stub `fetch` it sends the issue, asks on the 409 and sends it again with `checked=1`. `cargo test --release --bin ikam` 113 pass; clippy clean.
+- Verdict: **kept** (a capability and a fix: share management had no page, and its usual update could give rows the owner had not granted).
+- Merge note: E582 (#176) adds proposal review and the receiver's list as JSON; with both, the page can list waiting proposals with accept and reject.
+- Not done: the page does not pick rows of a CSV for a section scope (the owner types byte ranges); expired shares stay listed until revoked; the 409 covers a re-issue under the same name, not a new name with the same ranges.
+- Run: `cargo test --release --bin ikam shares_on_a_page`; the probe issues the two shares over HTTP, opens the JSON and the page, adds the private row, issues again with and without `checked=1`, and fetches b's view.

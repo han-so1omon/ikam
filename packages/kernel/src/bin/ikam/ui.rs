@@ -67,10 +67,34 @@ pub fn handle(live: &Mutex<Live>, req: &Request) -> Response {
     }
 }
 
-fn page(title: &str, body: &str) -> Vec<u8> {
+thread_local! {
+    /// E608: whether the page is drawn for a host project's owner, who
+    /// manages its shares (`GET /shares/page`); set by the host for the
+    /// call. Outside a host, and for other users, the nav has no link.
+    static OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// E608: run `f` with the nav linking the shares page when `owner`.
+pub fn with_owner<T>(owner: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            OWNER.with(|o| o.set(self.0));
+        }
+    }
+    let _reset = Reset(OWNER.with(|o| o.replace(owner)));
+    f()
+}
+
+pub fn page(title: &str, body: &str) -> Vec<u8> {
+    let shares = if OWNER.with(|o| o.get()) {
+        " · <a href=\"shares/page\">shares</a>"
+    } else {
+        ""
+    };
     format!(
         "<!doctype html><meta charset=utf-8><base href=\"/\"><meta name=viewport content=\"width=device-width\"><title>{t}</title><style>{}{EXTRA}</style>\
-<nav><a href=\"./\">files</a> · <a href=\"log\">changes</a> · <a href=\"stats\">store</a>\
+<nav><a href=\"./\">files</a> · <a href=\"log\">changes</a> · <a href=\"stats\">store</a>{shares}\
 <form action=\"search\"><input name=q placeholder=\"search text\"></form>\
 <form action=\"ask\"><input name=q placeholder=\"ask a question\" size=30></form></nav><h1>{t}</h1>{body}<script>{SCRIPT}</script>",
         serve::STYLE,

@@ -1324,6 +1324,7 @@ impl Host {
                         Err(e) => Response::text(500, e.to_string()),
                     }
                 }
+                ("GET" | "HEAD", "/page") => self.shares_page(p),
                 ("POST", "/issue") => self.issue(p, req),
                 ("POST", "/revoke") => {
                     let name = req.param("name").unwrap_or_default();
@@ -1378,7 +1379,7 @@ impl Host {
             return std::thread::scope(|s| {
                 s.spawn(|| {
                     set_nice(n);
-                    ui::handle(&p.live, req)
+                    ui::with_owner(role == Role::Owner, || ui::handle(&p.live, req))
                 })
                 .join()
                 .unwrap_or_else(|e| std::panic::resume_unwind(e))
@@ -1393,8 +1394,10 @@ impl Host {
             }
         } else {
             match self.view_shares(p, req) {
-                Ok(Some(shared)) => viewspec::with_shared(shared, || ui::handle(&p.live, req)),
-                Ok(None) => ui::handle(&p.live, req),
+                Ok(Some(shared)) => viewspec::with_shared(shared, || {
+                    ui::with_owner(role == Role::Owner, || ui::handle(&p.live, req))
+                }),
+                Ok(None) => ui::with_owner(role == Role::Owner, || ui::handle(&p.live, req)),
                 Err(r) => r,
             }
         }
@@ -1569,14 +1572,14 @@ impl Host {
 
     fn list(&self, p: &Project) -> Response {
         let mut l = p.live.lock().unwrap();
-        let rows = match l.repo.shares() {
+        let states = match share_states(&mut l) {
             Ok(r) => r,
-            Err(e) => return Response::text(500, e.to_string()),
+            Err(e) => return Response::text(500, e),
         };
-        let shares = rows
-            .iter()
-            .filter_map(|(_, b)| Share::decode(b))
-            .map(|s| {
+        let shares = states
+            .into_iter()
+            .map(|st| {
+                let s = st.share;
                 Json::Obj(vec![
                     ("name".into(), Json::Str(s.name)),
                     ("to".into(), Json::Str(s.to)),
@@ -1586,11 +1589,120 @@ impl Host {
                         Json::Str(format!("{:?}", s.right).to_lowercase()),
                     ),
                     ("scope".into(), Json::Str(format!("{:?}", s.scope))),
+                    // E608: the scope as `/shares/issue` takes it, and
+                    // whether the share still gives what the owner sees.
+                    ("scope_text".into(), Json::Str(scope_text(&s.scope))),
                     ("expires".into(), Json::Num(s.expires as f64)),
+                    ("expired".into(), Json::Bool(st.expired)),
+                    ("behind".into(), Json::Bool(st.behind)),
+                    ("changed".into(), Json::Bool(st.changed)),
                 ])
             })
             .collect();
         ok_json(Json::Arr(shares))
+    }
+
+    /// E608: the owner's page of the project's shares: who has what, until
+    /// when, whether each still gives the current version, and for a
+    /// section share the text its ranges give; revoke, and issue or issue
+    /// again from a form.
+    fn shares_page(&self, p: &Project) -> Response {
+        let mut l = p.live.lock().unwrap();
+        let states = match share_states(&mut l) {
+            Ok(r) => r,
+            Err(e) => return Response::text(500, e),
+        };
+        let at = now();
+        let mut rows = String::new();
+        let mut to: Vec<String> = Vec::new();
+        for st in &states {
+            let s = &st.share;
+            if !to.contains(&s.to) {
+                to.push(s.to.clone());
+            }
+            let right = format!("{:?}", s.right).to_lowercase();
+            let scope = scope_text(&s.scope);
+            let state = if st.expired {
+                "expired"
+            } else if st.changed {
+                "its file changed: these ranges cover other bytes now"
+            } else if st.behind {
+                "gives an older version; issue again for the current one"
+            } else {
+                "current"
+            };
+            let mut gives = String::new();
+            if let Scope::Section { path, id, ranges } = &s.scope {
+                let now_id = match home_head(&l).ok().flatten() {
+                    Some(h) if st.changed => match stat_at(&mut l, h, path) {
+                        Ok(Some((Kind::File, i))) => Some(i),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let mut line = |label: &str, id: &Id| {
+                    let mut bytes = Vec::new();
+                    for r in ranges {
+                        if let Ok((b, _)) = l.repo.read_range(id, r.start, r.end - r.start) {
+                            bytes.extend(b);
+                        }
+                    }
+                    gives.push_str(&format!(
+                        "<div class=ev>{label}: {}</div>",
+                        http::esc(&preview(&bytes))
+                    ));
+                };
+                line("gives", id);
+                if let Some(i) = now_id {
+                    line("issued again now, would give", &i);
+                }
+            }
+            let data = |k: &str, v: &str| format!(" data-{k}=\"{}\"", http::esc(v));
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td><code>{}</code>{gives}</td><td>{}</td><td>{}</td><td>{}</td>\
+                 <td><button onclick=\"edit(this)\"{}{}{}{}>Edit</button> \
+                 <button onclick=\"revoke(this.dataset.name)\"{}>Revoke</button></td></tr>",
+                http::esc(&s.name),
+                http::esc(&s.to),
+                http::esc(&scope),
+                http::esc(&right),
+                http::esc(&expiry(s.expires, at)),
+                http::esc(state),
+                data("name", &s.name),
+                data("to", &s.to),
+                data("scope", &scope),
+                data("right", &right),
+                data("name", &s.name),
+            ));
+        }
+        let table = if rows.is_empty() {
+            "<p>No shares yet.</p>".to_string()
+        } else {
+            format!(
+                "<table><tr><th>name</th><th>to</th><th>scope</th><th>right</th><th>expires</th>\
+                 <th>state</th><th></th></tr>{rows}</table>"
+            )
+        };
+        let projects: String = to
+            .iter()
+            .map(|t| format!("<option value=\"{}\">", http::esc(t)))
+            .collect();
+        let body = format!(
+            "<p class=s>A share gives another project of this host part of this one, as it was when \
+             the share was issued. Issuing a name again replaces that share.</p>{table}\
+             <h2>Issue a share</h2><form id=issue onsubmit=\"issue(this); return false\">\
+             <p><label>name <input name=name required pattern=\"[a-z0-9-]+\"></label> \
+             <label>to <input name=to required list=to-projects></label><datalist id=to-projects>{projects}</datalist> \
+             <label>right <select name=right><option>read<option>propose<option>merge</select></label> \
+             <label>for <select name=expires><option value=3600>1 hour<option value=86400 selected>1 day\
+             <option value=604800>7 days<option value=2592000>30 days</select></label></p>\
+             <p><label>scope <input name=scope required size=48 \
+             placeholder=\"path:docs, section:data.csv@0-120, fragments:ID, records:A..B\"></label> \
+             <button>Issue</button></p></form><script>{SHARES_SCRIPT}</script>"
+        );
+        drop(l);
+        let page = ui::with_owner(true, || ui::page("Shares", &body));
+        Response::new(200).body("text/html; charset=utf-8", page)
     }
 
     fn issue(&self, p: &Project, req: &Request) -> Response {
@@ -1620,13 +1732,33 @@ impl Host {
             // E582: a waiting proposal stays with the project it came from.
             let waiting = waiting_proposal(&mut l, &name)?;
             let same = l.repo.share_named(&name).map_err(|e| e.to_string())?;
-            if waiting && same.is_none_or(|s| s.to != to) {
+            if waiting && same.as_ref().is_none_or(|s| s.to != to) {
                 return Ok(Response::text(
                     409,
                     format!("a proposal waits on {name}; accept or reject it first"),
                 ));
             }
             let scope = parse_scope(&mut l, &param("scope")?, commit)?;
+            // E608: issuing a section share again after its file changed
+            // would give the same byte ranges of the new version, which may
+            // be other rows; say so unless the owner has checked them.
+            if let (Scope::Section { path, id, .. }, Some(old)) = (&scope, &same)
+                && let Scope::Section {
+                    path: was, id: had, ..
+                } = &old.scope
+                && was == path
+                && had != id
+                && req.param("checked").as_deref() != Some("1")
+            {
+                return Ok(Response::text(
+                    409,
+                    format!(
+                        "{path} changed since {name} was issued: the same byte ranges now \
+                         cover other bytes. Check what they give on the shares page, then \
+                         issue with checked=1."
+                    ),
+                ));
+            }
             let share = Share {
                 name,
                 from: p.name.clone(),
@@ -2368,6 +2500,134 @@ impl AuthWatch {
         Some(r)
     }
 }
+
+/// E608: one issued share, with what its owner needs to see of it.
+struct ShareState {
+    share: Share,
+    expired: bool,
+    /// The project has commits since the share's, so it gives an older
+    /// version than the owner sees.
+    behind: bool,
+    /// A section share whose file is another version now: issued again,
+    /// its ranges would cover other bytes.
+    changed: bool,
+}
+
+fn share_states(l: &mut Live) -> Result<Vec<ShareState>, String> {
+    let rows = l.repo.shares().map_err(|e| e.to_string())?;
+    // E580: the project's own ref, never a draft that is open, as issuing
+    // reads it.
+    let head = home_head(l)?;
+    let at = now();
+    let mut out = Vec::new();
+    for share in rows.iter().filter_map(|(_, b)| Share::decode(b)) {
+        let changed = match (&share.scope, head) {
+            (Scope::Section { path, id, .. }, Some(h)) => {
+                !matches!(stat_at(l, h, path), Ok(Some((Kind::File, now))) if now == *id)
+            }
+            _ => false,
+        };
+        out.push(ShareState {
+            expired: share.expires <= at,
+            behind: head.is_some_and(|h| h != share.commit),
+            changed,
+            share,
+        });
+    }
+    Ok(out)
+}
+
+/// E608: a scope as `/shares/issue` takes it.
+fn scope_text(s: &Scope) -> String {
+    let list = |v: Vec<String>| v.join(",");
+    match s {
+        Scope::Path(p) => format!("path:{p}"),
+        Scope::Section { path, ranges, .. } => format!(
+            "section:{path}@{}",
+            list(
+                ranges
+                    .iter()
+                    .map(|r| format!("{}-{}", r.start, r.end))
+                    .collect()
+            )
+        ),
+        Scope::Fragments(ids) => format!(
+            "fragments:{}",
+            list(ids.iter().map(|i| i.to_hex()).collect())
+        ),
+        Scope::Records {
+            start,
+            end,
+            content,
+        } => format!(
+            "{}:{start}..{}",
+            if *content {
+                "records-content"
+            } else {
+                "records"
+            },
+            end.as_deref().unwrap_or("")
+        ),
+        Scope::Graph { path, prefix } => format!("graph:{path}:{prefix}"),
+    }
+}
+
+/// E608: the first bytes a section gives, on one line.
+fn preview(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out: String = text
+        .chars()
+        .take(160)
+        .collect::<String>()
+        .replace('\n', " ⏎ ");
+    if text.chars().count() > 160 {
+        out.push('…');
+    }
+    out
+}
+
+/// E608: when a share ends, against now.
+fn expiry(expires: u64, at: u64) -> String {
+    let span = |s: u64| match s {
+        s if s < 3600 => format!("{} min", s.div_ceil(60)),
+        s if s < 2 * 86400 => format!("{} h", s / 3600),
+        s => format!("{} days", s / 86400),
+    };
+    if expires > at {
+        format!("in {}", span(expires - at))
+    } else {
+        format!("ended {} ago", span(at - expires))
+    }
+}
+
+/// E608: the shares page's calls, with `X-Ikam` and the host's own message
+/// on a refusal.
+const SHARES_SCRIPT: &str = r#"
+async function call(path) {
+  const r = await fetch(path, {method: 'POST', headers: {'X-Ikam': '1'}});
+  return [r.status, await r.text()];
+}
+async function revoke(name) {
+  if (!confirm('Revoke ' + name + '? The other project loses it at once.')) return;
+  const [s, t] = await call('shares/revoke?name=' + encodeURIComponent(name));
+  if (s != 200) alert(t);
+  location.reload();
+}
+function edit(b) {
+  const f = document.getElementById('issue');
+  for (const k of ['name', 'to', 'scope', 'right']) f[k].value = b.dataset[k];
+  f.scope.focus();
+}
+async function issue(f, checked) {
+  const q = new URLSearchParams();
+  for (const k of ['name', 'to', 'scope', 'right', 'expires']) q.set(k, f[k].value);
+  if (checked) q.set('checked', '1');
+  const [s, t] = await call('shares/issue?' + q);
+  if (s == 409 && !checked && confirm(t + '\n\nIssue it anyway?')) return issue(f, true);
+  if (s != 200) { alert(t); return; }
+  location.reload();
+}
+"#;
 
 /// `ikam host --config FILE [--keep-on-hangup] [PORT]`: serve until stopped
 /// (SIGTERM, SIGINT or SIGHUP; `--keep-on-hangup` ignores SIGHUP, E374).
@@ -4626,6 +4886,126 @@ mod tests {
         assert_eq!(post("/shares/revoke?name=sec"), 200);
         let (st, e) = vl("sec");
         assert!(st == 422 && e.contains("not readable"), "{st} {e}");
+        done(dirs);
+    }
+
+    #[test]
+    fn owners_see_and_change_shares_on_a_page() {
+        // E608: the owner's shares page lists each share's scope as issued,
+        // its state and what a section gives; others get 403 and no link.
+        // Issuing a section again after its file changed is refused unless
+        // the owner checked the ranges.
+        let (h, dirs) = host_with("sharepage", "");
+        let call = |who: &str, method: &str, path: &str| {
+            let r = h.handle(req(method, "a.localhost", Some((who, "pw")), path, b""));
+            (r.status, String::from_utf8(r.body).unwrap())
+        };
+        let put = |text: &str| {
+            let mut l = h.projects["a"].live.lock().unwrap();
+            l.apply(vec![live::Op::Put("pub/units.csv".into(), text.into())])
+                .unwrap();
+            l.flush(true).unwrap();
+        };
+        put("region,units\nnorth,4\nsouth,9\neast,777\n");
+        let one = match h.projects["a"].live.lock().unwrap().stat("pub/one.md") {
+            Ok(Some((_, id))) => id.to_hex(),
+            _ => panic!("no pub/one.md"),
+        };
+        let scopes = [
+            ("sec", "section:pub/units.csv@0-29".to_string()),
+            ("whole", "path:pub".to_string()),
+            ("frag", format!("fragments:{one}")),
+            ("rec", "records:a..b".to_string()),
+        ];
+        let issue = |name: &str, scope: &str, extra: &str| {
+            call(
+                "a-owner",
+                "POST",
+                &format!(
+                    "/shares/issue?name={name}&to=b&scope={scope}&right=read&expires=600{extra}"
+                ),
+            )
+        };
+        for (name, scope) in &scopes {
+            assert_eq!(issue(name, scope, "").0, 200, "{name}");
+        }
+        assert_eq!(issue("old", "path:pub", "").0, 200);
+        assert_eq!(
+            call(
+                "a-owner",
+                "POST",
+                "/shares/issue?name=old&to=b&scope=path:pub&right=read&expires=0"
+            )
+            .0,
+            200
+        );
+        let list = |name: &str| {
+            let (st, body) = call("a-owner", "GET", "/shares");
+            assert_eq!(st, 200);
+            let row = body
+                .split("},{")
+                .find(|r| r.contains(&format!("\"name\":\"{name}\"")))
+                .unwrap_or_default()
+                .to_string();
+            row
+        };
+        for (name, scope) in &scopes {
+            let row = list(name);
+            assert!(
+                row.contains(&format!("\"scope_text\":\"{scope}\""))
+                    && row.contains("\"expired\":false")
+                    && row.contains("\"behind\":false")
+                    && row.contains("\"changed\":false"),
+                "{row}"
+            );
+        }
+        assert!(list("old").contains("\"expired\":true"));
+        let (st, page) = call("a-owner", "GET", "/shares/page");
+        assert!(
+            st == 200
+                && page.contains("section:pub/units.csv@0-29")
+                && page.contains("gives: region,units ⏎ north,4 ⏎ south,9")
+                && page.contains(">current<")
+                && page.contains("ended ")
+                && !page.contains("east,777"),
+            "{st} {page}"
+        );
+        for who in ["a-writer", "a-reader"] {
+            assert_eq!(call(who, "GET", "/shares/page").0, 403);
+            assert!(!call(who, "GET", "/").1.contains("shares/page"));
+        }
+        assert!(call("a-owner", "GET", "/").1.contains("shares/page"));
+        // A private row goes in at the top of the shared file.
+        put("region,units\nboard-pay,999\nnorth,4\nsouth,9\neast,777\n");
+        assert!(list("sec").contains("\"changed\":true"));
+        assert!(list("whole").contains("\"behind\":true"));
+        let (_, page) = call("a-owner", "GET", "/shares/page");
+        assert!(
+            page.contains("would give: region,units ⏎ board-pay,999")
+                && page.contains("its file changed"),
+            "{page}"
+        );
+        let (st, e) = issue("sec", "section:pub/units.csv@0-29", "");
+        assert!(st == 409 && e.contains("changed since sec"), "{st} {e}");
+        // The share still gives what it gave.
+        let r = h.handle(req(
+            "GET",
+            "b.localhost",
+            OB,
+            "/from/a/sec/read?path=pub/units.csv&range=0-29",
+            b"",
+        ));
+        assert_eq!(r.body, b"region,units\nnorth,4\nsouth,9\n");
+        // Ranges the owner checked, or a new name, are issued.
+        assert_eq!(
+            issue("sec", "section:pub/units.csv@0-13,27-43", "&checked=1").0,
+            200
+        );
+        assert!(list("sec").contains("\"changed\":false"));
+        assert_eq!(issue("sec2", "section:pub/units.csv@0-29", "").0, 200);
+        assert_eq!(call("a-owner", "POST", "/shares/revoke?name=whole").0, 200);
+        let (_, page) = call("a-owner", "GET", "/shares/page");
+        assert!(!page.contains("data-name=\"whole\""));
         done(dirs);
     }
 
