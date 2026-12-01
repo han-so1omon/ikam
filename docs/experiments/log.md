@@ -11321,3 +11321,16 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept** (a fix and three owner or receiver routes; with no proposals and no re-issued names, every route answers as before).
 - Not measured: per-file review of a proposal's bytes (the owner reads them through `/api/tool/read?at=proposals/NAME`), proposals counted per receiver, and an inbound list that also shows expired or revoked shares (left out: a receiver learns no more than a read would tell it).
 - Run: `cargo test --bin ikam proposals_are_reviewed_and_stay_with_the_project_that_made_them`.
+
+### E613 inbound-wait (one project's long job held another project's list of shares issued to it)
+
+- Branch / parent: exp/613-inbound-wait / exp/582-share-review 9df567c (E582, PR #176)
+- Question: `GET /from/` (E582) lists the shares other projects issued to this one, for scripts and agents. It opens every other project on the host. If one of them is busy with a long job (a repack, a big commit), does the list wait for it, even when that project shares nothing with the caller?
+- Found: yes. Each other project is taken with a plain `lock()`, so while c is held, b's `/from/` does not answer until c is released, though c shares nothing with b. The same wait was found in the shared-with-us page (E612); this is the API form of it.
+- Change: the other projects get 500 ms in all (`INBOUND_WAIT`), each lock taken with `try_lock` in short steps until then. If one is still busy, the answer is 503 "another project is busy; try again shortly" with `Retry-After: 5`, naming no project (it may share nothing with the caller). A list that left a busy project's shares out would look complete to a script, so it is refused rather than cut short. When nothing is busy the answer is unchanged. Nothing to configure.
+- Result: with c held for 3 s, b's reader gets 503 with `Retry-After: 5` in well under 2 s (the test's bound), and the list with a's share once c is free. With the wait set to 60 s the same test fails (the answer waits for c, as before).
+- Checks: `the_shares_in_list_does_not_wait_for_a_busy_project` (host). `cargo test --bin ikam` passes; clippy clean.
+- Verdict: **kept** (a fix: a call for one tenant could be held by another tenant's job).
+- Merge note: with E612 (PR #209) both add the same `lock_until` helper; keep one. E612 names its wait `SHARED_PAGE_WAIT`, this one `INBOUND_WAIT`; both are 500 ms.
+- Not done: calls that read one named source (a read through a share, building from a share, merging) still wait for that project, since the caller asked for it.
+- Run: `cargo test --bin ikam the_shares_in_list`.
