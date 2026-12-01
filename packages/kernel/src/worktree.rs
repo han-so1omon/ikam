@@ -41,11 +41,35 @@ enum Node {
     Dir(BTreeMap<String, Node>),
 }
 
-/// Split a path into its names, rejecting empty, `.` and `..` names.
+/// How many names deep a path, and so a tree, may go (E596). Trees are
+/// written, merged and walked one level per call, so without a bound a
+/// writer's path 4,000 names deep overflowed the stack and aborted a host
+/// and every tenant on it; a tree grown that deep by copies did the same
+/// when another project merged a share of it. Real projects stay far below.
+pub const MAX_TREE_DEPTH: usize = 512;
+
+/// The error for a path or tree past `MAX_TREE_DEPTH`, naming only its start.
+pub fn too_deep(path: &str) -> Error {
+    let start: String = path.chars().take(40).collect();
+    Error::InvalidName(format!(
+        "{start}... is nested deeper than {MAX_TREE_DEPTH} names"
+    ))
+}
+
+/// How many names deep `path` is (`""` is the root: none).
+pub fn depth_of(path: &str) -> usize {
+    path.split('/').filter(|p| !p.is_empty()).count()
+}
+
+/// Split a path into its names, rejecting empty, `.` and `..` names, and
+/// paths deeper than `MAX_TREE_DEPTH`.
 pub fn split_path(path: &str) -> Result<Vec<&str>, Error> {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     if parts.is_empty() || parts.iter().any(|p| *p == "." || *p == "..") {
         return Err(Error::InvalidName(path.into()));
+    }
+    if parts.len() > MAX_TREE_DEPTH {
+        return Err(too_deep(path));
     }
     Ok(parts)
 }

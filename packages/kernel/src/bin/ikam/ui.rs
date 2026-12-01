@@ -11,7 +11,7 @@ use ikam_kernel::{Id, Kind};
 
 use crate::http::{Request, Response, enc, esc};
 use crate::json::{Json, quote};
-use crate::live::{Live, humantime, norm};
+use crate::live::{self, Live, humantime, norm};
 use crate::{ask, corpus, json as jsonfmt, mcp, serve, text, viewspec};
 
 const PREVIEW: usize = 256 * 1024;
@@ -53,6 +53,7 @@ pub fn handle(live: &Mutex<Live>, req: &Request) -> Response {
         ("GET", "log") => log_page(&mut live.lock().unwrap()),
         ("GET", "stats") => stats_page(&live.lock().unwrap()),
         ("GET", "view") => return view_route(live, req),
+        ("GET", "design") => return design_route(live, req),
         ("GET", "api") => return api(live, rest, req),
         ("POST", "api") => return api(live, rest, req),
         _ => return Response::text(404, "no such page"),
@@ -67,9 +68,25 @@ pub fn handle(live: &Mutex<Live>, req: &Request) -> Response {
 }
 
 thread_local! {
+    /// E608: whether the page is drawn for a host project's owner, who
+    /// manages its shares (`GET /shares/page`); set by the host for the
+    /// call. Outside a host, and for other users, the nav has no link.
+    static OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// E609: whether the page is drawn for a project on a host, whose
     /// users see what other projects share with it (`GET /shared`).
     static HOSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// E608: run `f` with the nav linking the shares page when `owner`.
+pub fn with_owner<T>(owner: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            OWNER.with(|o| o.set(self.0));
+        }
+    }
+    let _reset = Reset(OWNER.with(|o| o.replace(owner)));
+    f()
 }
 
 /// E609: run `f` with the nav linking what other projects share.
@@ -85,6 +102,11 @@ pub fn hosted<T>(f: impl FnOnce() -> T) -> T {
 }
 
 pub fn page(title: &str, body: &str) -> Vec<u8> {
+    let shares = if OWNER.with(|o| o.get()) {
+        " · <a href=\"shares/page\">shares</a>"
+    } else {
+        ""
+    };
     let shared = if HOSTED.with(|o| o.get()) {
         " · <a href=\"shared\">shared with us</a>"
     } else {
@@ -92,7 +114,7 @@ pub fn page(title: &str, body: &str) -> Vec<u8> {
     };
     format!(
         "<!doctype html><meta charset=utf-8><base href=\"/\"><meta name=viewport content=\"width=device-width\"><title>{t}</title><style>{}{EXTRA}</style>\
-<nav><a href=\"./\">files</a> · <a href=\"log\">changes</a> · <a href=\"stats\">store</a>{shared}\
+<nav><a href=\"./\">files</a> · <a href=\"log\">changes</a> · <a href=\"stats\">store</a>{shares}{shared}\
 <form action=\"search\"><input name=q placeholder=\"search text\"></form>\
 <form action=\"ask\"><input name=q placeholder=\"ask a question\" size=30></form></nav><h1>{t}</h1>{body}<script>{SCRIPT}</script>",
         serve::STYLE,
@@ -112,10 +134,10 @@ button{font:inherit}textarea{width:100%;font:13px/1.4 ui-monospace,monospace}.ev
 /// Edits through WebDAV; the mutating API calls carry `X-Ikam: 1`, which a
 /// cross-site form cannot send.
 const SCRIPT: &str = r#"
-async function dav(method, path, body, headers) {
+async function dav(method, path, body, headers, also) {
   const r = await fetch('dav/' + path.split('/').map(encodeURIComponent).join('/'),
     {method, body, headers: Object.assign({'X-Ikam': '1'}, headers || {})});
-  if (!r.ok) { alert(method + ' ' + path + ': ' + r.status); throw r.status; }
+  if (!r.ok && !(also || []).includes(r.status)) { alert(method + ' ' + path + ': ' + r.status); throw r.status; }
   return r;
 }
 async function api(name) {
@@ -123,13 +145,19 @@ async function api(name) {
   const t = await r.text(); alert(t); location.reload();
 }
 async function upload(dir, input) {
-  for (const f of input.files) await dav('PUT', (dir ? dir + '/' : '') + f.name, f);
+  for (const f of input.files) {
+    const p = (dir ? dir + '/' : '') + f.name;
+    const r = await dav('PUT', p, f, {'If-None-Match': '*'}, [412]);
+    if (r.status == 412 && confirm(p + ' is already there. Replace it?')) await dav('PUT', p, f);
+  }
   location.reload();
 }
 async function newfile(dir) {
   const n = prompt('New file name'); if (!n) return;
   const p = (dir ? dir + '/' : '') + n;
-  await dav('PUT', p, ''); location = 'edit?path=' + encodeURIComponent(p);
+  const r = await dav('PUT', p, '', {'If-None-Match': '*'}, [412]);
+  if (r.status == 412) alert(p + ' is already there, so it opens as it is.');
+  location = 'edit?path=' + encodeURIComponent(p);
 }
 async function newdir(dir) {
   const n = prompt('New folder name'); if (!n) return;
@@ -138,11 +166,17 @@ async function newdir(dir) {
 async function rm(p) { if (confirm('Delete ' + p + '?')) { await dav('DELETE', p); location.reload(); } }
 async function mv(p) {
   const to = prompt('Move or rename to', p); if (!to || to == p) return;
-  await dav('MOVE', p, null, {Destination: new URL('dav/' + to.split('/').map(encodeURIComponent).join('/'), document.baseURI).pathname});
+  const r = await dav('MOVE', p, null, {Overwrite: 'F', Destination: new URL('dav/' + to.split('/').map(encodeURIComponent).join('/'), document.baseURI).pathname}, [412]);
+  if (r.status == 412) { alert(to + ' is already there, so nothing moved.'); return; }
   location.reload();
 }
-async function save(p) {
-  await dav('PUT', p, document.getElementById('body').value);
+async function save(p, tag) {
+  const r = await dav('PUT', p, document.getElementById('body').value,
+    tag ? {'If-Match': '"' + tag + '"'} : {'If-None-Match': '*'}, [412]);
+  if (r.status == 412) {
+    alert(p + ' changed after you opened it, so your text was not saved. It is still in the box: copy it, then open the file again to see the other change.');
+    return;
+  }
   location = 'file?path=' + encodeURIComponent(p);
 }
 "#;
@@ -157,6 +191,19 @@ fn join(dir: &str, name: &str) -> String {
 
 fn js(s: &str) -> String {
     esc(&quote(s))
+}
+
+/// E602: `s` as a JavaScript string inside a `<script>` element, where
+/// character references are not decoded (unlike `js`, which is for
+/// attributes): JSON with `<`, `>`, `&` and the two line separators
+/// escaped, so no text can close the element or break the script.
+fn js_in_script(s: &str) -> String {
+    quote(s)
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }
 
 fn dir_page(l: &mut Live, dir: &str) -> Result<Response, String> {
@@ -225,6 +272,9 @@ fn file_page(l: &mut Live, path: Option<&str>, id: Id) -> Result<Response, Strin
                 enc(&free_view_path(l, path)?),
                 enc(path)
             )
+        } else if l.view_specs && viewspec::is_design(&bytes) {
+            // E606: the design's tokens and the views drawn with it.
+            format!(" · <a href=\"design?path={}\">design</a>", enc(path))
         } else {
             String::new()
         };
@@ -284,19 +334,23 @@ fn floor(s: &str, n: usize) -> usize {
 
 fn edit_page(l: &mut Live, path: &str) -> Result<Response, String> {
     let path = norm(path);
-    let text = match l.stat(&path)? {
+    // E587: the page keeps the version it shows, and its save is refused
+    // if the file has changed since (someone else's save is not lost).
+    let (text, tag) = match l.stat(&path)? {
         Some((Kind::File, id)) => {
             let b = l.read(&id)?;
-            String::from_utf8(b.to_vec()).map_err(|_| format!("{path} is not text"))?
+            let t = String::from_utf8(b.to_vec()).map_err(|_| format!("{path} is not text"))?;
+            (t, id.to_hex())
         }
-        _ => String::new(),
+        _ => (String::new(), String::new()),
     };
     Ok(html(
         &format!("edit {path}"),
         &format!(
-            "<textarea id=body rows=30>{}</textarea><p><button onclick='save({})'>Save</button></p>",
+            "<textarea id=body rows=30>{}</textarea><p><button onclick='save({}, {})'>Save</button></p>",
             esc(&text),
-            js(&path)
+            js(&path),
+            js(&tag)
         ),
     ))
 }
@@ -372,10 +426,22 @@ fn ask_page(live: &Mutex<Live>, q: &str, llm: bool) -> Result<Response, String> 
 fn log_page(l: &mut Live) -> Result<Response, String> {
     let mut body = format!("<p>{} change(s) not yet committed.</p>", l.pending());
     for (id, msg, changes) in l.history(50)? {
+        // E590: the callers a commit names show under its message.
+        let by: Vec<&str> = msg
+            .lines()
+            .filter_map(|x| x.strip_prefix(live::CHANGED_BY))
+            .map(str::trim)
+            .collect();
+        let (head, by) = if l.attribute && !by.is_empty() {
+            let head = msg.lines().next().unwrap_or("");
+            (head, format!("<p>changed by {}</p>", esc(&by.join(", "))))
+        } else {
+            (msg.as_str(), String::new())
+        };
         body += &format!(
-            "<h3><code>{}</code> {}</h3><pre>",
+            "<h3><code>{}</code> {}</h3>{by}<pre>",
             &id.to_hex()[..12],
-            esc(&msg)
+            esc(head)
         );
         for c in changes.iter().take(100) {
             body += &esc(c);
@@ -419,7 +485,8 @@ fn num(x: f64) -> Json {
 /// with `"error": true`. Drafts move the whole served session onto the
 /// draft until it is promoted or discarded.
 fn tool(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
-    let known = mcp::tool_list();
+    let render = live.lock().unwrap().render_tools;
+    let known = mcp::tool_list_for(render);
     let known = known
         .as_arr()
         .iter()
@@ -565,7 +632,7 @@ fn api(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
                 }
                 json(Json::Obj(fields))
             }
-            ("GET", "tools") => json(mcp::tool_list()),
+            ("GET", "tools") => json(mcp::tool_list_for(live.lock().unwrap().render_tools)),
             (_, t) if t.starts_with("tool/") => tool(live, &t["tool/".len()..], req),
             ("POST", "commit") => {
                 // E360: `?message=` names the commit.
@@ -576,6 +643,7 @@ fn api(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
                 }
             }
             ("POST", "view") => return Ok(view_api(live, req)),
+            ("POST", "design") => return Ok(design_api(live, req)),
             ("POST", "repack") => Response::text(200, live.lock().unwrap().repack()?),
             ("POST", "gc") => Response::text(200, live.lock().unwrap().gc()?),
             ("POST", "fsck") => {
@@ -606,11 +674,12 @@ fn view_query(req: &Request) -> (Vec<(String, String)>, Option<usize>) {
     (set, frame)
 }
 
-fn view_text(l: &mut Live, path: &str) -> Result<String, String> {
+/// A View file's text and its version (the id its WebDAV ETag gives).
+fn view_text(l: &mut Live, path: &str) -> Result<(String, String), String> {
     match l.stat(path)? {
-        Some((Kind::File, id)) => {
-            String::from_utf8(l.read(&id)?.to_vec()).map_err(|_| format!("{path} is not text"))
-        }
+        Some((Kind::File, id)) => String::from_utf8(l.read(&id)?.to_vec())
+            .map(|t| (t, id.to_hex()))
+            .map_err(|_| format!("{path} is not text")),
         _ => Err(format!("no file {path}")),
     }
 }
@@ -638,12 +707,13 @@ fn view_route(live: &Mutex<Live>, req: &Request) -> Response {
     let (set, frame) = view_query(req);
     let r = (|| -> Result<Response, String> {
         // E604: `from=DATA` on a view that does not exist yet starts one
-        // over that file; an existing view is shown as it is.
+        // over that file (a new file: no version); an existing view is shown
+        // as it is.
         let from = req
             .param("from")
             .filter(|_| matches!(l.stat(&path), Ok(None)));
-        let text = match &from {
-            Some(data) => new_view(&mut l, &path, &norm(data))?,
+        let (text, version) = match &from {
+            Some(data) => (new_view(&mut l, &path, &norm(data))?, String::new()),
             None => view_text(&mut l, &path)?,
         };
         Ok(match req.param("as").as_deref() {
@@ -657,7 +727,14 @@ fn view_route(live: &Mutex<Live>, req: &Request) -> Response {
                 viewspec::with_values(&text, &set)?,
             ),
             Some(other) => return Err(format!("as={other}: svg, vega-lite or spec")),
-            None => view_page(&mut l, &path, &text, &set, frame, from.is_some()),
+            None => view_page(
+                &mut l,
+                &path,
+                (&text, &version),
+                &set,
+                frame,
+                from.is_some(),
+            ),
         })
     })();
     r.unwrap_or_else(|e| Response::text(422, e))
@@ -709,7 +786,7 @@ fn free_view_path(l: &mut Live, data: &str) -> Result<String, String> {
 fn view_page(
     l: &mut Live,
     path: &str,
-    text: &str,
+    (text, version): (&str, &str),
     set: &[(String, String)],
     frame: Option<usize>,
     fresh: bool,
@@ -783,10 +860,12 @@ fn view_page(
         "{head}<div id=chart>{chart}</div><div class=bar id=controls>{controls}</div>\
 <details{open}><summary>spec</summary><textarea id=body rows=24>{src}</textarea>\
 <p class=bar><button onclick='preview()'>Preview</button> <button onclick='knobsIn()'>Write the sliders into the spec</button> \
-<button onclick='save({j})'>Save</button></p><pre class=ev>{help}</pre></details>\
-<script>const VIEW={j};{VIEW_SCRIPT}</script>",
+<button onclick='save({j}, {v})'>Save</button></p><pre class=ev>{help}</pre></details>\
+<script>const VIEW={s};{VIEW_SCRIPT}</script>",
         src = esc(text),
         j = js(path),
+        v = js(version),
+        s = js_in_script(path),
         help = esc(&viewspec::keys_help()),
     );
     html(&title, &body)
@@ -829,6 +908,183 @@ async function knobsIn() {
 /// `POST api/view[?canon=1][&frame=N][&set.KEY=V]...` with a View spec as
 /// the body: the spec drawn against the served tree without saving it, or
 /// with `canon=1` its text with the values written in.
+/// E606: views a design page draws; the others are listed by name.
+const DESIGN_DRAWN: usize = 8;
+
+/// E606: the views in this tree that draw with the design at `path`.
+fn design_views(l: &mut Live, path: &str) -> Vec<(String, String)> {
+    let yaml: Vec<(String, Id)> = l
+        .files
+        .iter()
+        .filter(|(p, _)| p.ends_with(".yaml") || p.ends_with(".yml"))
+        .map(|(p, id)| (p.clone(), *id))
+        .collect();
+    let mut out = Vec::new();
+    for (p, id) in yaml {
+        let Ok(b) = l.read(&id) else { continue };
+        if !viewspec::is_view(&b) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(b.to_vec()) else {
+            continue;
+        };
+        if viewspec::uses_design(l, &text, path) {
+            out.push((p, text));
+        }
+    }
+    out
+}
+
+/// E606: the texts of the views a design page draws (for a host to read
+/// their shares first).
+pub fn design_drawn(l: &mut Live, path: &str) -> Vec<String> {
+    let mut v = design_views(l, path);
+    v.truncate(DESIGN_DRAWN);
+    v.into_iter().map(|(_, t)| t).collect()
+}
+
+/// E606: a design's tokens, with swatches, and the views of this tree
+/// drawn with it (as it is saved, or as `with_draft` gives it).
+fn design_effect(l: &mut Live, path: &str) -> String {
+    let mut out = String::new();
+    match viewspec::design_tokens(l, path) {
+        Ok(tokens) => {
+            out += "<table id=tokens>";
+            for t in &tokens {
+                let swatches: String = t
+                    .colors
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "<span title=\"{c}\" style=\"display:inline-block;width:1.1em;height:1.1em;margin-right:2px;border:1px solid #8888;vertical-align:middle;background:{c}\"></span>",
+                            c = esc(c)
+                        )
+                    })
+                    .collect();
+                out += &format!(
+                    "<tr><td><code>{}</code></td><td>{swatches}{}</td><td class=s>{}</td></tr>",
+                    esc(&t.key),
+                    esc(&t.value),
+                    if t.set { "set" } else { "default" }
+                );
+            }
+            out += "</table>";
+        }
+        Err(e) => {
+            out += &format!(
+                "<p><strong>This design does not load:</strong> {}</p>",
+                esc(&e)
+            )
+        }
+    }
+    let views = design_views(l, path);
+    out += &format!("<h2>Views that use it ({})</h2>", views.len());
+    if views.is_empty() {
+        out += "<p class=s>No view in this project uses it yet.</p>";
+    }
+    let mut broken = 0;
+    for (i, (v, text)) in views.iter().enumerate() {
+        let drawn = if i < DESIGN_DRAWN {
+            match viewspec::draw(l, text, &[], None) {
+                Ok(d) => d.svg,
+                Err(e) => {
+                    broken += 1;
+                    format!("<p>{}</p>", esc(&e))
+                }
+            }
+        } else {
+            String::new()
+        };
+        out += &format!(
+            "<figure><figcaption><a href=\"view?path={}\">{}</a></figcaption>{drawn}</figure>",
+            enc(v),
+            esc(v)
+        );
+    }
+    if views.len() > DESIGN_DRAWN {
+        out +=
+            &format!("<p class=s>The first {DESIGN_DRAWN} are drawn; open the others by name.</p>");
+    }
+    if broken > 0 {
+        out = format!(
+            "<p><strong>{broken} of the views drawn do not draw with this design.</strong></p>{out}"
+        );
+    }
+    out
+}
+
+fn design_route(live: &Mutex<Live>, req: &Request) -> Response {
+    let mut l = live.lock().unwrap();
+    if !l.view_specs {
+        return Response::text(404, VIEWS_OFF);
+    }
+    let path = norm(&req.param("path").unwrap_or_default());
+    let (text, version) = match l.stat(&path) {
+        Ok(Some((Kind::File, id))) => match l.read(&id) {
+            Ok(b) => (String::from_utf8_lossy(&b).into_owned(), id.to_hex()),
+            Err(e) => return Response::text(500, e),
+        },
+        _ => return Response::text(404, format!("no file {path}")),
+    };
+    if !viewspec::is_design(text.as_bytes()) {
+        return Response::text(422, format!("{path} is not a Design"));
+    }
+    let effect = design_effect(&mut l, &path);
+    let body = format!(
+        "<p class=bar><a href=\"file?path={p}\">{name}</a> · <a href=\"edit?path={p}\">edit as text</a></p>\
+<div id=effect>{effect}</div>\
+<details><summary>Change it</summary><p class=s>Preview draws the views above with your text; nothing is saved until Save.</p>\
+<textarea id=body rows=18 data-path=\"{name}\" data-version=\"{version}\">{src}</textarea>\
+<p class=bar><button onclick='previewDesign()'>Preview</button> <button onclick='saveDesign()'>Save</button></p></details>\
+<script>{DESIGN_SCRIPT}</script>",
+        p = enc(&path),
+        name = esc(&path),
+        src = esc(&text),
+    );
+    html(&format!("design {path}"), &body)
+}
+
+/// E606: the posted text of the design at `path`, drawn in this tree's
+/// views that use it; nothing is written.
+fn design_api(live: &Mutex<Live>, req: &Request) -> Response {
+    let mut l = live.lock().unwrap();
+    if !l.view_specs {
+        return Response::text(404, VIEWS_OFF);
+    }
+    let path = norm(&req.param("path").unwrap_or_default());
+    if path.is_empty() {
+        return Response::text(422, "name the design: ?path=PATH");
+    }
+    if !viewspec::is_design(&req.body) {
+        return Response::text(
+            422,
+            "this is not a Design (apiVersion: ikam/v1, kind: Design)",
+        );
+    }
+    let html = viewspec::with_draft(&path, req.body.clone(), || design_effect(&mut l, &path));
+    Response::new(200).body("text/html; charset=utf-8", html.into_bytes())
+}
+
+const DESIGN_SCRIPT: &str = r#"
+async function previewDesign() {
+  const t = document.getElementById('body');
+  const r = await fetch('api/design?path=' + encodeURIComponent(t.dataset.path),
+    {method: 'POST', body: t.value, headers: {'X-Ikam': '1'}});
+  const out = await r.text();
+  if (r.ok) document.getElementById('effect').innerHTML = out;
+  else alert(out);
+}
+async function saveDesign() {
+  const t = document.getElementById('body');
+  const r = await dav('PUT', t.dataset.path, t.value, {'If-Match': '"' + t.dataset.version + '"'}, [412]);
+  if (r.status == 412) {
+    alert(t.dataset.path + ' changed after you opened it, so your text was not saved. It is still in the box: copy it, then open the design again to see the other change.');
+    return;
+  }
+  location.reload();
+}
+"#;
+
 fn view_api(live: &Mutex<Live>, req: &Request) -> Response {
     let mut l = live.lock().unwrap();
     if !l.view_specs {
@@ -891,6 +1147,70 @@ mod tests {
             body: body.as_bytes().to_vec(),
         };
         handle(live, &req)
+    }
+
+    /// E587: the edit page carries the version it shows, its save sends it
+    /// as `If-Match`, and a save over a version changed since is refused.
+    #[test]
+    fn the_edit_page_saves_only_over_the_version_it_showed() {
+        let dir = std::env::temp_dir().join(format!("ikam-ui-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut l = Live::open(dir.to_str().unwrap(), "main").unwrap();
+        l.apply(vec![Op::Put("notes/a.md".into(), b"one".to_vec())])
+            .unwrap();
+        let Some((_, id)) = l.stat("notes/a.md").unwrap() else {
+            unreachable!()
+        };
+        let live = Mutex::new(l);
+        let page =
+            String::from_utf8(send(&live, "GET", "/edit?path=notes/a.md", "", false).body).unwrap();
+        let tag = id.to_hex();
+        assert!(
+            page.contains(&format!("save(&quot;notes/a.md&quot;, &quot;{tag}&quot;)")),
+            "{page}"
+        );
+        assert!(page.contains("'If-Match': '\"' + tag + '\"'"));
+        assert!(page.contains("{'If-None-Match': '*'}") && page.contains("Overwrite: 'F'"));
+        let put = |body: &str, tag: &str| {
+            let mut r = Request {
+                method: "PUT".into(),
+                path: "/dav/notes/a.md".into(),
+                query: String::new(),
+                headers: vec![("If-Match".into(), format!("\"{tag}\""))],
+                body: body.as_bytes().to_vec(),
+            };
+            r.headers.push(("X-Ikam".into(), "1".into()));
+            crate::dav::handle(&mut live.lock().unwrap(), &r).status
+        };
+        // Someone saves first; the page's save from "one" is then refused.
+        assert_eq!(put("two", &tag), 204);
+        assert_eq!(put("mine", &tag), 412);
+        let mut l = live.lock().unwrap();
+        let Some((_, now)) = l.stat("notes/a.md").unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(&l.read(&now).unwrap()[..], b"two");
+        // A file that is not there yet opens with no version.
+        drop(l);
+        let page = String::from_utf8(send(&live, "GET", "/edit?path=notes/new.md", "", false).body)
+            .unwrap();
+        assert!(page.contains("save(&quot;notes/new.md&quot;, &quot;&quot;)"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// E602: no text in a string put inside a `<script>` element can end
+    /// the element or the string, and it reads back as it was.
+    #[test]
+    fn script_strings_cannot_leave_the_script() {
+        for s in [
+            "views/a.yaml",
+            "a</script><script>alert(1)</script>",
+            "x & y \u{2028} \"q\" <!--",
+        ] {
+            let j = js_in_script(s);
+            assert!(!j.contains(['<', '>', '&', '\u{2028}']), "{j}");
+            assert_eq!(crate::json::parse(&j).unwrap().as_str(), Some(s));
+        }
     }
 
     /// E604: a data file's page links to a new view next to it; the page
@@ -999,6 +1319,21 @@ mod tests {
                 && p.contains("class=knob")
                 && p.contains("<title>Units by month</title>")
         );
+        // E602: the page's script names the file as JavaScript, not as an
+        // attribute (where `&quot;` would end the script before it starts),
+        // and Save sends the version the page shows.
+        let script = p.split("<script>").nth(1).unwrap();
+        assert!(
+            script.starts_with("const VIEW=\"views/sales.yaml\";"),
+            "{script}"
+        );
+        let version = match live.lock().unwrap().stat("views/sales.yaml").unwrap() {
+            Some((_, id)) => id.to_hex(),
+            None => unreachable!(),
+        };
+        assert!(p.contains(&format!(
+            "save(&quot;views/sales.yaml&quot;, &quot;{version}&quot;)"
+        )));
         let svg = send(
             &live,
             "GET",
@@ -1036,6 +1371,96 @@ mod tests {
             true,
         );
         assert_eq!(bad.status, 422);
+    }
+
+    /// E606: a Design's page shows its tokens and the views drawn with it,
+    /// and previews unsaved text in them without writing it.
+    #[test]
+    fn a_design_page_shows_its_tokens_and_views() {
+        let dir = std::env::temp_dir().join(format!("ikam-ui-design-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut l = Live::open(dir.to_str().unwrap(), "main").unwrap();
+        l.index_all(false).unwrap();
+        let brand = "apiVersion: ikam/v1\nkind: Design\nmetadata:\n  name: brand\nspec:\n  \
+            css.from: file:designs/tokens.css\n  css.palette: [\"--chart-1\", \"--chart-2\"]\n";
+        let report = "apiVersion: ikam/v1\nkind: Design\nspec:\n  use: file:designs/brand.yaml\n  font.size: 15\n";
+        let view = |d: &str| {
+            format!(
+                "apiVersion: ikam/v1\nkind: View\nspec:\n  title: Units\n  {d}source:\n    s:\n      \
+                 from: file:data/s.csv\n  mark: line\n  x: {{field: step}}\n  y: {{field: units}}\n  \
+                 color: {{field: team}}\n"
+            )
+        };
+        let put = |p: &str, b: &str| Op::Put(p.into(), b.as_bytes().to_vec());
+        l.apply(vec![
+            put(
+                "data/s.csv",
+                "step,units,team\n1,4,x\n2,9,x\n1,3,y\n2,5,y\n",
+            ),
+            put("designs/brand.yaml", brand),
+            put("designs/report.yaml", report),
+            put(
+                "designs/tokens.css",
+                ":root { --chart-1: #0b6e4f; --chart-2: #c2410c; }\n",
+            ),
+            put("views/a.yaml", &view("design: file:designs/brand.yaml\n  ")),
+            put(
+                "views/b.yaml",
+                &view("design: file:designs/report.yaml\n  "),
+            ),
+            put("views/c.yaml", &view("")),
+            put("notes/x.yaml", "design: file:designs/brand.yaml\n"),
+        ])
+        .unwrap();
+        let live = Mutex::new(l);
+        let page = |t: &str| String::from_utf8(send(&live, "GET", t, "", false).body).unwrap();
+        let link = "design?path=designs/brand.yaml\">design<";
+        assert!(!page("/file?path=designs/brand.yaml").contains(link));
+        assert_eq!(
+            send(&live, "GET", "/design?path=designs/brand.yaml", "", false).status,
+            404
+        );
+        live.lock().unwrap().view_specs = true;
+        assert!(page("/file?path=designs/brand.yaml").contains(link));
+        assert!(!page("/file?path=views/a.yaml").contains(">design<"));
+        let p = page("/design?path=designs/brand.yaml");
+        assert!(p.contains("Views that use it (2)"), "{p}");
+        assert!(p.contains(">views/a.yaml<") && p.contains(">views/b.yaml<"));
+        assert!(!p.contains("views/c.yaml") && !p.contains("notes/x.yaml"));
+        assert!(p.contains("background:#0b6e4f") && p.matches("<svg").count() == 2);
+        let id = {
+            let mut l = live.lock().unwrap();
+            l.stat("designs/brand.yaml").unwrap().unwrap().1
+        };
+        assert!(p.contains(&format!("data-version=\"{}\"", id.to_hex())));
+        for (t, st) in [
+            ("/design?path=views/a.yaml", 422),
+            ("/design?path=designs/none.yaml", 404),
+        ] {
+            assert_eq!(send(&live, "GET", t, "", false).status, st, "{t}");
+        }
+        // Preview: needs X-Ikam, draws the text in both views, writes nothing.
+        let pre = "/api/design?path=designs/brand.yaml";
+        let blue = brand.replace(
+            "css.palette: [\"--chart-1\", \"--chart-2\"]",
+            "palette: [\"#1d4ed8\", \"#c2410c\"]",
+        );
+        assert_eq!(send(&live, "POST", pre, &blue, false).status, 403);
+        let r = send(&live, "POST", pre, &blue, true);
+        let out = String::from_utf8(r.body).unwrap();
+        assert!(
+            r.status == 200 && out.matches("stroke=\"#1d4ed8\"").count() == 2,
+            "{out}"
+        );
+        let typo = brand.replace("--chart-2", "--chart-9");
+        let out = String::from_utf8(send(&live, "POST", pre, &typo, true).body).unwrap();
+        assert!(
+            out.contains("does not load") && out.contains("2 of the views drawn do not draw"),
+            "{out}"
+        );
+        assert_eq!(send(&live, "POST", pre, &view(""), true).status, 422);
+        assert!(page("/design?path=designs/brand.yaml").contains("background:#0b6e4f"));
+        assert!(page("/view?path=views/a.yaml&as=svg").contains("#0b6e4f"));
     }
 
     /// E360: drafts, commit messages, history and reads at a commit over
