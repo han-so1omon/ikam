@@ -11307,3 +11307,16 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept as an option**, off by default, and not worth turning on with today's block coding: `search.postings.order: bisection` makes a blocks view no smaller and slower to build and search. It waits on a coding that rewards it. From `BITS=1`, patched gaps (PFor: a block packed at a narrower width, its few wide gaps stored after it) would cost 6.46 bits a posting with bisection against 6.98 in key order at the READMEs, and 9.99 against 13.96 on topic rows; row lengths, now stored with every posting, are 13 to 14 of about 25 bits a posting at the READMEs and could be kept once a row.
 - Not measured: an Apple silicon run; OfficeQA's pages (on the Mac); 1M rows; patched gaps or lengths kept once a row (above, not built); BP's order kept across folds (each fold orders afresh); a store on disk, where fewer, more alike blocks a query might matter more.
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `ORDERS=keys,bisection RECORDS=0 cargo run --release --example bm25_blocks -- readmes DIR`, `-- zipf 100000` and `-- topics 100000` (`QUERIES=100` for the synthetic sets, `BITS=1` for the bits table, `BLOCK_GROUPS`, `PRUNINGS` and `BISECTION` as its comment says); `cargo test --release --test bm25_blocks`.
+
+### E614 error-reasons (a refused edit on the pages showed only a status code)
+
+- Branch / parent: exp/614-error-reasons / main 3d206fc
+- Question: when the host refuses an edit made from the pages (upload, new file, save, move, delete), does the person learn why?
+- Found: no. The pages' `dav()` helper showed `METHOD PATH: STATUS` and nothing else, though the host answers each refusal with a short reason: a reader's save gives "403" where the host said "this user may only read", and a body over the project's limit, a rate limit, a version clash or a missing file look the same apart from the number. Run in node against a stubbed host answer of 403 "this user may only read" (the host's text for a reader's write), main's helper alerts `PUT notes/a.md: 403`.
+- Change: on a refused request the helper reads the answer's text and shows it after the status, trimmed and cut to 300 characters. Successful requests are unchanged; the alert still stops the page's next step as before. Nothing to configure.
+- Result: the same node run alerts `PUT notes/a.md: 403 this user may only read`. The API buttons (repack, gc, fsck) and the View page already showed the host's text.
+- Checks: `refused_edits_show_the_hosts_reason` (ui). `cargo test --bin ikam` passes; clippy clean.
+- Verdict: **kept** (a fix: a person editing from the pages could not tell a missing right from a clash or a limit).
+- Merge note: with E587 (PR #183) the same helper also takes the statuses a caller handles itself (`also`); keep both: the reason is read only when the alert is shown.
+- Not done: a refusal's text is plain text from the host; the pages do not suggest what to do next.
+- Run: `cargo test --bin ikam refused_edits`; the node probe evaluates the page's `SCRIPT` with a stubbed `fetch` and `alert`.

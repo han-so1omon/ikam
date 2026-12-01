@@ -87,12 +87,17 @@ button{font:inherit}textarea{width:100%;font:13px/1.4 ui-monospace,monospace}.ev
 .bar{display:flex;gap:.5rem;flex-wrap:wrap;margin:.5rem 0}";
 
 /// Edits through WebDAV; the mutating API calls carry `X-Ikam: 1`, which a
-/// cross-site form cannot send.
+/// cross-site form cannot send. A refused edit shows the host's reason
+/// with its status (E614), cut to 300 characters.
 const SCRIPT: &str = r#"
 async function dav(method, path, body, headers) {
   const r = await fetch('dav/' + path.split('/').map(encodeURIComponent).join('/'),
     {method, body, headers: Object.assign({'X-Ikam': '1'}, headers || {})});
-  if (!r.ok) { alert(method + ' ' + path + ': ' + r.status); throw r.status; }
+  if (!r.ok) {
+    const why = (await r.text()).trim().slice(0, 300);
+    alert(method + ' ' + path + ': ' + r.status + (why ? ' ' + why : ''));
+    throw r.status;
+  }
   return r;
 }
 async function api(name) {
@@ -793,6 +798,24 @@ mod tests {
             body: body.as_bytes().to_vec(),
         };
         handle(live, &req)
+    }
+
+    /// E614: when the host refuses an edit, the page's alert gives the
+    /// host's reason with the status, not the status alone.
+    #[test]
+    fn refused_edits_show_the_hosts_reason() {
+        let dav = SCRIPT
+            .split("async function dav(")
+            .nth(1)
+            .and_then(|f| f.split("\n}\n").next())
+            .unwrap();
+        let refused = dav.split("if (!r.ok)").nth(1).unwrap();
+        assert!(
+            refused.contains("await r.text()")
+                && refused.contains("r.status + (why ? ' ' + why : '')")
+                && refused.contains("slice(0, 300)"),
+            "{dav}"
+        );
     }
 
     /// E560: View files are drawn only with `--view-specs`; the page, the
