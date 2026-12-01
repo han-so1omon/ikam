@@ -431,6 +431,11 @@ impl<S: Store> Repo<S> {
     }
 
     fn files_under(&self, id: Id, at: &str, out: &mut Vec<(String, Id)>) -> Result<(), Error> {
+        // E596: a tree grown past the bound (by copies) is refused here,
+        // one level per call, before the stack runs out.
+        if crate::worktree::depth_of(at) >= crate::worktree::MAX_TREE_DEPTH {
+            return Err(crate::worktree::too_deep(at));
+        }
         let Object::Tree(entries) = self.get(&id)? else {
             return Ok(());
         };
@@ -1035,6 +1040,9 @@ fn put_entry<T: Store>(
     kind: Kind,
     id: Id,
 ) -> Result<Id, Refused> {
+    if parts.len() > crate::worktree::MAX_TREE_DEPTH {
+        return Err(crate::worktree::too_deep(&parts.join("/")).into());
+    }
     let mut entries = match dst.get(&root)? {
         Object::Tree(es) => es,
         _ => return Err(Refused::Store(format!("{root}: not a tree"))),
