@@ -11307,3 +11307,25 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept as an option**, off by default, and not worth turning on with today's block coding: `search.postings.order: bisection` makes a blocks view no smaller and slower to build and search. It waits on a coding that rewards it. From `BITS=1`, patched gaps (PFor: a block packed at a narrower width, its few wide gaps stored after it) would cost 6.46 bits a posting with bisection against 6.98 in key order at the READMEs, and 9.99 against 13.96 on topic rows; row lengths, now stored with every posting, are 13 to 14 of about 25 bits a posting at the READMEs and could be kept once a row.
 - Not measured: an Apple silicon run; OfficeQA's pages (on the Mac); 1M rows; patched gaps or lengths kept once a row (above, not built); BP's order kept across folds (each fold orders afresh); a store on disk, where fewer, more alike blocks a query might matter more.
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `ORDERS=keys,bisection RECORDS=0 cargo run --release --example bm25_blocks -- readmes DIR`, `-- zipf 100000` and `-- topics 100000` (`QUERIES=100` for the synthetic sets, `BITS=1` for the bits table, `BLOCK_GROUPS`, `PRUNINGS` and `BISECTION` as its comment says); `cargo test --release --test bm25_blocks`.
+
+### E602 view-page (the View page's sliders, Preview and "write the sliders into the spec" never ran)
+
+- Branch / parent: exp/602-view-page / main 3d206fc
+- Question: a person opens a View file's page in a hosted project (`view-specs` on) and edits the view: moves a knob or the replay slider, edits the spec and presses Preview, writes the sliders into the spec, saves. Does each of these do what it says?
+- Found (`ikam host` built from main and from the day-run branch, one project with a bar chart view over a CSV; each page's inline scripts checked with `node --check`, then the View page's own scripts run in node against the host with a stub page, pressing each control in turn): no. Every other page's scripts parse, but the View page's second script starts `const VIEW=&quot;views/sales.yaml&quot;;`: the path was escaped for an HTML attribute, and a `<script>` element does not decode character references, so the script is a syntax error and `redraw`, `preview`, `knobsIn` and `sets` are never defined. The sliders, Preview and "Write the sliders into the spec" did nothing; only Save (an attribute handler from the page's other script) ran. With conditional saves (E587, PR #183, on the day-run branch) Save also failed: the page did not pass the version it showed, so `save` sent `If-None-Match: *` for a file that exists and every save of a view was refused as "changed after you opened it".
+- Change (`ui.rs`): `js_in_script` writes a string for use inside `<script>` (JSON with `<`, `>`, `&` and the two line separators escaped as `\u` sequences, so no text can close the element); the View page uses it for `VIEW`. `view_text` returns the file's version with its text, and the page's Save passes it (`save(path, version)`), as the edit page does with E587; on main, where `save` takes only the path, the extra argument is ignored and saves stay as they were. Nothing to configure.
+- Result (the same drive, one run each):
+
+  | control | main 3d206fc / day-run before | E602 |
+  |---|---|---|
+  | page script | syntax error (`Unexpected token '&'`) | parses |
+  | knob y.max to 50 | nothing (`redraw is not defined`) | chart redrawn with 50 |
+  | edit title, Preview | nothing (`preview is not defined`) | edited chart drawn, nothing saved |
+  | Write the sliders into the spec | nothing (`knobsIn is not defined`) | `y.max: 50` written into the text |
+  | Save | main: saved; day-run (E587): refused 412 | saved, then the file page |
+
+- Checks: `script_strings_cannot_leave_the_script` (ui: `</script>`, `<!--`, `&`, quotes and U+2028 come out with none of `<`, `>`, `&` or U+2028, and parse back as the same string) and `view_specs_over_http` now also checks that the page's script starts `const VIEW="views/sales.yaml";` and that Save passes the version the page shows. `cargo test --bin ikam ui::` 3 pass; clippy clean.
+- Verdict: **kept** (a fix: the View page's controls for editing a view did nothing in a browser since E560).
+- Merge note: PR #183 (E587) without this change makes the View page's Save refuse every save; merge this one first or with it.
+- Not done: the other pages' handlers are attributes (where `js` is right) and parse; there is no browser test in the suite, so a page script that does not parse is caught only by the string checks above.
+- Run: `cargo test --bin ikam ui::`; the probe writes `data/s.csv` and `views/sales.yaml` over WebDAV, fetches each page, checks its inline scripts with `node --check`, and runs the View page's scripts in node with `fetch` pointed at the host.

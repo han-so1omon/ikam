@@ -136,6 +136,19 @@ fn js(s: &str) -> String {
     esc(&quote(s))
 }
 
+/// E602: `s` as a JavaScript string inside a `<script>` element, where
+/// character references are not decoded (unlike `js`, which is for
+/// attributes): JSON with `<`, `>`, `&` and the two line separators
+/// escaped, so no text can close the element or break the script.
+fn js_in_script(s: &str) -> String {
+    quote(s)
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 fn dir_page(l: &mut Live, dir: &str) -> Result<Response, String> {
     let dir = norm(dir);
     let tree = match l.stat(&dir)? {
@@ -576,11 +589,12 @@ fn view_query(req: &Request) -> (Vec<(String, String)>, Option<usize>) {
     (set, frame)
 }
 
-fn view_text(l: &mut Live, path: &str) -> Result<String, String> {
+/// A View file's text and its version (the id its WebDAV ETag gives).
+fn view_text(l: &mut Live, path: &str) -> Result<(String, String), String> {
     match l.stat(path)? {
-        Some((Kind::File, id)) => {
-            String::from_utf8(l.read(&id)?.to_vec()).map_err(|_| format!("{path} is not text"))
-        }
+        Some((Kind::File, id)) => String::from_utf8(l.read(&id)?.to_vec())
+            .map(|t| (t, id.to_hex()))
+            .map_err(|_| format!("{path} is not text")),
         _ => Err(format!("no file {path}")),
     }
 }
@@ -607,7 +621,7 @@ fn view_route(live: &Mutex<Live>, req: &Request) -> Response {
     let path = norm(&req.param("path").unwrap_or_default());
     let (set, frame) = view_query(req);
     let r = (|| -> Result<Response, String> {
-        let text = view_text(&mut l, &path)?;
+        let (text, version) = view_text(&mut l, &path)?;
         Ok(match req.param("as").as_deref() {
             Some("svg") => svg_response(&viewspec::draw(&mut l, &text, &set, frame)?),
             Some("vega-lite") => Response::new(200).body(
@@ -619,7 +633,7 @@ fn view_route(live: &Mutex<Live>, req: &Request) -> Response {
                 viewspec::with_values(&text, &set)?,
             ),
             Some(other) => return Err(format!("as={other}: svg, vega-lite or spec")),
-            None => view_page(&mut l, &path, &text, &set, frame),
+            None => view_page(&mut l, &path, (&text, &version), &set, frame),
         })
     })();
     r.unwrap_or_else(|e| Response::text(422, e))
@@ -628,7 +642,7 @@ fn view_route(live: &Mutex<Live>, req: &Request) -> Response {
 fn view_page(
     l: &mut Live,
     path: &str,
-    text: &str,
+    (text, version): (&str, &str),
     set: &[(String, String)],
     frame: Option<usize>,
 ) -> Response {
@@ -683,12 +697,14 @@ fn view_page(
 <div id=chart>{chart}</div><div class=bar id=controls>{controls}</div>\
 <details><summary>spec</summary><textarea id=body rows=24>{src}</textarea>\
 <p class=bar><button onclick='preview()'>Preview</button> <button onclick='knobsIn()'>Write the sliders into the spec</button> \
-<button onclick='save({j})'>Save</button></p><pre class=ev>{help}</pre></details>\
-<script>const VIEW={j};{VIEW_SCRIPT}</script>",
+<button onclick='save({j}, {v})'>Save</button></p><pre class=ev>{help}</pre></details>\
+<script>const VIEW={s};{VIEW_SCRIPT}</script>",
         p = enc(path),
         name = esc(path),
         src = esc(text),
         j = js(path),
+        v = js(version),
+        s = js_in_script(path),
         help = esc(&viewspec::keys_help()),
     );
     html(&title, &body)
@@ -795,6 +811,21 @@ mod tests {
         handle(live, &req)
     }
 
+    /// E602: no text in a string put inside a `<script>` element can end
+    /// the element or the string, and it reads back as it was.
+    #[test]
+    fn script_strings_cannot_leave_the_script() {
+        for s in [
+            "views/a.yaml",
+            "a</script><script>alert(1)</script>",
+            "x & y \u{2028} \"q\" <!--",
+        ] {
+            let j = js_in_script(s);
+            assert!(!j.contains(['<', '>', '&', '\u{2028}']), "{j}");
+            assert_eq!(crate::json::parse(&j).unwrap().as_str(), Some(s));
+        }
+    }
+
     /// E560: View files are drawn only with `--view-specs`; the page, the
     /// SVG, the Vega-Lite form, slider values and an unsaved preview.
     #[test]
@@ -826,6 +857,21 @@ mod tests {
                 && p.contains("class=knob")
                 && p.contains("<title>Units by month</title>")
         );
+        // E602: the page's script names the file as JavaScript, not as an
+        // attribute (where `&quot;` would end the script before it starts),
+        // and Save sends the version the page shows.
+        let script = p.split("<script>").nth(1).unwrap();
+        assert!(
+            script.starts_with("const VIEW=\"views/sales.yaml\";"),
+            "{script}"
+        );
+        let version = match live.lock().unwrap().stat("views/sales.yaml").unwrap() {
+            Some((_, id)) => id.to_hex(),
+            None => unreachable!(),
+        };
+        assert!(p.contains(&format!(
+            "save(&quot;views/sales.yaml&quot;, &quot;{version}&quot;)"
+        )));
         let svg = send(
             &live,
             "GET",
