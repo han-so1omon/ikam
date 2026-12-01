@@ -34,6 +34,15 @@ pub const VERSION_HEX: usize = 12;
 /// Characters of text a tool returns at most.
 pub const MAX_TEXT: usize = 64 * 1024;
 
+/// E597: how many bytes one `edit` may add to a file. With `all`, a short
+/// `old` that occurs often and a long `new` made the result many times the
+/// request: a writer's 100 KB edit of a 200 KB file asked for 20 GB, and a
+/// failed allocation aborts the process, so a host and every project on it
+/// went down. Past this the edit is refused before the result is built; a
+/// larger change is a `write` of the new content, whose size is the
+/// request's own.
+pub const EDIT_GROWTH_MAX: u64 = 64 << 20;
+
 const VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
 /// The tools over one `Live`: owned by `ikam mcp`, or a lock on the one
@@ -750,6 +759,14 @@ impl<L: DerefMut<Target = Live>> Session<L> {
         if n > 1 && !all {
             return Err(format!(
                 "{path}: old text occurs {n} times; give more of it, or all=true"
+            ));
+        }
+        // E597: what the edit adds is known before the result is built.
+        let grows = (new.len().saturating_sub(old.len()) as u64).saturating_mul(n as u64);
+        if grows > EDIT_GROWTH_MAX {
+            return Err(format!(
+                "{path}: this edit would add {grows} bytes, more than the {EDIT_GROWTH_MAX} \
+                 one edit may add; write the new content instead"
             ));
         }
         let changed = if all {
@@ -1668,7 +1685,7 @@ fn tools() -> Vec<Json> {
         ),
         tool(
             "edit",
-            "Replace old text with new in a file. old must occur exactly once unless all is true. Pending until commit.",
+            "Replace old text with new in a file. old must occur exactly once unless all is true. One edit adds at most 64 MiB; write larger changes. Pending until commit.",
             &[
                 ("path", "string", "file"),
                 ("old", "string", "exact text to replace"),
@@ -2638,6 +2655,48 @@ mod tests {
                 .unwrap()
                 .contains("skill://ikam-store/SKILL.md")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_edit_that_would_grow_a_file_past_the_bound_is_refused() {
+        // E597: 1,000 one-byte matches each made 100,000 bytes would add
+        // about 100 MB; the edit is refused before the result is built and
+        // the file is left as it was. A doubling of each match is not.
+        let (dir, mut s) = session("edit-growth");
+        let body = "a".repeat(1000);
+        call(
+            &mut s,
+            "write",
+            &format!(r#"{{"path":"f.txt","content":"{body}"}}"#),
+        )
+        .unwrap();
+        let long = "x".repeat(100_000);
+        let e = call(
+            &mut s,
+            "edit",
+            &format!(r#"{{"path":"f.txt","old":"a","new":"{long}","all":true}}"#),
+        )
+        .unwrap_err();
+        assert!(e.contains("would add 99999000 bytes"), "{e}");
+        assert!(e.contains("write the new content instead"), "{e}");
+        let read = call(&mut s, "read", r#"{"path":"f.txt"}"#).unwrap();
+        assert!(read.contains(&body), "the file is left as it was");
+        call(
+            &mut s,
+            "edit",
+            r#"{"path":"f.txt","old":"a","new":"bb","all":true}"#,
+        )
+        .unwrap();
+        let read = call(&mut s, "read", r#"{"path":"f.txt"}"#).unwrap();
+        assert!(read.contains(&"b".repeat(2000)), "{}", &read[..80]);
+        // Shrinking or same-length edits add nothing, whatever the count.
+        call(
+            &mut s,
+            "edit",
+            r#"{"path":"f.txt","old":"bb","new":"c","all":true}"#,
+        )
+        .unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

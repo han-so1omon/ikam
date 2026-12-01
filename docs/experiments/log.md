@@ -11632,3 +11632,21 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept** (a fix: one tenant's writer could stop every tenant).
 - Not done: the refused merge answers 500, as every kernel error in a share merge does today (`Refused::Store`); a 4xx would need its own `Refused` kind. A copy or rename can still nest a tree past the bound (the target path holds to it, the copied folder's own depth is not measured, which would cost a walk of it on every folder rename); what is past the bound is left out of the live index and refused by merges, not readable through them. Recursions over graph objects (`graph.rs`) were not probed this way.
 - Run: `cargo test --test worktree paths_past` and `cargo test --test share a_tree_past`.
+### E597 edit-growth (one small edit asked a host for gigabytes and stopped it and every tenant on it)
+
+- Branch / parent: exp/597-edit-growth / main 3d206fc
+- Question: found while testing E596: does any tool turn a small request into a much larger allocation, so that a writer of one hosted project, staying under `max-body`, can stop the others?
+- Found (runs against `ikam host` with two projects, the host under a 4 GB address-space limit to stand in for a machine's memory): yes, the `edit` tool with `all: true`. A writer wrote a 200 KB file of one letter, then asked, in a 100 KB request, to replace that letter everywhere with 100,000 letters. The result would be 20 GB; the host tried to allocate 6.5 GB of it, the allocation failed and the process aborted, so the other project stopped answering too. Every other tool's output is bounded by its input or by what is stored.
+- Hypothesis: what an edit adds is known before the new text is built (the number of matches times the growth of each), so one bound on it, checked first, refuses such an edit for that request alone; larger changes still go through `write`, which `max-body` bounds.
+- Change: `mcp::EDIT_GROWTH_MAX` (64 MiB). `edit` counts the matches, works out the bytes the edit would add, and refuses past the bound ("this edit would add N bytes, more than the 67108864 one edit may add; write the new content instead"), leaving the file as it was. The tool's description says so. Nothing to configure.
+- Checks: `an_edit_that_would_grow_a_file_past_the_bound_is_refused` (bin tests, mcp.rs: 1,000 letters edited to 100,000 each is refused with the file unchanged; doubling every letter and then halving them still work).
+  - The runs, before and after:
+
+  | step (writer of project A, host with A and B) | main 3d206fc | E597 |
+  |---|---|---|
+  | write a 200 KB file | written | written |
+  | edit one letter to 100,000 everywhere (100 KB request, 20 GB result) | allocation failed, host aborted, B unreachable | refused for that request (400, "would add 19999800000 bytes"), A and B answer |
+
+- Verdict: **kept** (a fix: one tenant's writer could stop every tenant).
+- Not done: the bound is a constant, not a setting; a host that wants it lower, or per project, would need a config line. Edits within the bound still each build a full copy of the file, so many concurrent edits of large files can still use memory in proportion to file size times callers; `max-store` (E588) bounds what is kept, not what is built in passing.
+- Run: `cargo test --bin ikam an_edit_that_would_grow`.
