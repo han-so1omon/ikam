@@ -11307,3 +11307,26 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept as an option**, off by default, and not worth turning on with today's block coding: `search.postings.order: bisection` makes a blocks view no smaller and slower to build and search. It waits on a coding that rewards it. From `BITS=1`, patched gaps (PFor: a block packed at a narrower width, its few wide gaps stored after it) would cost 6.46 bits a posting with bisection against 6.98 in key order at the READMEs, and 9.99 against 13.96 on topic rows; row lengths, now stored with every posting, are 13 to 14 of about 25 bits a posting at the READMEs and could be kept once a row.
 - Not measured: an Apple silicon run; OfficeQA's pages (on the Mac); 1M rows; patched gaps or lengths kept once a row (above, not built); BP's order kept across folds (each fold orders afresh); a store on disk, where fewer, more alike blocks a query might matter more.
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `ORDERS=keys,bisection RECORDS=0 cargo run --release --example bm25_blocks -- readmes DIR`, `-- zipf 100000` and `-- topics 100000` (`QUERIES=100` for the synthetic sets, `BITS=1` for the bits table, `BLOCK_GROUPS`, `PRUNINGS` and `BISECTION` as its comment says); `cargo test --release --test bm25_blocks`.
+
+### E604 new-view (charting a data file meant writing a View by hand)
+
+- Branch / parent: exp/604-new-view / main 3d206fc
+- Question: a person has a CSV in a hosted project with `view-specs` on and wants a chart of it. From the file's page, how do they get one?
+- Found (`ikam host` built from main and from the day-run branch, one project with `data/sales.csv` (region, month, units) and `data/big.csv` (100,000 rows of step, loss, run)): there was no way in from the data. A data file's page links only to download, edit, move and delete; `/view` for a view that does not exist yet answers 422 "no file"; and the edit page for a new file is an empty text box with none of the key help the View page shows. A person had to know the View keys from the docs and write the YAML by hand before seeing anything.
+- Change: with `view-specs` on, the page of a `.csv`, `.tsv` or `.jsonl` file links to "new view", at a free name next to the file (`NAME.view.yaml`, then `NAME-2.view.yaml`; the folder exists, so Save needs no new folder). `/view?path=P&from=DATA`, for a `P` that does not exist yet, draws `viewspec::starter`: the first column across, the last numeric column up, a line when the first column is numeric (one line per value of a text column with at most 12 values), bars when it is text (summed when a value repeats), a table when no column is numeric. The spec is the canonical text, read back and checked like any view (a column named `2024`, `true` or `say "hi"` stays a field name), and a data path the spec cannot name plainly is refused with "rename it". The page says it is not saved and where Save writes it, and opens the spec editor; nothing is stored until Save, which writes through WebDAV with the person's own rights. An existing view is shown as it is, whatever `from` says. Nothing to configure beyond `view-specs`.
+- Result (the probe, one run each):
+
+  | step | main / day-run | E604 |
+  |---|---|---|
+  | `data/sales.csv` page | no way to a chart | "new view" link to `data/sales.view.yaml` |
+  | open it | (422 "no file" for the path) | bars of units by region, summed, 1 ms |
+  | `data/big.csv` (100,000 rows) | no way to a chart | a line of loss by step per run, 202 ms |
+  | stored before Save | | nothing (404) |
+  | Save as the project's reader / owner | | 403 / 201 |
+  | the saved view's page and a reader opening it | | "draw" link; drawn |
+
+- Checks: `starts_a_view_from_a_data_file` (viewspec: line with a series field, summed bars, a table, JSON lines, odd column names read back, and the files it refuses) and `a_new_view_starts_from_a_data_file` (ui: the link only with `view-specs` on and only on data files, the page draws and stores nothing, the saved view gets "draw" and the next new view the next free name, an existing view ignores `from`, a non-data or missing `from` is 422). `cargo test --release --bin ikam` 114 pass; clippy clean.
+- Verdict: **kept** (a way to create a view from data in the browser, where there was none).
+- Merge note: on main the View page's script does not run (fixed by E602, PR #199), so the new view's Preview works only with #199. Both change `view_route` and `view_page`: with E602, `view_page` takes the text and its version; a new view's version is empty, which with E587 (PR #183) makes Save create the file and refuse to overwrite one made meanwhile.
+- Not done: the starter reads one file and picks one layout; it does not offer the other columns as choices, draw over a share source (E603), or start from an `Output` spec.
+- Run: `cargo test --release --bin ikam new_view starts_a_view`; the probe puts the two files over WebDAV, follows each file page's link, and saves the spec as the project's reader and owner.
