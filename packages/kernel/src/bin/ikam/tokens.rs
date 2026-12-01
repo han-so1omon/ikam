@@ -51,7 +51,7 @@ impl Rate {
 }
 
 /// A token bucket.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Bucket {
     rate: Rate,
     left: f64,

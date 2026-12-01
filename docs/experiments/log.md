@@ -11307,3 +11307,26 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept as an option**, off by default, and not worth turning on with today's block coding: `search.postings.order: bisection` makes a blocks view no smaller and slower to build and search. It waits on a coding that rewards it. From `BITS=1`, patched gaps (PFor: a block packed at a narrower width, its few wide gaps stored after it) would cost 6.46 bits a posting with bisection against 6.98 in key order at the READMEs, and 9.99 against 13.96 on topic rows; row lengths, now stored with every posting, are 13 to 14 of about 25 bits a posting at the READMEs and could be kept once a row.
 - Not measured: an Apple silicon run; OfficeQA's pages (on the Mac); 1M rows; patched gaps or lengths kept once a row (above, not built); BP's order kept across folds (each fold orders afresh); a store on disk, where fewer, more alike blocks a query might matter more.
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `ORDERS=keys,bisection RECORDS=0 cargo run --release --example bm25_blocks -- readmes DIR`, `-- zipf 100000` and `-- topics 100000` (`QUERIES=100` for the synthetic sets, `BITS=1` for the bits table, `BLOCK_GROUPS`, `PRUNINGS` and `BISECTION` as its comment says); `cargo test --release --test bm25_blocks`.
+
+### E601 reload-auth (taking out a leaked token or password took a restart of every tenant)
+
+- Branch / parent: exp/601-reload-auth / main 3d206fc
+- Question: a host serving several projects hands out passwords and tokens per project (E313, E363). When one leaks, can the project's owner take it out without the other tenants noticing?
+- Found (code and a run against `ikam host` built from main: six projects, one 6,000 files, a reader on each of five other projects every 50 ms and a writer on one every 20 ms, a read token of the first project leaked): a project's users and tokens are read once, when the host starts, so the only way to stop a leaked token is to edit the config and restart the host. The restart (0.37 s here) refused 2 reads of each other tenant and 4 of the writer's edits (no answered edit was lost: a stopping host commits first); it starts every rate over, and a config with a typo does not start at all ("config line 3: a token is ID:HASH", exit 1), so every tenant is down until it is fixed.
+- Hypothesis: the users and tokens can be swapped in place, project by project, while every request reads them once at its start; a watch of the config file in the host's commit thread can do the swap, and refuse a file that would change more than that.
+- Change (`reload-auth SECS`, host line, off): a project's users, tokens and the lines they were read from are one `Access`, held behind a read-write lock and swapped whole; a request takes the current one when it starts. `Host::reload_access(text)` parses the whole file, refuses it unless it names the same projects in the same stores, builds each changed project's `Access` (refusing all on any bad line) and then swaps them; a token whose line is unchanged keeps its rate. `AuthWatch` reads the file every SECS in the commit thread, only acts when its text changed, and logs what it did or why it did not.
+- Result (the same run, one each; `reload-auth 1` with E601, a restart on main):
+
+  | a leaked read token is taken out | main, restart | E601, `reload-auth 1` |
+  |---|---|---|
+  | leaked token refused (401) after | 0.37 s | 0.76 s |
+  | the new token works after | 0.37 s | 0.76 s |
+  | other tenants' reads refused (5 readers, ~100 each) | 2 each | 0 |
+  | the writer's edits refused, answered edits lost | 4, 0 | 0, 0 |
+  | other tenants' longest read | 6 ms | 4 ms |
+  | a config edit that does not parse | the host does not start | refused and logged; the new token still works and the leaked one is still refused |
+
+- Checks: `reload_auth_swaps_users_and_tokens_and_nothing_else` (host: a leaked token reads, is taken out and gets 401; a new token and a new read user work, the user writes nothing and opens no other project; the same text changes nothing; an unchanged rate-limited token keeps its 429; a bad line, a project removed, a project added, a project's store moved are each refused and change nothing; `reload-auth 0` refused) and `reload_auth_reads_the_file_when_it_changes` (the watch reads the file only once its period has passed and only acts when the text changed; a file that does not parse leaves the users as they were). `cargo test --bin ikam` 114 pass, clippy clean.
+- Verdict: **kept as an option**, off by default (`reload-auth SECS`).
+- Not done: other lines (hosts, limits, rates, shares' settings) still take a restart; a reload by signal (SIGHUP stops the host unless `--keep-on-hangup`); an endpoint to reload, which would need an admin above the projects. A request already under way when a token is taken out finishes with it.
+- Run: `cargo test --bin ikam reload_auth`; the run starts the host with six projects, puts a file in each, starts the readers and the writer, takes the token out of the file (and restarts the host on main), polls the leaked and new tokens every 50 ms, writes a broken line, then restarts once more and reads back every answered edit.

@@ -74,6 +74,16 @@
 //! `tree-cache ENTRIES` (off) empties a project's tree cache when it would
 //! hold more than ENTRIES entries.
 //!
+//! Users and tokens read again (E601): `reload-auth SECS` (off) reads the
+//! config file every SECS seconds and, when it changed, swaps each
+//! project's `user` and `token` lines for the new ones, so a leaked
+//! password or token stops working without a restart and no other project
+//! notices. Requests under way finish with the lines they started with. A
+//! file that does not parse, or that adds, removes or moves a project, is
+//! not used: the old lines stay and the host says why. Other lines (hosts,
+//! limits, rates) still take a restart. A token whose line is unchanged
+//! keeps its rate where it was.
+//!
 //! `heavy-nice N` (E418, off, Linux): a maintenance job runs on a thread of
 //! its own at nice N (1 to 19), and the threads a repack starts inherit it,
 //! so the scheduler serves other projects' reads first while it runs. The
@@ -82,8 +92,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use ikam_kernel::bm25::Bm25Mem;
 use ikam_kernel::merge::{MergeOptions, Merged};
@@ -151,6 +161,8 @@ pub struct Config {
     pub tree_cache: Option<usize>,
     /// E418: the nice value maintenance jobs run at.
     pub heavy_nice: Option<i32>,
+    /// E601: how often the config file is read again for users and tokens.
+    pub reload_auth: Option<Duration>,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -175,6 +187,7 @@ impl Config {
         let mut skip_busy_commits = false;
         let mut tree_cache = None;
         let mut heavy_nice = None;
+        let mut reload_auth = None;
         for (n, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -193,6 +206,10 @@ impl Config {
                     _ => return Err(bad("heavy-jobs N, at least 1")),
                 },
                 ["skip-busy-commits"] => skip_busy_commits = true,
+                ["reload-auth", secs] => match secs.parse() {
+                    Ok(s) if s > 0 => reload_auth = Some(Duration::from_secs(s)),
+                    _ => return Err(bad("reload-auth SECS, at least 1")),
+                },
                 ["heavy-nice", n] => match n.parse() {
                     Ok(n) if (1..=19).contains(&n) && cfg!(target_os = "linux") => {
                         heavy_nice = Some(n)
@@ -354,6 +371,7 @@ impl Config {
             skip_busy_commits,
             tree_cache,
             heavy_nice,
+            reload_auth,
         })
     }
 }
@@ -405,11 +423,13 @@ fn reserved_ref(name: &str) -> bool {
 pub struct Project {
     pub name: String,
     pub live: Arc<Mutex<Live>>,
-    users: Vec<(Role, Auth)>,
+    /// E601: who may use the project; swapped whole by `reload-auth`.
+    access: RwLock<Arc<Access>>,
+    /// The store as opened (canonical), so a reload can tell it moved.
+    store: PathBuf,
     hosts: Vec<String>,
     max_body: Option<usize>,
     key: [u8; 32],
-    tokens: Vec<Token>,
     bucket: Option<Mutex<Bucket>>,
     pub title: Option<String>,
     pub about: Option<String>,
@@ -418,6 +438,55 @@ pub struct Project {
     /// scope, by the share's encoding (which names its commit and scope),
     /// newest last. `None`: shares do not rank.
     ranked: Option<Ranked>,
+}
+
+/// A project's users and tokens, as its config lines give them.
+struct Access {
+    users: Vec<(Role, Auth)>,
+    tokens: Vec<Token>,
+    /// The lines the users and tokens were read from, in the same order.
+    user_lines: Vec<(Role, String)>,
+    lines: Vec<(Role, String, Vec<String>)>,
+}
+
+impl Access {
+    /// From a project's config lines. A token whose line is the same as
+    /// one in `old` carries over that token's rate (E601).
+    fn new(p: &ProjectConfig, old: Option<&Access>, now: Instant) -> Result<Access, String> {
+        let users = p
+            .users
+            .iter()
+            .map(|(r, line)| Auth::parse(line).map(|a| (*r, a)))
+            .collect::<Result<_, _>>()?;
+        let mut tokens: Vec<Token> = p
+            .tokens
+            .iter()
+            .map(|(r, line, words)| {
+                let words: Vec<&str> = words.iter().map(String::as_str).collect();
+                Token::parse(*r, line, &words, now)
+            })
+            .collect::<Result<_, _>>()?;
+        if let Some(old) = old {
+            for (t, line) in tokens.iter_mut().zip(&p.tokens) {
+                let same = old.lines.iter().position(|l| l == line);
+                if let Some(b) = same.and_then(|i| old.tokens[i].bucket.as_ref()) {
+                    t.bucket = Some(Mutex::new(b.lock().unwrap().clone()));
+                }
+            }
+        }
+        Ok(Access {
+            users,
+            tokens,
+            user_lines: p.users.clone(),
+            lines: p.tokens.clone(),
+        })
+    }
+}
+
+impl Project {
+    fn access(&self) -> Arc<Access> {
+        self.access.read().unwrap().clone()
+    }
 }
 
 /// E416: scope indexes by share encoding, newest last.
@@ -433,6 +502,8 @@ pub struct Host {
     explorers: Vec<String>,
     skip_busy_commits: bool,
     heavy_nice: Option<i32>,
+    /// E601: how often the config is read again for users and tokens.
+    pub reload_auth: Option<Duration>,
 }
 
 /// E362: at most `max` heavy jobs at once across the host's projects; the
@@ -557,11 +628,11 @@ fn bare_host(host: &str) -> String {
 
 /// The caller's role in a project, from a token or the best user whose
 /// password matches, and the token if one let them in.
-fn role<'a>(p: &'a Project, req: &Request) -> (Option<Role>, Option<&'a Token>) {
-    let token = crate::tokens::bearer(&p.tokens, req.header("authorization"), now());
+fn role<'a>(a: &'a Access, req: &Request) -> (Option<Role>, Option<&'a Token>) {
+    let token = crate::tokens::bearer(&a.tokens, req.header("authorization"), now());
     let role = match token {
         Some(t) => Some(t.role),
-        None => p
+        None => a
             .users
             .iter()
             .filter(|(_, a)| a.check(req).is_none())
@@ -629,7 +700,7 @@ impl Host {
             let dir = p.store.to_str().ok_or("a store path must be UTF-8")?;
             let mut l = Live::open(dir, &p.refname)?;
             let real = std::fs::canonicalize(&p.store).map_err(|e| e.to_string())?;
-            if let Some(other) = stores.insert(real, p.name.clone()) {
+            if let Some(other) = stores.insert(real.clone(), p.name.clone()) {
                 return Err(format!(
                     "projects {other} and {} name the same store; each project needs its own",
                     p.name
@@ -643,20 +714,8 @@ impl Host {
                 l.load_file_vectors(prefix)?;
             }
             let key = share_key(&p.store)?;
-            let users = p
-                .users
-                .iter()
-                .map(|(r, line)| Auth::parse(line).map(|a| (*r, a)))
-                .collect::<Result<_, _>>()?;
             let start = std::time::Instant::now();
-            let tokens = p
-                .tokens
-                .iter()
-                .map(|(r, line, words)| {
-                    let words: Vec<&str> = words.iter().map(String::as_str).collect();
-                    Token::parse(*r, line, &words, start)
-                })
-                .collect::<Result<_, _>>()?;
+            let access = Access::new(&p, None, start)?;
             let mut hosts = p.hosts.clone();
             hosts.push(format!("{}.localhost", p.name));
             projects.insert(
@@ -664,11 +723,11 @@ impl Host {
                 Project {
                     name: p.name,
                     live: Arc::new(Mutex::new(l)),
-                    users,
+                    access: RwLock::new(Arc::new(access)),
+                    store: real,
                     hosts,
                     max_body: p.max_body,
                     key,
-                    tokens,
                     bucket: p.rate.map(|r| Mutex::new(Bucket::new(r, start))),
                     title: p.title,
                     about: p.about,
@@ -684,7 +743,45 @@ impl Host {
             explorers: config.explorers,
             skip_busy_commits: config.skip_busy_commits,
             heavy_nice: config.heavy_nice,
+            reload_auth: config.reload_auth,
         })
+    }
+
+    /// E601: read `text` (the config file again) and give each project the
+    /// users and tokens it now lists. Refused, changing nothing, when the
+    /// text does not parse, a user or token line is not understood, or the
+    /// projects are not the same ones in the same stores. The number of
+    /// projects whose lines changed.
+    pub fn reload_access(&self, text: &str) -> Result<usize, String> {
+        let config = Config::parse(text)?;
+        let same = config.projects.len() == self.projects.len()
+            && config.projects.iter().all(|c| {
+                self.projects
+                    .get(&c.name)
+                    .is_some_and(|p| std::fs::canonicalize(&c.store).is_ok_and(|s| s == p.store))
+            });
+        if !same {
+            return Err(
+                "its projects are not the ones running (adding, removing or \
+                 moving a project takes a restart)"
+                    .into(),
+            );
+        }
+        let now = Instant::now();
+        let mut next = Vec::new();
+        for c in &config.projects {
+            let p = &self.projects[&c.name];
+            let old = p.access();
+            if old.lines == c.tokens && old.user_lines == c.users {
+                continue;
+            }
+            next.push((p, Access::new(c, Some(&old), now)?));
+        }
+        let changed = next.len();
+        for (p, a) in next {
+            *p.access.write().unwrap() = Arc::new(a);
+        }
+        Ok(changed)
     }
 
     /// One round of timed commits over every project (`now` when stopping:
@@ -782,7 +879,7 @@ impl Host {
         let open: Vec<(&Project, Role)> = self
             .projects
             .values()
-            .filter_map(|p| Some((p, role(p, &req).0?)))
+            .filter_map(|p| Some((p, role(&p.access(), &req).0?)))
             .collect();
         if open.is_empty() {
             return password_required();
@@ -808,7 +905,8 @@ impl Host {
         if req.path == "/robots.txt" {
             return Response::text(200, "User-agent: *\nDisallow: /\n");
         }
-        let (role, token) = role(p, &req);
+        let access = p.access();
+        let (role, token) = role(&access, &req);
         let Some(role) = role else {
             return password_required();
         };
@@ -1306,6 +1404,56 @@ fn parse_scope(l: &mut Live, s: &str) -> Result<Scope, String> {
     })
 }
 
+/// E601 (`reload-auth SECS`): reads the config file every `every` and, when
+/// its text changed, gives the projects its users and tokens.
+struct AuthWatch {
+    file: String,
+    seen: String,
+    every: Duration,
+    last: Instant,
+}
+
+impl AuthWatch {
+    fn new(file: &str, text: String, every: Duration) -> AuthWatch {
+        AuthWatch {
+            file: file.to_string(),
+            seen: text,
+            every,
+            last: Instant::now(),
+        }
+    }
+
+    /// Reads the file if `every` has passed; what happened, if anything.
+    fn tick(&mut self, host: &Host, now: Instant) -> Option<Result<usize, String>> {
+        if now.duration_since(self.last) < self.every {
+            return None;
+        }
+        self.last = now;
+        let text = match std::fs::read_to_string(&self.file) {
+            Ok(t) if t != self.seen => t,
+            Ok(_) => return None,
+            Err(e) => {
+                let e = format!("{}: {e}", self.file);
+                say!("{} config not read again: {e}", live::stamp());
+                return Some(Err(e));
+            }
+        };
+        self.seen = text;
+        let r = host.reload_access(&self.seen);
+        match &r {
+            Ok(n) => say!(
+                "{} users and tokens read again: {n} projects changed",
+                live::stamp()
+            ),
+            Err(e) => say!(
+                "{} config not read again, users and tokens stay as they were: {e}",
+                live::stamp()
+            ),
+        }
+        Some(r)
+    }
+}
+
 /// `ikam host --config FILE [--keep-on-hangup] [PORT]`: serve until stopped
 /// (SIGTERM, SIGINT or SIGHUP; `--keep-on-hangup` ignores SIGHUP, E374).
 pub fn host_cmd(args: &[String]) -> Result<(), String> {
@@ -1325,9 +1473,15 @@ pub fn host_cmd(args: &[String]) -> Result<(), String> {
     auth::catch_stop_signals(keep_on_hangup);
     {
         let host = host.clone();
+        let mut watch = host
+            .reload_auth
+            .map(|every| AuthWatch::new(&file, text, every));
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_millis(250));
+                if let Some(w) = &mut watch {
+                    w.tick(&host, Instant::now());
+                }
                 let stopping = auth::stopping();
                 let failed = host.commit_round(stopping);
                 if stopping {
@@ -1663,6 +1817,141 @@ mod tests {
         r.headers
             .push(("Authorization".into(), format!("Bearer {token}")));
         r
+    }
+
+    #[test]
+    fn reload_auth_swaps_users_and_tokens_and_nothing_else() {
+        // E601: a leaked token is taken out of the config and stops
+        // working without a restart; the other project does not notice.
+        let dirs: Vec<PathBuf> = ["a", "b"]
+            .iter()
+            .map(|p| dir(&format!("reload-{p}")))
+            .collect();
+        let (leaked, t_leaked) = crate::tokens::make().unwrap();
+        let (fresh, t_fresh) = crate::tokens::make().unwrap();
+        let (slow, t_slow) = crate::tokens::make().unwrap();
+        let mut base = String::new();
+        for (p, d) in ["a", "b"].iter().zip(&dirs) {
+            base += &format!("project {p} {}\n", d.display());
+            base += &format!("user {p} owner {}\n", user(&format!("{p}-owner"), "pw"));
+        }
+        base += &format!("token a write {slow} rate=1/m\n");
+        let before = format!("{base}token a read {leaked}\nreload-auth 1\n");
+        assert!(Config::parse(&before.replace("reload-auth 1", "reload-auth 0")).is_err());
+        let h = Host::open(Config::parse(&before).unwrap()).unwrap();
+        assert_eq!(h.reload_auth, Some(Duration::from_secs(1)));
+        let st = |r: Request| h.handle(r).status;
+        put_files(&h, "a", &[("notes.md", b"a's notes\n")]);
+        assert_eq!(
+            st(bearer(
+                "GET",
+                "a.localhost",
+                &t_leaked,
+                "/dav/notes.md",
+                b""
+            )),
+            200
+        );
+        assert_eq!(st(bearer("GET", "a.localhost", &t_slow, "/", b"")), 200);
+        assert_eq!(st(bearer("GET", "a.localhost", &t_slow, "/", b"")), 429);
+        // The same text changes nothing.
+        assert_eq!(h.reload_access(&before), Ok(0));
+        // Out goes the leaked token, in come a new token and a new reader.
+        let reader = user("a-reader", "pw2");
+        let after = format!("{base}token a read {fresh}\nuser a read {reader}\nreload-auth 1\n");
+        assert_eq!(h.reload_access(&after), Ok(1));
+        assert_eq!(
+            st(bearer(
+                "GET",
+                "a.localhost",
+                &t_leaked,
+                "/dav/notes.md",
+                b""
+            )),
+            401
+        );
+        assert_eq!(
+            st(bearer("GET", "a.localhost", &t_fresh, "/dav/notes.md", b"")),
+            200
+        );
+        let ra = Some(("a-reader", "pw2"));
+        assert_eq!(st(req("GET", "a.localhost", ra, "/dav/notes.md", b"")), 200);
+        assert_eq!(st(req("PUT", "a.localhost", ra, "/dav/x.md", b"x")), 403);
+        assert_eq!(st(req("GET", "b.localhost", ra, "/", b"")), 401);
+        // The unchanged rate-limited token kept its rate.
+        assert_eq!(st(bearer("GET", "a.localhost", &t_slow, "/", b"")), 429);
+        assert_eq!(st(req("GET", "a.localhost", OA, "/", b"")), 200);
+        assert_eq!(st(req("GET", "b.localhost", OB, "/", b"")), 200);
+        // Refused, changing nothing: a bad line, a project gone, a project
+        // added, a project's store moved.
+        let bad = [
+            format!("{after}token a read nope\n"),
+            after
+                .replace(&format!("project b {}\n", dirs[1].display()), "")
+                .lines()
+                .filter(|l| !l.starts_with("user b"))
+                .map(|l| format!("{l}\n"))
+                .collect::<String>(),
+            format!(
+                "{after}project c {}\nuser c owner {}\n",
+                dirs[0].join("c").display(),
+                user("c-owner", "pw")
+            ),
+            after.replace(
+                &dirs[1].display().to_string(),
+                &dirs[0].join("elsewhere").display().to_string(),
+            ),
+        ];
+        for text in bad {
+            assert!(h.reload_access(&text).is_err(), "{text}");
+            assert_eq!(st(bearer("GET", "a.localhost", &t_fresh, "/", b"")), 200);
+            assert_eq!(st(req("GET", "a.localhost", ra, "/", b"")), 200);
+        }
+        done(dirs);
+    }
+
+    #[test]
+    fn reload_auth_reads_the_file_when_it_changes() {
+        // E601: the watch reads the file every period and only when it
+        // changed; a file that does not parse leaves the users as they were.
+        let d = dir("reload-file");
+        std::fs::create_dir_all(&d).unwrap();
+        let store = d.join("a");
+        let file = d.join("host.conf");
+        let owner = user("a-owner", "pw");
+        let one = format!(
+            "project a {}\nuser a owner {owner}\nreload-auth 5\n",
+            store.display()
+        );
+        std::fs::write(&file, &one).unwrap();
+        let h = Host::open(Config::parse(&one).unwrap()).unwrap();
+        let t0 = Instant::now();
+        let mut w = AuthWatch::new(file.to_str().unwrap(), one.clone(), Duration::from_secs(5));
+        w.last = t0;
+        let reader = user("a-reader", "pw");
+        std::fs::write(&file, format!("{one}user a read {reader}\n")).unwrap();
+        let ra = Some(("a-reader", "pw"));
+        assert_eq!(w.tick(&h, t0 + Duration::from_secs(1)), None);
+        assert_eq!(
+            h.handle(req("GET", "a.localhost", ra, "/", b"")).status,
+            401
+        );
+        assert_eq!(w.tick(&h, t0 + Duration::from_secs(5)), Some(Ok(1)));
+        assert_eq!(
+            h.handle(req("GET", "a.localhost", ra, "/", b"")).status,
+            200
+        );
+        assert_eq!(w.tick(&h, t0 + Duration::from_secs(10)), None);
+        std::fs::write(&file, format!("{one}user a read nope\n")).unwrap();
+        assert!(matches!(
+            w.tick(&h, t0 + Duration::from_secs(15)),
+            Some(Err(_))
+        ));
+        assert_eq!(
+            h.handle(req("GET", "a.localhost", ra, "/", b"")).status,
+            200
+        );
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
