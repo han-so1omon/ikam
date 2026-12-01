@@ -2282,7 +2282,7 @@ mod tests {
         );
         assert_eq!(st, 200, "{text}");
         {
-            let mut l = h.projects["a"].live.lock().unwrap();
+            let l = h.projects["a"].live.lock().unwrap();
             let tip = l.repo.resolve("proposals/p").unwrap();
             let msg = l.repo.log(tip).unwrap().remove(0).1.message;
             assert_eq!(
