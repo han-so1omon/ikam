@@ -53,6 +53,10 @@
 //! revoked, expired, given to another project or that does not cover the
 //! path is refused. Outside a host such a source is refused.
 //!
+//! New views (E604): a data file's page (`.csv`, `.tsv`, `.jsonl`) links to a
+//! new view over it, a first spec from its columns (`starter`) drawn and
+//! open in the editor, saved only when Save is pressed.
+//!
 //! The same spec, the same input bytes and the same frame give the same SVG
 //! bytes; the render key is the content id of the spec's canonical text,
 //! each input's content id and the frame, so a stored drawing can be named
@@ -62,7 +66,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use ikam_kernel::spec::{Loc, Ref, RefKind, Spec, SpecKind, Value};
+use ikam_kernel::spec::{Loc, Meta, Ref, RefKind, Spec, SpecKind, Value};
 use ikam_kernel::{Id, Kind};
 
 use crate::http::esc;
@@ -3005,6 +3009,135 @@ pub fn with_values(text: &str, set: &[(String, String)]) -> Result<String, Strin
     Ok(spec.text())
 }
 
+/// Whether a file is data a new view can start from (E604).
+pub fn is_data(path: &str) -> bool {
+    loader_of(path).is_some()
+}
+
+fn loader_of(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "csv" => Some("csv"),
+        "tsv" | "tab" => Some("tsv"),
+        "jsonl" | "ndjson" => Some("jsonl"),
+        _ => None,
+    }
+}
+
+/// Distinct text values a column may have and still name the series.
+const STARTER_SERIES: usize = 12;
+
+/// E604: a first View over one data file, for the page that starts a new
+/// view from it. The first column goes across and the last numeric column
+/// goes up (measures tend to follow what they are measured by): a line when
+/// the first column is numeric (one per value of a text column with at most
+/// 12 values), bars otherwise (summed when a value across repeats). With no
+/// numeric column it is a table. The text is the spec's canonical text,
+/// read back and checked as any view is; nothing is saved.
+pub fn starter(name: &str, data: &str, bytes: &[u8]) -> Result<String, String> {
+    let Some(loader) = loader_of(data) else {
+        return Err(format!(
+            "{data}: a new view starts from a .csv, .tsv or .jsonl file"
+        ));
+    };
+    let text = std::str::from_utf8(bytes).map_err(|_| format!("{data} is not text"))?;
+    let t = match loader {
+        "csv" => delimited(text, ',', true, true)?,
+        "tsv" => delimited(text, '\t', false, true)?,
+        _ => jsonl(text)?,
+    };
+    if t.columns.is_empty() || t.rows.is_empty() {
+        return Err(format!("{data} has no rows to draw"));
+    }
+    // Each column: numeric (a number in some row, text in none), and its
+    // distinct text values (counted up to one past the series limit).
+    let kinds: Vec<(bool, usize)> = (0..t.columns.len())
+        .map(|c| {
+            let (mut num, mut text) = (false, false);
+            let mut seen = BTreeSet::new();
+            for r in 0..t.rows.len() {
+                match t.get(r, c) {
+                    Cell::Num(_) => num = true,
+                    Cell::Text(v) => {
+                        text = true;
+                        if seen.len() <= STARTER_SERIES {
+                            seen.insert(v.as_str());
+                        }
+                    }
+                    Cell::Empty => {}
+                }
+            }
+            (num && !text, seen.len())
+        })
+        .collect();
+    let s = |v: &str| Value::Str(v.to_string());
+    let word = |v: &str| Value::Word(v.to_string());
+    let from = Value::Ref(Ref {
+        kind: RefKind::File,
+        loc: Loc::Path {
+            path: data.to_string(),
+            rev: None,
+        },
+    });
+    let mut e = BTreeMap::new();
+    e.insert("source.data.from".to_string(), from.clone());
+    e.insert("source.data.as".to_string(), word(loader));
+    let x = &t.columns[0];
+    match (1..t.columns.len()).rev().find(|&c| kinds[c].0) {
+        None => {
+            let file = data.rsplit('/').next().unwrap_or(data);
+            e.insert("title".into(), s(file));
+            e.insert("mark".into(), word("table"));
+        }
+        Some(yc) => {
+            let y = &t.columns[yc];
+            e.insert("title".into(), s(&format!("{y} by {x}")));
+            e.insert("x.field".into(), s(x));
+            e.insert("y.field".into(), s(y));
+            if kinds[0].0 {
+                e.insert("mark".into(), word("line"));
+                if let Some(c) = (1..t.columns.len())
+                    .find(|&c| !kinds[c].0 && (2..=STARTER_SERIES).contains(&kinds[c].1))
+                {
+                    e.insert("color.field".into(), s(&t.columns[c]));
+                }
+            } else {
+                e.insert("mark".into(), word("bar"));
+                let across: BTreeSet<String> =
+                    (0..t.rows.len()).map(|r| t.get(r, 0).label()).collect();
+                if across.len() < t.rows.len() {
+                    e.insert("y.aggregate".into(), word("sum"));
+                }
+            }
+        }
+    }
+    let spec = Spec {
+        kind: SpecKind::View,
+        meta: Meta {
+            name: Some(name.to_string()),
+            ..Meta::default()
+        },
+        uses: Vec::new(),
+        entries: e,
+    };
+    let out = spec.text();
+    let back = Spec::parse(&out).map_err(|e| format!("{data}: {e}"))?;
+    if back.entries.get("source.data.from") != Some(&from) {
+        return Err(format!(
+            "{data}: a spec cannot name this file as it is; rename it without \": \" or \" #\""
+        ));
+    }
+    for f in ["x.field", "y.field", "color.field"] {
+        if spec.entries.get(f).and_then(text_of) != back.entries.get(f).and_then(text_of) {
+            return Err(format!(
+                "{data}: the column named in {f} does not read back"
+            ));
+        }
+    }
+    check(VIEW_KEYS, "View", &back)?;
+    Ok(out)
+}
+
 /// The keys of each kind, for the page's help.
 pub fn keys_help() -> String {
     let mut out = String::new();
@@ -3069,6 +3202,74 @@ mod tests {
             .filter(|p| p.contains("stroke-linejoin"))
             .map(|p| p[..p.find('"').unwrap()].matches(['M', 'L']).count())
             .collect()
+    }
+
+    /// E604: a first view from a data file's columns, drawn as it is.
+    #[test]
+    fn starts_a_view_from_a_data_file() {
+        let odd = "\"2024\",true,\"a: b\",\"x #y\",na\u{ef}ve,\"say \"\"hi\"\"\"\nq,1,2,3,4,5\nr,2,3,4,5,6\n";
+        let mut l = live(
+            "starter",
+            &[
+                ("data/curves.tsv", CURVES),
+                (
+                    "data/sales.csv",
+                    "region,units\nnorth,3\nsouth,4\nnorth,5\n",
+                ),
+                ("data/names.csv", "name,team\nada,x\nbo,y\n"),
+                ("data/odd.csv", odd),
+                (
+                    "data/runs.jsonl",
+                    "{\"t\":1,\"loss\":0.9}\n{\"t\":2,\"loss\":0.5}\n",
+                ),
+            ],
+        );
+        let start = |l: &mut Live, data: &str| {
+            let id = match l.stat(data).unwrap() {
+                Some((Kind::File, id)) => id,
+                _ => panic!("{data}"),
+            };
+            let bytes = l.read(&id).unwrap().to_vec();
+            let text = starter("v", data, &bytes).unwrap();
+            let d = draw(l, &text, &[], None).unwrap_or_else(|e| panic!("{data}: {e}\n{text}"));
+            (text, d)
+        };
+        let (text, d) = start(&mut l, "data/curves.tsv");
+        let e = Spec::parse(&text).unwrap().entries;
+        assert_eq!(e["mark"], Value::Word("line".into()), "{text}");
+        assert_eq!(text_of(&e["x.field"]).unwrap(), "step");
+        assert_eq!(text_of(&e["y.field"]).unwrap(), "load");
+        assert_eq!(text_of(&e["color.field"]).unwrap(), "sample");
+        assert_eq!(points(&d.svg), vec![4, 4]);
+        let (text, d) = start(&mut l, "data/sales.csv");
+        assert!(
+            text.contains("mark: bar") && text.contains("aggregate: sum"),
+            "{text}"
+        );
+        assert!(d.svg.contains(">units by region<"), "{}", d.svg);
+        let (text, _) = start(&mut l, "data/names.csv");
+        assert!(
+            text.contains("mark: table") && !text.contains("field"),
+            "{text}"
+        );
+        let (text, _) = start(&mut l, "data/runs.jsonl");
+        assert!(
+            text.contains("mark: line") && text.contains("as: jsonl"),
+            "{text}"
+        );
+        // Column names that look like numbers, words, keys or comments.
+        let (text, _) = start(&mut l, "data/odd.csv");
+        let e = Spec::parse(&text).unwrap().entries;
+        assert_eq!(text_of(&e["x.field"]).unwrap(), "2024", "{text}");
+        assert_eq!(text_of(&e["y.field"]).unwrap(), "say \"hi\"", "{text}");
+        assert_eq!(e["mark"], Value::Word("bar".into()));
+        // What it does not start from.
+        let no = |data: &str, b: &[u8]| starter("v", data, b).err().unwrap();
+        assert!(no("data/a.txt", b"a,b\n1,2\n").contains(".csv, .tsv or .jsonl"));
+        assert!(no("data/a.csv", b"").contains("no rows"));
+        assert!(no("data/a.csv", b"a,b\n").contains("no rows"));
+        assert!(no("data/a.csv", &[0xff, 0xfe]).contains("not text"));
+        assert!(no("data/a: b.csv", b"a,b\n1,2\n").contains("rename"));
     }
 
     #[test]
