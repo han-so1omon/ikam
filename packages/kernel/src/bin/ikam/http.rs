@@ -3,12 +3,18 @@
 //! 127.0.0.1 is bound. `Limits` bounds what one client can make it hold: a
 //! body over `max_body` gets 413 without being read, a connection past
 //! `max_conns` gets 503, and header lines and counts are capped always.
+//! E585: a request's head must arrive within `idle` of the connection
+//! waiting for it, so a client sending its header slowly cannot hold the
+//! connection; `conn_key` caps the connections the requests of one key
+//! (such as one hosted project) hold at once; and a connection the system
+//! will not give a thread is closed, not the server stopped.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// A header line longer than this, or more headers than `MAX_HEADERS`, ends
 /// the connection with 431.
@@ -19,6 +25,11 @@ const MAX_HEADERS: usize = 100;
 /// none) and its path (still percent-encoded); none for no limit.
 pub type BodyLimit = dyn Fn(&str, &str) -> Option<usize> + Send + Sync;
 
+/// E585: from a request's Host header and path, the key its connection is
+/// counted under and the connections that key may hold at once; none for
+/// a request counted under no key.
+pub type ConnKey = dyn Fn(&str, &str) -> Option<(String, usize)> + Send + Sync;
+
 #[derive(Clone, Copy)]
 pub struct Limits {
     /// Largest request body read, in bytes; none for no limit.
@@ -27,7 +38,11 @@ pub struct Limits {
     pub body_limit: Option<&'static BodyLimit>,
     /// Connections served at once; more get 503 and are closed.
     pub max_conns: Option<usize>,
-    /// How long a connection may sit idle between requests.
+    /// E585: when set, each request's key and that key's cap on
+    /// connections; a request past it gets 503 and its connection closes.
+    pub conn_key: Option<&'static ConnKey>,
+    /// How long a connection may sit idle between requests; a request's
+    /// head must also arrive within it (E585).
     pub idle: Duration,
 }
 
@@ -37,6 +52,7 @@ impl Default for Limits {
             max_body: None,
             body_limit: None,
             max_conns: None,
+            conn_key: None,
             idle: Duration::from_secs(120),
         }
     }
@@ -148,8 +164,14 @@ pub type Handler = dyn Fn(Request) -> Response + Send + Sync;
 pub fn serve(port: u16, handler: Arc<Handler>, limits: Limits) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| e.to_string())?;
     let open = Arc::new(AtomicUsize::new(0));
+    let keys: Keys = Arc::new(Mutex::new(HashMap::new()));
     for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
+        let Ok(mut stream) = stream else {
+            // E585: out of file descriptors, say, the next accept fails at
+            // once too; wait a little rather than spin.
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
         if limits
             .max_conns
             .is_some_and(|max| open.load(Ordering::SeqCst) >= max)
@@ -167,8 +189,14 @@ pub fn serve(port: u16, handler: Arc<Handler>, limits: Limits) -> Result<(), Str
         }
         let handler = handler.clone();
         let slot = Slot::take(&open);
-        std::thread::spawn(move || {
-            let result = connection(stream, &*handler, limits, slot);
+        let held = Held {
+            keys: keys.clone(),
+            key: None,
+        };
+        // E585: a thread the system will not start drops the connection
+        // (and its place) here, and the server serves on.
+        let started = std::thread::Builder::new().spawn(move || {
+            let result = connection(stream, &*handler, limits, slot, held);
             if let Err(e) = result
                 && !matches!(
                     e.kind(),
@@ -182,8 +210,57 @@ pub fn serve(port: u16, handler: Arc<Handler>, limits: Limits) -> Result<(), Str
                 say!("{} connection: {e}", crate::live::stamp());
             }
         });
+        if let Err(e) = started {
+            say!("{} connection refused: {e}", crate::live::stamp());
+        }
     }
     Ok(())
+}
+
+/// E585: connections held under each key.
+type Keys = Arc<Mutex<HashMap<String, usize>>>;
+
+/// E585: the key a connection is counted under, given back when the
+/// connection's next request names another key or none, or it closes.
+struct Held {
+    keys: Keys,
+    key: Option<String>,
+}
+
+impl Held {
+    /// Count the connection under `key` (none: under no key); false, and
+    /// the connection counted under none, when `key` holds `max` already.
+    fn move_to(&mut self, key: Option<(String, usize)>) -> bool {
+        if self.key.as_deref() == key.as_ref().map(|(k, _)| k.as_str()) {
+            return true;
+        }
+        let mut keys = self.keys.lock().unwrap();
+        if let Some(old) = self.key.take()
+            && let Some(n) = keys.get_mut(&old)
+        {
+            *n -= 1;
+            if *n == 0 {
+                keys.remove(&old);
+            }
+        }
+        let Some((k, max)) = key else { return true };
+        let n = keys.entry(k.clone()).or_insert(0);
+        if *n >= max {
+            if *n == 0 {
+                keys.remove(&k);
+            }
+            return false;
+        }
+        *n += 1;
+        self.key = Some(k);
+        true
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.move_to(None);
+    }
 }
 
 /// One line, at most `MAX_LINE` bytes; none at the end of input.
@@ -206,6 +283,8 @@ fn line(input: &mut BufReader<TcpStream>) -> std::io::Result<Option<String>> {
 }
 
 const TOO_LONG: &str = "header line too long";
+/// E585: the answer past a key's connections.
+const BUSY: &str = "too many connections for this project; try again";
 const TOO_LARGE: &str = "body too large";
 
 /// A connection's place under `max_conns`. It is given back before the
@@ -238,18 +317,30 @@ impl Drop for Slot {
     }
 }
 
-fn refuse(out: &mut TcpStream, slot: &Slot, status: u16, msg: &str) -> std::io::Result<()> {
+/// E585: the refusal's head and body, then this end of the connection
+/// closed for writing; the client's place is given back.
+fn refuse_now(out: &mut TcpStream, slot: &Slot, status: u16, msg: &str) -> std::io::Result<()> {
+    let retry = if status == 503 {
+        "Retry-After: 1\r\n"
+    } else {
+        ""
+    };
     let head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+        "HTTP/1.1 {status} {}\r\nContent-Type: text/plain; charset=utf-8\r\n{retry}Content-Length: {}\r\nConnection: close\r\n\r\n{msg}",
         reason(status),
         msg.len()
     );
     out.write_all(head.as_bytes())?;
     out.flush()?;
     slot.release();
+    let _ = out.shutdown(std::net::Shutdown::Write);
+    Ok(())
+}
+
+fn refuse(out: &mut TcpStream, slot: &Slot, status: u16, msg: &str) -> std::io::Result<()> {
+    refuse_now(out, slot, status, msg)?;
     // Take a little of what is still coming, so closing does not reset the
     // connection before the client reads the refusal.
-    let _ = out.shutdown(std::net::Shutdown::Write);
     let _ = out.set_read_timeout(Some(Duration::from_millis(100)));
     let mut sink = [0u8; 8192];
     for _ in 0..8 {
@@ -269,15 +360,31 @@ fn connection(
     handler: &Handler,
     limits: Limits,
     slot: Slot,
+    held: Held,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(limits.idle))?;
     let _ = stream.set_nodelay(true);
     let mut out = stream.try_clone()?;
     let mut input = BufReader::new(stream);
-    // Declared after the streams, so it is dropped (given back) before
+    // Declared after the streams, so they are dropped (given back) before
     // they close the socket.
     let slot = slot;
+    let mut held = held;
     loop {
+        // E585: the whole head within `idle` of waiting for it: each line
+        // is read with what is left of that time.
+        let deadline = Instant::now() + limits.idle;
+        let left = |input: &mut BufReader<TcpStream>| -> std::io::Result<bool> {
+            let rest = deadline.saturating_duration_since(Instant::now());
+            if rest.is_zero() {
+                return Ok(false);
+            }
+            input.get_ref().set_read_timeout(Some(rest))?;
+            Ok(true)
+        };
+        if !left(&mut input)? {
+            return Ok(());
+        }
         let line = match line(&mut input) {
             Ok(Some(l)) => l,
             Ok(None) => return Ok(()),
@@ -296,6 +403,9 @@ fn connection(
         let version = parts.next().unwrap_or("HTTP/1.0").to_string();
         let mut headers = Vec::new();
         loop {
+            if !left(&mut input)? {
+                return Ok(());
+            }
             let h = match self::line(&mut input) {
                 Ok(Some(h)) => h,
                 Ok(None) => return Ok(()),
@@ -315,6 +425,9 @@ fn connection(
                 headers.push((k.trim().to_string(), v.trim().to_string()));
             }
         }
+        // The body is read with the connection's idle time per read, as
+        // before: a slow upload is not a slow header.
+        input.get_ref().set_read_timeout(Some(limits.idle))?;
         let get = |name: &str| {
             headers
                 .iter()
@@ -334,6 +447,21 @@ fn connection(
                 },
             }
         };
+        if let Some(f) = limits.conn_key {
+            let key = f(
+                get("host").as_deref().unwrap_or(""),
+                target.split('?').next().unwrap_or(""),
+            );
+            if !held.move_to(key) {
+                if length == Some(0) {
+                    // Nothing of this request is left unread, so the
+                    // answer goes without waiting for the client to read
+                    // it: a flood of refused connections holds no files.
+                    return refuse_now(&mut out, &slot, 503, BUSY);
+                }
+                return refuse(&mut out, &slot, 503, BUSY);
+            }
+        }
         let max_body = match limits.body_limit {
             Some(f) => f(
                 get("host").as_deref().unwrap_or(""),
@@ -358,8 +486,8 @@ fn connection(
                 Err(e) => return Err(e),
             },
             Some(n) => {
-                let mut body = vec![0; n];
-                input.read_exact(&mut body)?;
+                let mut body = Vec::new();
+                read_more(&mut input, &mut body, n)?;
                 body
             }
         };
@@ -407,7 +535,31 @@ fn connection(
 }
 
 fn too_large_msg(max_body: Option<usize>) -> String {
-    format!("uploads are limited to {} bytes here", max_body.unwrap_or(0))
+    format!(
+        "uploads are limited to {} bytes here",
+        max_body.unwrap_or(0)
+    )
+}
+
+/// Read `n` more bytes onto `body`, growing it only as they arrive (E594).
+/// A length the client merely claims, in Content-Length or a chunk size,
+/// never sizes an allocation: a claim of a terabyte, with no limit set,
+/// aborted the whole process (every tenant of a host) before any sign-in.
+fn read_more(input: &mut impl Read, body: &mut Vec<u8>, mut n: usize) -> std::io::Result<()> {
+    let mut buf = [0u8; 64 * 1024];
+    while n > 0 {
+        let want = n.min(buf.len());
+        match input.read(&mut buf[..want]) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(k) => {
+                body.extend_from_slice(&buf[..k]);
+                n -= k;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn chunked(input: &mut BufReader<TcpStream>, max: Option<usize>) -> std::io::Result<Vec<u8>> {
@@ -437,9 +589,7 @@ fn chunked(input: &mut BufReader<TcpStream>, max: Option<usize>) -> std::io::Res
                 TOO_LARGE,
             ));
         }
-        let start = body.len();
-        body.resize(start + n, 0);
-        input.read_exact(&mut body[start..])?;
+        read_more(input, &mut body, n)?;
         let mut crlf = [0u8; 2];
         input.read_exact(&mut crlf)?;
     }
@@ -562,7 +712,145 @@ mod tests {
             port,
             b"PUT /a HTTP/1.1\r\nHost: small\r\nContent-Length: 999999999\r\nExpect: 100-continue\r\n\r\n",
         );
-        assert!(r.starts_with("HTTP/1.1 413") && !r.contains("100 Continue"), "{r}");
+        assert!(
+            r.starts_with("HTTP/1.1 413") && !r.contains("100 Continue"),
+            "{r}"
+        );
+    }
+
+    /// A connection with one answered request, still open.
+    fn kept(port: u16, host: &str) -> TcpStream {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 512];
+        while !got.ends_with(b"got 0") && !got.ends_with(b"try again") {
+            let n = s.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert!(
+            got.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&got)
+        );
+        s
+    }
+
+    /// Ask until `f` holds or five seconds pass (a closed connection is
+    /// given back once the server reads the close).
+    fn eventually(f: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if f() {
+                return true;
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn a_key_holds_only_its_cap_of_connections_and_others_are_served() {
+        // E585: "a" may hold two connections, "b" one; "x" is under no key.
+        let key: &'static ConnKey = Box::leak(Box::new(|h: &str, _: &str| match h {
+            "a" => Some(("a".to_string(), 2)),
+            "b" => Some(("b".to_string(), 1)),
+            _ => None,
+        }));
+        let port = start(Limits {
+            conn_key: Some(key),
+            ..Limits::default()
+        });
+        let get = |host: &str| {
+            send(
+                port,
+                format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
+            )
+        };
+        let (a1, a2) = (kept(port, "a"), kept(port, "a"));
+        let r = get("a");
+        assert!(
+            r.starts_with("HTTP/1.1 503") && r.contains("Retry-After: 1"),
+            "{r}"
+        );
+        // Another key, and no key, are served while "a" is full.
+        let b1 = kept(port, "b");
+        assert!(get("b").starts_with("HTTP/1.1 503"));
+        assert!(get("x").starts_with("HTTP/1.1 200"));
+        // A connection whose next request names another key moves: b1 now
+        // counts under "a", which is full, so it is refused and closed.
+        let mut b1 = b1;
+        b1.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        let mut got = Vec::new();
+        let _ = b1.read_to_end(&mut got);
+        assert!(
+            got.starts_with(b"HTTP/1.1 503"),
+            "{}",
+            String::from_utf8_lossy(&got)
+        );
+        assert!(eventually(|| get("b").starts_with("HTTP/1.1 200")));
+        drop(a1);
+        assert!(eventually(|| get("a").starts_with("HTTP/1.1 200")));
+        drop(a2);
+    }
+
+    #[test]
+    fn a_head_sent_slowly_does_not_hold_its_connection() {
+        // E585: a header line every 150 ms keeps each read alive, but the
+        // whole head must come within `idle`.
+        let port = start(Limits {
+            idle: Duration::from_millis(600),
+            ..Limits::default()
+        });
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let start = Instant::now();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n").unwrap();
+        let mut closed = false;
+        for i in 0..40 {
+            std::thread::sleep(Duration::from_millis(150));
+            if s.write_all(format!("X-{i}: v\r\n").as_bytes()).is_err() {
+                closed = true;
+                break;
+            }
+            let mut buf = [0u8; 64];
+            s.set_nonblocking(true).unwrap();
+            let r = s.read(&mut buf);
+            s.set_nonblocking(false).unwrap();
+            if matches!(r, Ok(0) | Err(_))
+                && !matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+            {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "still open after {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+        // A body sent slowly is an upload, not a slow head: it is read.
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(
+            b"PUT /a HTTP/1.1\r\nHost: x\r\nContent-Length: 8\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(150));
+            s.write_all(b"z").unwrap();
+        }
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        assert!(String::from_utf8_lossy(&out).ends_with("got 8"));
     }
 
     #[test]
@@ -644,6 +932,39 @@ mod tests {
             }
         };
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    }
+
+    #[test]
+    fn a_claimed_length_sizes_nothing_until_the_bytes_come() {
+        // E594: with no limit, a request that only claims a huge body (by
+        // Content-Length or by chunk size) and then hangs up ends its own
+        // connection, not the server.
+        let port = start(Limits::default());
+        for head in [
+            format!("PUT /a HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", 1u64 << 62),
+            format!("PUT /a HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\nabc", 1u64 << 40),
+            "PUT /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4000000000000000\r\nabc"
+                .to_string(),
+            "PUT /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc"
+                .to_string(),
+        ] {
+            // Sends the claim, then hangs up its side.
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            c.write_all(head.as_bytes()).unwrap();
+            c.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut r = Vec::new();
+            let _ = c.read_to_end(&mut r);
+            assert!(!r.starts_with(b"HTTP/1.1 200"), "{head}");
+            let ok = send(port, b"PUT /b HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nConnection: close\r\n\r\nxyz");
+            assert!(ok.ends_with("got 3"), "{head}: {ok}");
+        }
+        // Chunked bodies still add up as before.
+        let r = send(
+            port,
+            b"PUT /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n",
+        );
+        assert!(r.ends_with("got 5"), "{r}");
     }
 
     #[test]
