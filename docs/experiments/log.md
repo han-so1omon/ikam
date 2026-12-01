@@ -11510,3 +11510,23 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept as an option**, off by default (host line `attribute NAME`).
 - Not done: `ikam live` and `ikam mcp` serve one user and take no such line; the journal does not keep callers, so edits a restart recovers are named `unknown`; the explorer's project page shows no names.
 - Run: `cargo test --bin ikam attributed_commits`.
+
+### E591 host-journal (a killed host lost the saves it had answered)
+
+- Branch / parent: exp/591-host-journal / main 3d206fc
+- Question: `ikam live --edit-journal` (E398) keeps every answered edit through a kill or power cut. Does `ikam host`, which serves several tenants' projects, keep them?
+- Found (a probe against `ikam host` built from main: two projects; a writer saves five files by WebDAV in one, an agent writes a file through the tools in the other, then the host is killed with SIGKILL and started again): no. Killed 0.2 s after the last answer, all six answered edits were gone, the five saves (each answered 201 or 204) and the agent's write. Killed 3 s after, the saves had been committed but the agent's write was still lost: the tools hold an agent's writes for its `commit` for up to 10 minutes (E360), so a crash in that time loses them. The host has no edit journal at all; only a stop by SIGTERM or SIGHUP commits first (E374).
+- Hypothesis: the host can open each project's journal as `ikam live` does, so nothing answered is lost to a kill. A setting per project, off by default, since it costs a sync per edit (E398 measured PUT p50 8.5 to 8.8 ms).
+- Change (`edit-journal NAME` in the `ikam host` config, off): `Host::open` opens NAME's journal (`Live::open_journal`, E398's code unchanged) before indexing it, so a start commits what a killed host answered and left there, and logs how many. Each of NAME's edits is synced to `<store>/live-journal` before it is answered. The host takes no `--deferred-sync`, so every object is synced when written, as the journal needs.
+- Result (the same probe on this branch):
+
+  | killed after the last answer | main 3d206fc | E591 without the line | E591 with `edit-journal` for both |
+  |---|---|---|---|
+  | 0.2 s | 0 of 6 kept | 0 of 6 | 6 of 6, both projects log what they committed |
+  | 0.01 to 0.05 s, five runs | | | 6 of 6 each |
+  | 3 s | 5 of 6 (the agent's write lost) | | |
+
+- Checks: `a_journaled_project_keeps_what_a_killed_host_answered`: two projects each answer a save and an agent's write, the host is dropped without any commit (as a kill leaves it), and the same config is opened again; the journaled project has both, committed as recovered with nothing pending, and the other has neither. `cargo test --bin ikam` 113 pass, clippy clean.
+- Verdict: **kept as an option**, off by default (host line `edit-journal NAME`).
+- Not done: the PUT cost on the host was not measured again (E398's numbers are `ikam live`'s, the same code); edits a restart recovers carry no caller (E590 names them `unknown`).
+- Run: `cargo test --bin ikam a_journaled_project`.

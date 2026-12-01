@@ -116,6 +116,14 @@
 //! comes back to it on the next round (a quarter second later); when the
 //! host stops, it still waits for every project.
 //!
+//! Edit journal (E591, off): `edit-journal NAME` syncs each of NAME's
+//! answered edits to `<store>/live-journal` before the answer, as `ikam live
+//! --edit-journal` does (E398), and the next start commits what a killed
+//! host left there. Without it, edits answered in the moments before their
+//! timed commit (and an agent's writes waiting for its `commit`) are lost
+//! when the host is killed or the machine loses power; a host stopped by
+//! SIGTERM or SIGHUP commits them first either way.
+//!
 //! Memory (E418): each project caches every tree version it reads, so a
 //! host's memory grows with the number of edits, not with the files kept.
 //! `tree-cache ENTRIES` (off) empties a project's tree cache when it would
@@ -196,6 +204,9 @@ pub struct ProjectConfig {
     pub conns: Option<usize>,
     /// E590 (`attribute NAME`, off): commits name who made their edits.
     pub attribute: bool,
+    /// E591 (`edit-journal NAME`, off): answered edits are synced to a
+    /// journal, and a start commits what a killed host left there.
+    pub edit_journal: bool,
 }
 
 pub struct Config {
@@ -323,6 +334,7 @@ impl Config {
                         hand_edits: crate::render::HandEdits::Replace,
                         conns: None,
                         attribute: false,
+                        edit_journal: false,
                     });
                 }
                 ["host", name, host] => {
@@ -411,6 +423,10 @@ impl Config {
                 ["attribute", name] => {
                     let i = project(&mut projects, name)?;
                     projects[i].attribute = true;
+                }
+                ["edit-journal", name] => {
+                    let i = project(&mut projects, name)?;
+                    projects[i].edit_journal = true;
                 }
                 ["file-vectors", name, prefix] => {
                     let i = project(&mut projects, name)?;
@@ -784,6 +800,17 @@ impl Host {
             l.render_tools = p.render_tools;
             l.render_hand_edits = p.hand_edits;
             l.attribute = p.attribute;
+            if p.edit_journal {
+                // E591: commit what a killed host answered and left here.
+                let n = l.open_journal()?;
+                if n > 0 {
+                    say!(
+                        "{} {}: edit journal: {n} edit(s) a stopped host answered were committed",
+                        live::stamp(),
+                        p.name
+                    );
+                }
+            }
             l.index_all(false)?;
             if let Some(prefix) = &p.file_vectors {
                 l.load_file_vectors(prefix)?;
@@ -2129,6 +2156,70 @@ mod tests {
         let (_, text) = call(b, "b-reader", "GET", "/api/tool/history?limit=1", b"");
         assert!(!text.contains("[changed by"), "{text}");
         done(dirs);
+    }
+
+    #[test]
+    fn a_journaled_project_keeps_what_a_killed_host_answered() {
+        // E591: a and b each answer a save and an agent's write, then the
+        // host is gone without committing (as a kill leaves it). Started
+        // again, a, with `edit-journal a`, has both; b has neither.
+        let (da, db) = (dir("journal-a"), dir("journal-b"));
+        let text = format!(
+            "project a {}\nuser a owner {}\nproject b {}\nuser b owner {}\nedit-journal a\n",
+            da.display(),
+            user("a-writer", "pw"),
+            db.display(),
+            user("b-writer", "pw")
+        );
+        let open = || Host::open(Config::parse(&text).unwrap()).unwrap();
+        let h = open();
+        for (p, who) in [("a", "a-writer"), ("b", "b-writer")] {
+            let host = format!("{p}.localhost");
+            let put = h.handle(req(
+                "PUT",
+                &host,
+                Some((who, "pw")),
+                "/dav/save.md",
+                b"saved\n",
+            ));
+            assert!(put.status < 300, "{}", put.status);
+            let write = h.handle(req(
+                "POST",
+                &host,
+                Some((who, "pw")),
+                "/api/tool/write",
+                br#"{"path":"agent.md","content":"an agent's draft"}"#,
+            ));
+            assert_eq!(write.status, 200);
+        }
+        // Gone without a commit: neither the timed one nor the one on stop.
+        std::mem::forget(h);
+        let h = open();
+        let get = |p: &str, who: &str, path: &str| {
+            let r = h.handle(req(
+                "GET",
+                &format!("{p}.localhost"),
+                Some((who, "pw")),
+                path,
+                b"",
+            ));
+            (r.status, r.body)
+        };
+        assert_eq!(
+            get("a", "a-writer", "/dav/save.md"),
+            (200, b"saved\n".to_vec())
+        );
+        assert_eq!(get("a", "a-writer", "/dav/agent.md").0, 200);
+        assert_eq!(get("b", "b-writer", "/dav/save.md").0, 404);
+        assert_eq!(get("b", "b-writer", "/dav/agent.md").0, 404);
+        {
+            let mut l = h.projects["a"].live.lock().unwrap();
+            assert_eq!(l.pending(), 0);
+            let msg = l.history(1).unwrap().remove(0).1;
+            assert!(msg.contains("recovered after a restart"), "{msg}");
+        }
+        drop(h);
+        done(vec![da, db]);
     }
 
     #[test]
