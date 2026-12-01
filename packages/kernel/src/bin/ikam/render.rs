@@ -489,6 +489,7 @@ pub fn decompose(
     name: &str,
     graph: &str,
     to: Option<&str>,
+    design: bool,
 ) -> Result<String, String> {
     let graph = graph_path(graph)?;
     let path = live::norm(path);
@@ -504,8 +505,19 @@ pub fn decompose(
     };
     let bytes = l.read(&id)?;
     let to = to.map(live::norm).unwrap_or_else(|| path.clone());
-    let nodes = artifacts::decompose(&mut l.repo, name, &to, &bytes).map_err(|e| e.to_string())?;
     let old_root = graph_at(l, &graph)?;
+    let nodes = if design {
+        // E568: the page's `<style>` blocks shared with the pages already in
+        // the graph.
+        let mut d = match old_root {
+            Some(r) => artifacts::Design::of(&l.repo.graph_nodes(&r).map_err(|e| e.to_string())?),
+            None => artifacts::Design::default(),
+        };
+        artifacts::decompose_shared(&mut l.repo, name, &to, &bytes, &mut d)
+    } else {
+        artifacts::decompose(&mut l.repo, name, &to, &bytes)
+    }
+    .map_err(|e| e.to_string())?;
     let root = match old_root {
         None => l.repo.put_graph(nodes).map_err(|e| e.to_string())?,
         Some(r) => {
@@ -997,6 +1009,93 @@ spec:
             all.contains("out/about") && all.contains("out/contact"),
             "{all}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pages_share_their_design_and_a_check_node_lists_defects() {
+        let (dir, mut s) = session("design");
+        s.live.render_tools = true;
+        let style = "<style>\nbody { color: #1a1a1a; background-color: #fdfdfd; }\n</style>";
+        let page = |words: &str, extra: &str| {
+            format!("<html><head>{style}</head><body><h1>{words}</h1>{extra}</body></html>\n")
+        };
+        let pages = [
+            ("a", page("Alpha", "")),
+            ("b", page("Beta", "<p style=\"color: #aaaaaa\">fine print</p>")),
+            ("c", "<html><head><style>\nh1 { color: #333; }\n</style></head><body><h1>Gamma</h1></body></html>\n".to_string()),
+        ];
+        let sg = ("graph", "render/site.graph");
+        for (name, html) in &pages {
+            let path = format!("site/{name}.html");
+            call(&mut s, "write", &[("path", &path), ("content", html)]).unwrap();
+            let a = call(
+                &mut s,
+                "render_decompose",
+                &[("path", &path), ("name", name), sg, ("design", "true")],
+            )
+            .unwrap();
+            assert!(
+                a.contains("artifact(s) unchanged") && !a.contains("wrote"),
+                "{a}"
+            );
+            assert_eq!(file(&mut s, &path), *html);
+        }
+        let d = call(&mut s, "render_nodes", &[sg, ("prefix", "src/design_")]).unwrap();
+        assert_eq!(d.lines().skip(1).count(), 2, "{d}");
+        // One edit to the shared design: the two pages that use it.
+        let a = call(
+            &mut s,
+            "render_edit",
+            &[
+                sg,
+                ("node", "src/design_0"),
+                ("text", &style.replace("#1a1a1a", "#202830")),
+            ],
+        )
+        .unwrap();
+        assert!(
+            a.contains("wrote site/a.html")
+                && a.contains("wrote site/b.html")
+                && !a.contains("site/c.html"),
+            "{a}"
+        );
+        assert_eq!(
+            file(&mut s, "site/b.html"),
+            pages[1].1.replace("#1a1a1a", "#202830")
+        );
+        // A palette and a check node for page b, drawn to checks/b.txt.
+        for (node, text, inputs) in [
+            ("src/palette", "ink #1a1a1a\npaper #fdfdfd\n", ""),
+            ("op/b_check", "design-check\n", "src/palette,op/b_compose"),
+            ("out/b_check", "checks/b.txt", "op/b_check"),
+        ] {
+            let mut args = vec![sg, ("node", node), ("text", text)];
+            if !inputs.is_empty() {
+                args.push(("inputs", inputs));
+            }
+            call(&mut s, "render_edit", &args).unwrap();
+        }
+        assert_eq!(
+            file(&mut s, "checks/b.txt"),
+            "3 defects\noff-system #202830 (1 use)\noff-system #aaaaaa (1 use)\ncontrast 2.28 < 4.50: [style] (#aaaaaa on #fdfdfd)\n"
+        );
+        // The palette takes the new ink: only the check is redrawn.
+        let a = call(
+            &mut s,
+            "render_edit",
+            &[
+                sg,
+                ("node", "src/palette"),
+                ("text", "ink #202830\npaper #fdfdfd\nquiet #aaaaaa\n"),
+            ],
+        )
+        .unwrap();
+        assert!(
+            a.contains("wrote checks/b.txt") && !a.contains("site/"),
+            "{a}"
+        );
+        assert!(file(&mut s, "checks/b.txt").starts_with("1 defect\ncontrast 2.28"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
