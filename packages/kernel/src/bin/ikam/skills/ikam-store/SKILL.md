@@ -42,6 +42,10 @@ working tree on one ref (usually `main`).
   exactly once (or every occurrence with `all`). Read the lines first so that
   `old` is exact.
 - `remove` and `move` take files or folders.
+- `read` shows each file's version. Where people may edit the same files,
+  give `write`, `remove` and `move` that version as `expect`. A refusal means
+  someone changed the file after you read it: read it again and make your
+  change to their version.
 - Every change waits in the working tree until `commit`. Nothing commits on
   a timer. Check with `status`, and with `diff` and a `path` for one file.
 - Commit with a message that says what changed and why, in one line. Changes

@@ -164,6 +164,7 @@ the server before it starts, and the log names the settings' id
 | `mcp.rank.files` | `--rank-files` | false | the `rank` index is built at start, not at the first `rank` (E388) |
 | `mcp.rank.paths` | `--rank-paths` | false | `rank` reads each file's path as words too (E553) |
 | `mcp.write.frames` | `--write-frames[=seeds]` | off | a written file may be stored as a frame against a related stored file (E460, E461) |
+| `mcp.render.tools` | `--render-tools` | false | the render tools: Render chains drawn into the project and edited node by node (E569) |
 
 ## Not measured yet
 
