@@ -11245,23 +11245,67 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Not measured: an Apple silicon run; HTML rendered through a browser (PNG, PDF), which would be an optional op; deck and spreadsheet formats; a design system's ops (E568); reads of a parts page from a pack store.
 - Run: `cargo run --release --example e566_render_chains 7` and `E566_KEEP=parts cargo run --release --example e566_render_chains 7`; `cargo test --release --test artifacts`.
 
-### E568 design-fragments (design systems as fragments every chain can read)
-- Branch / parent: planned / E566, E567
-- Question: can a design system (tokens and components taken from a repo, CSS, files or a linked project) be fragments in the project, applied by ops in the chain, so one token edit redraws every artifact that uses it and checks keep artifacts on the system?
-- Hypothesis: tokens as fragments and "apply" and "check" as ops (contrast, overflow, text fit, colours off the system) keep E566's laws, and a token edit reaches only the artifacts that use the token.
-- Change (planned): token and component fragments read from sources; ops that apply them to templates; check ops whose output is a list of defects, a node like any other.
-- Result: not yet run.
-- Verdict: planned.
-- Measure: how much of a target look's colours, type and spacing it recovers; defects per artifact with and without the checks; a token edit's redraw against a cold draw; artifacts still on the system after a run of edits.
+### E568 design-fragments (a page's design shared by every page that uses it, and design checks as nodes)
+- Branch / parent: exp/568-design-fragments / E569 (E566, E567)
+- Question: can a design system be fragments in the project, so one token edit redraws every artifact that uses it, and can checks against the system be nodes of the chain, so artifacts are kept on it?
+- Found: E567's decompose keeps a page's whole markup skeleton as one fragment, stylesheet included, so 24 business-case pages that share one 3.4 KB `<style>` block hold it 24 times as part of 24 skeletons: a colour change is 24 skeleton edits. The store already holds the shared bytes once (its chunks dedup them), so this is about edits, not bytes. No op looked at an artifact's design.
+- Hypothesis: a page's `<style>` blocks as their own fragments, shared by content, make a token edit one edit that reaches exactly the pages that use it; a check op whose output is a defect list keeps E566's laws (a redraw equals a draw, only what the edit reaches changes).
+- Change (`artifacts.rs`; off unless asked):
+  - `decompose_shared(repo, name, to, bytes, &mut Design)`: E567's decompose, with each `<style>...</style>` block of a markup page's skeleton (ASCII case ignored) its own `src/design_N` fragment; a block equal to one the graph holds takes that one's label (`Design::of(graph nodes)`), else the next free N. The rest of the skeleton is cut around the blocks (`src/NAME_skelNN`) and joined back (`join/NAME_skeleton`), so the page draws to the same bytes; a page with no `<style>` block decomposes as before. `decompose` is unchanged.
+  - `design-check` op: inputs a palette (every `#rgb`/`#rrggbb` in it is on the system) and the artifact; output `N defects`, then one a line: each colour the artifact's CSS (`<style>` blocks, `style` attributes, or a plain CSS file) or SVG paint attributes use that the palette lacks (`off-system #202830 (7 uses)`), and each CSS rule whose text colour on its background is below `min-contrast` (default 4.5, WCAG AA; background: the rule's own, else `with.background`, else the `body` or `html` rule's, else white). Comments and selectors are not read as colours (`href="#add"` is not one).
+  - `render_decompose` takes `design: true` (E569's tool; default false).
+- Checks: `tests/artifacts.rs::pages_share_their_design_and_one_edit_to_it_redraws_them_all`: four pages (two sharing a block, one with two blocks in two cases, one with none) draw to their bytes; one design edit changes exactly the two pages that read it and the redraw equals a draw; a page added later finds the graph's design, and a new block takes the next free label. `design_checks_are_a_node_whose_output_lists_defects`: a page with off-palette colours in CSS, a `style` attribute and an SVG fill, low-contrast rules and a commented-out colour lists exactly its 4 defects; the palette or the page edited redraws only the check, through 1 defect (4.40 against 4.5) to 0. `render::tests::pages_share_their_design_and_a_check_node_lists_defects`: the same through the tools, the check node added with `render_edit` and placed at `checks/b.txt`; a palette edit writes only the check. `cargo test --bin ikam`: 119 pass; `--test artifacts` 12 pass; clippy clean.
+- Result (4-core cloud Xeon, release; one `ikam mcp --render-tools` session; the 24 business-case pages, two runs): all 24 share one `src/design_0` (3,353 bytes); graph 2,058 nodes (2,009 without); decompose 1.6 to 2.1 s in all; store +282,919 bytes against +275,062 without (the chunks already held the shared bytes once, so the extra nodes cost 3%). One colour in the stylesheet edited: one `render_edit`, 166 to 184 ms, 48 steps run (a skeleton join and a compose a page), 24 pages written, 30,498 bytes stored; every page carries the new colour. A palette of the stylesheet's four colours and a check node a page (48 nodes added by `render_edit`, 1.3 to 1.7 s): each page lists 1 defect, `off-system #202830 (7 uses)`; the palette edited to take it: 45 to 55 ms, 24 steps run, only the 24 check files written, 0 defects each. One line of words edited: 32 to 59 ms, one page written (as E569). Drawn again in a new session: 11 to 12 ms, nothing run.
+- Verdict: **kept as an option** (`design: true` on `render_decompose`; the op runs only where a chain names it).
+- Not measured: how much of a target look's colours, type and spacing a system recovers from a repo or a linked project (only `<style>` blocks inside pages are taken; `<link>` stylesheets, CSS custom properties as separate tokens, and components are not split out); defects with and without checks across a run of agent edits (needs an agent run and the owner's picks); checks beyond colour (named colours, `rgb()`, overflow, text fit and layout need a renderer); a design shared across projects through a share (E569 refuses `share:` sources in the tools).
+- Run: `cargo test --test artifacts design`; `cargo test --bin ikam render::`; the timing driver as E569's with `design: true` on each decompose, then a design edit, a palette, a check node a page and a palette edit.
 
-### E569 render-mcp (the same ops through ikam mcp)
-- Branch / parent: planned / E566, E567, E568
-- Question: can an agent design and edit artifacts through `ikam mcp` (lower, draw, redraw, place, decompose, edit a fragment, options as drafts), so artifacts are made in conversation and every edit keeps the chains consistent?
-- Hypothesis: the E566 and E567 functions as tools, with options as drafts (`draft_open`, `draft_promote`), give artifacts the owner picks over a plain prompt's, in less time per artifact.
-- Change (planned): tools over `artifacts.rs`; a skill describing Render specs.
-- Result: not yet run.
-- Verdict: planned.
-- Measure: the owner's blind pairwise picks against a plain prompt on a fixed set of briefs; time per artifact; edits per artifact; stale artifacts after a session (target 0).
+### E569 render-mcp (Render chains drawn, edited and decomposed through the agent tools and the host)
+- Branch / parent: exp/569-render-mcp / main 3d206fc (E566, E567)
+- Question: can an agent make and edit artifacts through `ikam mcp` and a host's `/api/tool/` (lower, draw, redraw, place, decompose, edit one node), so artifacts are made in conversation, in a project several people share, and every edit keeps the artifacts consistent with their chain?
+- Found: E566 and E567 were reachable only from Rust (`artifacts::lower`, `draw`, `redraw`, `place`, `decompose`); no tool wrote a chain graph into a live tree (`Edit::PutGraph` was journalled but nothing in `ikam live` made one), and `Local` resolves `file:PATH` against `main`'s commit, not the tree being edited.
+- Hypothesis: four tools over those functions, with every change going through the live tree as one edit (journal, pending, commit, drafts), give agents and people the same chains with no new store format; a draw that fails refuses the change, so the tree never holds a stale or broken chain.
+- Change (`src/bin/ikam/render.rs`; off by default):
+  - `render {spec, graph}`: the Render spec at `spec` (a file in the project) is lowered against the working tree (`file:PATH` reads the file as it is now; `@REV` and `id:` as `Local`; `local:`, `share:` and urls not yet stored refused), drawn after the graph already at `graph` (only what changed runs), and its artifacts and graph placed as one edit. Without `spec`, the graph at `graph` is drawn.
+  - `render_nodes {graph, node?, prefix?, at?}` (a read): each node, its inputs in order and what it holds; with `node`, that node in full.
+  - `render_edit {graph, node, text? | file?, inputs?, remove?}`: one node changed, added, rewired or removed by `graph_edit`, then redrawn; a decomposed page's line of words (`src/NAME_tNNNN`) stays one line with its newline, so the skeleton's runs line up.
+  - `render_decompose {path, name, graph, to?}`: E567's decompose of a project file into the graph at `graph` (made if missing); a label already there is refused.
+  - Placing: an artifact is written only if the tree's file differs; a file at an artifact's path that is neither the last draw's nor the new one's is replaced and named in the answer ("replaced changes made by hand since the last draw"); an artifact that is gone has its file removed only if it is still that artifact's output, else it is left and named. Refused, with nothing changed: a chain that does not draw (a missing input, a cycle, a node another reads removed), an artifact path that is the spec, the graph or inside it, a folder or graph, `..`, or two artifacts on one path, and a full store (`--max-store`).
+  - `Live::apply_edits`: edits whose contents are stored already, through the journal like `Live::apply`.
+  - Settings: `ikam mcp --render-tools` or `mcp.render.tools: true` in an mcp spec (E555), `ikam live --render-tools`, `render-tools NAME` in a host's config. Off, the tools are not listed and a call answers that they are off (404 over HTTP). In a host, `render`, `render_edit` and `render_decompose` take POST and the write role; `render_nodes` is a read.
+- Checks: `render::tests` (5): off until asked for; a spec drawn, the same spec again changes nothing, a source edit rewrites only the report (the north card unchanged), the graph alone draws as it was, a commit keeps it; nodes listed with their inputs, one node in full; a fragment's words edited rewrite one artifact; inputs naming a missing node or making a cycle, and a bad label, are refused with the tree unchanged; a node added and joined in, an artifact moved (its old file removed), a hand edit named when replaced, a hand-edited file left when its artifact goes, a node another reads not removable; artifacts onto the spec, the graph, a folder or `..`, and `local:`, `share:` and url sources refused with nothing written; a decomposed page equal to its file, one line of words edited, a two-line edit refused, a second page added, a taken name and a bad name refused. `host::render_tools_follow_roles_and_are_off_unless_configured`: a reader's `render` and `render_edit` 403, a writer's 200, `render` by GET 405, a reader's `render_nodes` 200, the artifact read over WebDAV; a project without the line lists no render tools and answers 404. `mcpspec` reads `mcp.render.tools`. `cargo test --bin ikam`: 118 pass, 4 ignored; clippy clean.
+- Result (a 4-core cloud Xeon, release build; one `ikam mcp --render-tools` session driven over stdin, as an agent drives it): the 24 business-case pages in `fixtures/multiformat` (226,725 bytes of html) decomposed one by one into one graph of 2,009 nodes in 1.77 s (p50 69 ms a page, max 174 ms; each draws the graph so far), every page equal to its file; 275,062 more bytes in the store (1.21 of the pages' bytes: a content and a graph node a line of words, and the ledger's records). One line of words in one page edited: 40 ms, 2 steps run, one page written, 6,230 bytes stored. The graph drawn in a new session: 12.6 ms, nothing run, nothing changed.
+- Verdict: **kept as an option** (off by default; with it off, every tool and route answers as before).
+- Not measured: an owner's picks against a plain prompt and time per artifact (the planned measure; needs the owner); drafts as options (they work through `draft_open`, but in a host a draft is the owner's, E580); a cache of the last draw (each call draws the old graph again, 12.6 ms at 2,009 nodes; a cache would have to survive `gc` removing values it names); `share:` sources through the host's resolver (refused here; reading another project's bytes while holding this project's lock needs care to avoid two locks); WASM steps' cost under a host (each step is bounded by its fuel, about 2.2 s, but a chain may hold many: a per-call budget is left for a later run).
+- Run: `cargo test --bin ikam render::`; the timing driver sends `write`, `render_decompose`, `render_nodes`, `render_edit`, `commit` and `render` calls over stdin to `ikam --store DIR mcp --render-tools`.
+
+### E583 hand-edits (a drawn artifact changed by hand, or by an accepted proposal, kept or taken back into its chain)
+- Branch / parent: exp/583-hand-edits / E568 (E569, E567)
+- Question: in a host where several people work on one project, what happens to a drawn page that someone changes by hand (a writer over WebDAV, a proposal from another project accepted by the owner) when another writer next edits the chain, and can the change be kept, or taken into the chain so the chain stays the page's source?
+- Found (a run of normal use through `ikam host`: two projects, six users, the 24 business-case pages decomposed with `design: true`, edited by two writers at once, a hand edit over WebDAV, a share with the propose right, a proposal accepted): E569 replaces such a file on the next draw of its graph, even when the call does not change that page (every draw writes every artifact whose file differs). A writer's hand edit and an accepted proposal both vanished on the next words or design edit by another writer, and only that writer's answer named it (`replaced changes made by hand since the last draw`). Two writers' render edits at once both landed; projects stayed apart (the other project's owner password answers 401).
+- Hypothesis: a decomposed page's file maps back onto its fragments (its words line by line onto its runs, its layout onto its skeleton or skeleton pieces), so a hand edit can go into the chain before the call's edit is drawn, and the draw then carries both; what cannot map back (a design block shared with other pages, a changed number of lines of words, a chain lowered from a spec) can be kept and refused rather than replaced.
+- Change (off; the default stays E569's):
+  - `artifacts::absorb(repo, root, drawn, name, bytes)`: the graph edits that make the decomposed page `out/NAME` draw `bytes`: changed lines of words become edits of their `src/NAME_tNNNN` runs, a changed layout an edit of `src/NAME_skeleton` or of the changed `src/NAME_skelNN` pieces (cut as E568 cuts them). Refused, with the reason: an artifact that is not a decomposed page, a different number of lines of words, a style block added or removed, and a changed `<style>` block that is a shared `src/design_N` ("edit src/design_N to change them all").
+  - `render.rs`: a mode, `HandEdits { Replace, Keep, Absorb }`, set by `--render-hand-edits replace|keep|absorb` (`ikam mcp`, `ikam live`), spec key `mcp.render.hand_edits`, or a host's `render-hand-edits NAME MODE`. Keep: a file changed by hand whose artifact the call does not change is left as it is (named: "kept changes made by hand"); a call that would replace one is refused with the files named and nothing changed. Absorb: before drawing, each changed file of a graph edited directly (`render_edit`, `render_decompose`, `render` without a spec) is taken back with `absorb`, checked by drawing the old chain with the edits (the page must come out byte for byte as the file is, else it is not taken), and added to the call's graph edit; if the call itself changes a fragment the hand edit changed, the call is refused ("was changed by hand and this call changes ... too"). What cannot be taken back is kept or refused as in Keep, with the reason. A call's `overwrite: true` (`render`, `render_edit`, `render_decompose`) replaces whatever the mode.
+- Checks: `tests/artifacts.rs::hand_edits_to_a_decomposed_page_go_back_into_its_fragments` (words and a layout piece taken back, a plain page's skeleton and run, a design change, an extra paragraph, a page that is not markup and a spec-drawn artifact refused). `render::tests::hand_edits_are_replaced_kept_or_taken_into_the_chain`: replace names and replaces; keep leaves a page the call does not change, refuses one it does with nothing changed, and `overwrite` replaces; absorb carries a hand edit to a paragraph's words and attributes through a design edit (the page equal to the hand edit with the new colour, the run holding the new words), refuses a call that edits the same run, keeps and then refuses a hand edit to the shared stylesheet. `a_spec_drawn_chain_keeps_hand_edits_but_does_not_take_them_in`. `host::an_accepted_proposal_to_a_drawn_page_survives_the_next_chain_edit`: a proposal from project b accepted by a's owner, then a writer's design edit; the page holds both (without the config line the test fails: the proposal is replaced). `mcpspec` and host config read the mode and refuse an unknown one. `cargo test --bin ikam`: 122 pass, 4 ignored; `--test artifacts` 13 pass; clippy clean for the touched files.
+- Result (4-core cloud Xeon, release; one `ikam mcp --render-tools` session; the 24 pages decomposed with `design: true`; one page's heading words and a paragraph's attributes changed by hand through `write`, then a design colour edit; two runs a mode): replace 160 to 265 ms, the hand edit gone; keep 148 to 270 ms, refused naming the page, nothing changed; absorb 197 to 357 ms, the page holds the hand edit and the new colour, the answer says it was taken into the chain. The spread between runs is wider than any difference between modes. The host run above with `render-hand-edits acme absorb`: the writer's hand edit kept through the other writer's design edit, with the design applied.
+- Verdict: **kept as an option** (default replace, as E569).
+- Not measured: hand edits to artifacts other than decomposed pages (a spec's slots or tables: there the sources are the place to edit, and the mode keeps or refuses); a change that adds or removes lines of words (refused; a re-decompose of the page would take it, at the cost of new labels); per-user modes (the mode is the project's); conflicts beyond one fragment (a hand edit and a call that change neighbouring runs both land).
+- Run: `cargo test --test artifacts hand`; `cargo test --bin ikam hand accepted_proposal`; the E569 timing driver with `--design --hand MODE` (a hand edit through `write`, then a design edit); the host driver with `render-hand-edits NAME absorb` in its config.
+
+### E584 render-shares (a Render spec in one hosted project built from another project's share)
+- Branch / parent: exp/584-render-shares / E583 (E569)
+- Question: can a project in `ikam host` build artifacts from fragments another project shares with it (`file:share:SOURCE/SHARE/PATH` sources), within the share's scope and right, without a render ever holding two projects at once?
+- Found (the host run of E583: a studio project with a share of an agency's site): the render tools refused every `share:` ref ("share refs are not read by the render tools yet"), so a project could read a shared page through `/from/` but not build from it; the spec resolver runs while the project's lock is held, and reading the source then would hold two projects' locks, which the host otherwise takes only in name order (share merges).
+- Hypothesis: the host can read a `render` call's share sources before the call takes the project's lock, one project at a time, through the same check as `/from/` (`checked`), and hand the bytes to the call; the resolver then stores them as a merge would.
+- Change:
+  - `host.rs`: on `POST /api/tool/render` (after the role checks), `render_shares` reads the spec named in the call from the project's tree, then for each `share:` source or module in it (`render::share_refs`) locks the source project alone and reads the path through the named share with `share_read`, the scope and expiry checked as `/from/` checks them. Only a share that gives the merge right is read: the bytes are stored in the receiving project (a node of its chain) and stay after the share is revoked, as a merge's do; a read or propose share lets the project read the source through `/from/` but not copy it. A ref that cannot be read is left out.
+  - `render.rs`: `with_shared` hands the bytes to the call (a thread-local, cleared when the call ends); the resolver stores a ref's bytes, says a ref that was not read is "not readable through this project's shares (a share used as a source must give the merge right)", and outside a host (`ikam mcp`, `ikam live`) refuses share refs as before.
+- Checks: `host::render_builds_from_a_share_only_with_its_merge_right`: with no share and with a read share, the render is refused and nothing written; with a merge share, a reader's call 403 and a writer's draws the source's bytes joined with the project's own; a path outside the share's scope and a share issued to another project refused; after the share is revoked the spec is refused and the chain already drawn draws again. `render::tests` still refuse `share:` outside a host. `cargo test --bin ikam`: 123 pass, 4 ignored; clippy clean.
+- Result (4-core cloud Xeon, release `ikam host`, over HTTP; two runs): an agency project holds the 24 business-case pages (226,725 bytes) and issues a studio project a read share and a merge share of `site`; the studio's spec joins all 24 through a share into one digest. Through the read share: refused in 7 to 11 ms, nothing written. Through the merge share: the first render 97 to 123 ms (24 reads through the share, 1 step run), equal to the 24 pages joined; again with nothing changed 12 to 19 ms. The agency revokes the share: the spec is refused, the digest's chain draws again (0 steps run) from the bytes the studio stored.
+- Verdict: **kept** (the host only; the merge right it needs is the right that already lets a project copy a share's scope).
+- Not measured: a share's rate (E581, unmerged) for these reads: to be taken when the two meet; `render_edit` and `render_decompose` naming share paths (they take paths in the project only); a chain that reads a source's graph nodes (`share_nodes`) rather than files.
+- Run: `cargo test --bin ikam render_builds`; a driver that starts `ikam host` with the two projects, puts the pages over WebDAV, issues the shares and times `POST /api/tool/render` (cold, twice warm), then revokes.
 
 ### E538 bm25-order (a blocks view's rows numbered by recursive graph bisection)
 - Branch / parent: exp/538-bm25-order / main (E531's blocks layout, E530's pruning)
@@ -11308,6 +11352,433 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Not measured: an Apple silicon run; OfficeQA's pages (on the Mac); 1M rows; patched gaps or lengths kept once a row (above, not built); BP's order kept across folds (each fold orders afresh); a store on disk, where fewer, more alike blocks a query might matter more.
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `ORDERS=keys,bisection RECORDS=0 cargo run --release --example bm25_blocks -- readmes DIR`, `-- zipf 100000` and `-- topics 100000` (`QUERIES=100` for the synthetic sets, `BITS=1` for the bits table, `BLOCK_GROUPS`, `PRUNINGS` and `BISECTION` as its comment says); `cargo test --release --test bm25_blocks`.
 
+### E580 host-drafts (a draft in `ikam host` is the whole project's, and shares never see one)
+
+- Branch / parent: exp/580-host-drafts / main 3d206fc
+- Question: `ikam host` keeps one working tree per project, shared by all its users. The draft tools (E266, E360) were made for one agent's `ikam mcp` session, but any writer can call them over `/api/tool/`. What happens to the project's other users, and to other projects, when one writer opens a draft?
+- Found (a test of the flow on main, two projects a and b): a's writer opened a draft and committed unreviewed text to `pub/one.md`; a's reader then read that text; a's owner issued a share of `pub/` to b, which pinned the draft's commit (`/shares/issue` pinned `Live::head()`, the head of whatever ref the tree is on); b read the unreviewed text through the share. `/shares/accept` and a share's `merge` also wrote into whatever draft was open, not the project's ref.
+- Hypothesis: a draft over a host is a state of the whole project, so it is the owner's to open, and a share is a promise about the project's own ref: pinning the ref the config names, and merging into it, keeps a draft out of every share whatever ref the tree is on.
+- Change (host only; `ikam live` and `ikam mcp` as before):
+  - `/api/tool/draft_open` and `/api/tool/draft_discard` need the owner, as `draft_promote` already did (E360); a writer gets 403. `drafts` (the list) stays a read.
+  - `/shares/issue` pins the head of the project's own ref (`Live::home`), not the draft's, and a `section:` scope takes its file from that commit (it took the working tree's, so with a draft open the share granted the draft's file and every read of it answered 404); `/shares/accept` merges into that ref; `/from/SOURCE/SHARE/merge` merges into the receiver's own ref unless `into=` names another.
+  - While the owner has a draft open, every user of the project reads and writes it (documented in `host.rs`).
+- Checks: `drafts_are_the_owners_and_shares_never_see_one`: a writer's `draft_open`, `draft_promote` and `draft_discard` answer 403 and `drafts` 200; the owner's draft holds unreviewed text while a share issued then pins the project's ref (its commit is the ref's head) and b reads the reviewed text; a section share issued then reads the ref's bytes (`alpha`), not 404; a proposal accepted while the draft is open lands on the project's ref and the draft keeps its text; b's owner on a draft merges a share and it lands on b's ref, not the draft. The same test fails on main's pin (checked by putting `Live::head()` back) and on main's section lookup (`Live::stat`). `cargo test --bin ikam host::` 19 pass, 3 ignored.
+- Verdict: **kept** (a fix: a writer can no longer open or discard a draft in a host; with no draft open, every route answers as before).
+- Not measured: per-caller drafts (one working tree per user or token), which would let writers draft without moving the project; reads of `proposals/*` and the share log's ref by readers through `/api/tool/...?at=` (they can list and read them; noted, not changed here).
+- Run: `cargo test --bin ikam drafts_are_the_owners_and_shares_never_see_one`.
+
+### E581 share-limits (a proposal through a share meets the source's limits; `share-rate`, off)
+
+- Branch / parent: exp/581-share-limits / main 3d206fc
+- Question: a share lets another project on the same `ikam host` read a scope and propose changes into it. Do the source project's own limits (`max-body`, `max-store`, `rate`) hold for what comes through its shares?
+- Found (a test of the flow on main, projects a and b): with `max-body a 1K`, a's writer's 4 KiB PUT got 413 but b's writer proposed the same 4 KiB into a through a share and got 200 (the body limit taken was b's, which had none); a's `max-store` was never checked on a proposal, though a share merge already checks the receiver's (`has_room`); with `rate a 3/m`, b made ten share searches of a and all ten answered 200 (only b's rates are taken).
+- Hypothesis: a proposal is a write into the source, so the source's body and store limits should refuse it as they refuse its own users; a share's reads are work for the source, so its owner should be able to bound them per receiving project, without changing hosts that set nothing.
+- Change (host only):
+  - `/from/SOURCE/SHARE/propose` answers 413 when the body is over the source's `max-body`, and 507 when the source's store has no room for it (`Live::has_room`, as merges check the receiver). Always on: these enforce limits the source's config already sets.
+  - `share-rate NAME N/s` (off, new config line): each project that reads NAME's shares gets its own bucket at that rate; over it, every `/from/NAME/...` request from that project gets 429 with `Retry-After`. Without the line, share requests take only the receiver's rates, as before. A bucket per receiver keeps one busy receiver from starving the others; the total is bounded by the number of projects in the config.
+- Checks: `shares_hold_the_sources_limits`: a 2 KiB proposal from b into a (`max-body a 1K`) gets 413, as a's own writer's PUT does; a small one gets 200; with a's store limit set just above its use, a 100-byte proposal gets 507; with `share-rate a 4/m`, b's fifth request through a's shares gets 429 with `Retry-After`; c's request (no share) is not counted against b's bucket and still gets 404; a's own reads and b's own routes are not counted; `share-rate b 0/m` is refused. Each of the three checks fails with its line removed (three mutants). Host tests pass.
+- Verdict: **kept** (a fix for propose; `share-rate` is an option, off by default).
+- Not measured: a total rate across all receivers (one bucket for the source), proposals' count (each is a commit on `proposals/NAME`; the store limit bounds their bytes, not their number), and rates for share merges beyond the request itself (a merge's work is the size of the scope).
+- Run: `cargo test --bin ikam shares_hold_the_sources_limits`.
+
+### E582 share-review (a source's owner lists and rejects proposals; a re-issued name keeps its proposal; receivers list their shares)
+
+- Branch / parent: exp/582-share-review / main 3d206fc
+- Question: with propose rights (E313), another project writes into `proposals/SHARE` on the source. Can the source's owner see what waits, say no to it, and be sure that what `/shares/accept` merges came from the project the share now names? Can a receiving project see which shares it holds?
+- Found (a test of the flow on main): the owner had no way to list proposal branches or see what they change (readers could reach them only through `/api/tool/...?at=proposals/NAME`), and no way to reject one but to leave it; revoking a share kept its branch; issuing the same name to another project kept the first project's unreviewed proposal, so the new receiver's proposals were built on it and one accept merged both; a receiver had no list of its shares (`GET /from/` answered 404).
+- Hypothesis: a review list (who, what, whether it waits), a reject that deletes the branch, and a rule that a waiting proposal stays with the project that made it close the hand-over; a receiver's list needs only the source's share log, read as each share is checked.
+- Change:
+  - Kernel (`share.rs`): `Repo::share_proposals` (each `proposals/` ref and its head) and `Repo::share_reject` (deletes one, compare-and-swap; its objects stay until `gc`).
+  - Host: `GET /shares/proposals` (owner): name, `to` (the share's receiver if it is still logged, else null), head, `waiting` (the head is not yet in the project's own ref) and the paths it changes against that ref (`+`, `-`, `~`). `POST /shares/reject?name=` (owner): 200, or 404 with no branch. `/shares/issue` answers 409 for a name whose proposal waits unless the logged share of that name goes to the same project (so a longer share to the same receiver is still issued; after a revoke, the owner accepts or rejects first). `GET /from/` (receiver, read role): the shares other projects issued to it that pass the same check a read takes (seal, receiver, expiry): source, name, right, scope, expiry. Each source is locked in turn, never two at once.
+- Checks: `proposals_are_reviewed_and_stay_with_the_project_that_made_them`: b's proposal lists as waiting from b with `~ pub/two.md`; a's writer gets 403 on the list and on reject; issuing the name to c answers 409 while it waits, also after a revoke, and 200 to b again; reject answers 200 then 404, the list is empty and accept answers 404; c then proposes on the same name and only c's change is merged (b's rejected edit is not); once accepted the proposal lists as not waiting and the name may go to b again; b's reader lists the `propose` share from a, and c lists nothing (an expired share to c is left out). Removing the issue rule, or the check in the receiver's list, fails the test (two mutants). Host and kernel share tests pass.
+- Verdict: **kept** (a fix and three owner or receiver routes; with no proposals and no re-issued names, every route answers as before).
+- Not measured: per-file review of a proposal's bytes (the owner reads them through `/api/tool/read?at=proposals/NAME`), proposals counted per receiver, and an inbound list that also shows expired or revoked shares (left out: a receiver learns no more than a read would tell it).
+- Run: `cargo test --bin ikam proposals_are_reviewed_and_stay_with_the_project_that_made_them`.
+### E585 host-conns (one project's connections cannot starve the others; `max-conns`, `conns NAME N`, `idle`, `open-files`, off)
+
+- Branch / parent: exp/585-host-conns / main 3d206fc
+- Question: an `ikam host` serves several projects from one process. Can one project's clients (an agent with a large connection pool, a sync tool, or anyone who can reach the port) hold enough connections that the other projects are not served?
+- Found (a load driver against the release build, two projects, the process's open-files limit at 256, the default `ulimit -n` of a macOS shell):
+  - A client of project acme opened keep-alive connections, one request each (`/robots.txt`, no password needed). The 125th connection was reset: each connection holds two files (its socket and the copy answers are written through), and the host sets no connection cap.
+  - While they were held, project studio's PUT and GET were reset too, and studio's timed commit failed with "Too many open files" on every round. Once acme's client let go, studio was served again, its commit went through and `fsck` found no failures: nothing was lost, but no other project was served while one client held the files.
+  - A burst of 200 and 400 quick requests (`passages`, 8 to 15 ms each) did not hurt studio (its PUTs took 3 to 10 ms during the burst): short requests give their connections back. Held connections are what fill the limit.
+  - The server also kept a connection whose header came one line at a time (each read waits up to `idle`, 120 s, and every line starts the wait again), and `std::thread::spawn` would stop the whole host if the system refused a thread.
+- Hypothesis: capping connections per project, by the project a request names, keeps one project's load inside its own share; a host-wide cap below the open-files limit keeps the stores' own files available; a whole request head due within `idle` stops slow-header holds. Each cap is a config line, off unless set.
+- Change:
+  - Config lines (all off by default, so a host that sets none serves as before):
+    - `max-conns N`: connections the host serves at once; more get 503 (the server's existing cap, as `ikam live --max-conns`).
+    - `conns NAME N`: connections the requests of project NAME hold at once, counted by the project each request names (host name, or `/p/NAME/` under an explorer); a request past the cap gets 503 with `Retry-After: 1` and its connection closes. A connection whose next request names another project moves to that project's count.
+    - `idle SECS` (default 120): how long a connection waits for its next request.
+    - `open-files N`: the open-files limit the host asks the system for at start, up to the hard limit (the log says when the system allows less).
+  - Always on, in the HTTP server: a request's whole head must arrive within `idle` of the wait for it (each header line is read with what is left of that time; a body is still read with `idle` a read, so slow uploads are unchanged); a failed accept waits 20 ms rather than spinning; a thread the system will not start closes that connection instead of stopping the host; a 503 for a request with no body is sent without waiting for the client to read it, so a flood of refused connections holds no files.
+  - At start, the host logs a warning when the open-files limit leaves room for fewer connections than `max-conns`, or for any number with no `max-conns` set, and names the cap that fits.
+- Checks:
+  - `a_key_holds_only_its_cap_of_connections_and_others_are_served`: with caps a=2 and b=1, a third connection to a gets 503 with `Retry-After`; b and an uncapped name are served meanwhile; a kept connection whose next request names a full project is refused and closed; a closed connection gives its place back.
+  - `a_head_sent_slowly_does_not_hold_its_connection`: with `idle` 600 ms, a head sent a line every 150 ms is closed in under 3 s; a body sent a byte every 150 ms is still read whole.
+  - `connection_limits_are_config_lines_and_off_by_default`: the four lines parse, bad values and a `conns` line for an undeclared project are refused; the key is the project by host name or explorer path, none without `conns`; the warning's room at 256 files is about 96 connections; raising the limit never lowers it.
+  - Mutants: no head deadline, the cap off by one and no refusal each fail a test. Removing the early return for an unchanged key does not, and need not: it gives the place back and takes it again.
+  - The load driver with `max-conns 90`, `conns acme 20` and `conns studio 20`: acme's client asked for 200 connections, 20 were served and 180 refused at once; studio's PUT answered 201 in 4 ms and its GET 200 in 1 ms; the log had no "Too many open files"; `fsck` found no failures. With the soft limit at 256 and the hard at 8192, `open-files 4096` raised the soft limit to 4096.
+- Verdict: **kept** (the head deadline, accept wait and thread refusal are fixes; the four lines are options, off by default).
+- Behind Tailscale Serve, the proxy reads a whole request head before it connects, so slow heads and connections that never send a request do not reach the host; requests in flight and the proxy's idle connections still count, and all of them come from 127.0.0.1, so a cap per client address would not help there.
+- Not measured: a run on the Mac (the driver ran on Linux; the fix reads `RLIMIT_NOFILE` the same way on both); the proxy's own pool sizes; caps on the caller rather than the project (a request is counted before its password is checked, so a flood that names a project uses up that project's connections, not every project's).
+- Run: `cargo test --bin ikam http::` and `cargo test --bin ikam connection_limits`.
+
+### E586 render-sections (build from a granted section or fragment of another project)
+
+- Branch / parent: exp/586-render-sections / exp/584-render-shares b2bbebf
+- Question: E584 lets a hosted project build artifacts from another project's files through a merge share. The hosting scope rule is that projects stay separate but can be given "scope access for granular data fragments". Does building work when the share grants only part of a file (a `section`) or single fragments (`fragments`)?
+- Found (a host test on E584): a section share with the merge right (`section:pub/one.md@0-5`) refused as a render source with "not readable through this project's shares", though a merge of the same share imports those bytes; a fragments share could not be named at all. Only `path` shares worked, so a partner given one section of a page had to be given the whole file to build from it.
+- Hypothesis: a share source should read exactly what a merge of the share would put at that path. That is already defined for every file-like scope, so building from it grants nothing a merge does not.
+- Change: `Repo::share_bytes(share, path)` (kernel) gives the bytes a merge puts at `path`: a file of a `path` share, a `section` share's granted ranges of its file joined in order, or `fragments/<id>` of a `fragments` share (for an id in its scope). The section import now uses it, so the two cannot drift. The host's render reads (E584) call it in place of `share_read`. Nothing else changes: the merge right, the share's expiry and revocation, and its rate (on the day-run branch) still apply.
+- Checks: `render_builds_from_a_section_or_fragments_share_only_what_it_grants`: a section of ranges 6-12 and 0-2 of "alpha shared\n" draws "alshared"; another file through the section, a read-only section, a fragment id outside the scope and a path through a fragments share are all refused; a fragment in scope draws its bytes; a merge of the section share still imports "alshared". Mutants: reading with `share_read` again, and reading any fragment id, each fail it. `cargo test --bin ikam` 124 pass; the kernel's share tests (17 and 6) pass.
+- Verdict: **kept** (a fix: the scopes already define these bytes).
+- Not done: a `graph` share (nodes of another project's render graph) as a render source; a merge of one puts a graph, not a file, so it needs its own step kind.
+- Run: `cargo test --bin ikam render_builds_from`.
+
+### E587 dav-conditional (two people editing one file: a later save no longer wipes the earlier)
+
+- Branch / parent: exp/587-dav-conditional / main 3d206fc
+- Question: on a host, several people with the write role edit the same project, through WebDAV clients and the explorer's edit page. When two of them open one file and both save, is either save lost?
+- Found (an end-to-end run against `ikam host` with three users of one project, driving the explorer's own script in node): yes, silently, four ways. (1) A DAV client that saves with `If-Match` of the version it read had the condition ignored: the second save answered 204 and the first person's line was gone. (2) The explorer's edit page saved with a plain PUT, so its save replaced a change made after the page was opened. (3) "New file" with the name of a file that is there sent an empty PUT and emptied that file. (4) "Move or rename" onto a file that is there replaced it (and the target's text was lost).
+- Hypothesis: the server only has to honour the conditions HTTP already defines (RFC 9110, 13.1.1 and 13.1.2), and the explorer has to send them. Nothing is locked or held, so there is no lock to expire and nothing new to configure.
+- Change: `dav::handle` checks `If-Match` and `If-None-Match` before PUT, DELETE, MOVE and COPY: a failed condition is a 412 with a plain message and nothing changes. `If-Match` compares the served ETag (the file's content id) strongly, `If-None-Match` weakly, and `*` matches anything that is there. The check and the write happen under the same hold on the project. The edit page carries the id of the version it shows and saves with `If-Match` (a file that was not there saves with `If-None-Match: *`); on a 412 it says so and keeps the text in the box. "New file" creates with `If-None-Match: *` and opens the file as it is if one is there; "Move or rename" sends `Overwrite: F` (already honoured) and says nothing moved; "Upload" asks before it replaces a file of the same name. Requests without these headers behave as before.
+- Checks: `conditional_writes_refuse_a_stale_copy` (DAV: a stale If-Match on PUT, DELETE and MOVE is refused and the file kept; a list naming the current tag and `*` pass; a weak If-Match never matches; `If-Match: *` on a missing file and `If-None-Match: *` on a file that is there are refused; `If-None-Match` with the current tag, weak or strong, is refused; unconditional writes unchanged) and `the_edit_page_saves_only_over_the_version_it_showed` (the page carries the tag, a save over a newer version is refused and the newer text kept). Mutants: `*` matching a missing file, If-Match compared weakly, If-None-Match compared strongly, and no check on DELETE and MOVE each fail the first test. `cargo test --bin ikam` 114 pass, clippy clean.
+  - The end-to-end run, before and after:
+
+  | step | main 3d206fc | E587 |
+  |---|---|---|
+  | DAV client saves from the version another has replaced | 204, the other's line lost | 412, the other's line kept |
+  | edit page saves after someone else saved | their save replaced | refused, text kept in the box |
+  | "New file" with the name of a file that is there | the file emptied | opens the file as it is |
+  | "Move or rename" onto a file that is there | the target replaced and lost | refused, both kept |
+
+- Verdict: **kept** (a fix: clients that send a condition get the answer HTTP promises them, and the explorer sends one).
+- Not done: WebDAV locks are still advisory (a LOCK does not stop another user's PUT; enforcing it needs lock timeouts so a crashed client cannot hold a file forever, which would be an option); the agent tools' file writes (`ikam mcp`, `/api/tool/write`) take no expected version, so an agent can still write over a person's save made a moment before; a real browser run (the explorer's script ran in node with the browser's calls stubbed).
+- Run: `cargo test --bin ikam conditional_writes` and `cargo test --bin ikam the_edit_page`.
+
+### E588 tool-expect (an agent's write no longer replaces a person's save made after the agent read)
+
+- Branch / parent: exp/588-tool-expect / main 3d206fc
+- Question: on a host, an agent (the `ikam mcp` tools, here over `/api/tool/`) and a person (WebDAV or the explorer) edit the same project. An agent reads a file, works out a new version and writes it whole. If the person saves in between, is their save kept?
+- Found (an end-to-end run against `ikam host`: an agent user and a person user, both writers of one project): no. The agent read `plan.md`, the person saved a line, the agent's `write` answered 200 and the person's line was gone. The agent had no way to say which version it read: `read` showed none and `write` took none. `move` onto a file that is there also replaced it silently.
+- Hypothesis: as for WebDAV (E587), a write that names the version it was made from can be refused when the file has moved on. The tool calls are stateless over HTTP (each call opens its own session), so the version has to travel with the call rather than be remembered by the server.
+- Change: `read` ends its first line with ` (version V)`, V being the first 12 hex digits of the file's content id. `write`, `remove` and `move` take an optional `expect`: the version read showed (8 or more hex digits, so a WebDAV ETag works too), or `new` for create only. When the file has changed or gone since, the call is refused with the version it is now, and nothing changes; a `move` with `expect` also refuses to replace a file at `to`. Without `expect`, every tool behaves as before. The tool descriptions and the built-in skill say when to give it.
+- Checks: `writes_given_expect_refuse_a_file_changed_since_it_was_read`: a write from a version a person has since replaced is refused and their line kept; a write from the version read again, or from the whole id, goes through; `new` refuses an existing file and creates a missing one; a stale remove and a stale move are refused; a move with `expect` onto an existing file is refused and that file kept; a file that is gone and expects that are not versions are refused; a write without `expect` is unchanged. Mutants: any version accepted, short prefixes accepted, the `to` check dropped and no check on write each fail it. `cargo test --bin ikam` 113 pass, clippy clean.
+  - The end-to-end run, before and after (the agent gives the version it read wherever `read` showed one):
+
+  | step | main 3d206fc | E588 |
+  |---|---|---|
+  | agent reads plan.md | `plan.md: lines 1-1 of 1` | `plan.md: lines 1-1 of 1 (version c25475b62892)` |
+  | person saves a line, then the agent writes | 200, the person's line lost | 400 "changed since you read it (it is now version 1d0d1ca20ae0)", the person's line kept |
+  | agent moves plan.md onto other.md, which is there | 200, other.md replaced | 400 "other.md is already there", other.md kept |
+
+- Verdict: **kept** (no setting: `expect` is per call, so a caller asks for the check, and nothing changes for callers that do not; `read` gains one clause on its first line).
+- Not done: `edit` takes no `expect` (it already fails unless its `old` text is there, which catches most changes in between); the render tools' draws (E583 covers hand edits there); a `move` without `expect` still replaces a file at `to`.
+- Found on the way, not fixed here: `dict::tests::a_reused_dictionary_compressor_writes_the_same_frames` panics on main in a debug build (`i * 2654435761` overflows `u32`), so `cargo test --lib` fails there before this change.
+- Run: `cargo test --bin ikam writes_given_expect`.
+
+### E589 path-roles (a writer reached the owner's calls by doubling a slash)
+
+- Branch / parent: exp/589-path-roles / main 3d206fc
+- Question: on a host, the owner's calls (`/api/repack`, `/api/gc`, `/api/fsck`, promoting a draft, and on the day-run branch opening and discarding one, E580) are refused to writers. Do they stay refused under other spellings of the same path?
+- Found (a probe against `ikam host` built from the day-run branch, with an owner, a writer and a reader, raw requests so each path went out as written; the test below shows the same on main): no. The checks compare the exact path, but the project's pages read a path after dropping its leading slashes, so `//api/fsck` (and `//api/gc`, `//api/repack`) answered 200 to a writer, and `//api/tool/draft_open` opened a draft for every user of the project. Under the explorer, `/p/acme//api/fsck` did the same. A writer's maintenance call also skipped the host's queue for heavy jobs (E362), since that queue keys on the same exact path. Readers stayed refused (their check goes by method). Other spellings (`/api//fsck`, `/./api/fsck`, a trailing slash, upper case, `%66`) found no call.
+- Hypothesis: the checks and the pages must see one spelling. Making each run of slashes one before anything reads the path does that for every check at once, including any added later.
+- Change: `Host::handle` turns each run of slashes in the request path into one before the explorer, the role checks or the pages see it. Nothing else changes: a path without `//` is untouched, and a writer's own calls spelled with `//` still work.
+- Checks: `owner_only_calls_hold_under_any_spelling_of_their_path`: a writer and a reader are refused `//api/gc`, `//api/fsck`, `///api/repack`, `/api//fsck`, `//api/tool/draft_promote` and `//api//tool//draft_promote`, and through the explorer `/p/a//api/fsck`, `//p/a/api/gc` and `/p//a/api/fsck`; the owner's `//api/fsck` still runs; a writer's `//dav//pub/three.md` still writes. Without the change, the writer's `//api/gc` answers 200 and the test fails. `cargo test --bin ikam` 113 pass, clippy clean.
+- Verdict: **kept** (a fix).
+- Not done: the same probe on `ikam live` and `ikam db serve`, which have no roles.
+- Run: `cargo test --bin ikam owner_only_calls_hold`.
+
+### E590 attribution (a hosted project's commits named no one, and a writer could sign as another)
+
+- Branch / parent: exp/590-attribution / main 3d206fc
+- Question: when several people and agents write one project on a host, can the owner tell who changed what, and can a writer make a change look like someone else's?
+- Found (a probe against `ikam host` built from main: an owner and two writers, alice saving by WebDAV and bob writing and committing through the tools): no record names anyone. A timed commit reads `live: N change(s)`; a commit through the tools carries whatever message its caller gave. Bob's commit "bob: tidy notes" also took alice's waiting save of `notes/plan.md`, and nothing said so. Alice committed her own change as "bob: raise the cut to 40%", and as "raise the cut" with a last line `Changed-by: bob`; the history showed both as written. The commit object has no author (`Commit { tree, parents, message }`), and the host knew each caller (a user name or a token) but kept it only for the role check.
+- Hypothesis: the host can name each commit's callers without a new object kind: note the caller with every edit while it waits, write their names as lines the host adds after the message, and refuse a caller's message that holds such a line, so the lines can only come from the host. A setting, off by default, since names in the history are not wanted everywhere.
+- Change (`attribute NAME` in the `ikam host` config, off): the host runs each request as its caller (`live::as_caller`, a thread-local set around the route and put back when it returns or panics): the user's name, or `token ID` for a token. With the line set, each edit notes its caller, once each, while it waits; a commit (timed, through the tools, or a promoted draft) ends with a `Changed-by:` line for each, `unknown` for edits with no caller (those a restart recovers). A caller's own commit message holding a `Changed-by:` line anywhere (any case, any indent) is refused with 400 and nothing is committed. The `commit` tool's answer says when the commit also holds others' edits ("it also holds edits by alice"). A merge through a share and an accepted proposal name the owner who asked for them; a proposal names its caller and their project ("b-writer in b") when the source has the line. The `history` tool shows a commit's names after its first line in brackets, and the changes page (`/log`) under its title. Without the line nothing changes: commits read as before, and a message with such a line is taken as written.
+- Result (the same probe on this branch with `attribute acme`):
+
+  | step | main 3d206fc | E590 |
+  |---|---|---|
+  | alice saves, bob commits "bob: tidy notes" | message as given, no names | `[changed by alice, bob]`; the answer says it also holds edits by alice |
+  | alice commits "bob: raise the cut to 40%" | read as bob's | `[changed by alice]` |
+  | alice's message ends `Changed-by: bob` | taken, history shows bob | 400, nothing committed |
+  | a timed commit of the owner's first save | `live: 2 change(s)` | `live: 2 change(s) [changed by acme-owner]` |
+
+- Checks: `attributed_commits_name_who_made_their_edits` (a writer's save taken by the owner's tool commit, a refused message and nothing committed, the history tool and the changes page, a token and an owner in one timed commit, a proposal from another project and its acceptance as a merge commit, and project b without the line unchanged); `the_caller_is_put_back_and_listings_read_the_trailer` (the caller put back after a panic, the listing form, the refusal's matching, `unknown`, and nothing added with the setting off). `cargo test --bin ikam` 114 pass, clippy clean.
+- Trade-off: a commit names everyone whose edits it holds, not one commit per person: edits wait together until a commit, so splitting them would mean a working tree per caller. The names stay in the project's history for as long as it is kept. Commits made before the line was set may carry `Changed-by:` lines their callers wrote. A caller's role is unchanged: a writer still commits other writers' waiting edits, now named.
+- Verdict: **kept as an option**, off by default (host line `attribute NAME`).
+- Not done: `ikam live` and `ikam mcp` serve one user and take no such line; the journal does not keep callers, so edits a restart recovers are named `unknown`; the explorer's project page shows no names.
+- Run: `cargo test --bin ikam attributed_commits`.
+
+### E591 host-journal (a killed host lost the saves it had answered)
+
+- Branch / parent: exp/591-host-journal / main 3d206fc
+- Question: `ikam live --edit-journal` (E398) keeps every answered edit through a kill or power cut. Does `ikam host`, which serves several tenants' projects, keep them?
+- Found (a probe against `ikam host` built from main: two projects; a writer saves five files by WebDAV in one, an agent writes a file through the tools in the other, then the host is killed with SIGKILL and started again): no. Killed 0.2 s after the last answer, all six answered edits were gone, the five saves (each answered 201 or 204) and the agent's write. Killed 3 s after, the saves had been committed but the agent's write was still lost: the tools hold an agent's writes for its `commit` for up to 10 minutes (E360), so a crash in that time loses them. The host has no edit journal at all; only a stop by SIGTERM or SIGHUP commits first (E374).
+- Hypothesis: the host can open each project's journal as `ikam live` does, so nothing answered is lost to a kill. A setting per project, off by default, since it costs a sync per edit (E398 measured PUT p50 8.5 to 8.8 ms).
+- Change (`edit-journal NAME` in the `ikam host` config, off): `Host::open` opens NAME's journal (`Live::open_journal`, E398's code unchanged) before indexing it, so a start commits what a killed host answered and left there, and logs how many. Each of NAME's edits is synced to `<store>/live-journal` before it is answered. The host takes no `--deferred-sync`, so every object is synced when written, as the journal needs.
+- Result (the same probe on this branch):
+
+  | killed after the last answer | main 3d206fc | E591 without the line | E591 with `edit-journal` for both |
+  |---|---|---|---|
+  | 0.2 s | 0 of 6 kept | 0 of 6 | 6 of 6, both projects log what they committed |
+  | 0.01 to 0.05 s, five runs | | | 6 of 6 each |
+  | 3 s | 5 of 6 (the agent's write lost) | | |
+
+- Checks: `a_journaled_project_keeps_what_a_killed_host_answered`: two projects each answer a save and an agent's write, the host is dropped without any commit (as a kill leaves it), and the same config is opened again; the journaled project has both, committed as recovered with nothing pending, and the other has neither. `cargo test --bin ikam` 113 pass, clippy clean.
+- Verdict: **kept as an option**, off by default (host line `edit-journal NAME`).
+- Not done: the PUT cost on the host was not measured again (E398's numbers are `ikam live`'s, the same code); edits a restart recovers carry no caller (E590 names them `unknown`).
+- Run: `cargo test --bin ikam a_journaled_project`.
+
+### E592 auth-fails (a password could be guessed as fast as the host answers)
+
+- Branch / parent: exp/592-auth-fails / main 3d206fc
+- Question: a project's users sign in with a password (HTTP Basic) and agents with a token, on each project's host and on the explorer. How many guesses does a host take before it slows a caller down?
+- Found (a probe against `ikam host` built from main: one project and an explorer, 4 clients guessing one owner's password for 3 s on each): none. The project host answered 8,123 wrong guesses and the explorer 8,767, every one 401 and none slower than the last, about 2,800 a second; the right password then answered 207 and 200 at once. The host has rates per user and per token (E363), but they are counted only once a caller has signed in, so they never see a wrong password. At that pace, from one machine, a password of 6 lowercase letters would fall within about 31 hours, and one among the 10,000 most common passwords within about 4 seconds.
+- Hypothesis: counting failed sign-ins by the name they send, and pausing a name past a set number, bounds guessing at that number a minute without changing what a right password, another user or a caller without a password sees. Off by default, since it lets anyone pause a name by failing on purpose.
+- Change (`auth-fails N/m` in the `ikam host` config, one line for the host, off): `Host::handle` reads whom a request's Authorization names (`user NAME` from a Basic header, cut to 64 bytes; `token` and a bearer token's first 20 characters, `ikt_` and its id) before the explorer or any project sees it. A name with no failures left gets 429 with `Retry-After`, the right password included, before any password is hashed; each 401 to a request that named someone takes one. Each name gets a burst of N and then one more every minute/N (E363's `Bucket`, with `ready` and `left` added, which take nothing). Any name sent is counted, known or not, so the answers still do not tell which names exist. At most 4,096 names are counted at once; past that, the name with the most failures left is forgotten first, so names failed once each cannot push out one being guessed. A pause is logged once, with the name escaped.
+- Result (the same probe on this branch, `auth-fails 10/m`):
+
+  | | main 3d206fc | E592 with `auth-fails 10/m` |
+  |---|---|---|
+  | project host, 3 s of wrong guesses | 8,123 answers, all 401 | 10 answered 401, then 8,573 answered 429 |
+  | explorer, 3 s of wrong guesses (4 s after) | 8,767 answers, all 401 | 1 answered 401 (one refilled), then 9,015 answered 429 |
+  | the right password right after | 207, 200 | 429 on both |
+  | another user's right password | 207, 200 | 207, 200 |
+
+- Checks: `failed_sign_ins_pause_a_name_when_asked`: three wrong passwords on a project and the explorer pause a-owner on both, its right password waits with a `Retry-After` of 1 to 20 s, other users and callers without a password are as before, a name no project has is paused the same way, a bad rate is refused, past the wait (2/s, 0.6 s) the right password works, and without the line 20 wrong passwords then the right one answer 401s and a 200. `failed_sign_ins_are_counted_by_name_within_a_bound`: which name a Basic or bearer header gives (a long name cut on a character boundary, other schemes and bad base64 none), and 4,596 names failed once each leave a name with no failures left paused. `cargo test --bin ikam` 114 pass, clippy clean.
+- Verdict: **kept as an option**, off by default (host line `auth-fails N/m`).
+- Costs and limits: anyone who knows a user name or a token's id can keep it paused by failing on purpose (with a token, its holder still signs in once the pause ends; tokens and passwords are counted apart). Every 401 to a named request counts, including a right password sent to a project that name does not open, since the answers cannot tell those apart. Names are counted per host process, in memory, so a restart forgets them. Counting is by name, not by client address, so guesses at many names from one client are each allowed N a minute.
+- Not done: a pause by client address (the host sees only its proxy's address behind Tailscale Serve); a growing pause after repeated pauses.
+- Run: `cargo test --bin ikam failed_sign_ins`; the probe is a guessing loop against `ikam host` with and without the line.
+
+### E593 write-paths (a write token could change the whole project)
+
+- Branch / parent: exp/593-write-paths / main 3d206fc
+- Question: a hosted service gives agents a token to one project (E363). Can a token, or a person's password, be limited to a part of a project, so an agent that should write its own folder cannot change everyone else's files?
+- Found (a probe against `ikam host` built from main: a project with notes, a plan and an `agent/` folder, and a write token meant for the agent): no. The token wrote `agent/` as meant, but also overwrote `plan.md` (204), rewrote `notes/n0.md` through the tools (200), moved `plan.md` into its folder (201) and deleted the whole `notes/` folder (204); after its commit, `notes/` was gone. A token's only limits are its role, rate and expiry; `tokens.rs` said "Not here: tokens for a part of a project". A config line with `paths=` was refused ("not understood").
+- Hypothesis: one check where every edit passes (`Live::apply`, which WebDAV, the page and the tools all call) can hold a caller to some paths, set for the request the host is serving, so no front end can go around it. Off unless a line asks for it.
+- Change (`paths=A,B` at the end of a `write` user or token line, off): `Host::serve` runs each request with that caller's paths (`live::writing_within`, a per-thread setting put back when the request ends, even if it panics). `Live::apply` refuses a change if any of its parts writes outside them: a put, folder, removal or rename's both ends must be one of the paths or below it (`pub/agent` does not cover `pub/agentx.md` or `pub`); a copy may read from anywhere into them. WebDAV answers such a refusal 403, the tools answer it as an error. The draft tools (open, promote, discard) are refused for such a caller, since a draft moves every caller of the project and keeps or drops edits outside its paths, and so is proposing to another project through a share. Reads stay the whole project's. `paths=` on a read or owner line is refused at start (reads are not limited, and an owner's maintenance and shares cover everything), as are paths that leave the project or are empty. A person with several matching lines gets the paths of all lines with their best role, or no limit if one of those lines has none.
+- Result (the same probe):
+
+  | the agent's token | main 3d206fc | E593 with `paths=agent` |
+  |---|---|---|
+  | PUT `agent/report.md`, tool write `agent/b.md` | 201, 200 | 201, 200 |
+  | PUT `plan.md` | 204 | 403 |
+  | tool write `notes/n0.md` | 200 | error: outside the paths this caller may write: notes/n0.md (it may write under agent) |
+  | DELETE `notes/` | 204, folder gone after commit | 403, folder kept |
+  | MOVE `plan.md` into `agent/` | 201 | 403 |
+  | GET `notes/n1.md` | 404 (deleted) | 200 |
+
+- Checks: `a_caller_with_paths_writes_only_there`: a person and a token with `paths=`; inside, MKCOL of the named folders, PUT, COPY from elsewhere in; outside, PUT (a sibling with the same start included), DELETE of a file and of the parent, MKCOL, LOCK, MOVE either way and COPY out, all 403 with nothing changed; the same through the explorer; the tools' write and move refused and draft_open refused, commit allowed; a writer without `paths=` writes, opens and discards drafts as before; a scoped writer may not propose through a share and an unlimited one may; the limit is gone after a panicking request; seven bad config lines refused. `cargo test --bin ikam` 113 pass, clippy (with tests) clean.
+- Verdict: **kept as an option**, off by default (`paths=` on a write line).
+- Not done: limiting what a caller reads (search, history, listings, `?at=` reads, render reads all show the whole project; the bigger change); the commit tool still commits every caller's pending edits (E590 names who made them); a scoped caller's MKCOL of a folder above its paths is refused, so an owner creates the parents.
+- Run: `cargo test --bin ikam a_caller_with_paths`; the probe writes as a token with and without `paths=`.
+
+### E594 claimed-length (one unsigned request with a huge Content-Length stopped a host and every tenant on it)
+
+- Branch / parent: exp/594-claimed-length / main 3d206fc
+- Question: a host serves several projects, and a project without a `max-body` line takes uploads of any size. Can a large upload, or a request that only says it is large, harm the other tenants?
+- Found (a run against `ikam host` with two projects and no `max-body` line): yes. One request with no sign-in, `PUT /dav/x.md` saying `Content-Length: 1099511627776` (a terabyte) and sending nothing more, stopped the host process with "memory allocation failed" (SIGABRT) before any check ran; the other project stopped answering too. The server made room for the whole claimed body before reading a byte of it. A claimed chunk size (`Transfer-Encoding: chunked`) did the same. The same server runs `ikam live` and the db server, so a copy opened to others with no `--max-body` stopped the same way. Where the system refuses large allocations outright (as Linux does by default, and any system does for a claim near 2^62), one request is enough.
+- Hypothesis: the claim should size nothing. Reading the body in pieces as it arrives costs the same for honest uploads, and a client that claims a terabyte and sends three bytes holds only its own connection.
+- Change: `http::read_more` reads a body (or a chunk) 64 KiB at a time onto a growing buffer, and ends the connection if the client hangs up early. Both the `Content-Length` path and the chunked path use it. Limits (`max-body`, `--max-body`) are checked as before, before anything is read. Nothing to configure.
+- Checks: `a_claimed_length_sizes_nothing_until_the_bytes_come` (no limits: claims of 2^62 and 2^40 bytes and chunk sizes of 2^62 and 2^64-1, each followed by a hang-up, end their own connection and the next request is answered; chunked bodies still add up). Against the old read the test process aborts with "memory allocation of 4611686018427387904 bytes failed". `cargo test --bin ikam` 113 pass, clippy clean.
+  - The run, before and after:
+
+  | step (no sign-in, project without `max-body`) | main 3d206fc | E594 |
+  |---|---|---|
+  | PUT saying 2^40 bytes, nothing sent, on the project's host name | host aborted, other project unreachable | connection waits for bytes, host and other project answer |
+  | the same on the explorer path `/p/NAME/dav/` | (host already down) | the same |
+  | PUT saying 2^62 bytes | aborts on any system | the same as 2^40 |
+
+- Verdict: **kept** (a fix: one request without a sign-in could stop every tenant).
+- Not done: a body is still read whole before the caller is known, so with no `max-body` a client without a sign-in can fill memory by actually sending the bytes. Setting `max-body` for each project stops that today; reading the sign-in before the body (and refusing an unsigned body unread) would be an option. The read-only `ikam serve` reads its request line without a length cap (local only).
+- Run: `cargo test --bin ikam a_claimed_length`.
+### E595 json-depth (a writer's deeply nested JSON stopped a host and every tenant on it)
+
+- Branch / parent: exp/595-json-depth / main 3d206fc
+- Question: on a host with several projects, can a caller with the write role on one project harm the others with an odd request?
+- Found (a run against `ikam host` with two projects): yes. A writer of the first project posted 100,000 `[` (100 KB) to `/api/tool/write`. The JSON parser recursed once per level, overflowed the connection thread's stack, and the runtime aborted the process ("stack overflow, aborting"): the second project stopped answering too. 1,000 levels were refused as bad JSON; the stack ran out somewhere above that. The same parser reads every tool body, render specs (`/api/tool/render` on the day-run branch), view and search spec lines, and the db server's requests.
+- Hypothesis: a bound on how deep arrays and objects nest, checked as the parser opens each one, turns the crash into a 400 for that request only. Real JSON here nests a handful of levels; serde_json's default bound is 128.
+- Change: `json::MAX_DEPTH` (512). `Parser` counts the arrays and objects open around the current value and refuses one more past the bound ("nested deeper than 512 at N"). Siblings do not add up. Nothing to configure.
+- Checks: `nesting_past_the_bound_is_an_error_not_a_crash` (100,000 `[` and 100,000 `{"a":` are errors; 512 levels parse, 513 do not; 10,000 siblings of depth 3 parse). `cargo test --bin ikam` 113 pass, clippy clean.
+  - The run, before and after:
+
+  | step (writer of project A, host with A and B) | main 3d206fc | E595 |
+  |---|---|---|
+  | POST 1,000 `[` to `/api/tool/write` | 400 bad JSON | 400 bad JSON |
+  | POST 100,000 `[` | host aborted (stack overflow), B unreachable | 400 "nested deeper than 512", B answers |
+
+- Verdict: **kept** (a fix: one tenant's writer could stop every tenant).
+- Not done: see E596 for the other deep input found the same way (a very deep file path).
+- Run: `cargo test --bin ikam nesting_past_the_bound`.
+### E596 tree-depth (a very deep folder path, or merging a share of a very deep tree, stopped a host and every tenant on it)
+
+- Branch / parent: exp/596-tree-depth / main 3d206fc
+- Question: found while testing E595: can a writer of one hosted project stop the others with a deep folder structure, either written in one go or grown over several edits?
+- Found (runs against `ikam host` with two projects): yes, two ways. (1) A writer wrote one file at a path 4,000 names deep (`d/d/.../x.md`, 8 KB, through `/api/tool/write`; a WebDAV path of that length also fits under the 16 KB line limit). The tree was written one level per call, the stack overflowed and the process aborted; 2,000 names passed. (2) Each path kept within 250 names, a writer grew a tree about 5,000 names deep by twenty rounds of copy, remove and rename. Listing, search, the explorer, gc and fsck all held, but when the owner shared that folder and the other project merged the share, the merge walked it one level per call and the host aborted.
+- Hypothesis: real folders nest a few dozen levels at most. A bound on names in a path, checked where paths are split, keeps every edit's own tree writing within it; the places that walk a whole tree or merge it one level per call check how deep they are and stop with an error past the same bound. The copies in (2) stay possible, but walking what they make no longer brings the process down.
+- Change: `worktree::MAX_TREE_DEPTH` (512 names) and `worktree::split_path` refusing paths with more names ("... is nested deeper than 512 names"), so `Put`, `PutGraph`, `Mkdir`, and the targets of `Rename` and `Copy` hold to it. Walks that recurse by depth check it: a share's file list (`share_files`, used by share reads and merges) and `put_entry` refuse past it; the three-way merge (`merge_entry`, used by share merges, proposals and drafts) refuses past it; the view diff (`fragment_view_after`) builds the view again; the live server's path view and text index (`Live::walk`) leave out what lies past it, and its diff says where it stopped. Nothing to configure.
+- Checks: `paths_past_the_depth_bound_are_refused` (tests/worktree.rs: 512 names write; 513 and 100,000 are refused for `Put` and `Mkdir`, and as `Rename` and `Copy` targets) and `a_tree_past_the_depth_bound_is_refused_not_a_crash` (tests/share.rs: a tree 6,000 names deep grown by copies of at most 402 names each; merging a share of it is refused, `share_files` is refused; a tree of 502 names merges and reads back). Without the change the share test aborts with a stack overflow.
+  - The runs, before and after:
+
+  | step (writer of project A, host with A and B) | main 3d206fc | E596 |
+  |---|---|---|
+  | write a file 4,000 names deep | host aborted, B unreachable | refused for that request, B answers |
+  | grow a tree about 5,000 deep by copies, then list, search, gc, fsck | all answered | all answered |
+  | owner shares that folder, B merges the share | host aborted | refused for that request (500 naming the bound), host up |
+
+- Verdict: **kept** (a fix: one tenant's writer could stop every tenant).
+- Not done: the refused merge answers 500, as every kernel error in a share merge does today (`Refused::Store`); a 4xx would need its own `Refused` kind. A copy or rename can still nest a tree past the bound (the target path holds to it, the copied folder's own depth is not measured, which would cost a walk of it on every folder rename); what is past the bound is left out of the live index and refused by merges, not readable through them. Recursions over graph objects (`graph.rs`) were not probed this way.
+- Run: `cargo test --test worktree paths_past` and `cargo test --test share a_tree_past`.
+### E597 edit-growth (one small edit asked a host for gigabytes and stopped it and every tenant on it)
+
+- Branch / parent: exp/597-edit-growth / main 3d206fc
+- Question: found while testing E596: does any tool turn a small request into a much larger allocation, so that a writer of one hosted project, staying under `max-body`, can stop the others?
+- Found (runs against `ikam host` with two projects, the host under a 4 GB address-space limit to stand in for a machine's memory): yes, the `edit` tool with `all: true`. A writer wrote a 200 KB file of one letter, then asked, in a 100 KB request, to replace that letter everywhere with 100,000 letters. The result would be 20 GB; the host tried to allocate 6.5 GB of it, the allocation failed and the process aborted, so the other project stopped answering too. Every other tool's output is bounded by its input or by what is stored.
+- Hypothesis: what an edit adds is known before the new text is built (the number of matches times the growth of each), so one bound on it, checked first, refuses such an edit for that request alone; larger changes still go through `write`, which `max-body` bounds.
+- Change: `mcp::EDIT_GROWTH_MAX` (64 MiB). `edit` counts the matches, works out the bytes the edit would add, and refuses past the bound ("this edit would add N bytes, more than the 67108864 one edit may add; write the new content instead"), leaving the file as it was. The tool's description says so. Nothing to configure.
+- Checks: `an_edit_that_would_grow_a_file_past_the_bound_is_refused` (bin tests, mcp.rs: 1,000 letters edited to 100,000 each is refused with the file unchanged; doubling every letter and then halving them still work).
+  - The runs, before and after:
+
+  | step (writer of project A, host with A and B) | main 3d206fc | E597 |
+  |---|---|---|
+  | write a 200 KB file | written | written |
+  | edit one letter to 100,000 everywhere (100 KB request, 20 GB result) | allocation failed, host aborted, B unreachable | refused for that request (400, "would add 19999800000 bytes"), A and B answer |
+
+- Verdict: **kept** (a fix: one tenant's writer could stop every tenant).
+- Not done: the bound is a constant, not a setting; a host that wants it lower, or per project, would need a config line. Edits within the bound still each build a full copy of the file, so many concurrent edits of large files can still use memory in proportion to file size times callers; `max-store` (E588) bounds what is kept, not what is built in passing.
+- Run: `cargo test --bin ikam an_edit_that_would_grow`.
+### E598 merge-at (two projects with the same folder names could never merge each other's shares)
+
+- Branch / parent: exp/598-merge-at / main 3d206fc
+- Question: found running many tenants on one host at once (four projects, each with an owner, two writers and a reader, each sharing its `pub/` folder with its two neighbours to read and to merge, for 20 to 45 seconds, about 600 requests a second): does the normal pattern of projects taking in each other's shared folders work when they keep their files the same way?
+- Found: everything else held (no leak of a `priv/` marker through any route, no read through a share outside `pub/`, no 5xx, no lost write, fsck clean on every store), but every one of 162 to 216 merges answered 409. A share's files land at the paths they have in the source, so a receiver with its own `pub/note0.md` conflicts on each such file, and there was no way to say where they should go. Projects kept the same way (a `docs/`, a `README.md`, a `site/`) could read each other's shares but never take them in.
+- Hypothesis: the receiver choosing a folder for what a share brings (`from/acme/`) keeps the merge clear of its own files. The import ref already holds the scope as a tree merged three-way against the last import, so putting that tree under the folder is all a merge needs; merging again with another folder moves what came before like any other change.
+- Change: `share::import_share_at(src, share, dst, into, message, opts, at)`; `import_share_with` is `import_share_at` with `at` empty, so nothing changes without it. Path, section, fragment and graph scopes put their paths under `at`; a records scope goes to the project's records and refuses an `at` (`NotMergeable`); an `at` that is not a path (`..`, `.`) is refused. `ikam host`: `POST /from/SOURCE/SHARE/merge?at=FOLDER` (receiver's owner, merge right), 400 for a bad folder or a records share, and the merge commit's message names the folder. Nothing to configure: the receiver chooses per merge, as with `into=` and `lines=1`.
+- Checks: `a_merge_at_a_folder_keeps_clear_of_the_receivers_own_paths` (tests/share.rs: both have `pub/one.md`; at the source's paths a conflict, at `from/a` a clean merge with the receiver's own file kept and no `priv/` or `pubx/`; a second merge there follows the source's change and removal while the receiver's own edit stays; a third at `lib/a` moves the copy; `x/../y` and a records scope refused with nothing written; fsck clean), `section_and_graph_merges_go_under_the_folder` (a section at `from/a/pub/one.md` beside the receiver's own; a graph share at `from/a/g` beside the receiver's own graph `g`), and `a_merge_at_a_folder_keeps_clear_of_the_receivers_own_files` (host: 409 without `at`, 400 for `..`, `x/../y`, `x/./..` and a records share, 200 at `from/a` and again after the source changes).
+  - The runs, before and after (soak, six projects with an owner, two writers and a reader each, 90 s, about 50,000 requests, the owners merging under `from/SOURCE` with E598):
+
+  | | main 3d206fc | E598 |
+  |---|---|---|
+  | merges of a neighbour's `pub/` | 720, all 409 | 719, all 200 |
+  | latency p50 / p99 / max | 15 / 349 / 1053 ms | 16 / 344 / 1055 ms |
+  | leaks, reads outside a scope, 5xx, lost writes | none | none |
+
+- Verdict: **kept** (a capability: a receiver chooses where a share's files go).
+- Not done: a proposal through a share still goes to the source's paths (the source's owner reviews it there); `/from/` reads still name the source's paths; a receiver that wants the share's files at their own paths and its own edits kept still merges with `lines=1` as before.
+- Run: `cargo test --test share merge_at` and `cargo test --test share section_and_graph`; `cargo test --bin ikam a_merge_at`.
+### E600 merge-locks (a share merge held the receiving project while the source finished a long job)
+
+- Branch / parent: exp/600-merge-locks / main 3d206fc
+- Question: on a host with several projects, does one project's long job (a repack, a big search or draw) ever hold up another project's own readers?
+- Found (a run against `ikam host` built from main: project z with 6,000 files, project b with one file and a reader polling it every 50 ms; z's owner starts a repack, and while it runs b's owner merges a one-file share from z): yes. `Host::merge` took the two projects' locks in name order and held the first while it waited for the second. With b before z, b was held for the whole of z's repack, and b's reader waited 102.6 s for one file. With no merge during the repack (the control below), b's reader never waited past 0.01 s. Name order kept two merges from waiting on each other, but at the cost of holding one project idle for as long as the other was busy, and the order depends only on the names.
+- Hypothesis: taking both locks without ever waiting for one while holding the other (wait for one, try the other, and if it is taken let go and wait for that one instead) keeps two opposite merges from deadlocking and leaves the receiver free for its own readers until both are free.
+- Change: `lock_both` in `host.rs` (the classic wait-then-try loop, alternating which lock it waits on); `Host::merge` uses it. Nothing to configure.
+- Result (the same probe, release builds, one run each):
+
+  | | main 3d206fc, merge | E600, merge | E600, no merge (control) |
+  |---|---|---|---|
+  | z's repack | 102.9 s | 104.7 s | 103.4 s |
+  | b's merge from z | 200 after 102.6 s | 200 after 104.5 s | none |
+  | b's reader: reads, longest wait, over 1 s | 50, 102.6 s, 1 | 2,081, 0.24 s, 0 | 2,055, 0.01 s, 0 |
+
+- The 0.24 s with E600 is the merge itself, once z's repack has ended and both projects are held; before, b was held from the moment the merge was asked for.
+- Checks: `a_merge_does_not_hold_the_receiver_while_the_source_is_busy` (host: the test holds c's lock, b's owner merges c's share, b's reader is answered within 5 s, then the merge finishes with 200 and the file is in b; it fails with the old locking) and `merges_in_both_directions_at_once_finish` (a merges b's share and b merges a's, 30 times each at once; each answers 200 or 409 and none hangs). `cargo test --bin ikam` 114 pass, clippy clean.
+- Verdict: **kept** (a fix: one tenant's long job froze another tenant's readers whenever a merge between them was asked for).
+- Not done: the merge still waits for the source's job to end (it needs the source's last commit); a time limit on that wait, with 503, would free the owner who asked. Other places that hold two projects (render-shares, E584, on the day-run branch) lock one project at a time already.
+- Run: `cargo test --bin ikam merge_does_not`, `cargo test --bin ikam merges_in_both`; the probe seeds z with 6,000 files of 700 words, issues a one-file merge share to b, polls b's file every 50 ms as b's reader, starts z's repack, and half a second later has b's owner merge the share.
+### E599 scoped-tokens (a read token meant for one folder read the whole project)
+
+- Branch / parent: exp/599-scoped-tokens / main 3d206fc
+- Question: a host that hands agents and programs a token to one project (E363) should keep projects separate by default and still give scoped access to fine-grained parts of one. E593 held a write token to some paths but left reads project-wide ("the bigger change"). Can a read token be held to a part of a project, a folder, a section of a file, some fragments, a range of records or part of a graph, the way a share holds another project?
+- Found (a probe against `ikam host` built from main: one project with `pub/brief.md` for an agent and `priv/salaries.md`, `priv/plan.md`, and a read token meant for `pub/`): no. The token read `priv/salaries.md` over WebDAV (200), listed `priv/` (207), read `priv/plan.md` through the tools (200), found both private files by a search for their words (200), saw their names in the history (200) and opened the project's pages (200). Nothing in the token's line could say "only `pub/`".
+- Hypothesis: the share read actions (`files`, `read`, `search`, `records`, `content`, `fragment`, `nodes`) already hold a reader to a scope, for every kind of scope, and are tested as the only way between projects. A token whose line names a scope can be served by those actions alone, over the project's own last commit, and refused everything else at one gate before any route. Filtering every page, tool and WebDAV answer instead would leave a gap with each new route.
+- Change (`scope=SCOPE` on a `read` token line, off: a token without it is as before): `tokens::Token::scope`; a scope on a write or owner token is refused when the config is read, as is a scope that is not `KIND:VALUE` with a share's kind. `Host::serve` sends a scoped token's request to `scoped`, after the password, rate and size checks: `GET`/`HEAD /scope/ACTION` builds a share of the project to itself at its last commit (`Live::head`) and answers with the same code as `/from/` (`share_get`, now shared by both), and every other request answers 403. A section is the file as last saved (`Repo::path_at`), so it follows the project's saves. A refusal inside the scope answers 404, as a share's does.
+- Result (the same probe, with `scope=path:pub`):
+
+  | the agent's read token | main 3d206fc | E599, no `scope=` | E599, `scope=path:pub` |
+  |---|---|---|---|
+  | GET `/dav/priv/salaries.md` | 200 | 200 | 403 |
+  | PROPFIND `/dav/priv/` | 207 | 207 | 403 |
+  | tool read `priv/plan.md` | 200 | 200 | 403 |
+  | tool search for the private words | 200, both files | 200, both files | 403 |
+  | tool history, project page | 200, 200 | 200, 200 | 403, 403 |
+  | GET `/scope/files`, `/scope/read?path=pub/brief.md` | 404 | 404 | 200, 200 |
+  | GET `/scope/read?path=priv/plan.md` | 404 | 404 | 404 |
+  | GET `/scope/search?q=PRIVATE` | 404 | 404 | 200, no hits |
+
+- Checks: `a_scoped_token_reads_its_scope_and_nothing_else` (host: a plain read token still reads `priv/`; the scoped one lists, reads and searches `pub/` only; `priv/` and `pub/../priv/` through `/scope/read` 404; WebDAV GET of `priv/` and of `pub/`, `/`, `/api/search`, a tool read, `/shares`, `/from/`, `/scope`, `/scope/propose` 403 or 404 with no private words; PROPFIND, PUT, DELETE, POST and a POST to `/scope/read` 403; the token opens no other project (401); a file saved later shows in `files`; a token held to `section:pub/one.md@0-5` reads those bytes only, follows a save of the file, and refuses another range, the whole file and another file; a write token with `scope=` refused by the config) and `a_scope_holds_only_a_read_token` (tokens: the word parsed, a write or owner token refused, `path:`, `paths:pub`, `:pub` and an empty scope refused).
+- Verdict: **kept as an option**, off by default (`scope=` on a read token line).
+- Not done: a scope for a person's password (a person in the explorer would want pages, which `/scope/` does not draw); a scoped write token (E593's `paths=` holds writes, but reads stay project-wide); ranking (`rank`, E416) through `/scope/`; changing a token's scope without a restart (as for every config line). A scoped token reads the last commit, so a save that waits to be committed shows once it is.
+- Run: `cargo test --bin ikam scoped`, `cargo test --bin ikam a_scope_holds`; the probe reads as a read token with and without `scope=`.
+### E601 reload-auth (taking out a leaked token or password took a restart of every tenant)
+
+- Branch / parent: exp/601-reload-auth / main 3d206fc
+- Question: a host serving several projects hands out passwords and tokens per project (E313, E363). When one leaks, can the project's owner take it out without the other tenants noticing?
+- Found (code and a run against `ikam host` built from main: six projects, one 6,000 files, a reader on each of five other projects every 50 ms and a writer on one every 20 ms, a read token of the first project leaked): a project's users and tokens are read once, when the host starts, so the only way to stop a leaked token is to edit the config and restart the host. The restart (0.37 s here) refused 2 reads of each other tenant and 4 of the writer's edits (no answered edit was lost: a stopping host commits first); it starts every rate over, and a config with a typo does not start at all ("config line 3: a token is ID:HASH", exit 1), so every tenant is down until it is fixed.
+- Hypothesis: the users and tokens can be swapped in place, project by project, while every request reads them once at its start; a watch of the config file in the host's commit thread can do the swap, and refuse a file that would change more than that.
+- Change (`reload-auth SECS`, host line, off): a project's users, tokens and the lines they were read from are one `Access`, held behind a read-write lock and swapped whole; a request takes the current one when it starts. `Host::reload_access(text)` parses the whole file, refuses it unless it names the same projects in the same stores, builds each changed project's `Access` (refusing all on any bad line) and then swaps them; a token whose line is unchanged keeps its rate. `AuthWatch` reads the file every SECS in the commit thread, only acts when its text changed, and logs what it did or why it did not.
+- Result (the same run, one each; `reload-auth 1` with E601, a restart on main):
+
+  | a leaked read token is taken out | main, restart | E601, `reload-auth 1` |
+  |---|---|---|
+  | leaked token refused (401) after | 0.37 s | 0.76 s |
+  | the new token works after | 0.37 s | 0.76 s |
+  | other tenants' reads refused (5 readers, ~100 each) | 2 each | 0 |
+  | the writer's edits refused, answered edits lost | 4, 0 | 0, 0 |
+  | other tenants' longest read | 6 ms | 4 ms |
+  | a config edit that does not parse | the host does not start | refused and logged; the new token still works and the leaked one is still refused |
+
+- Checks: `reload_auth_swaps_users_and_tokens_and_nothing_else` (host: a leaked token reads, is taken out and gets 401; a new token and a new read user work, the user writes nothing and opens no other project; the same text changes nothing; an unchanged rate-limited token keeps its 429; a bad line, a project removed, a project added, a project's store moved are each refused and change nothing; `reload-auth 0` refused) and `reload_auth_reads_the_file_when_it_changes` (the watch reads the file only once its period has passed and only acts when the text changed; a file that does not parse leaves the users as they were). `cargo test --bin ikam` 114 pass, clippy clean.
+- Verdict: **kept as an option**, off by default (`reload-auth SECS`).
+- Not done: other lines (hosts, limits, rates, shares' settings) still take a restart; a reload by signal (SIGHUP stops the host unless `--keep-on-hangup`); an endpoint to reload, which would need an admin above the projects. A request already under way when a token is taken out finishes with it.
+- Run: `cargo test --bin ikam reload_auth`; the run starts the host with six projects, puts a file in each, starts the readers and the writer, takes the token out of the file (and restarts the host on main), polls the leaked and new tokens every 50 ms, writes a broken line, then restarts once more and reads back every answered edit.
+### E602 view-page (the View page's sliders, Preview and "write the sliders into the spec" never ran)
+
+- Branch / parent: exp/602-view-page / main 3d206fc
+- Question: a person opens a View file's page in a hosted project (`view-specs` on) and edits the view: moves a knob or the replay slider, edits the spec and presses Preview, writes the sliders into the spec, saves. Does each of these do what it says?
+- Found (`ikam host` built from main and from the day-run branch, one project with a bar chart view over a CSV; each page's inline scripts checked with `node --check`, then the View page's own scripts run in node against the host with a stub page, pressing each control in turn): no. Every other page's scripts parse, but the View page's second script starts `const VIEW=&quot;views/sales.yaml&quot;;`: the path was escaped for an HTML attribute, and a `<script>` element does not decode character references, so the script is a syntax error and `redraw`, `preview`, `knobsIn` and `sets` are never defined. The sliders, Preview and "Write the sliders into the spec" did nothing; only Save (an attribute handler from the page's other script) ran. With conditional saves (E587, PR #183, on the day-run branch) Save also failed: the page did not pass the version it showed, so `save` sent `If-None-Match: *` for a file that exists and every save of a view was refused as "changed after you opened it".
+- Change (`ui.rs`): `js_in_script` writes a string for use inside `<script>` (JSON with `<`, `>`, `&` and the two line separators escaped as `\u` sequences, so no text can close the element); the View page uses it for `VIEW`. `view_text` returns the file's version with its text, and the page's Save passes it (`save(path, version)`), as the edit page does with E587; on main, where `save` takes only the path, the extra argument is ignored and saves stay as they were. Nothing to configure.
+- Result (the same drive, one run each):
+
+  | control | main 3d206fc / day-run before | E602 |
+  |---|---|---|
+  | page script | syntax error (`Unexpected token '&'`) | parses |
+  | knob y.max to 50 | nothing (`redraw is not defined`) | chart redrawn with 50 |
+  | edit title, Preview | nothing (`preview is not defined`) | edited chart drawn, nothing saved |
+  | Write the sliders into the spec | nothing (`knobsIn is not defined`) | `y.max: 50` written into the text |
+  | Save | main: saved; day-run (E587): refused 412 | saved, then the file page |
+
+- Checks: `script_strings_cannot_leave_the_script` (ui: `</script>`, `<!--`, `&`, quotes and U+2028 come out with none of `<`, `>`, `&` or U+2028, and parse back as the same string) and `view_specs_over_http` now also checks that the page's script starts `const VIEW="views/sales.yaml";` and that Save passes the version the page shows. `cargo test --bin ikam ui::` 3 pass; clippy clean.
+- Verdict: **kept** (a fix: the View page's controls for editing a view did nothing in a browser since E560).
+- Merge note: PR #183 (E587) without this change makes the View page's Save refuse every save; merge this one first or with it.
+- Not done: the other pages' handlers are attributes (where `js` is right) and parse; there is no browser test in the suite, so a page script that does not parse is caught only by the string checks above.
+- Run: `cargo test --bin ikam ui::`; the probe writes `data/s.csv` and `views/sales.yaml` over WebDAV, fetches each page, checks its inline scripts with `node --check`, and runs the View page's scripts in node with `fetch` pointed at the host.
+### E603 view-shares (a View could not draw data another project shares with it)
+
+- Branch / parent: exp/603-view-shares / main 3d206fc
+- Question: one hosted project shares a folder with another (`/shares/issue`, read right, `scope=path:pub`), and the receiving project's owner writes a View over the shared CSV to chart it next to their own data. Does the view draw, and does it stay inside what the share allows?
+- Found (`ikam host` built from main and from the day-run branch, three projects: z shares `pub/` with b; b has a view over `file:share:z/s/pub/data.csv` and one over `file:share:z/s/priv/secret.csv`; c has the first view but no share): no view over a share drew for anyone. The reference parses (`Loc::Share` since E560), but the view reader takes only files of the project's own tree, so every page, SVG, Vega-Lite and Preview answered "is not a file of this tree". A dashboard over shared data could only be made by copying the data in, which leaves a copy that the share's scope, expiry and revoke no longer govern.
+- Change: `viewspec::share_refs` lists the share sources a spec names, and `viewspec::with_shared` hands the view reader, for one call, the bytes a host read for them. On `GET /view` and `POST /api/view` in a project with `view-specs` on, the host reads each named share as `/from` does (the source project's own lock, `checked` for read right to this project, `share_read` inside the share's scope at the share's commit) and passes what it got; anything it could not read is passed as unreadable. The reader draws the bytes keyed by their content (`share:ALIAS/SHARE/PATH`), so a cached drawing changes when the shared data does; outside a host, a share source is refused ("read only on a host"). Nothing is copied into the receiving project, and one message covers no share, a revoked or expired share and a path outside the scope, so a view cannot test whether a file it may not read exists. Nothing to configure: the share is the permission.
+- Result (the probe, one run each):
+
+  | step | main / day-run | E603 |
+  |---|---|---|
+  | b's owner and b's reader open the view | not drawn: "not a file of this tree" | drawn; Vega-Lite values 4, 9 |
+  | b's owner edits the title, Preview | 422, not a file of this tree | drawn |
+  | b's view over `priv/` (outside the scope) | not drawn | not drawn: "not readable through this project's shares" |
+  | c's view over the share to b | not drawn | not drawn, same message |
+  | z changes feb to 12 and commits | (422) | still 4, 9: a share is pinned at its commit |
+  | z issues the share again | (422) | 4, 12 |
+  | z revokes the share | not drawn | not drawn, same message |
+
+- Checks: `views_draw_what_a_share_gives` (host: the reader's Vega-Lite has 9 and not 777, SVG and page draw, Preview works, outside the scope, another project and after revoke are refused with 422 or the error on the page, and b stores no copy of the data) and `share_sources_read_what_a_host_gives` (viewspec: `share_refs`, refused outside a host, an unreadable share, the same points as the same data read locally, a new key for new bytes, nothing kept after the call). `cargo test --release --bin ikam` 114 pass; clippy clean.
+- Verdict: **kept** (a fix: share sources parsed since E560 but were never readable).
+- Merge note: on the day-run branch, the host's per-project request limits (E584) and tenancy checks (E581) apply to `/from` reads; `view_shares` should count its reads the same way when both are merged (a 429 when the source project is throttled).
+- Not done: a share is pinned at the commit it was issued at, so a view over it shows that commit until the share is issued again (as `/from` reads do); a share source is not offered in the view editor's pickers.
+- Run: `cargo test --release --bin ikam share`; the probe writes the two projects' files and views over WebDAV, issues, re-issues and revokes the share, and fetches each view as the owner and a reader of b and as c's owner.
 ### E604 new-view (charting a data file meant writing a View by hand)
 
 - Branch / parent: exp/604-new-view / main 3d206fc
