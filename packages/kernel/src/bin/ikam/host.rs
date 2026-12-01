@@ -1614,15 +1614,28 @@ impl Host {
     fn shared_page(&self, p: &Project, owner: bool) -> Response {
         const LISTED: usize = 200;
         let mut found: Vec<(String, Share, Vec<String>)> = Vec::new();
+        // Listing reads the source's store, so a source that shares with
+        // this project counts the visit against its share rate (E581), as
+        // any read through its shares does; one over the rate is left out.
+        let mut busy: Vec<String> = Vec::new();
         for s in self.projects.values().filter(|s| s.name != p.name) {
             let mut sl = s.live.lock().unwrap();
             let Ok(rows) = sl.repo.shares() else {
                 continue;
             };
-            for share in rows.iter().filter_map(|(_, b)| Share::decode(b)) {
-                if share.to != p.name {
-                    continue;
-                }
+            let to_us: Vec<Share> = rows
+                .iter()
+                .filter_map(|(_, b)| Share::decode(b))
+                .filter(|share| share.to == p.name)
+                .collect();
+            if to_us.is_empty() {
+                continue;
+            }
+            if throttled(s, p).is_some() {
+                busy.push(s.name.clone());
+                continue;
+            }
+            for share in to_us {
                 let Some(share) = checked(&mut sl, s, &share.name, &p.name, Right::Read) else {
                     continue;
                 };
@@ -1647,8 +1660,20 @@ impl Host {
             "<p class=s>Files other projects of this host share with this one, as they were \
              when shared. Chart starts a view here over a data file; nothing is saved until Save.</p>",
         );
-        if found.is_empty() {
+        if found.is_empty() && busy.is_empty() {
             body.push_str("<p>Nothing is shared with this project.</p>");
+        }
+        if !busy.is_empty() {
+            body.push_str(&format!(
+                "<p>Not listed now: shares from {}, past the rate {} for this project. \
+                 Try again in a minute.</p>",
+                http::esc(&busy.join(", ")),
+                if busy.len() == 1 {
+                    "it allows"
+                } else {
+                    "they allow"
+                },
+            ));
         }
         for (src, share, files) in &found {
             let covers = match &share.scope {
@@ -5092,12 +5117,10 @@ mod tests {
         let list = |name: &str| {
             let (st, body) = call("a-owner", "GET", "/shares");
             assert_eq!(st, 200);
-            let row = body
-                .split("},{")
+            body.split("},{")
                 .find(|r| r.contains(&format!("\"name\":\"{name}\"")))
                 .unwrap_or_default()
-                .to_string();
-            row
+                .to_string()
         };
         for (name, scope) in &scopes {
             let row = list(name);
@@ -5156,6 +5179,44 @@ mod tests {
         assert_eq!(call("a-owner", "POST", "/shares/revoke?name=whole").0, 200);
         let (_, page) = call("a-owner", "GET", "/shares/page");
         assert!(!page.contains("data-name=\"whole\""));
+        done(dirs);
+    }
+
+    #[test]
+    fn the_shared_page_counts_each_sources_share_rate() {
+        // Listing what a shares reads a's store, so it takes a's share rate
+        // like any read through a's shares; c shares nothing with b, so a
+        // visit costs c nothing.
+        let (h, dirs) = host_with("sharedrate", "share-rate a 1/m\nshare-rate c 1/m\n");
+        let call = |p: &str, who: &str, method: &str, path: &str| {
+            let r = h.handle(req(
+                method,
+                &format!("{p}.localhost"),
+                Some((who, "pw")),
+                path,
+                b"",
+            ));
+            (r.status, String::from_utf8(r.body).unwrap())
+        };
+        put_files(&h, "a", &[("pub/units.csv", b"region,units\nnorth,4\n")]);
+        let issue = "/shares/issue?name=s&to=b&scope=path:pub&right=read&expires=600";
+        assert_eq!(call("a", "a-owner", "POST", issue).0, 200);
+        let (st, page) = call("b", "b-reader", "GET", "/shared");
+        assert!(
+            st == 200 && page.contains("s from a") && !page.contains("Not listed"),
+            "{st} {page}"
+        );
+        let (st, page) = call("b", "b-reader", "GET", "/shared");
+        assert!(
+            st == 200
+                && page.contains("Not listed now: shares from a,")
+                && !page.contains("units.csv")
+                && !page.contains("Nothing is shared"),
+            "{st} {page}"
+        );
+        // The visit took a's place for b: a read through the share waits too.
+        let read = call("b", "b-reader", "GET", "/from/a/s/files").0;
+        assert_eq!(read, 429);
         done(dirs);
     }
 
