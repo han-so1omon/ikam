@@ -761,3 +761,204 @@ fn kept_as_parts_draws_the_same_bytes_and_writes_less() {
         .to_string();
     assert!(e.contains("keep \"some\" is bytes or parts"), "{e}");
 }
+
+const STYLE_A: &str = "<style>\nbody { color: #1a1a1a; }\n</style>";
+
+fn styled(style: &str, words: &str) -> String {
+    format!(
+        "<!doctype html>\n<html><head>{style}</head><body><h1>{words}</h1><p>One line.</p></body></html>\n"
+    )
+}
+
+#[test]
+fn pages_share_their_design_and_one_edit_to_it_redraws_them_all() {
+    let mut repo = Repo::new(MemStore::default());
+    let mut design = artifacts::Design::default();
+    let c = "<html><head><STYLE type=\"text/css\">\nh1 { color: #333; }\n</STYLE><style>\np { margin: 0; }\n</style></head><body><h1>Gamma</h1></body></html>\n";
+    let pages = [
+        ("a", styled(STYLE_A, "Alpha")),
+        ("b", styled(STYLE_A, "Beta")),
+        ("c", c.to_string()),
+        ("d", "<p>No design here.</p>\n".to_string()),
+    ];
+    let mut nodes = Vec::new();
+    for (name, html) in &pages {
+        nodes.extend(
+            artifacts::decompose_shared(
+                &mut repo,
+                name,
+                &format!("out/{name}.html"),
+                html.as_bytes(),
+                &mut design,
+            )
+            .unwrap(),
+        );
+    }
+    let labels: BTreeSet<String> = nodes.iter().map(|n| n.label.clone()).collect();
+    for l in [
+        "src/design_0",
+        "src/design_1",
+        "src/design_2",
+        "join/a_skeleton",
+        "src/a_skel00",
+        "src/a_skel01",
+        "src/d_skeleton",
+    ] {
+        assert!(labels.contains(l), "{l}: {labels:?}");
+    }
+    assert!(!labels.contains("src/design_3") && !labels.contains("src/a_skeleton"));
+    let root = repo.put_graph(nodes).unwrap();
+    let (d, _) = artifacts::draw(&mut repo, root).unwrap();
+    let read =
+        |repo: &Repo<MemStore>, d: &Drawn, n: &str| repo.read_content(&d.artifacts()[n].1).unwrap();
+    for (name, html) in &pages {
+        assert_eq!(read(&repo, &d, name), html.as_bytes(), "{name}");
+    }
+    // One edit to the shared design: both pages that read it, and no other.
+    let edited = STYLE_A.replace("#1a1a1a", "#202830");
+    let id = repo.put_content(edited.as_bytes()).unwrap().id;
+    let mut edits = BTreeMap::new();
+    edits.insert(
+        "src/design_0".to_string(),
+        Some(Node {
+            label: "src/design_0".into(),
+            target: Target::Content(Arg::Whole(id)),
+            edges: vec![],
+        }),
+    );
+    let root2 = repo.graph_edit(&root, edits).unwrap();
+    let (d2, _) = artifacts::redraw(&mut repo, &d, root2).unwrap();
+    assert_eq!(
+        artifacts::changed(&d, &d2),
+        BTreeSet::from(["a".to_string(), "b".to_string()])
+    );
+    let (full, _) = artifacts::draw(&mut repo, root2).unwrap();
+    assert_eq!(d2.artifacts(), full.artifacts(), "a redraw equals a draw");
+    assert_eq!(read(&repo, &d2, "b"), styled(&edited, "Beta").as_bytes());
+    // A page added later finds the design the graph holds.
+    let mut design = artifacts::Design::of(&repo.graph_nodes(&root2).unwrap());
+    let e = styled(&edited, "Epsilon");
+    let more = artifacts::decompose_shared(&mut repo, "e", "out/e.html", e.as_bytes(), &mut design)
+        .unwrap();
+    assert!(more.iter().all(|n| !n.label.starts_with(artifacts::DESIGN)));
+    let skel = more.iter().find(|n| n.label == "join/e_skeleton").unwrap();
+    assert!(skel.edges.iter().any(|x| x.to == node_key("src/design_0")));
+    let f = styled("<style>\nbody { color: #444; }\n</style>", "Phi");
+    let fresh =
+        artifacts::decompose_shared(&mut repo, "f", "out/f.html", f.as_bytes(), &mut design)
+            .unwrap();
+    assert!(fresh.iter().any(|n| n.label == "src/design_3"));
+}
+
+const CHECKED: &str = "<!doctype html><html><head><style>\nbody { color: #1a1a1a; background-color: #fdfdfd; }\nblockquote { color: #bbb; }\na:hover, #add { color: #0645AD } /* #ffffff */\n@media print { body { color: #000; background: #fff; } }\n</style></head><body><p style=\"color: #777777; background: #777\">x</p><a href=\"#add\">a</a>\n<svg><rect fill=\"#e15759\"/></svg></body></html>\n";
+
+#[test]
+fn design_checks_are_a_node_whose_output_lists_defects() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "design/palette.txt".to_string(),
+        b"ink #1a1a1a\npaper #fdfdfd\nquiet #bbb\nlink #0645ad\nprint #000 #fff\n".to_vec(),
+    );
+    files.insert("site/page.html".to_string(), CHECKED.as_bytes().to_vec());
+    let nodes = "    palette: {from: file:design/palette.txt}\n    page: {from: file:site/page.html}\n    check: {op: design-check, in: [palette, page]}\n";
+    let arts = "    check: {node: check, to: checks/page.txt}\n";
+    let mut p = Project::new(files, spec(nodes, arts));
+    let root = p.lower();
+    let (d, _) = artifacts::draw(&mut p.repo, root).unwrap();
+    assert_eq!(
+        p.artifact(&d, "check"),
+        "4 defects\noff-system #777777 (2 uses)\noff-system #e15759 (1 use)\ncontrast 1.89 < 4.50: blockquote (#bbbbbb on #fdfdfd)\ncontrast 1.00 < 4.50: [style] (#777777 on #777777)\n"
+    );
+    // The palette takes the two colours: only the check changes.
+    p.edit(
+        "design/palette.txt",
+        "link",
+        "grey #777777 red #e15759\nlink",
+    );
+    let (d2, _) = step(&mut p, &d, &["check"]);
+    assert_eq!(
+        p.artifact(&d2, "check"),
+        "2 defects\ncontrast 1.89 < 4.50: blockquote (#bbbbbb on #fdfdfd)\ncontrast 1.00 < 4.50: [style] (#777777 on #777777)\n"
+    );
+    // The page fixed: no defects.
+    p.edit("site/page.html", "color: #bbb", "color: #1a1a1a");
+    p.edit("site/page.html", "background: #777", "background: #fdfdfd");
+    let (d3, _) = step(&mut p, &d2, &["check"]);
+    // #777777 on the page's paper is 4.40, just short of AA.
+    assert_eq!(
+        p.artifact(&d3, "check"),
+        "1 defect\ncontrast 4.40 < 4.50: [style] (#777777 on #fdfdfd)\n"
+    );
+    p.edit("site/page.html", "color: #777777", "color: #1a1a1a");
+    let (d4, _) = step(&mut p, &d3, &["check"]);
+    assert_eq!(p.artifact(&d4, "check"), "0 defects\n");
+}
+
+#[test]
+fn hand_edits_to_a_decomposed_page_go_back_into_its_fragments() {
+    let mut repo = Repo::new(MemStore::default());
+    let mut design = artifacts::Design::default();
+    let a = styled(STYLE_A, "Alpha");
+    let b = styled(STYLE_A, "Beta");
+    let c = "<html><body><h1>Gamma</h1>\n<p>Two lines.</p></body></html>\n";
+    let mut nodes = Vec::new();
+    for (name, html) in [("a", &a), ("b", &b)] {
+        nodes.extend(
+            artifacts::decompose_shared(
+                &mut repo,
+                name,
+                &format!("out/{name}.html"),
+                html.as_bytes(),
+                &mut design,
+            )
+            .unwrap(),
+        );
+    }
+    nodes.extend(artifacts::decompose(&mut repo, "c", "out/c.html", c.as_bytes()).unwrap());
+    let root = repo.put_graph(nodes).unwrap();
+    let (d, _) = artifacts::draw(&mut repo, root).unwrap();
+    let read =
+        |repo: &Repo<MemStore>, d: &Drawn, n: &str| repo.read_content(&d.artifacts()[n].1).unwrap();
+    // Words and layout changed by hand on a page whose design is shared.
+    let hand = a
+        .replace("Alpha", "Alpha (draft)")
+        .replace("<h1>", "<h1 class=\"wide\">");
+    let edits = artifacts::absorb(&mut repo, &root, &d, "a", hand.as_bytes()).unwrap();
+    let labels: BTreeSet<String> = edits.keys().cloned().collect();
+    assert_eq!(
+        labels,
+        BTreeSet::from(["src/a_skel01".to_string(), "src/a_t0000".to_string()])
+    );
+    let root2 = repo.graph_edit(&root, edits).unwrap();
+    let (d2, _) = artifacts::redraw(&mut repo, &d, root2).unwrap();
+    assert_eq!(read(&repo, &d2, "a"), hand.as_bytes());
+    assert_eq!(
+        artifacts::changed(&d, &d2),
+        BTreeSet::from(["a".to_string()])
+    );
+    // A plain decomposed page: its skeleton and a line of words.
+    let hand_c = c
+        .replace("Two lines.", "Two lines, edited.")
+        .replace("<body>", "<body class=\"x\">");
+    let edits = artifacts::absorb(&mut repo, &root2, &d2, "c", hand_c.as_bytes()).unwrap();
+    assert!(
+        edits.contains_key("src/c_skeleton") && edits.contains_key("src/c_t0001"),
+        "{edits:?}"
+    );
+    let root3 = repo.graph_edit(&root2, edits).unwrap();
+    let (d3, _) = artifacts::redraw(&mut repo, &d2, root3).unwrap();
+    assert_eq!(read(&repo, &d3, "c"), hand_c.as_bytes());
+    // Not taken back: a shared stylesheet, a new line of words, a page
+    // that is no longer markup, and an artifact that is not a page.
+    let style = a.replace("#1a1a1a", "#000000");
+    let e = artifacts::absorb(&mut repo, &root, &d, "a", style.as_bytes()).unwrap_err();
+    assert!(e.to_string().contains("src/design_0"), "{e}");
+    let more = a.replace("<p>One line.</p>", "<p>One line.</p><p>And another.</p>");
+    let e = artifacts::absorb(&mut repo, &root, &d, "a", more.as_bytes()).unwrap_err();
+    assert!(e.to_string().contains("runs"), "{e}");
+    assert!(artifacts::absorb(&mut repo, &root, &d, "a", b"plain words\n").is_err());
+    let (mut p, pd) = project();
+    let proot = pd.root().unwrap();
+    let e = artifacts::absorb(&mut p.repo, &proot, &pd, "report", b"<main>x</main>\n").unwrap_err();
+    assert!(e.to_string().contains("not a decomposed page"), "{e}");
+}
