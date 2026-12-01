@@ -1062,7 +1062,12 @@ fn one_slash(path: &str) -> String {
 /// projects it opens.
 const SHARED_PAGE_WAIT: Duration = Duration::from_millis(500);
 
-/// E612: `m` locked, or `None` if another call still holds it at `until`.
+/// E613: how long the list of shares issued to a project waits, in all,
+/// for the other projects it opens.
+const INBOUND_WAIT: Duration = Duration::from_millis(500);
+
+/// E612, E613: `m` locked, or `None` if another call still holds it at
+/// `until`.
 fn lock_until<T>(m: &Mutex<T>, until: std::time::Instant) -> Option<std::sync::MutexGuard<'_, T>> {
     loop {
         match m.try_lock() {
@@ -2130,10 +2135,21 @@ impl Host {
 
     /// E582: the shares other projects issued to `p` that it may use now.
     /// Each source is locked in turn, never two at once.
+    ///
+    /// E613: every other project is opened, so one held by a long job (a
+    /// repack, a commit) would hold this answer until the job ends, though
+    /// it may share nothing with `p`. The other projects get
+    /// `INBOUND_WAIT` in all; if one is still busy the answer is 503 with
+    /// `Retry-After`, naming no project, rather than a list that silently
+    /// leaves its shares out.
     fn inbound(&self, p: &Project) -> Response {
+        let until = std::time::Instant::now() + INBOUND_WAIT;
         let mut out = Vec::new();
         for s in self.projects.values().filter(|s| s.name != p.name) {
-            let mut sl = s.live.lock().unwrap();
+            let Some(mut sl) = lock_until(&s.live, until) else {
+                return Response::text(503, "another project is busy; try again shortly")
+                    .with("Retry-After", "5");
+            };
             let rows = match sl.repo.shares() {
                 Ok(r) => r,
                 Err(e) => return Response::text(500, e.to_string()),
@@ -5933,6 +5949,60 @@ mod tests {
             h.projects["b"].live.lock().unwrap().max_store = None;
             assert_eq!(post("b.localhost", OB, &merge).status, 200, "{name}");
         }
+        done(dirs);
+    }
+
+    #[test]
+    fn the_shares_in_list_does_not_wait_for_a_busy_project() {
+        // E613: c is held by a long job; b's list of shares issued to it
+        // answers soon, as 503 with Retry-After and no project named, and
+        // lists a's share again once c is free.
+        let (h, dirs) = host_with("inboundbusy", "");
+        let post =
+            |host: &str, who, path: &str, body: &[u8]| h.handle(req("POST", host, who, path, body));
+        let get = |host: &str, who, path: &str| h.handle(req("GET", host, who, path, b""));
+        let text = |r: Response| (r.status, String::from_utf8_lossy(&r.body).into_owned());
+        let b = Some(("b-reader", "pw"));
+        let issue = "/shares/issue?name=s&to=b&scope=path:pub&right=read&expires=600";
+        assert_eq!(
+            post("a.localhost", Some(("a-owner", "pw")), issue, b"").status,
+            200
+        );
+        let (st, list) = text(get("b.localhost", b, "/from/"));
+        assert!(
+            st == 200 && list.contains(r#""from":"a","name":"s""#),
+            "{st} {list}"
+        );
+        let held = std::sync::Barrier::new(2);
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                let _job = h.projects["c"].live.lock().unwrap();
+                held.wait();
+                std::thread::sleep(Duration::from_secs(3));
+            });
+            held.wait();
+            let t0 = std::time::Instant::now();
+            let r = get("b.localhost", b, "/from/");
+            let took = t0.elapsed();
+            assert!(took < Duration::from_secs(2), "{took:?}");
+            assert!(
+                r.headers
+                    .iter()
+                    .any(|(k, v)| k == "Retry-After" && v == "5"),
+                "{:?}",
+                r.headers
+            );
+            let (st, body) = text(r);
+            assert!(
+                st == 503 && body == "another project is busy; try again shortly",
+                "{st} {body}"
+            );
+        });
+        let (st, list) = text(get("b.localhost", b, "/from/"));
+        assert!(
+            st == 200 && list.contains(r#""from":"a","name":"s""#),
+            "{st} {list}"
+        );
         done(dirs);
     }
 
