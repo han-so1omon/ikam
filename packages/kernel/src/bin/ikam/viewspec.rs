@@ -57,6 +57,12 @@
 //! new view over it, a first spec from its columns (`starter`) drawn and
 //! open in the editor, saved only when Save is pressed.
 //!
+//! A `Design` has a page of its own (E606, `/design?path=P`): its tokens
+//! as drawn, after `use` and `css.from`, with swatches, and the views of
+//! the tree that draw with it (as their `design`, or through a design that
+//! uses it). Unsaved text of the design is drawn in those views with
+//! `with_draft`, so a change that breaks them is seen before it is saved.
+//!
 //! The same spec, the same input bytes and the same frame give the same SVG
 //! bytes; the render key is the content id of the spec's canonical text,
 //! each input's content id and the frame, so a stored drawing can be named
@@ -421,13 +427,100 @@ fn texts_of(v: &Value) -> Vec<String> {
     }
 }
 
+/// E606: one design token as a Design at a path draws it.
+pub struct Token {
+    pub key: String,
+    /// The value as text (a list joined with ", ").
+    pub value: String,
+    /// The colors in it, checked as a design's colors are, for swatches.
+    pub colors: Vec<String>,
+    /// Set by the design (or a design it uses), not the default.
+    pub set: bool,
+}
+
+/// E606: the tokens the Design at `path` draws with, after its `use` and
+/// `css.from`, in key order; the design's own error if it does not load.
+pub fn design_tokens(live: &mut Live, path: &str) -> Result<Vec<Token>, String> {
+    let r = Ref {
+        kind: RefKind::File,
+        loc: Loc::Path {
+            path: norm(path),
+            rev: None,
+        },
+    };
+    let mut d = Design::new();
+    load_design(live, &r, 0, &mut d, &mut Vec::new())?;
+    let base = Design::new();
+    Ok(d.tokens
+        .iter()
+        .map(|(k, v)| Token {
+            key: k.clone(),
+            value: match v {
+                Value::Num(n) => plain(*n),
+                Value::Bool(b) => b.to_string(),
+                v => texts_of(v).join(", "),
+            },
+            colors: if k.starts_with("color.") || k == "palette" {
+                texts_of(v)
+            } else {
+                Vec::new()
+            },
+            set: base.tokens.get(k) != Some(v),
+        })
+        .collect())
+}
+
+/// E606: whether the View `text` draws with the Design at `path`: as its
+/// `design`, or used by that design (through `use`, 8 deep), read in this
+/// tree.
+pub fn uses_design(live: &mut Live, text: &str, path: &str) -> bool {
+    let target = norm(path);
+    let Ok(spec) = Spec::parse(text) else {
+        return false;
+    };
+    let Some(Value::Ref(r)) = spec.entries.get("design") else {
+        return false;
+    };
+    let mut todo = vec![(r.clone(), 0)];
+    let mut seen = BTreeSet::new();
+    while let Some((r, depth)) = todo.pop() {
+        let Loc::Path { path, rev: None } = &r.loc else {
+            continue;
+        };
+        let p = norm(path);
+        if p == target {
+            return true;
+        }
+        if depth >= MAX_USE || !seen.insert(p) {
+            continue;
+        }
+        let Ok((bytes, ..)) = read_file(live, &r, "design") else {
+            continue;
+        };
+        if let Ok(d) = Spec::parse(&String::from_utf8_lossy(&bytes)) {
+            todo.extend(d.uses.into_iter().map(|u| (u, depth + 1)));
+        }
+    }
+    false
+}
+
+/// Whether these bytes are a `Design` spec (for a "design" link, E606).
+pub fn is_design(bytes: &[u8]) -> bool {
+    is_kind(bytes, "Design")
+}
+
 /// Whether these bytes are a `View` spec (for a "draw" link).
 pub fn is_view(bytes: &[u8]) -> bool {
+    is_kind(bytes, "View")
+}
+
+fn is_kind(bytes: &[u8], kind: &str) -> bool {
     let head = &bytes[..bytes.len().min(4096)];
     let Ok(t) = std::str::from_utf8(head) else {
         return false;
     };
-    t.starts_with("apiVersion: ikam/v1") && t.lines().any(|l| l.trim_end() == "kind: View")
+    t.starts_with("apiVersion: ikam/v1")
+        && t.lines().any(|l| l.trim_end() == format!("kind: {kind}"))
 }
 
 // ---- design -------------------------------------------------------------
@@ -988,6 +1081,26 @@ pub fn share_closure(
     out
 }
 
+thread_local! {
+    /// E606: unsaved text read in place of one file, for one call.
+    static DRAFT: RefCell<Option<(String, Vec<u8>)>> = const { RefCell::new(None) };
+}
+
+/// E606: run `f` with `bytes` read in place of the file at `path` (which
+/// need not exist yet), so a design's unsaved text is drawn in the views
+/// that use it. Only `file:PATH` references see it; nothing is written.
+pub fn with_draft<R>(path: &str, bytes: Vec<u8>, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<(String, Vec<u8>)>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            DRAFT.with(|d| *d.borrow_mut() = prev);
+        }
+    }
+    let _reset = Reset(DRAFT.with(|d| d.borrow_mut().replace((norm(path), bytes))));
+    f()
+}
+
 /// A file a reference names in the served tree: its bytes, content id and
 /// path (a `share:` source's ref, E603).
 fn read_file(live: &mut Live, r: &Ref, what: &str) -> Result<(Vec<u8>, Id, String), String> {
@@ -1009,6 +1122,16 @@ fn read_file(live: &mut Live, r: &Ref, what: &str) -> Result<(Vec<u8>, Id, Strin
         }
         (RefKind::File, Loc::Path { path, rev: None }) => {
             let path = norm(path);
+            let draft = DRAFT.with(|d| {
+                d.borrow()
+                    .as_ref()
+                    .filter(|(p, _)| *p == path)
+                    .map(|(_, b)| b.clone())
+            });
+            if let Some(b) = draft {
+                let id = Id::of_content(&b);
+                return Ok((b, id, path));
+            }
             match live.stat(&path)? {
                 Some((Kind::File, id)) => Ok((live.read(&id)?.to_vec(), id, path)),
                 Some(_) => Err(format!("{what}: {path} is a folder")),
@@ -3787,6 +3910,60 @@ mod tests {
         };
         let (local, r) = (file("designs/mine.yaml"), file("designs/tokens.css"));
         assert_eq!(rebase(&local, &r).unwrap(), r);
+    }
+
+    #[test]
+    fn designs_list_their_tokens_and_draw_drafts() {
+        // E606: a design's tokens as drawn, which views use it (also
+        // through another design), and its unsaved text drawn in them.
+        let lab = "apiVersion: ikam/v1\nkind: Design\nmetadata:\n  name: lab\nspec:\n  \
+            css.from: file:designs/tokens.css\n  css.palette: [\"--chart-1\", \"--chart-2\"]\n";
+        let report = "apiVersion: ikam/v1\nkind: Design\nmetadata:\n  name: report\nspec:\n  \
+            use: file:designs/lab.yaml\n  font.size: 15\n";
+        let mut l = live(
+            "design-page",
+            &[
+                ("data/curves.tsv", CURVES),
+                ("designs/lab.yaml", lab),
+                ("designs/report.yaml", report),
+                (
+                    "designs/tokens.css",
+                    ":root { --chart-1: #0b6e4f; --chart-2: #c2410c; }\n",
+                ),
+            ],
+        );
+        let tokens = design_tokens(&mut l, "designs/report.yaml").unwrap();
+        let get = |k: &str| tokens.iter().find(|t| t.key == k).unwrap();
+        assert_eq!(get("palette").colors, ["#0b6e4f", "#c2410c"]);
+        assert!(get("palette").set && get("font.size").set && get("font.size").value == "15");
+        assert!(!get("grid.show").set);
+        let with =
+            |d: &str| VIEW.replace("  mark: line", &format!("  design: file:{d}\n  mark: line"));
+        let view = with("designs/report.yaml");
+        assert!(uses_design(&mut l, &view, "designs/lab.yaml"));
+        assert!(uses_design(&mut l, &view, "./designs/report.yaml"));
+        assert!(!uses_design(&mut l, &view, "designs/tokens.css"));
+        assert!(!uses_design(&mut l, VIEW, "designs/lab.yaml"));
+        // A draft of lab is drawn in the view, through report; then gone.
+        let draft = lab.replace(
+            "css.palette: [\"--chart-1\", \"--chart-2\"]",
+            "palette: [\"#1d4ed8\", \"#c2410c\"]",
+        );
+        let d = with_draft("designs/lab.yaml", draft.into(), || {
+            draw(&mut l, &view, &[], None).unwrap()
+        });
+        assert!(d.svg.contains("stroke=\"#1d4ed8\"") && !d.svg.contains("#0b6e4f"));
+        let after = draw(&mut l, &view, &[], None).unwrap();
+        assert!(after.svg.contains("stroke=\"#0b6e4f\"") && after.key != d.key);
+        // A design that does not load says why.
+        let typo = lab.replace("--chart-2", "--chart-9");
+        let e = with_draft("designs/lab.yaml", typo.into(), || {
+            design_tokens(&mut l, "designs/lab.yaml").err().unwrap()
+        });
+        assert!(e.contains("no --chart-9"), "{e}");
+        assert!(
+            is_design(lab.as_bytes()) && !is_design(VIEW.as_bytes()) && !is_view(lab.as_bytes())
+        );
     }
 
     #[test]

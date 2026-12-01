@@ -11823,3 +11823,25 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Merge note: contains E603's commit (PR #200) and replaces its `share_refs`; open after #200 or with it. On the day-run branch, `view_shares` calls `throttled` (E581/E584) before each read; with E605 that goes in the `shared` closure.
 - Not done: a share is pinned at its commit, so a design change shows in other projects when the share is issued again; the View editor does not list shared designs to pick from.
 - Run: `cargo test --release --bin ikam designs`; the probe writes the three projects' files over WebDAV, issues, re-issues and revokes the share, and fetches each view's SVG as the owner.
+### E606 design-page (a design change was seen only by opening each view, after Save)
+
+- Branch / parent: exp/606-design-page / main 3d206fc
+- Question: a project keeps a brand design (a Design with its colors in a CSS file) that several views use, some through a report design that `use:`s it. A person changes the brand colors. Can they see what changes, and catch a mistake, before saving?
+- Found (`ikam host` built from the day-run branch; one project, a brand design, a report design using it, six views, five of them drawn with the brand through one design or the other): no. A Design file's page offers only "edit" (plain text, no preview); `/design` does not exist; nothing in the project says which views use a design. A one-character typo in a CSS property name, saved, made 5 of the 6 views answer 422, and a person found that out only by opening each view after the save.
+- Change: with `view-specs` on, a Design file's page links to "design", `/design?path=P`: the tokens the design draws with after its `use` and `css.from`, each with swatches for colors and the palette and whether the design or the default set it; then the views of the project that draw with it (as their `design`, or through a design that uses it, 8 deep), the first 8 drawn and the rest listed. "Change it" holds the text with Preview and Save. Preview posts the text to `POST /api/design?path=P` (needs `X-Ikam`, as the View preview does), which draws the same page with the text read in place of the file (`viewspec::with_draft`, for that one call; it also works for a design not saved yet) and writes nothing; a design that does not load says why, and the page counts the views that do not draw. Save writes through WebDAV with the person's own rights and sends `If-Match` with the version it showed, so with E587 a change made meanwhile is not overwritten. Colors on the page are the ones the design checks before drawing, escaped. Nothing to configure beyond `view-specs`.
+- Result (the probe, one run each, data of 398 rows per view):
+
+  | step | main / day-run | E606 |
+  |---|---|---|
+  | the brand design's page | "edit" only | "design" and "edit" |
+  | `/design?path=designs/brand.yaml` | 404 | 200 in 4 ms: 9 swatches, 5 views listed and drawn |
+  | Preview a typo in a CSS name | (no preview; save it and 5 of 6 views answer 422) | "5 of the views drawn do not draw", nothing saved |
+  | Preview new palette | | 5 views drawn in the new color, 9 ms |
+  | Save | | saved (WebDAV, owner) |
+  | a second Save from the same page after the first | | overwrote on main; refused with E587 (day-run) |
+
+- Checks: `designs_list_their_tokens_and_draw_drafts` (viewspec: tokens after `use` and `css.from`, set or default; `uses_design` directly and through another design; a draft drawn through a design that uses it and gone after the call; a design that does not load says why) and `a_design_page_shows_its_tokens_and_views` (ui: no link or page with views off, the link only on Design files, the views that use it and not others, the version it shows, 422 and 404, Preview needs `X-Ikam`, draws the text in both views, counts the views that do not draw, refuses a non-Design, writes nothing). `cargo test --release --bin ikam` 114 pass; clippy clean.
+- Verdict: **kept** (a page to manage, edit and preview a design across the views it changes, where there was none).
+- Merge note: with E603 and E605 (PRs #200, #202) the page draws views over shares and shared designs only on `ikam host`, where `view_shares` reads them for `GET /view` and `POST /api/view`; `/design` and `POST /api/design` need the same: the host reads the share closure of each view the page draws, with the draft in place of the design for a preview, each shared file once per request (done on the day-run branch). Without that, a listed view that draws over a share shows the "read only on a host" error on the design page. The page script puts nothing in a script literal, so it is not affected by the E602 bug.
+- Not done: the page lists views in this project only (other projects that use a shared design are not shown to the source, by design); it does not show the views' differences side by side, before and after.
+- Run: `cargo test --release --bin ikam design`; the probe writes the files over WebDAV, opens the design page, runs its script in node (Preview a typo, Preview a new palette, Save, a stale Save), and saves the typo to count the views that break.
