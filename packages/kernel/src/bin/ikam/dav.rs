@@ -63,6 +63,13 @@ pub fn handle(live: &mut Live, req: &Request) -> Response {
     {
         return Response::text(507, FULL);
     }
+    if matches!(req.method.as_str(), "PUT" | "DELETE" | "MOVE" | "COPY") {
+        match precondition(live, req, &path) {
+            Ok(Some(refused)) => return refused,
+            Ok(None) => {}
+            Err(e) => return Response::text(500, e),
+        }
+    }
     let r = match req.method.as_str() {
         "OPTIONS" => Ok(Response::new(200)
             .with("DAV", "1, 2")
@@ -86,7 +93,15 @@ pub fn handle(live: &mut Live, req: &Request) -> Response {
         }
         _ => Ok(Response::new(405)),
     };
-    r.unwrap_or_else(|e| Response::text(500, e))
+    r.unwrap_or_else(|e| {
+        // E593: a write outside the caller's paths is forbidden, not a fault.
+        let status = if e.starts_with(crate::live::OUTSIDE) {
+            403
+        } else {
+            500
+        };
+        Response::text(status, e)
+    })
 }
 
 enum Node {
@@ -104,6 +119,53 @@ fn node(live: &mut Live, path: &str) -> Result<Option<Node>, String> {
         Some((Kind::File, id)) => Some(Node::File(id, live.size(&id)?)),
         _ => None,
     })
+}
+
+/// What a client sees when a write's condition fails (E587).
+pub const STALE: &str =
+    "this file changed after your copy was read, so nothing was written; read it again";
+
+/// E587: whether anything is at `path`, and the entity tag a GET of it
+/// serves (unquoted; a folder has none).
+fn current(live: &mut Live, path: &str) -> Result<(bool, Option<String>), String> {
+    Ok(match node(live, path)? {
+        None => (false, None),
+        Some(Node::Dir) => (true, None),
+        Some(Node::File(id, _)) => (true, Some(id.to_hex())),
+        Some(Node::Junk(..)) => (true, Some("junk".into())),
+    })
+}
+
+/// E587: a write's `If-Match` and `If-None-Match` (RFC 9110, 13.1.1 and
+/// 13.1.2). A failed condition is a 412 and nothing changes, so a save made
+/// from a copy that someone has since changed is refused rather than
+/// written over theirs. `If-Match` compares tags strongly, `If-None-Match`
+/// weakly; `*` matches anything that is there. Requests without either
+/// header are untouched. The check and the write happen under the same
+/// hold on the project, so nothing can change between them.
+fn precondition(live: &mut Live, req: &Request, path: &str) -> Result<Option<Response>, String> {
+    let (if_match, if_none) = (req.header("if-match"), req.header("if-none-match"));
+    if if_match.is_none() && if_none.is_none() {
+        return Ok(None);
+    }
+    let (exists, tag) = current(live, path)?;
+    let named = |list: &str, weak: bool| {
+        list.split(',').map(str::trim).any(|t| {
+            if t == "*" {
+                return exists;
+            }
+            let t = if weak {
+                t.strip_prefix("W/").unwrap_or(t)
+            } else {
+                t
+            };
+            let t = t.strip_prefix('"').and_then(|t| t.strip_suffix('"'));
+            t.is_some() && t == tag.as_deref()
+        })
+    };
+    let failed =
+        if_match.is_some_and(|l| !named(l, false)) || if_none.is_some_and(|l| named(l, true));
+    Ok(failed.then(|| Response::text(412, STALE)))
 }
 
 fn is_dir(live: &mut Live, path: &str) -> Result<bool, String> {
@@ -569,6 +631,124 @@ mod tests {
             204
         );
         assert_eq!(handle(&mut l, &req("PROPFIND", "/dav/", b"")).status, 207);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// E587: a write sent with `If-Match` or `If-None-Match` is refused
+    /// with 412 when its condition fails, so an edit made from a copy that
+    /// someone has since changed does not write over theirs.
+    #[test]
+    fn conditional_writes_refuse_a_stale_copy() {
+        let dir = std::env::temp_dir().join(format!("ikam-dav-cond-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut l = Live::open(dir.to_str().unwrap(), "main").unwrap();
+        let with = |method: &str, path: &str, body: &[u8], h: &[(&str, &str)]| {
+            let mut r = req(method, path, body);
+            for (k, v) in h {
+                r.headers.push(((*k).into(), (*v).into()));
+            }
+            r
+        };
+        let tag = |r: &Response| {
+            r.headers
+                .iter()
+                .find(|(k, _)| k == "ETag")
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        let body = |l: &mut Live, p: &str| handle(l, &req("GET", p, b"")).body;
+        let one = tag(&handle(&mut l, &req("PUT", "/dav/a.txt", b"one")));
+        // Two people open the same file; the first saves.
+        let r = handle(
+            &mut l,
+            &with("PUT", "/dav/a.txt", b"two", &[("If-Match", &one)]),
+        );
+        assert_eq!(r.status, 204);
+        let two = tag(&r);
+        assert_eq!(tag(&handle(&mut l, &req("GET", "/dav/a.txt", b""))), two);
+        // The second saves from the copy they opened: refused, theirs kept.
+        let r = handle(
+            &mut l,
+            &with("PUT", "/dav/a.txt", b"three", &[("If-Match", &one)]),
+        );
+        assert_eq!(r.status, 412);
+        assert_eq!(body(&mut l, "/dav/a.txt"), b"two");
+        // A list naming the current tag, and `*` on a file that is there.
+        let list = format!("{one}, {two}");
+        let r = handle(
+            &mut l,
+            &with("PUT", "/dav/a.txt", b"four", &[("If-Match", &list)]),
+        );
+        assert_eq!(r.status, 204);
+        let four = tag(&r);
+        let r = handle(
+            &mut l,
+            &with("PUT", "/dav/a.txt", b"five", &[("If-Match", "*")]),
+        );
+        assert_eq!(r.status, 204);
+        let five = tag(&r);
+        // If-Match compares strongly: a weak tag never matches.
+        let weak = format!("W/{five}");
+        let r = handle(
+            &mut l,
+            &with("PUT", "/dav/a.txt", b"x", &[("If-Match", &weak)]),
+        );
+        assert_eq!(r.status, 412);
+        // `If-Match: *` on a missing file, and `If-None-Match: *` (create
+        // only) on one that is there, are refused; on a new file it creates.
+        let r = handle(
+            &mut l,
+            &with("PUT", "/dav/b.txt", b"b", &[("If-Match", "*")]),
+        );
+        assert_eq!(r.status, 412);
+        assert_eq!(handle(&mut l, &req("GET", "/dav/b.txt", b"")).status, 404);
+        let r = handle(
+            &mut l,
+            &with("PUT", "/dav/a.txt", b"", &[("If-None-Match", "*")]),
+        );
+        assert_eq!(r.status, 412);
+        assert_eq!(body(&mut l, "/dav/a.txt"), b"five");
+        let r = handle(
+            &mut l,
+            &with("PUT", "/dav/c.txt", b"c", &[("If-None-Match", "*")]),
+        );
+        assert_eq!(r.status, 201);
+        // If-None-Match with the current tag (weakly) refuses a write.
+        let r = handle(
+            &mut l,
+            &with("PUT", "/dav/a.txt", b"y", &[("If-None-Match", &weak)]),
+        );
+        assert_eq!(r.status, 412);
+        let r = handle(
+            &mut l,
+            &with("PUT", "/dav/a.txt", b"six", &[("If-None-Match", &four)]),
+        );
+        assert_eq!(r.status, 204);
+        let six = tag(&r);
+        // Deletes and moves from a stale copy are refused too.
+        let r = handle(
+            &mut l,
+            &with("DELETE", "/dav/a.txt", b"", &[("If-Match", &five)]),
+        );
+        assert_eq!(r.status, 412);
+        let r = handle(
+            &mut l,
+            &with(
+                "MOVE",
+                "/dav/a.txt",
+                b"",
+                &[("If-Match", &five), ("Destination", "/dav/d.txt")],
+            ),
+        );
+        assert_eq!(r.status, 412);
+        assert_eq!(body(&mut l, "/dav/a.txt"), b"six");
+        let r = handle(
+            &mut l,
+            &with("DELETE", "/dav/a.txt", b"", &[("If-Match", &six)]),
+        );
+        assert_eq!(r.status, 204);
+        // Without a condition a write is as before.
+        assert_eq!(handle(&mut l, &req("PUT", "/dav/c.txt", b"c2")).status, 204);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -345,6 +345,30 @@ impl<S: Store> Repo<S> {
         self.db_prefix(&db, "share/", usize::MAX, false)
     }
 
+    /// E582: the proposals waiting in this (the source) project: each
+    /// share's name and the head of its `proposals/<share>` ref.
+    pub fn share_proposals(&self) -> Result<Vec<(String, Id)>, Error> {
+        Ok(self
+            .store
+            .refs()?
+            .into_iter()
+            .filter_map(|(n, id)| Some((n.strip_prefix("proposals/")?.to_string(), id)))
+            .collect())
+    }
+
+    /// E582: delete the proposal ref of share `name`, as the owner's no;
+    /// false if there is none. Its objects stay until the next `gc`.
+    pub fn share_reject(&mut self, name: &str) -> Result<bool, Error> {
+        let refname = format!("proposals/{name}");
+        match self.store.get_ref(&refname)? {
+            Some(head) => {
+                self.store.delete_ref(&refname, head)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     /// The logged share named `name`, if it has not been revoked.
     pub fn share_named(&mut self, name: &str) -> Result<Option<Share>, Error> {
         let db = self.shares_db()?;
@@ -384,6 +408,13 @@ impl<S: Store> Repo<S> {
         if ok { Ok(()) } else { Err(Refused::Right) }
     }
 
+    /// The entry at `path` in commit `commit`, if there is one (E599: a
+    /// scoped token reads a section of a file as the project last saved it).
+    pub fn path_at(&self, commit: &Id, path: &str) -> Result<Option<(Kind, Id)>, Error> {
+        let root = self.tree_at(commit)?;
+        self.entry(root, path)
+    }
+
     fn tree_at(&self, commit: &Id) -> Result<Id, Error> {
         match self.get(commit)? {
             Object::Commit(c) => Ok(c.tree),
@@ -407,6 +438,11 @@ impl<S: Store> Repo<S> {
     }
 
     fn files_under(&self, id: Id, at: &str, out: &mut Vec<(String, Id)>) -> Result<(), Error> {
+        // E596: a tree grown past the bound (by copies) is refused here,
+        // one level per call, before the stack runs out.
+        if crate::worktree::depth_of(at) >= crate::worktree::MAX_TREE_DEPTH {
+            return Err(crate::worktree::too_deep(at));
+        }
         let Object::Tree(entries) = self.get(&id)? else {
             return Ok(());
         };
@@ -547,6 +583,39 @@ impl<S: Store> Repo<S> {
     pub fn share_fragment(&self, share: &Share, id: &Id) -> Result<Vec<u8>, Refused> {
         match &share.scope {
             Scope::Fragments(ids) if ids.contains(id) => Ok(self.read_content(id)?),
+            _ => Err(Refused::Outside),
+        }
+    }
+
+    /// E586: the bytes a merge of `share` puts at `path`: a file of a
+    /// `Path` scope; a `Section` scope's granted ranges of its file, joined
+    /// in order; `fragments/<id>` of a `Fragments` scope. Anything else,
+    /// and a section whose file changed since the grant, is outside.
+    pub fn share_bytes(&self, share: &Share, path: &str) -> Result<Vec<u8>, Refused> {
+        match &share.scope {
+            Scope::Path(_) => self.share_read(share, path, None),
+            Scope::Section {
+                path: p,
+                id,
+                ranges,
+                ..
+            } if p == path => {
+                if self.share_files(share)?.is_empty() {
+                    return Err(Refused::Outside);
+                }
+                let mut bytes = Vec::new();
+                for r in joined(ranges) {
+                    bytes.extend(self.read_range(id, r.start, r.end - r.start)?.0);
+                }
+                Ok(bytes)
+            }
+            Scope::Fragments(_) => {
+                let id = path
+                    .strip_prefix("fragments/")
+                    .and_then(|h| h.parse::<Id>().ok())
+                    .ok_or(Refused::Outside)?;
+                self.share_fragment(share, &id)
+            }
             _ => Err(Refused::Outside),
         }
     }
@@ -766,9 +835,44 @@ pub fn import_share_with<S: Store, T: Store>(
     message: &str,
     opts: MergeOptions,
 ) -> Result<Merged, Refused> {
+    import_share_at(src, share, dst, into, message, opts, "")
+}
+
+/// E598: `import_share_with`, with what the share brings put under folder
+/// `at` of `dst` (`""`: where it is in the source, as before). Two projects
+/// that both have a `docs/`, say, can then take each other's in without a
+/// conflict on every file: `at = "from/acme"` puts acme's `docs/x.md` at
+/// `from/acme/docs/x.md`. Merging again with another `at` moves what came
+/// before, as a three-way merge against the last import. A records scope
+/// goes to the project's records, not a folder, so it refuses an `at`
+/// (`NotMergeable`); an `at` that is not a valid path is refused as a
+/// store error.
+pub fn import_share_at<S: Store, T: Store>(
+    src: &mut Repo<S>,
+    share: &Share,
+    dst: &mut Repo<T>,
+    into: &str,
+    message: &str,
+    opts: MergeOptions,
+    at: &str,
+) -> Result<Merged, Refused> {
     if share.right != Right::Merge {
         return Err(Refused::Right);
     }
+    let at = at.trim_matches('/');
+    if !at.is_empty() {
+        split_path(at)?;
+        if matches!(share.scope, Scope::Records { .. }) {
+            return Err(Refused::NotMergeable);
+        }
+    }
+    let put_at = |path: &str| {
+        if at.is_empty() {
+            path.to_string()
+        } else {
+            format!("{at}/{}", path.trim_start_matches('/'))
+        }
+    };
     let import = format!("import/{}/{}", share.from, share.name);
     let prev = dst.store.get_ref(&import)?;
     let note = format!(
@@ -791,7 +895,10 @@ pub fn import_share_with<S: Store, T: Store>(
             }
             for (path, id) in files {
                 let id = dst.put_content(&src.read_content(&id)?)?.id;
-                edits.push(Edit::Put { path, id });
+                edits.push(Edit::Put {
+                    path: put_at(&path),
+                    id,
+                });
             }
             let tree = dst.edit_tree(root, &edits)?;
             dst.commit(&import, tree, &note)?
@@ -833,17 +940,11 @@ pub fn import_share_with<S: Store, T: Store>(
         Scope::Section { path, .. } | Scope::Graph { path, .. } if in_db(path) => {
             return Err(Refused::NotMergeable);
         }
-        Scope::Section { path, id, ranges } => {
-            if src.share_files(share)?.is_empty() {
-                return Err(Refused::Outside);
-            }
-            let mut bytes = Vec::new();
-            for r in joined(ranges) {
-                bytes.extend(src.read_range(id, r.start, r.end - r.start)?.0);
-            }
+        Scope::Section { path, .. } => {
+            let bytes = src.share_bytes(share, path)?;
             let id = dst.put_content(&bytes)?.id;
             let edits = [Edit::Put {
-                path: path.clone(),
+                path: put_at(path),
                 id,
             }];
             let tree = dst.edit_tree(None, &edits)?;
@@ -854,7 +955,7 @@ pub fn import_share_with<S: Store, T: Store>(
             for f in ids {
                 let id = dst.put_content(&src.share_fragment(share, f)?)?.id;
                 edits.push(Edit::Put {
-                    path: format!("fragments/{}", f.to_hex()),
+                    path: put_at(&format!("fragments/{}", f.to_hex())),
                     id,
                 });
             }
@@ -864,7 +965,7 @@ pub fn import_share_with<S: Store, T: Store>(
         Scope::Graph { path, .. } => {
             let graph = copy_nodes(src, &src.share_nodes(share, "")?, dst)?;
             let empty = dst.edit_tree(None, &[])?;
-            let tree = put_entry(dst, empty, &split_path(path)?, Kind::Graph, graph)?;
+            let tree = put_entry(dst, empty, &split_path(&put_at(path))?, Kind::Graph, graph)?;
             dst.commit(&import, tree, &note)?
         }
     };
@@ -984,6 +1085,9 @@ fn put_entry<T: Store>(
     kind: Kind,
     id: Id,
 ) -> Result<Id, Refused> {
+    if parts.len() > crate::worktree::MAX_TREE_DEPTH {
+        return Err(crate::worktree::too_deep(&parts.join("/")).into());
+    }
     let mut entries = match dst.get(&root)? {
         Object::Tree(es) => es,
         _ => return Err(Refused::Store(format!("{root}: not a tree"))),
