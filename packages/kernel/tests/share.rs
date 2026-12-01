@@ -1075,3 +1075,62 @@ fn line_merge_keeps_both_sides_edits_to_a_shared_folder() {
     );
     assert!(b.fsck().unwrap().is_empty());
 }
+
+/// A tree `depth` names deep at `t`, grown by copies whose own paths stay
+/// within the bound (E596), committed on `main` of a new project.
+fn deep_tree(depth: usize) -> (Repo<MemStore>, Id) {
+    let mut a = Repo::new(MemStore::default());
+    let step = 400;
+    let id = a.put_content(b"x").unwrap().id;
+    let mut root = a
+        .edit_tree(
+            None,
+            &[Edit::Put {
+                path: format!("t/{}x.md", "d/".repeat(step)),
+                id,
+            }],
+        )
+        .unwrap();
+    let mut height = step + 2;
+    while height < depth {
+        root = a
+            .edit_tree(
+                Some(root),
+                &[
+                    Edit::Copy {
+                        from: "t".into(),
+                        to: format!("u/{}t", "d/".repeat(step)),
+                    },
+                    Edit::Remove { path: "t".into() },
+                    Edit::Rename {
+                        from: "u".into(),
+                        to: "t".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        height += step + 1;
+    }
+    let c = a.commit("main", root, "deep").unwrap();
+    (a, c)
+}
+
+#[test]
+fn a_tree_past_the_depth_bound_is_refused_not_a_crash() {
+    // E596: merging a share of a tree 6,000 names deep overflowed the
+    // stack and aborted the process (on a host, every tenant).
+    let (mut a, c) = deep_tree(6_000);
+    let s = share("deep", c, Scope::Path("t".into()), Right::Merge);
+    let mut b = Repo::new(MemStore::default());
+    let e = import_share(&mut a, &s, &mut b, "main", "deep").unwrap_err();
+    assert!(format!("{e:?}").contains("nested deeper than 512"), "{e:?}");
+    assert!(a.share_files(&s).is_err());
+    // A tree within the bound merges as before.
+    let mut a = Repo::new(MemStore::default());
+    let path = format!("t/{}x.md", "d/".repeat(500));
+    let c = put(&mut a, "main", &[(path.as_str(), "x")]);
+    let s = share("ok", c, Scope::Path("t".into()), Right::Merge);
+    let mut b = Repo::new(MemStore::default());
+    import_share(&mut a, &s, &mut b, "main", "ok").unwrap();
+    assert_eq!(read(&b, "main", &path).as_deref(), Some(&b"x"[..]));
+}
