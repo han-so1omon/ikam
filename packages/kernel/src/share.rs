@@ -345,6 +345,30 @@ impl<S: Store> Repo<S> {
         self.db_prefix(&db, "share/", usize::MAX, false)
     }
 
+    /// E582: the proposals waiting in this (the source) project: each
+    /// share's name and the head of its `proposals/<share>` ref.
+    pub fn share_proposals(&self) -> Result<Vec<(String, Id)>, Error> {
+        Ok(self
+            .store
+            .refs()?
+            .into_iter()
+            .filter_map(|(n, id)| Some((n.strip_prefix("proposals/")?.to_string(), id)))
+            .collect())
+    }
+
+    /// E582: delete the proposal ref of share `name`, as the owner's no;
+    /// false if there is none. Its objects stay until the next `gc`.
+    pub fn share_reject(&mut self, name: &str) -> Result<bool, Error> {
+        let refname = format!("proposals/{name}");
+        match self.store.get_ref(&refname)? {
+            Some(head) => {
+                self.store.delete_ref(&refname, head)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     /// The logged share named `name`, if it has not been revoked.
     pub fn share_named(&mut self, name: &str) -> Result<Option<Share>, Error> {
         let db = self.shares_db()?;
