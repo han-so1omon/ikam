@@ -123,10 +123,17 @@ pub fn base64_encode(b: &[u8]) -> String {
     out
 }
 
+/// How deep arrays and objects may nest (E595). Parsing recurses once per
+/// level, so without a bound a body of 100,000 `[` from any caller with a
+/// write role overflowed the stack and aborted the process: a host and
+/// every tenant on it. Hand-written and generated JSON stays far below.
+pub const MAX_DEPTH: usize = 512;
+
 pub fn parse(s: &str) -> Result<Json, String> {
     let mut p = Parser {
         b: s.as_bytes(),
         i: 0,
+        depth: 0,
     };
     let v = p.value()?;
     p.ws();
@@ -139,6 +146,8 @@ pub fn parse(s: &str) -> Result<Json, String> {
 struct Parser<'a> {
     b: &'a [u8],
     i: usize,
+    /// Arrays and objects open around the current value.
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -160,6 +169,21 @@ impl Parser<'_> {
 
     fn value(&mut self) -> Result<Json, String> {
         self.ws();
+        let opens = matches!(self.b.get(self.i), Some(b'{' | b'['));
+        if opens {
+            if self.depth == MAX_DEPTH {
+                return Err(format!("nested deeper than {MAX_DEPTH} at {}", self.i));
+            }
+            self.depth += 1;
+        }
+        let v = self.one();
+        if opens {
+            self.depth -= 1;
+        }
+        v
+    }
+
+    fn one(&mut self) -> Result<Json, String> {
         match self.b.get(self.i) {
             Some(b'{') => {
                 self.i += 1;
@@ -296,5 +320,22 @@ mod tests {
         let v = parse(r#"{"a":[1,2.5,"x\né😀"],"b":{"c":null,"d":true}}"#).unwrap();
         assert_eq!(v.get("a").unwrap().as_arr()[2].as_str(), Some("x\né😀"));
         assert_eq!(parse(&v.encode()).unwrap(), v);
+    }
+
+    #[test]
+    fn nesting_past_the_bound_is_an_error_not_a_crash() {
+        // E595: 100,000 levels overflowed the stack and aborted the process.
+        for open in ["[", "{\"a\":"] {
+            let deep = open.repeat(100_000);
+            let e = parse(&deep).unwrap_err();
+            assert!(e.starts_with("nested deeper than 512"), "{e}");
+        }
+        let ok = format!("{}{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+        assert!(parse(&ok).is_ok());
+        let over = format!("{}{}", "[".repeat(MAX_DEPTH + 1), "]".repeat(MAX_DEPTH + 1));
+        assert!(parse(&over).is_err());
+        // Siblings do not add up: depth is how deep, not how many.
+        let wide = format!("[{}]", vec!["[[1]]"; 10_000].join(","));
+        assert_eq!(parse(&wide).unwrap().as_arr().len(), 10_000);
     }
 }
