@@ -11892,3 +11892,26 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Merge note: E582 (#176) adds proposal review and the receiver's list as JSON; with both, the page can list waiting proposals with accept and reject.
 - Not done: the page does not pick rows of a CSV for a section scope (the owner types byte ranges); expired shares stay listed until revoked; the 409 covers a re-issue under the same name, not a new name with the same ranges.
 - Run: `cargo test --release --bin ikam shares_on_a_page`; the probe issues the two shares over HTTP, opens the JSON and the page, adds the private row, issues again with and without `checked=1`, and fetches b's view.
+
+### E609 shared-page (a project could not see what was shared with it)
+
+- Branch / parent: exp/609-shared-page / exp/607-section-views 3e9e582 (E607, PR #204, on E605 PR #202 and E603 PR #200, on main 3d206fc), with exp/604-new-view (E604, PR #201) merged in as a base
+- Question: project a shares a folder and part of a file with project b. Can b's people find what they were given and chart it in the browser, the way they chart their own files with E604, without anyone writing a share address by hand?
+- Found (`ikam host` built from the day-run branch, which has E603 to E607; a shares `pub` with b and `priv` with c, read only; b has a reader): no. Nothing in b's pages lists inbound shares: `/shared` answered 404, the home page links nowhere, and the only way to a shared file is to know its `share:SRC/NAME/PATH` address. E604's starter takes a path in b, so `view?path=units.view.yaml&from=share:a/s/pub/units.csv` answered 422 "no file". A partner had to be told the share's name and file paths out of band to use them.
+- Change: a "shared with us" page at `/shared`, linked from every page the host serves. For each share issued to this project that is still live and gives at least read, it shows the share's name, the project that issued it, its right, what it covers (a folder, part of a file, fragments, records or graph) and when it ends, then up to 200 of its files (a fragments share lists `fragments/<id>`), with a "chart" link on CSV, TSV and JSON lines files when `view-specs` is on. The link opens E604's new view at the next free `NAME.view.yaml` in this project with `from=share:SRC/NAME/PATH`; the starter reads that file through the share with the same check every view source uses (E603, E607), so a section share charts only its granted rows, and the spec it writes names the share, so the saved view reads through the share and stops when the share ends. Nothing is stored until Save, which writes with the person's own rights. The page reads each source project under its own lock, one at a time, then this project's. Nothing to configure: the share is the permission, and the chart link needs `view-specs` as before.
+- Result (the probe, one run each):
+
+  | step | day-run (E603 to E607) | E609 |
+  |---|---|---|
+  | b's reader opens `/shared` | 404 | 200: share `s` from a, its files, a chart link on `units.csv`; nothing of `priv` |
+  | c's owner opens `/shared` | 404 | 200: share `x` from a; nothing of `pub` |
+  | b's home page | no link | "shared with us" link |
+  | b's reader follows the chart link | 422 "no file" | 200, bars for north and south |
+  | c's owner opens the same address in c | 422 | 422 "not readable through this project's shares" |
+
+  The host check adds: the section share's chart gets the next free name and draws only the granted rows; a writer saves the spec and the saved view draws; the share's files and link leave the page after revoke; a project without `view-specs` sees its shares listed with no chart link.
+- Checks: `views_start_from_files_shared_with_the_project` (host). `cargo test --release --bin ikam` 120 pass; clippy clean.
+- Verdict: **kept** (a capability: the receiving side of a share had no page, so scoped sharing was only usable by people who already knew the share's addresses).
+- Merge note: contains E603, E605, E607 (PRs #200, #202, #204) and E604 (PR #201); open after them or with them. With E608 (PR #205, the owner's shares page) both change `ui::page` to add a nav link; keep both links. On the day-run branch `view_shares` also keeps a read cache and a throttle (E581, E584); the starter's file goes through the same reads.
+- Not done: the page lists files as of each share's commit, not what changed since; it offers no way to ask the source project for more, or to decline a share; a fragments share's fragments chart only with `source.NAME.as: csv` written in by hand.
+- Run: `cargo test --release --bin ikam views_start_from`; the probe writes a's files over WebDAV, issues a share to b and one to c, then opens `/shared`, the home page and the chart link as b's reader and c's owner.
