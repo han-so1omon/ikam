@@ -11308,6 +11308,21 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Not measured: an Apple silicon run; OfficeQA's pages (on the Mac); 1M rows; patched gaps or lengths kept once a row (above, not built); BP's order kept across folds (each fold orders afresh); a store on disk, where fewer, more alike blocks a query might matter more.
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `ORDERS=keys,bisection RECORDS=0 cargo run --release --example bm25_blocks -- readmes DIR`, `-- zipf 100000` and `-- topics 100000` (`QUERIES=100` for the synthetic sets, `BITS=1` for the bits table, `BLOCK_GROUPS`, `PRUNINGS` and `BISECTION` as its comment says); `cargo test --release --test bm25_blocks`.
 
+### E580 host-drafts (a draft in `ikam host` is the whole project's, and shares never see one)
+
+- Branch / parent: exp/580-host-drafts / main 3d206fc
+- Question: `ikam host` keeps one working tree per project, shared by all its users. The draft tools (E266, E360) were made for one agent's `ikam mcp` session, but any writer can call them over `/api/tool/`. What happens to the project's other users, and to other projects, when one writer opens a draft?
+- Found (a test of the flow on main, two projects a and b): a's writer opened a draft and committed unreviewed text to `pub/one.md`; a's reader then read that text; a's owner issued a share of `pub/` to b, which pinned the draft's commit (`/shares/issue` pinned `Live::head()`, the head of whatever ref the tree is on); b read the unreviewed text through the share. `/shares/accept` and a share's `merge` also wrote into whatever draft was open, not the project's ref.
+- Hypothesis: a draft over a host is a state of the whole project, so it is the owner's to open, and a share is a promise about the project's own ref: pinning the ref the config names, and merging into it, keeps a draft out of every share whatever ref the tree is on.
+- Change (host only; `ikam live` and `ikam mcp` as before):
+  - `/api/tool/draft_open` and `/api/tool/draft_discard` need the owner, as `draft_promote` already did (E360); a writer gets 403. `drafts` (the list) stays a read.
+  - `/shares/issue` pins the head of the project's own ref (`Live::home`), not the draft's, and a `section:` scope takes its file from that commit (it took the working tree's, so with a draft open the share granted the draft's file and every read of it answered 404); `/shares/accept` merges into that ref; `/from/SOURCE/SHARE/merge` merges into the receiver's own ref unless `into=` names another.
+  - While the owner has a draft open, every user of the project reads and writes it (documented in `host.rs`).
+- Checks: `drafts_are_the_owners_and_shares_never_see_one`: a writer's `draft_open`, `draft_promote` and `draft_discard` answer 403 and `drafts` 200; the owner's draft holds unreviewed text while a share issued then pins the project's ref (its commit is the ref's head) and b reads the reviewed text; a section share issued then reads the ref's bytes (`alpha`), not 404; a proposal accepted while the draft is open lands on the project's ref and the draft keeps its text; b's owner on a draft merges a share and it lands on b's ref, not the draft. The same test fails on main's pin (checked by putting `Live::head()` back) and on main's section lookup (`Live::stat`). `cargo test --bin ikam host::` 19 pass, 3 ignored.
+- Verdict: **kept** (a fix: a writer can no longer open or discard a draft in a host; with no draft open, every route answers as before).
+- Not measured: per-caller drafts (one working tree per user or token), which would let writers draft without moving the project; reads of `proposals/*` and the share log's ref by readers through `/api/tool/...?at=` (they can list and read them; noted, not changed here).
+- Run: `cargo test --bin ikam drafts_are_the_owners_and_shares_never_see_one`.
+
 ### E581 share-limits (a proposal through a share meets the source's limits; `share-rate`, off)
 
 - Branch / parent: exp/581-share-limits / main 3d206fc
