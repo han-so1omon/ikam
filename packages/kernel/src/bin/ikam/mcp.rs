@@ -874,6 +874,7 @@ impl<L: DerefMut<Target = Live>> Session<L> {
     }
 
     fn draft_open(&mut self, name: &str) -> Result<String, String> {
+        no_drafts_within_paths()?;
         if self.live.refname != self.live.home {
             return Err(format!(
                 "already on {}; promote or discard it first",
@@ -902,6 +903,7 @@ impl<L: DerefMut<Target = Live>> Session<L> {
     }
 
     fn draft_promote(&mut self, message: Option<&str>) -> Result<String, String> {
+        no_drafts_within_paths()?;
         let draft = self.on_draft()?;
         let msg = message.map_or_else(|| format!("promote {draft}"), String::from);
         if self.live.attribute {
@@ -933,11 +935,26 @@ impl<L: DerefMut<Target = Live>> Session<L> {
     }
 
     fn draft_discard(&mut self) -> Result<String, String> {
+        no_drafts_within_paths()?;
         let draft = self.on_draft()?;
         self.live.repo.discard_draft(&draft).map_err(err)?;
         let target = self.live.home.clone();
         self.live.switch_ref_dropping(&target)?;
         Ok(format!("discarded {draft}; back on {target}"))
+    }
+}
+
+/// E593: a caller limited to some paths may not open, promote or discard
+/// a draft, which moves every caller of the project and keeps or drops
+/// edits outside its paths.
+fn no_drafts_within_paths() -> Result<(), String> {
+    if crate::live::write_limited() {
+        Err(format!(
+            "{}: drafts change the whole project, so a caller limited to paths= cannot open, promote or discard one",
+            crate::live::OUTSIDE
+        ))
+    } else {
+        Ok(())
     }
 }
 

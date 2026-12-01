@@ -135,6 +135,14 @@
 //! forgotten first. Without the line, as before, a wrong password costs
 //! only a 401.
 //!
+//! Write paths (E593, off): a `write` user or token line may end with
+//! `paths=notes/agent,out`; that caller then writes only those paths and
+//! below (by WebDAV, the page or the tools; anything else is 403 or a tool
+//! error, and a change with any part outside is refused whole), may not
+//! open, promote or discard a draft (which moves the whole project) and may
+//! not propose to another project through a share. It still reads the
+//! whole project. Without `paths=`, a writer writes anywhere, as before.
+//!
 //! Memory (E418): each project caches every tree version it reads, so a
 //! host's memory grows with the number of edits, not with the files kept.
 //! `tree-cache ENTRIES` (off) empties a project's tree cache when it would
@@ -185,7 +193,8 @@ pub struct ProjectConfig {
     pub store: PathBuf,
     pub refname: String,
     pub hosts: Vec<String>,
-    pub users: Vec<(Role, String)>,
+    /// Role, the `ikam passwd` line and E593's `paths=`.
+    pub users: Vec<(Role, String, Option<Vec<String>>)>,
     pub max_store: Option<u64>,
     pub max_body: Option<usize>,
     /// E363: role, `ID:HASH` and the words after it.
@@ -260,7 +269,8 @@ impl Config {
     /// [expires=SECS]` and `rate NAME N/s` (E363); `explorer HOSTNAME`,
     /// `title NAME TEXT`, `about NAME TEXT` and `link NAME GROUP URL LABEL`
     /// (E440); `max-conns N`, `idle SECS`, `open-files N` and `conns NAME N`
-    /// (E585); `#` starts a comment.
+    /// (E585); `paths=A,B` at the end of a write `user` or `token` line
+    /// (E593); `#` starts a comment.
     pub fn parse(text: &str) -> Result<Config, String> {
         let mut port = 8750;
         let mut projects: Vec<ProjectConfig> = Vec::new();
@@ -389,12 +399,22 @@ impl Config {
                         label: label.join(" "),
                     });
                 }
-                ["user", name, role, line] => {
+                ["user", name, role, line, rest @ ..] => {
                     let i = project(&mut projects, name)?;
                     let role =
                         parse_role(role).ok_or_else(|| bad("a role is read, write or owner"))?;
                     Auth::parse(line).map_err(|e| bad(&e))?;
-                    projects[i].users.push((role, line.to_string()));
+                    let paths = match rest {
+                        [] => None,
+                        [w] => match w.strip_prefix("paths=") {
+                            Some(list) => {
+                                Some(crate::tokens::parse_paths(role, list).map_err(|e| bad(&e))?)
+                            }
+                            None => return Err(bad(&format!("not understood: {w}"))),
+                        },
+                        _ => return Err(bad("a user line ends with at most paths=")),
+                    };
+                    projects[i].users.push((role, line.to_string(), paths));
                 }
                 ["token", name, role, line, rest @ ..] => {
                     let i = project(&mut projects, name)?;
@@ -474,7 +494,7 @@ impl Config {
         }
         let mut seen: BTreeMap<String, &str> = BTreeMap::new();
         for p in &projects {
-            if !p.users.iter().any(|(r, _)| *r == Role::Owner) {
+            if !p.users.iter().any(|(r, _, _)| *r == Role::Owner) {
                 return Err(format!("project {} has no owner", p.name));
             }
             let implicit = format!("{}.localhost", p.name);
@@ -559,7 +579,7 @@ fn reserved_ref(name: &str) -> bool {
 pub struct Project {
     pub name: String,
     pub live: Arc<Mutex<Live>>,
-    users: Vec<(Role, Auth)>,
+    users: Vec<(Role, Auth, Option<Vec<String>>)>,
     hosts: Vec<String>,
     max_body: Option<usize>,
     key: [u8; 32],
@@ -793,15 +813,37 @@ fn role<'a>(p: &'a Project, req: &Request) -> (Option<Role>, Option<&'a Token>, 
             let best = p
                 .users
                 .iter()
-                .filter(|(_, a)| a.check(req).is_none())
-                .max_by_key(|(r, _)| *r);
+                .filter(|(_, a, _)| a.check(req).is_none())
+                .max_by_key(|(r, _, _)| *r);
             (
-                best.map(|(r, _)| *r),
+                best.map(|(r, _, _)| *r),
                 None,
-                best.map(|(_, a)| a.user().to_string()),
+                best.map(|(_, a, _)| a.user().to_string()),
             )
         }
     }
+}
+
+/// E593: the paths a caller with `role` may write: its token's, or, for a
+/// password, those of its matching lines with that role (none if any of
+/// them has no `paths=`).
+fn write_paths(
+    p: &Project,
+    req: &Request,
+    role: Role,
+    token: Option<&Token>,
+) -> Option<Vec<String>> {
+    if let Some(t) = token {
+        return t.paths.clone();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (r, a, paths) in &p.users {
+        if *r != role || a.check(req).is_some() {
+            continue;
+        }
+        out.extend(paths.as_ref()?.iter().cloned());
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn password_required() -> Response {
@@ -904,7 +946,7 @@ impl Host {
             let users = p
                 .users
                 .iter()
-                .map(|(r, line)| Auth::parse(line).map(|a| (*r, a)))
+                .map(|(r, line, paths)| Auth::parse(line).map(|a| (*r, a, paths.clone())))
                 .collect::<Result<_, _>>()?;
             let start = std::time::Instant::now();
             let tokens = p
@@ -1129,9 +1171,13 @@ impl Host {
         if p.max_body.is_some_and(|m| req.body.len() > m) {
             return Response::text(413, "body too large for this project");
         }
-        // E590: the edits this request makes are its caller's.
+        // E590: the edits this request makes are its caller's; E593: only
+        // inside its paths, if it has some.
+        let paths = write_paths(p, &req, role, token);
         match catch_unwind(AssertUnwindSafe(|| {
-            live::as_caller(who, || self.route(p, role, &req))
+            live::as_caller(who, || {
+                live::writing_within(paths, || self.route(p, role, &req))
+            })
         })) {
             Ok(r) => r,
             Err(_) => {
@@ -1496,6 +1542,13 @@ impl Host {
         };
         if role < need.0 {
             return Response::text(403, "this user may not do that through a share");
+        }
+        // E593: a caller limited to some paths writes only those, here.
+        if need.1 == Right::Propose && live::write_limited() {
+            return Response::text(
+                403,
+                format!("{}: it may not propose to another project", live::OUTSIDE),
+            );
         }
         if need.1 == Right::Merge {
             return self.merge(s, p, name, req);
@@ -4713,5 +4766,205 @@ mod tests {
         assert!(f.by.lock().unwrap().len() <= FAIL_NAMES);
         assert!(f.ready("user victim").is_err());
         assert!(f.ready("user n1").is_ok());
+    }
+
+    #[test]
+    fn a_caller_with_paths_writes_only_there() {
+        let (line, token) = crate::tokens::make().unwrap();
+        let extra = format!(
+            "explorer explorer.example\n\
+             user a write {} paths=pub/agent,out\n\
+             user b write {} paths=out\n\
+             token a write {line} paths=pub/agent\n",
+            user("a-agent", "pw"),
+            user("b-agent", "pw"),
+        );
+        let (h, dirs) = host_with("wpaths", &extra);
+        let ag = Some(("a-agent", "pw"));
+        let send = |m: &str, path: &str, to: Option<&str>, body: &[u8]| {
+            let mut r = req(m, "a.example-host", ag, path, body);
+            if let Some(to) = to {
+                r.headers.push(("Destination".into(), to.into()));
+            }
+            h.handle(r)
+        };
+        let st = |m: &str, path: &str, to: Option<&str>| {
+            let body: &[u8] = if m == "MKCOL" { b"" } else { b"x\n" };
+            send(m, path, to, body).status
+        };
+        // Inside its paths: as any writer, the folders it names included.
+        assert_eq!(st("MKCOL", "/dav/pub/agent", None), 201);
+        assert_eq!(st("MKCOL", "/dav/out", None), 201);
+        assert_eq!(st("PUT", "/dav/pub/agent/x.md", None), 201);
+        assert_eq!(st("PUT", "/dav/out/y.md", None), 201);
+        assert_eq!(st("MKCOL", "/dav/out/more", None), 201);
+        // A copy reads from anywhere into its paths.
+        assert_eq!(
+            st("COPY", "/dav/pub/one.md", Some("/dav/pub/agent/one.md")),
+            201
+        );
+        // Reads stay the whole project's.
+        assert_eq!(st("GET", "/dav/priv/secret.md", None), 200);
+        // Outside: 403, and nothing changes.
+        for (m, path, to) in [
+            ("PUT", "/dav/pub/one.md", None),
+            ("PUT", "/dav/pub/agentx.md", None),
+            ("DELETE", "/dav/pub/two.md", None),
+            ("DELETE", "/dav/pub", None),
+            ("MKCOL", "/dav/priv/new", None),
+            ("LOCK", "/dav/pub/locked.md", None),
+            ("MOVE", "/dav/pub/agent/x.md", Some("/dav/pub/x.md")),
+            ("MOVE", "/dav/pub/one.md", Some("/dav/pub/agent/moved.md")),
+            ("COPY", "/dav/pub/one.md", Some("/dav/priv/one.md")),
+        ] {
+            let body: &[u8] = if m == "MKCOL" { b"" } else { b"no\n" };
+            let r = send(m, path, to, body);
+            assert_eq!(r.status, 403, "{m} {path}");
+            assert!(String::from_utf8_lossy(&r.body).contains(live::OUTSIDE));
+        }
+        assert_eq!(
+            send("GET", "/dav/pub/one.md", None, b"").body,
+            b"alpha shared\n"
+        );
+        assert_eq!(st("GET", "/dav/pub/two.md", None), 200);
+        assert_eq!(st("GET", "/dav/pub/agent/x.md", None), 200);
+        // The same through the explorer.
+        let ex = |path: &str| {
+            h.handle(req("PUT", "explorer.example", ag, path, b"e\n"))
+                .status
+        };
+        assert_eq!(ex("/p/a/dav/pub/one.md"), 403);
+        assert_eq!(ex("/p/a/dav/out/ex.md"), 201);
+        // The tools: a change with any part outside is refused whole.
+        let tool = |who, name: &str, body: &str| {
+            let r = h.handle(req(
+                "POST",
+                "a.example-host",
+                who,
+                &format!("/api/tool/{name}"),
+                body.as_bytes(),
+            ));
+            (r.status, String::from_utf8_lossy(&r.body).into_owned())
+        };
+        let (s1, t1) = tool(ag, "write", r#"{"path":"pub/one.md","content":"agent\n"}"#);
+        assert!(s1 != 200 || t1.contains(live::OUTSIDE), "{s1} {t1}");
+        assert!(t1.contains(live::OUTSIDE), "{t1}");
+        let (s2, _) = tool(ag, "write", r#"{"path":"out/tool.md","content":"agent\n"}"#);
+        assert_eq!(s2, 200);
+        let (_, t3) = tool(ag, "move", r#"{"from":"out/tool.md","to":"pub/tool.md"}"#);
+        assert!(t3.contains(live::OUTSIDE), "{t3}");
+        // Drafts move the whole project (and with E580 are the owner's).
+        let (s4, t4) = tool(ag, "draft_open", r#"{"name":"mine"}"#);
+        assert!(s4 == 403 || t4.contains(live::OUTSIDE), "{t4}");
+        assert_eq!(tool(ag, "commit", r#"{"message":"agent work"}"#).0, 200);
+        assert_eq!(
+            send("GET", "/dav/pub/one.md", None, b"").body,
+            b"alpha shared\n"
+        );
+        // A writer without paths= writes anywhere, as before.
+        let aw = Some(("a-writer", "pw"));
+        assert_eq!(
+            h.handle(req("PUT", "a.example-host", aw, "/dav/pub/one.md", b"w\n"))
+                .status,
+            204
+        );
+        assert_eq!(tool(aw, "commit", r#"{"message":"w"}"#).0, 200);
+        // With E580, drafts are the owner's, who is never limited.
+        let (st_open, t_open) = tool(OA, "draft_open", r#"{"name":"mine"}"#);
+        assert_eq!(st_open, 200, "{t_open}");
+        assert_eq!(tool(OA, "draft_discard", "{}").0, 200);
+        // A token with paths=.
+        let tk = |path: &str| {
+            h.handle(bearer("PUT", "a.example-host", &token, path, b"t\n"))
+                .status
+        };
+        assert_eq!(tk("/dav/pub/agent/t.md"), 201);
+        assert_eq!(tk("/dav/out/t.md"), 403);
+        // It may not propose to another project through a share.
+        let issue = "/shares/issue?name=p&to=b&scope=path:pub&right=propose&expires=600";
+        assert_eq!(
+            h.handle(req("POST", "a.example-host", OA, issue, b""))
+                .status,
+            200
+        );
+        let propose = |who: &str| {
+            h.handle(req(
+                "POST",
+                "b.example-host",
+                Some((who, "pw")),
+                "/from/a/p/propose",
+                b"{}",
+            ))
+            .status
+        };
+        assert_eq!(propose("b-agent"), 403);
+        assert_ne!(propose("b-writer"), 403);
+        // The limit ends with the request, even one that panics.
+        let caught = std::panic::catch_unwind(|| {
+            live::writing_within(Some(vec!["x".into()]), || panic!("in a request"))
+        });
+        assert!(caught.is_err() && !live::write_limited());
+        // Config: paths= is for write lines, inside the project.
+        for bad in [
+            format!("user a read {} paths=pub", user("r", "pw")),
+            format!("user a owner {} paths=pub", user("o", "pw")),
+            format!("user a write {} paths=../b", user("w", "pw")),
+            format!("user a write {} paths=", user("w", "pw")),
+            format!("user a write {} paths=pub extra", user("w", "pw")),
+            format!("user a write {} limit=pub", user("w", "pw")),
+            format!("token a read {line} paths=pub"),
+        ] {
+            let text = format!(
+                "project a /tmp/x\nuser a owner {}\n{bad}\n",
+                user("o2", "pw")
+            );
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
+        done(dirs);
+    }
+
+    #[test]
+    fn a_caller_with_paths_draws_only_there() {
+        // E593 with E569: a drawn chain's artifacts and graph are writes too.
+        let extra = format!(
+            "render-tools a\nuser a write {} paths=agent\n",
+            user("a-agent", "pw")
+        );
+        let (h, dirs) = host_with("wpaths-draw", &extra);
+        let spec = |to: &str| {
+            format!(
+                "apiVersion: ikam/v1\nkind: Render\nmetadata:\n  name: n\nspec:\n  node:\n    one: {{from: file:pub/one.md}}\n  artifact:\n    one: {{node: one, to: {to}}}\n"
+            )
+        };
+        h.projects["a"]
+            .live
+            .lock()
+            .unwrap()
+            .apply(vec![
+                live::Op::Put("render/out.yaml".into(), spec("out/one.md").into_bytes()),
+                live::Op::Put("render/in.yaml".into(), spec("agent/one.md").into_bytes()),
+            ])
+            .unwrap();
+        let draw = |body: &str| {
+            let r = h.handle(req(
+                "POST",
+                "a.example-host",
+                Some(("a-agent", "pw")),
+                "/api/tool/render",
+                body.as_bytes(),
+            ));
+            (r.status, String::from_utf8_lossy(&r.body).into_owned())
+        };
+        let (_, t) = draw(r#"{"spec":"render/out.yaml","graph":"agent/out.graph"}"#);
+        assert!(t.contains(live::OUTSIDE), "{t}");
+        let (_, t) = draw(r#"{"spec":"render/in.yaml","graph":"render/in.graph"}"#);
+        assert!(t.contains(live::OUTSIDE), "{t}");
+        let (st, t) = draw(r#"{"spec":"render/in.yaml","graph":"agent/in.graph"}"#);
+        assert_eq!(st, 200, "{t}");
+        let mut l = h.projects["a"].live.lock().unwrap();
+        assert!(l.stat("agent/one.md").unwrap().is_some());
+        assert!(l.stat("out/one.md").unwrap().is_none());
+        drop(l);
+        done(dirs);
     }
 }

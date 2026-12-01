@@ -15,9 +15,13 @@
 //!   in whole seconds, before it reaches the project. Rates count requests
 //!   that passed the password or token check only.
 //!
-//! Not here: tokens for a part of a project (a path or a share's scope);
-//! limits on failed checks; keeping counts across a restart (buckets start
-//! full).
+//! - A write token may be limited to some paths (`paths=notes/agent,out`,
+//!   E593): it may write only those paths and below; it reads the whole
+//!   project, as any reader does.
+//!
+//! Not here: tokens that read only a part of a project (a path or a share's
+//! scope); limits on failed checks; keeping counts across a restart
+//! (buckets start full).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -111,6 +115,28 @@ pub struct Token {
     /// Seconds since 1970; none: never.
     pub expires: Option<u64>,
     pub bucket: Option<Mutex<Bucket>>,
+    /// E593: the paths it may write (and below); none: any.
+    pub paths: Option<Vec<String>>,
+}
+
+/// E593: `paths=`'s list, `a/b,c`: each a path in the project, normalized;
+/// a write role only, since reads are not limited.
+pub fn parse_paths(role: Role, list: &str) -> Result<Vec<String>, String> {
+    if role != Role::Write {
+        return Err("paths= limits a write role only (reads stay the whole project's)".into());
+    }
+    let mut out = Vec::new();
+    for p in list.split(',') {
+        if p.split('/').any(|part| part == "..") {
+            return Err(format!("paths=: {p} leaves the project"));
+        }
+        let p = crate::live::norm(p);
+        if p.is_empty() {
+            return Err("paths= takes paths in the project, a,b/c; not the whole project".into());
+        }
+        out.push(p);
+    }
+    Ok(out)
 }
 
 fn digest(secret: &[u8]) -> blake3::Hash {
@@ -168,12 +194,14 @@ impl Token {
             role,
             expires: None,
             bucket: None,
+            paths: None,
         };
         for w in words {
             match w.split_once('=') {
                 Some(("rate", r)) => {
                     t.bucket = Some(Mutex::new(Bucket::new(Rate::parse(r)?, now)));
                 }
+                Some(("paths", list)) => t.paths = Some(parse_paths(role, list)?),
                 Some(("expires", e)) => {
                     let e = e
                         .parse()

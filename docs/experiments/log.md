@@ -11552,3 +11552,26 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Costs and limits: anyone who knows a user name or a token's id can keep it paused by failing on purpose (with a token, its holder still signs in once the pause ends; tokens and passwords are counted apart). Every 401 to a named request counts, including a right password sent to a project that name does not open, since the answers cannot tell those apart. Names are counted per host process, in memory, so a restart forgets them. Counting is by name, not by client address, so guesses at many names from one client are each allowed N a minute.
 - Not done: a pause by client address (the host sees only its proxy's address behind Tailscale Serve); a growing pause after repeated pauses.
 - Run: `cargo test --bin ikam failed_sign_ins`; the probe is a guessing loop against `ikam host` with and without the line.
+
+### E593 write-paths (a write token could change the whole project)
+
+- Branch / parent: exp/593-write-paths / main 3d206fc
+- Question: a hosted service gives agents a token to one project (E363). Can a token, or a person's password, be limited to a part of a project, so an agent that should write its own folder cannot change everyone else's files?
+- Found (a probe against `ikam host` built from main: a project with notes, a plan and an `agent/` folder, and a write token meant for the agent): no. The token wrote `agent/` as meant, but also overwrote `plan.md` (204), rewrote `notes/n0.md` through the tools (200), moved `plan.md` into its folder (201) and deleted the whole `notes/` folder (204); after its commit, `notes/` was gone. A token's only limits are its role, rate and expiry; `tokens.rs` said "Not here: tokens for a part of a project". A config line with `paths=` was refused ("not understood").
+- Hypothesis: one check where every edit passes (`Live::apply`, which WebDAV, the page and the tools all call) can hold a caller to some paths, set for the request the host is serving, so no front end can go around it. Off unless a line asks for it.
+- Change (`paths=A,B` at the end of a `write` user or token line, off): `Host::serve` runs each request with that caller's paths (`live::writing_within`, a per-thread setting put back when the request ends, even if it panics). `Live::apply` refuses a change if any of its parts writes outside them: a put, folder, removal or rename's both ends must be one of the paths or below it (`pub/agent` does not cover `pub/agentx.md` or `pub`); a copy may read from anywhere into them. WebDAV answers such a refusal 403, the tools answer it as an error. The draft tools (open, promote, discard) are refused for such a caller, since a draft moves every caller of the project and keeps or drops edits outside its paths, and so is proposing to another project through a share. Reads stay the whole project's. `paths=` on a read or owner line is refused at start (reads are not limited, and an owner's maintenance and shares cover everything), as are paths that leave the project or are empty. A person with several matching lines gets the paths of all lines with their best role, or no limit if one of those lines has none.
+- Result (the same probe):
+
+  | the agent's token | main 3d206fc | E593 with `paths=agent` |
+  |---|---|---|
+  | PUT `agent/report.md`, tool write `agent/b.md` | 201, 200 | 201, 200 |
+  | PUT `plan.md` | 204 | 403 |
+  | tool write `notes/n0.md` | 200 | error: outside the paths this caller may write: notes/n0.md (it may write under agent) |
+  | DELETE `notes/` | 204, folder gone after commit | 403, folder kept |
+  | MOVE `plan.md` into `agent/` | 201 | 403 |
+  | GET `notes/n1.md` | 404 (deleted) | 200 |
+
+- Checks: `a_caller_with_paths_writes_only_there`: a person and a token with `paths=`; inside, MKCOL of the named folders, PUT, COPY from elsewhere in; outside, PUT (a sibling with the same start included), DELETE of a file and of the parent, MKCOL, LOCK, MOVE either way and COPY out, all 403 with nothing changed; the same through the explorer; the tools' write and move refused and draft_open refused, commit allowed; a writer without `paths=` writes, opens and discards drafts as before; a scoped writer may not propose through a share and an unlimited one may; the limit is gone after a panicking request; seven bad config lines refused. `cargo test --bin ikam` 113 pass, clippy (with tests) clean.
+- Verdict: **kept as an option**, off by default (`paths=` on a write line).
+- Not done: limiting what a caller reads (search, history, listings, `?at=` reads, render reads all show the whole project; the bigger change); the commit tool still commits every caller's pending edits (E590 names who made them); a scoped caller's MKCOL of a folder above its paths is refused, so an owner creates the parents.
+- Run: `cargo test --bin ikam a_caller_with_paths`; the probe writes as a token with and without `paths=`.
