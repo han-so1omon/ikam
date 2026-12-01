@@ -6,7 +6,9 @@
 #![allow(clippy::single_range_in_vec_init)] // a grant of one range is the usual case
 
 use ikam_kernel::merge::{Conflict, MergeOptions, Merged};
-use ikam_kernel::share::{Refused, Right, Scope, Share, import_share, import_share_with};
+use ikam_kernel::share::{
+    Refused, Right, Scope, Share, import_share, import_share_at, import_share_with,
+};
 use ikam_kernel::{
     Arg, Edge, Edit, Event, Id, Kind, MemStore, Node, Object, Repo, Target, TreeEntry,
 };
@@ -406,6 +408,185 @@ fn proposals_land_on_a_branch_in_the_source() {
     a.share_propose(&sec, &[("pub/one.md".into(), inside.clone())], "m")
         .unwrap();
     assert_eq!(read(&a, "proposals/q", "pub/one.md").unwrap(), inside);
+}
+
+/// E598: a receiver with files at the share's own paths takes the share in
+/// under a folder of its choosing; merging again follows the source there,
+/// and another folder moves what came before.
+#[test]
+fn a_merge_at_a_folder_keeps_clear_of_the_receivers_own_paths() {
+    let (mut a, c) = source();
+    let mut b = Repo::new(MemStore::default());
+    put(&mut b, "main", &[("pub/one.md", "b's own one\n")]);
+    let s = share("m", c, Scope::Path("pub".into()), Right::Merge);
+    a.share_issue(&s, &KEY).unwrap();
+    let at = |a: &mut Repo<MemStore>, s: &Share, b: &mut Repo<MemStore>, at: &str| {
+        import_share_at(a, s, b, "main", "take", MergeOptions::default(), at)
+    };
+    // Where it is in the source, both have pub/one.md: a conflict.
+    assert_eq!(
+        import_share(&mut a, &s, &mut b, "main", "first").unwrap(),
+        Merged::Conflicts(vec![Conflict::Path("pub/one.md".into())])
+    );
+    assert!(matches!(
+        at(&mut a, &s, &mut b, "/from/a/").unwrap(),
+        Merged::Commit(_)
+    ));
+    assert_eq!(read(&b, "main", "pub/one.md").unwrap(), b"b's own one\n");
+    assert_eq!(
+        read(&b, "main", "from/a/pub/one.md").unwrap(),
+        b"alpha shared line\nsecond line\n"
+    );
+    assert_eq!(read(&b, "main", "from/a/pub/two.md").unwrap(), b"beta\n");
+    assert!(read(&b, "main", "from/a/priv/secret.md").is_none());
+    assert!(read(&b, "main", "from/a/pubx/near.md").is_none());
+    // The source changes; the receiver edits its own copy of pub/one.md.
+    let c2 = put(
+        &mut a,
+        "main",
+        &[("pub/one.md", "alpha v2\n"), ("pub/two.md", "")],
+    );
+    put(&mut b, "main", &[("pub/one.md", "b edited\n")]);
+    let s2 = share("m", c2, Scope::Path("pub".into()), Right::Merge);
+    a.share_issue(&s2, &KEY).unwrap();
+    assert!(matches!(
+        at(&mut a, &s2, &mut b, "from/a").unwrap(),
+        Merged::Commit(_)
+    ));
+    assert_eq!(
+        read(&b, "main", "from/a/pub/one.md").unwrap(),
+        b"alpha v2\n"
+    );
+    assert!(read(&b, "main", "from/a/pub/two.md").is_none());
+    assert_eq!(read(&b, "main", "pub/one.md").unwrap(), b"b edited\n");
+    // Another folder moves what came before.
+    let c3 = put(&mut a, "main", &[("pub/three.md", "t\n")]);
+    let s3 = share("m", c3, Scope::Path("pub".into()), Right::Merge);
+    a.share_issue(&s3, &KEY).unwrap();
+    assert!(matches!(
+        at(&mut a, &s3, &mut b, "lib/a").unwrap(),
+        Merged::Commit(_)
+    ));
+    assert!(read(&b, "main", "from/a/pub/one.md").is_none());
+    assert_eq!(read(&b, "main", "lib/a/pub/one.md").unwrap(), b"alpha v2\n");
+    assert_eq!(read(&b, "main", "lib/a/pub/three.md").unwrap(), b"t\n");
+    assert_eq!(read(&b, "main", "pub/one.md").unwrap(), b"b edited\n");
+    assert!(b.fsck().unwrap().is_empty());
+    // A folder that is not a path, and a records scope, are refused.
+    let head = b.resolve("main").unwrap();
+    assert!(matches!(
+        at(&mut a, &s3, &mut b, "x/../y"),
+        Err(Refused::Store(_))
+    ));
+    let rec = share(
+        "r",
+        c3,
+        Scope::Records {
+            start: String::new(),
+            end: None,
+            content: false,
+        },
+        Right::Merge,
+    );
+    assert_eq!(
+        at(&mut a, &rec, &mut b, "from/a"),
+        Err(Refused::NotMergeable)
+    );
+    assert_eq!(b.resolve("main").unwrap(), head);
+}
+
+/// E598: section and graph scopes go under the folder too.
+#[test]
+fn section_and_graph_merges_go_under_the_folder() {
+    let (mut a, c) = source();
+    let id = a
+        .put_content(b"alpha shared line\nsecond line\n")
+        .unwrap()
+        .id;
+    let mut b = Repo::new(MemStore::default());
+    put(&mut b, "main", &[("pub/one.md", "b's\n")]);
+    let sec = share(
+        "s",
+        c,
+        Scope::Section {
+            path: "pub/one.md".into(),
+            id,
+            ranges: vec![0..5],
+        },
+        Right::Merge,
+    );
+    a.share_issue(&sec, &KEY).unwrap();
+    import_share_at(
+        &mut a,
+        &sec,
+        &mut b,
+        "main",
+        "s",
+        MergeOptions::default(),
+        "from/a",
+    )
+    .unwrap();
+    assert_eq!(read(&b, "main", "from/a/pub/one.md").unwrap(), b"alpha");
+    assert_eq!(read(&b, "main", "pub/one.md").unwrap(), b"b's\n");
+    // A graph at g, with b's own graph at g.
+    let node = |l: &str| Node {
+        label: l.into(),
+        target: Target::None,
+        edges: vec![],
+    };
+    for (repo, labels) in [(&mut a, ["x/1", "x/2"]), (&mut b, ["y/1", "y/2"])] {
+        let g = repo
+            .put_graph(labels.iter().map(|l| node(l)).collect())
+            .unwrap();
+        let head = repo.resolve("main").unwrap();
+        let Object::Tree(mut entries) = repo.get(&tree(repo, head)).unwrap() else {
+            unreachable!()
+        };
+        entries.push(TreeEntry {
+            name: "g".into(),
+            kind: Kind::Graph,
+            id: g,
+        });
+        let t = repo.put(&Object::tree(entries).unwrap()).unwrap();
+        repo.commit("main", t, "graph").unwrap();
+    }
+    let gs = share(
+        "g",
+        a.resolve("main").unwrap(),
+        Scope::Graph {
+            path: "g".into(),
+            prefix: "x/".into(),
+        },
+        Right::Merge,
+    );
+    a.share_issue(&gs, &KEY).unwrap();
+    import_share_at(
+        &mut a,
+        &gs,
+        &mut b,
+        "main",
+        "g",
+        MergeOptions::default(),
+        "from/a",
+    )
+    .unwrap();
+    let labels = |b: &Repo<MemStore>, path: &str| {
+        let mut g = tree(b, b.resolve("main").unwrap());
+        for part in path.split('/') {
+            let Object::Tree(entries) = b.get(&g).unwrap() else {
+                unreachable!()
+            };
+            g = entries.into_iter().find(|e| e.name == part).unwrap().id;
+        }
+        b.graph_prefix(&g, "")
+            .unwrap()
+            .into_iter()
+            .map(|n| n.label)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(labels(&b, "from/a/g"), ["x/1", "x/2"]);
+    assert_eq!(labels(&b, "g"), ["y/1", "y/2"]);
+    assert!(b.fsck().unwrap().is_empty());
 }
 
 #[test]
@@ -893,4 +1074,63 @@ fn line_merge_keeps_both_sides_edits_to_a_shared_folder() {
         b"alpha, a\nsecond line, b\n"
     );
     assert!(b.fsck().unwrap().is_empty());
+}
+
+/// A tree `depth` names deep at `t`, grown by copies whose own paths stay
+/// within the bound (E596), committed on `main` of a new project.
+fn deep_tree(depth: usize) -> (Repo<MemStore>, Id) {
+    let mut a = Repo::new(MemStore::default());
+    let step = 400;
+    let id = a.put_content(b"x").unwrap().id;
+    let mut root = a
+        .edit_tree(
+            None,
+            &[Edit::Put {
+                path: format!("t/{}x.md", "d/".repeat(step)),
+                id,
+            }],
+        )
+        .unwrap();
+    let mut height = step + 2;
+    while height < depth {
+        root = a
+            .edit_tree(
+                Some(root),
+                &[
+                    Edit::Copy {
+                        from: "t".into(),
+                        to: format!("u/{}t", "d/".repeat(step)),
+                    },
+                    Edit::Remove { path: "t".into() },
+                    Edit::Rename {
+                        from: "u".into(),
+                        to: "t".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        height += step + 1;
+    }
+    let c = a.commit("main", root, "deep").unwrap();
+    (a, c)
+}
+
+#[test]
+fn a_tree_past_the_depth_bound_is_refused_not_a_crash() {
+    // E596: merging a share of a tree 6,000 names deep overflowed the
+    // stack and aborted the process (on a host, every tenant).
+    let (mut a, c) = deep_tree(6_000);
+    let s = share("deep", c, Scope::Path("t".into()), Right::Merge);
+    let mut b = Repo::new(MemStore::default());
+    let e = import_share(&mut a, &s, &mut b, "main", "deep").unwrap_err();
+    assert!(format!("{e:?}").contains("nested deeper than 512"), "{e:?}");
+    assert!(a.share_files(&s).is_err());
+    // A tree within the bound merges as before.
+    let mut a = Repo::new(MemStore::default());
+    let path = format!("t/{}x.md", "d/".repeat(500));
+    let c = put(&mut a, "main", &[(path.as_str(), "x")]);
+    let s = share("ok", c, Scope::Path("t".into()), Right::Merge);
+    let mut b = Repo::new(MemStore::default());
+    import_share(&mut a, &s, &mut b, "main", "ok").unwrap();
+    assert_eq!(read(&b, "main", &path).as_deref(), Some(&b"x"[..]));
 }
