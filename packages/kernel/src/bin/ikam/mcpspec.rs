@@ -60,6 +60,20 @@ pub const MCP_KEYS: &[Key] = &[
         doc: "store each written file as a frame against a related stored file when that is smaller (`--write-frames[=seeds]`)",
         since: "E461",
     },
+    Key {
+        name: "mcp.render.tools",
+        ty: Ty::Bool,
+        default: "false",
+        doc: "serve the render tools, which draw Render chains into the project (`--render-tools`)",
+        since: "E569",
+    },
+    Key {
+        name: "mcp.render.hand_edits",
+        ty: Ty::Word(&["replace", "keep", "absorb"]),
+        default: "replace",
+        doc: "what a render tool's draw does with an artifact's file changed since its last draw: replace it, keep it (refuse the call) or take the change into the chain (`--render-hand-edits MODE`)",
+        since: "E583",
+    },
 ];
 
 /// What a spec sets.
@@ -71,6 +85,10 @@ pub struct McpSpec {
     /// `None` off; `Some(true)` frames with the sketch index, `Some(false)`
     /// with the seed index (as `mcp::take_write_frames`).
     pub frames: Option<bool>,
+    /// E569: serve the render tools.
+    pub render_tools: bool,
+    /// E583: what a draw does with hand edits.
+    pub hand_edits: crate::render::HandEdits,
     /// The lock's id, hex.
     pub id: String,
 }
@@ -121,6 +139,11 @@ pub fn parse(path: &str, text: &str) -> Result<McpSpec, String> {
         rank_files: on("mcp.rank.files"),
         rank_paths: on("mcp.rank.paths"),
         frames,
+        render_tools: on("mcp.render.tools"),
+        hand_edits: match entries.get("mcp.render.hand_edits") {
+            Some(Value::Word(w)) => crate::render::HandEdits::parse(w).map_err(e)?,
+            _ => crate::render::HandEdits::Replace,
+        },
         id: lock.id.to_hex(),
     })
 }
@@ -182,6 +205,13 @@ mod tests {
         assert_eq!(seeds.frames, Some(false));
         let sketch = parse("s.yaml", &spec("mcp.write.frames: sketch")).unwrap();
         assert_eq!(sketch.frames, Some(true));
+        assert!(!empty.render_tools);
+        let render = parse("s.yaml", &spec("mcp:\n  render:\n    tools: true")).unwrap();
+        assert!(render.render_tools && !render.passages);
+        assert_eq!(render.hand_edits, crate::render::HandEdits::Replace);
+        let absorb = parse("s.yaml", &spec("mcp.render.hand_edits: absorb")).unwrap();
+        assert_eq!(absorb.hand_edits, crate::render::HandEdits::Absorb);
+        assert!(parse("s.yaml", &spec("mcp.render.hand_edits: always")).is_err());
     }
 
     #[test]

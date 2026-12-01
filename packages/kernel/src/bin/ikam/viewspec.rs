@@ -42,6 +42,21 @@
 //! same table, bit for bit, because a fold over segments one by one is a
 //! fold over them as one.
 //!
+//! Share sources (E603): on `ikam host`, a source may be
+//! `file:share:SOURCE/SHARE/PATH`, a file another project shares with this
+//! one (any right, `read` included); so may a view's `design`, and a
+//! design's `use` and `css.from` (E605). A design read through a share
+//! names its own files by `file:PATH` in the source project, read through
+//! the same share. The host reads it through the share
+//! before drawing, so the drawing shows what the share gives (its commit,
+//! its scope) and nothing is stored in this project; a share that is
+//! revoked, expired, given to another project or that does not cover the
+//! path is refused. Outside a host such a source is refused.
+//!
+//! New views (E604): a data file's page (`.csv`, `.tsv`, `.jsonl`) links to a
+//! new view over it, a first spec from its columns (`starter`) drawn and
+//! open in the editor, saved only when Save is pressed.
+//!
 //! A `Design` has a page of its own (E606, `/design?path=P`): its tokens
 //! as drawn, after `use` and `css.from`, with swatches, and the views of
 //! the tree that draw with it (as their `design`, or through a design that
@@ -57,7 +72,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use ikam_kernel::spec::{Loc, Ref, RefKind, Spec, SpecKind, Value};
+use ikam_kernel::spec::{Loc, Meta, Ref, RefKind, Spec, SpecKind, Value};
 use ikam_kernel::{Id, Kind};
 
 use crate::http::esc;
@@ -690,15 +705,19 @@ fn load_design(
             spec.kind.name()
         ));
     }
+    // E605: a design read through a share names its own files in the
+    // source project, through the same share.
     for u in &spec.uses {
-        load_design(live, u, depth + 1, d, ids)?;
+        let u = rebase(r, u).map_err(|e| format!("design {path}: use: {e}"))?;
+        load_design(live, &u, depth + 1, d, ids)?;
     }
     let mut css: Option<BTreeMap<String, String>> = None;
     if let Some(v) = spec.entries.get("css.from") {
-        let Value::Ref(r) = v else {
+        let Value::Ref(c) = v else {
             return Err(format!("design {path}: css.from takes file:PATH"));
         };
-        let (b, id, p) = read_file(live, r, "css.from")?;
+        let c = rebase(r, c).map_err(|e| format!("design {path}: css.from: {e}"))?;
+        let (b, id, p) = read_file(live, &c, "css.from")?;
         ids.push((format!("css:{p}"), id));
         css = Some(css_vars(&String::from_utf8_lossy(&b)));
     }
@@ -946,6 +965,123 @@ fn jsonl(text: &str) -> Result<Table, String> {
 }
 
 thread_local! {
+    /// E603: a host's reads of a view's `share:` sources, keyed by the ref
+    /// (`share:SOURCE/SHARE/PATH`); `None` for one the project may not read.
+    static SHARED: RefCell<Option<BTreeMap<String, Option<Vec<u8>>>>> =
+        const { RefCell::new(None) };
+}
+
+/// E603: run `f` (a drawing) with `shared`, a host's reads of the view's
+/// `share:` sources through the drawing project's shares.
+pub fn with_shared<R>(shared: BTreeMap<String, Option<Vec<u8>>>, f: impl FnOnce() -> R) -> R {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            SHARED.with(|s| *s.borrow_mut() = None);
+        }
+    }
+    SHARED.with(|s| *s.borrow_mut() = Some(shared));
+    let _clear = Clear;
+    f()
+}
+
+/// E605: a reference inside a file read through `from`. In a file read
+/// through a share, `file:PATH` is that path in the source project, read
+/// through the same share (its scope and commit hold); anything else is
+/// refused, as it would name a file of the project drawing, or a share the
+/// source was given and this project was not. Elsewhere `r` is as it is.
+fn rebase(from: &Ref, r: &Ref) -> Result<Ref, String> {
+    let Loc::Share { alias, share, .. } = &from.loc else {
+        return Ok(r.clone());
+    };
+    match (&r.kind, &r.loc) {
+        (RefKind::File, Loc::Path { path, rev: None }) => Ok(Ref {
+            kind: RefKind::File,
+            loc: Loc::Share {
+                alias: alias.clone(),
+                share: share.clone(),
+                path: norm(path),
+            },
+        }),
+        _ => Err(format!(
+            "{r}: a file read through a share names other files of its project as file:PATH only"
+        )),
+    }
+}
+
+/// Designs one drawing may follow when a host reads its shares first.
+const MAX_SHARED_DESIGNS: usize = 64;
+
+/// E605: every file read through a share that drawing the View `text` will
+/// read: its share sources, its design, and the designs and CSS a design
+/// uses, followed through this project's designs (read with `local`) and
+/// shared ones (read with `shared`, each file once), with shared designs'
+/// own files rebased as `rebase` says. A host reads them before drawing,
+/// one project at a time, so a drawing never holds two projects at once.
+/// Keyed as `read_file` looks them up; `None` for one that could not be
+/// read through this project's shares.
+#[allow(clippy::type_complexity)]
+pub fn share_closure(
+    text: &str,
+    mut local: impl FnMut(&str) -> Option<Vec<u8>>,
+    mut shared: impl FnMut(&str, &str, &str) -> Option<Vec<u8>>,
+) -> BTreeMap<String, Option<Vec<u8>>> {
+    let mut out: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+    let Ok(spec) = Spec::parse(text) else {
+        return out;
+    };
+    let mut read = |r: &Ref, out: &mut BTreeMap<String, Option<Vec<u8>>>| match &r.loc {
+        Loc::Share { alias, share, path } => {
+            let key = format!("share:{alias}/{share}/{path}");
+            if let Some(b) = out.get(&key) {
+                return b.clone();
+            }
+            let b = shared(alias, share, path);
+            out.insert(key, b.clone());
+            b
+        }
+        Loc::Path { path, rev: None } if r.kind == RefKind::File => local(path),
+        _ => None,
+    };
+    let mut designs: Vec<(Ref, usize)> = Vec::new();
+    for (k, v) in &spec.entries {
+        let Value::Ref(r) = v else { continue };
+        if k == "design" {
+            designs.push((r.clone(), 0));
+        } else if matches!(r.loc, Loc::Share { .. }) {
+            read(r, &mut out);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some((r, depth)) = designs.pop() {
+        if depth > MAX_USE || seen.len() >= MAX_SHARED_DESIGNS || !seen.insert(r.to_string()) {
+            continue;
+        }
+        let Some(bytes) = read(&r, &mut out) else {
+            continue;
+        };
+        let Ok(d) = Spec::parse(&String::from_utf8_lossy(&bytes)) else {
+            continue;
+        };
+        if d.kind != SpecKind::Design {
+            continue;
+        }
+        for u in &d.uses {
+            if let Ok(u) = rebase(&r, u) {
+                designs.push((u, depth + 1));
+            }
+        }
+        if let Some(Value::Ref(c)) = d.entries.get("css.from")
+            && let Ok(c) = rebase(&r, c)
+            && matches!(c.loc, Loc::Share { .. })
+        {
+            read(&c, &mut out);
+        }
+    }
+    out
+}
+
+thread_local! {
     /// E606: unsaved text read in place of one file, for one call.
     static DRAFT: RefCell<Option<(String, Vec<u8>)>> = const { RefCell::new(None) };
 }
@@ -966,9 +1102,24 @@ pub fn with_draft<R>(path: &str, bytes: Vec<u8>, f: impl FnOnce() -> R) -> R {
 }
 
 /// A file a reference names in the served tree: its bytes, content id and
-/// path.
+/// path (a `share:` source's ref, E603).
 fn read_file(live: &mut Live, r: &Ref, what: &str) -> Result<(Vec<u8>, Id, String), String> {
     match (&r.kind, &r.loc) {
+        (RefKind::File, Loc::Share { alias, share, path }) => {
+            let key = format!("share:{alias}/{share}/{path}");
+            match SHARED.with(|s| s.borrow().as_ref().map(|m| m.get(&key).cloned())) {
+                None => Err(format!(
+                    "{what}: {r}: share sources are read only on a host, through this project's shares"
+                )),
+                Some(Some(Some(b))) => {
+                    let id = Id::of_content(&b);
+                    Ok((b, id, key))
+                }
+                Some(_) => Err(format!(
+                    "{what}: {r}: not readable through this project's shares (no such share to this project, revoked or expired, or the path is outside its scope)"
+                )),
+            }
+        }
         (RefKind::File, Loc::Path { path, rev: None }) => {
             let path = norm(path);
             let draft = DRAFT.with(|d| {
@@ -1343,7 +1494,7 @@ fn load_source(live: &mut Live, name: &str, e: &BTreeMap<String, Value>) -> Resu
         _ => "jsonl",
     };
     let path_of = |r: &Ref| match &r.loc {
-        Loc::Path { path, .. } => norm(path),
+        Loc::Path { path, .. } | Loc::Share { path, .. } => norm(path),
         _ => String::new(),
     };
     let loader = key("as")
@@ -1487,7 +1638,9 @@ fn load_source(live: &mut Live, name: &str, e: &BTreeMap<String, Value>) -> Resu
             }
             _ => {
                 let (b, id, p) = read_file(live, from, &what)?;
-                (b, Some(p.clone()), (format!("file:{p}"), id))
+                // E603: a share source has no commits of its own here.
+                let versioned = (!matches!(from.loc, Loc::Share { .. })).then(|| p.clone());
+                (b, versioned, (format!("file:{p}"), id))
             }
         };
         ids.push(id);
@@ -2014,7 +2167,7 @@ fn prepare(
             .ok_or_else(|| format!("replay.data: no source {data}"))?;
         if over == "versions" {
             let path = s.versioned.clone().ok_or_else(|| {
-                format!("replay.over: versions walks one file's commits; source {data} is a folder")
+                format!("replay.over: versions walks one file's commits; source {data} is a folder or a share")
             })?;
             let mut vs: Vec<(String, Id)> = live
                 .versions(&path)?
@@ -2979,6 +3132,135 @@ pub fn with_values(text: &str, set: &[(String, String)]) -> Result<String, Strin
     Ok(spec.text())
 }
 
+/// Whether a file is data a new view can start from (E604).
+pub fn is_data(path: &str) -> bool {
+    loader_of(path).is_some()
+}
+
+fn loader_of(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "csv" => Some("csv"),
+        "tsv" | "tab" => Some("tsv"),
+        "jsonl" | "ndjson" => Some("jsonl"),
+        _ => None,
+    }
+}
+
+/// Distinct text values a column may have and still name the series.
+const STARTER_SERIES: usize = 12;
+
+/// E604: a first View over one data file, for the page that starts a new
+/// view from it. The first column goes across and the last numeric column
+/// goes up (measures tend to follow what they are measured by): a line when
+/// the first column is numeric (one per value of a text column with at most
+/// 12 values), bars otherwise (summed when a value across repeats). With no
+/// numeric column it is a table. The text is the spec's canonical text,
+/// read back and checked as any view is; nothing is saved.
+pub fn starter(name: &str, data: &str, bytes: &[u8]) -> Result<String, String> {
+    let Some(loader) = loader_of(data) else {
+        return Err(format!(
+            "{data}: a new view starts from a .csv, .tsv or .jsonl file"
+        ));
+    };
+    let text = std::str::from_utf8(bytes).map_err(|_| format!("{data} is not text"))?;
+    let t = match loader {
+        "csv" => delimited(text, ',', true, true)?,
+        "tsv" => delimited(text, '\t', false, true)?,
+        _ => jsonl(text)?,
+    };
+    if t.columns.is_empty() || t.rows.is_empty() {
+        return Err(format!("{data} has no rows to draw"));
+    }
+    // Each column: numeric (a number in some row, text in none), and its
+    // distinct text values (counted up to one past the series limit).
+    let kinds: Vec<(bool, usize)> = (0..t.columns.len())
+        .map(|c| {
+            let (mut num, mut text) = (false, false);
+            let mut seen = BTreeSet::new();
+            for r in 0..t.rows.len() {
+                match t.get(r, c) {
+                    Cell::Num(_) => num = true,
+                    Cell::Text(v) => {
+                        text = true;
+                        if seen.len() <= STARTER_SERIES {
+                            seen.insert(v.as_str());
+                        }
+                    }
+                    Cell::Empty => {}
+                }
+            }
+            (num && !text, seen.len())
+        })
+        .collect();
+    let s = |v: &str| Value::Str(v.to_string());
+    let word = |v: &str| Value::Word(v.to_string());
+    let from = Value::Ref(Ref {
+        kind: RefKind::File,
+        loc: Loc::Path {
+            path: data.to_string(),
+            rev: None,
+        },
+    });
+    let mut e = BTreeMap::new();
+    e.insert("source.data.from".to_string(), from.clone());
+    e.insert("source.data.as".to_string(), word(loader));
+    let x = &t.columns[0];
+    match (1..t.columns.len()).rev().find(|&c| kinds[c].0) {
+        None => {
+            let file = data.rsplit('/').next().unwrap_or(data);
+            e.insert("title".into(), s(file));
+            e.insert("mark".into(), word("table"));
+        }
+        Some(yc) => {
+            let y = &t.columns[yc];
+            e.insert("title".into(), s(&format!("{y} by {x}")));
+            e.insert("x.field".into(), s(x));
+            e.insert("y.field".into(), s(y));
+            if kinds[0].0 {
+                e.insert("mark".into(), word("line"));
+                if let Some(c) = (1..t.columns.len())
+                    .find(|&c| !kinds[c].0 && (2..=STARTER_SERIES).contains(&kinds[c].1))
+                {
+                    e.insert("color.field".into(), s(&t.columns[c]));
+                }
+            } else {
+                e.insert("mark".into(), word("bar"));
+                let across: BTreeSet<String> =
+                    (0..t.rows.len()).map(|r| t.get(r, 0).label()).collect();
+                if across.len() < t.rows.len() {
+                    e.insert("y.aggregate".into(), word("sum"));
+                }
+            }
+        }
+    }
+    let spec = Spec {
+        kind: SpecKind::View,
+        meta: Meta {
+            name: Some(name.to_string()),
+            ..Meta::default()
+        },
+        uses: Vec::new(),
+        entries: e,
+    };
+    let out = spec.text();
+    let back = Spec::parse(&out).map_err(|e| format!("{data}: {e}"))?;
+    if back.entries.get("source.data.from") != Some(&from) {
+        return Err(format!(
+            "{data}: a spec cannot name this file as it is; rename it without \": \" or \" #\""
+        ));
+    }
+    for f in ["x.field", "y.field", "color.field"] {
+        if spec.entries.get(f).and_then(text_of) != back.entries.get(f).and_then(text_of) {
+            return Err(format!(
+                "{data}: the column named in {f} does not read back"
+            ));
+        }
+    }
+    check(VIEW_KEYS, "View", &back)?;
+    Ok(out)
+}
+
 /// The keys of each kind, for the page's help.
 pub fn keys_help() -> String {
     let mut out = String::new();
@@ -3043,6 +3325,74 @@ mod tests {
             .filter(|p| p.contains("stroke-linejoin"))
             .map(|p| p[..p.find('"').unwrap()].matches(['M', 'L']).count())
             .collect()
+    }
+
+    /// E604: a first view from a data file's columns, drawn as it is.
+    #[test]
+    fn starts_a_view_from_a_data_file() {
+        let odd = "\"2024\",true,\"a: b\",\"x #y\",na\u{ef}ve,\"say \"\"hi\"\"\"\nq,1,2,3,4,5\nr,2,3,4,5,6\n";
+        let mut l = live(
+            "starter",
+            &[
+                ("data/curves.tsv", CURVES),
+                (
+                    "data/sales.csv",
+                    "region,units\nnorth,3\nsouth,4\nnorth,5\n",
+                ),
+                ("data/names.csv", "name,team\nada,x\nbo,y\n"),
+                ("data/odd.csv", odd),
+                (
+                    "data/runs.jsonl",
+                    "{\"t\":1,\"loss\":0.9}\n{\"t\":2,\"loss\":0.5}\n",
+                ),
+            ],
+        );
+        let start = |l: &mut Live, data: &str| {
+            let id = match l.stat(data).unwrap() {
+                Some((Kind::File, id)) => id,
+                _ => panic!("{data}"),
+            };
+            let bytes = l.read(&id).unwrap().to_vec();
+            let text = starter("v", data, &bytes).unwrap();
+            let d = draw(l, &text, &[], None).unwrap_or_else(|e| panic!("{data}: {e}\n{text}"));
+            (text, d)
+        };
+        let (text, d) = start(&mut l, "data/curves.tsv");
+        let e = Spec::parse(&text).unwrap().entries;
+        assert_eq!(e["mark"], Value::Word("line".into()), "{text}");
+        assert_eq!(text_of(&e["x.field"]).unwrap(), "step");
+        assert_eq!(text_of(&e["y.field"]).unwrap(), "load");
+        assert_eq!(text_of(&e["color.field"]).unwrap(), "sample");
+        assert_eq!(points(&d.svg), vec![4, 4]);
+        let (text, d) = start(&mut l, "data/sales.csv");
+        assert!(
+            text.contains("mark: bar") && text.contains("aggregate: sum"),
+            "{text}"
+        );
+        assert!(d.svg.contains(">units by region<"), "{}", d.svg);
+        let (text, _) = start(&mut l, "data/names.csv");
+        assert!(
+            text.contains("mark: table") && !text.contains("field"),
+            "{text}"
+        );
+        let (text, _) = start(&mut l, "data/runs.jsonl");
+        assert!(
+            text.contains("mark: line") && text.contains("as: jsonl"),
+            "{text}"
+        );
+        // Column names that look like numbers, words, keys or comments.
+        let (text, _) = start(&mut l, "data/odd.csv");
+        let e = Spec::parse(&text).unwrap().entries;
+        assert_eq!(text_of(&e["x.field"]).unwrap(), "2024", "{text}");
+        assert_eq!(text_of(&e["y.field"]).unwrap(), "say \"hi\"", "{text}");
+        assert_eq!(e["mark"], Value::Word("bar".into()));
+        // What it does not start from.
+        let no = |data: &str, b: &[u8]| starter("v", data, b).err().unwrap();
+        assert!(no("data/a.txt", b"a,b\n1,2\n").contains(".csv, .tsv or .jsonl"));
+        assert!(no("data/a.csv", b"").contains("no rows"));
+        assert!(no("data/a.csv", b"a,b\n").contains("no rows"));
+        assert!(no("data/a.csv", &[0xff, 0xfe]).contains("not text"));
+        assert!(no("data/a: b.csv", b"a,b\n1,2\n").contains("rename"));
     }
 
     #[test]
@@ -3416,6 +3766,150 @@ mod tests {
             .and_then(|r| r.get("category"))
             .unwrap();
         assert_eq!(cat.as_arr()[0].as_str(), Some("#2f6fdd"));
+    }
+
+    #[test]
+    fn share_sources_read_what_a_host_gives() {
+        // E603: a source may name a share; outside a host it is refused,
+        // on a host it draws the bytes the host read, keyed by content.
+        let mut l = live("share-src", &[]);
+        let view = VIEW.replace(
+            "file:data/curves.tsv",
+            "file:share:lab/runs/data/curves.tsv",
+        );
+        let reads = |t: &str| {
+            share_closure(t, |_| None, |a, s, p| Some(format!("{a}/{s}/{p}").into()))
+                .into_keys()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(reads(&view), vec!["share:lab/runs/data/curves.tsv"]);
+        assert!(reads(VIEW).is_empty());
+        let e = draw(&mut l, &view, &[], None).err().unwrap();
+        assert!(e.contains("only on a host"), "{e}");
+        let key = "share:lab/runs/data/curves.tsv".to_string();
+        let refused = with_shared(BTreeMap::from([(key.clone(), None)]), || {
+            draw(&mut l, &view, &[], None).err().unwrap()
+        });
+        assert!(refused.contains("not readable"), "{refused}");
+        let a = with_shared(BTreeMap::from([(key.clone(), Some(CURVES.into()))]), || {
+            draw(&mut l, &view, &[], None).unwrap()
+        });
+        let local = {
+            put(&mut l, &[("data/curves.tsv", CURVES)]);
+            draw(&mut l, VIEW, &[], None).unwrap()
+        };
+        assert_eq!(points(&a.svg), points(&local.svg));
+        let more = CURVES.replace("390", "400");
+        let b = with_shared(BTreeMap::from([(key, Some(more.into()))]), || {
+            draw(&mut l, &view, &[], None).unwrap()
+        });
+        assert_ne!(a.key, b.key);
+        // The bytes are gone after the call.
+        assert!(draw(&mut l, &view, &[], None).is_err());
+    }
+
+    /// What a host would read for `view` from `l` and from a project
+    /// sharing `src` as `lab/brand`.
+    fn closure(
+        l: &mut Live,
+        view: &str,
+        src: &[(&str, &str)],
+    ) -> BTreeMap<String, Option<Vec<u8>>> {
+        share_closure(
+            view,
+            |p| match l.stat(&norm(p)) {
+                Ok(Some((Kind::File, id))) => l.read(&id).ok().map(|b| b.to_vec()),
+                _ => None,
+            },
+            |a, s, p| {
+                src.iter()
+                    .find(|f| (a, s, p) == ("lab", "brand", f.0))
+                    .map(|f| f.1.as_bytes().to_vec())
+            },
+        )
+    }
+
+    #[test]
+    fn shared_designs_read_their_own_files_through_the_share() {
+        // E605: a design read through a share names its CSS and the designs
+        // it uses by path in its own project, read through the same share;
+        // the drawing project's files of the same names are not read.
+        let base =
+            "apiVersion: ikam/v1\nkind: Design\nmetadata:\n  name: base\nspec:\n  font.size: 13\n";
+        let brand = "apiVersion: ikam/v1\nkind: Design\nmetadata:\n  name: brand\nspec:\n  \
+            use: file:designs/base.yaml\n  css.from: file:designs/tokens.css\n  \
+            css.palette: [\"--chart-1\", \"--chart-2\"]\n";
+        let css = ":root { --chart-1: #0b6e4f; --chart-2: #c2410c; }\n";
+        let src = [
+            ("designs/brand.yaml", brand),
+            ("designs/base.yaml", base),
+            ("designs/tokens.css", css),
+        ];
+        let with = |d: &str| VIEW.replace("  mark: line", &format!("  design: {d}\n  mark: line"));
+        let view = with("file:share:lab/brand/designs/brand.yaml");
+        let mut l = live(
+            "shared-design",
+            &[
+                ("data/curves.tsv", CURVES),
+                (
+                    "designs/tokens.css",
+                    ":root { --chart-1: #ff00ff; --chart-2: #00ffff; }\n",
+                ),
+                ("designs/base.yaml", &base.replace("13", "21")),
+            ],
+        );
+        let got = closure(&mut l, &view, &src);
+        assert_eq!(
+            got.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "share:lab/brand/designs/base.yaml",
+                "share:lab/brand/designs/brand.yaml",
+                "share:lab/brand/designs/tokens.css"
+            ]
+        );
+        let d = with_shared(got, || draw(&mut l, &view, &[], None).unwrap());
+        assert!(d.svg.contains("stroke=\"#0b6e4f\"") && d.svg.contains("font-size=\"13\""));
+        assert!(!d.svg.contains("#ff00ff") && !d.svg.contains("font-size=\"21\""));
+        // A file outside the share's scope is refused, not read locally.
+        let scoped = &src[..2];
+        let got = closure(&mut l, &view, scoped);
+        let e = with_shared(got, || draw(&mut l, &view, &[], None).unwrap_err());
+        assert!(e.contains("css.from") && e.contains("not readable"), "{e}");
+        // A shared design names files of its own project only.
+        for (from, to) in [
+            ("file:designs/tokens.css", "file:share:lab/other/tokens.css"),
+            ("file:designs/tokens.css", "file:designs/tokens.css@main"),
+            (
+                "use: file:designs/base.yaml",
+                "use: template:designs/base.yaml",
+            ),
+        ] {
+            let odd = brand.replace(from, to);
+            let src = [("designs/brand.yaml", odd.as_str()), src[1], src[2]];
+            let got = closure(&mut l, &view, &src);
+            assert!(!got.contains_key("share:lab/other/tokens.css"));
+            let e = with_shared(got, || draw(&mut l, &view, &[], None).unwrap_err());
+            assert!(e.contains("file:PATH only"), "{to}: {e}");
+        }
+        // A design of this project may use a shared one, and overrides it.
+        let mine = "apiVersion: ikam/v1\nkind: Design\nmetadata:\n  name: mine\nspec:\n  \
+            use: file:share:lab/brand/designs/brand.yaml\n  font.size: 17\n";
+        put(&mut l, &[("designs/mine.yaml", mine)]);
+        let view = with("file:designs/mine.yaml");
+        let got = closure(&mut l, &view, &src);
+        assert_eq!(got.len(), 3);
+        let d = with_shared(got, || draw(&mut l, &view, &[], None).unwrap());
+        assert!(d.svg.contains("stroke=\"#0b6e4f\"") && d.svg.contains("font-size=\"17\""));
+        // Rebasing leaves a design of this project as it is.
+        let file = |path: &str| Ref {
+            kind: RefKind::File,
+            loc: Loc::Path {
+                path: path.into(),
+                rev: None,
+            },
+        };
+        let (local, r) = (file("designs/mine.yaml"), file("designs/tokens.css"));
+        assert_eq!(rebase(&local, &r).unwrap(), r);
     }
 
     #[test]
