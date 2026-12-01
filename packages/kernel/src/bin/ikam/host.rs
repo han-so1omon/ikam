@@ -1105,7 +1105,10 @@ impl Host {
             let Some(share) = checked(&mut sl, s, &name, &p.name, Right::Merge) else {
                 continue;
             };
-            if let Ok(b) = sl.repo.share_read(&share, &live::norm(&path), None) {
+            // E586: what a merge of the share would put at the path, so a
+            // section share builds from its granted ranges and a fragments
+            // share from `fragments/<id>`.
+            if let Ok(b) = sl.repo.share_bytes(&share, &live::norm(&path)) {
                 out.insert(format!("share:{src}/{name}/{path}"), b);
             }
         }
@@ -4037,6 +4040,81 @@ mod tests {
         let w = post("b.example-host", "b-writer", "/api/tool/render", body);
         assert_eq!(w.status, 429);
         assert!(w.headers.iter().any(|(k, _)| k == "Retry-After"));
+        done(dirs);
+    }
+
+    #[test]
+    fn render_builds_from_a_section_or_fragments_share_only_what_it_grants() {
+        // E586: a share source reads what a merge of the share would put
+        // at its path: a section's granted ranges, or `fragments/<id>`.
+        let (h, dirs) = host_with("rsec", "render-tools b\n");
+        let r = |m: &str, p: &str, who: &str, path: &str, body: &str| {
+            h.handle(req(
+                m,
+                &format!("{p}.example-host"),
+                Some((who, "pw")),
+                path,
+                body.as_bytes(),
+            ))
+        };
+        let issue = |q: &str| {
+            let w = r("POST", "a", "a-owner", &format!("/shares/issue?{q}"), "");
+            assert_eq!(w.status, 200, "{}", String::from_utf8_lossy(&w.body));
+        };
+        let draw = |from: &str| {
+            let spec = format!(
+                "apiVersion: ikam/v1\nkind: Render\nmetadata:\n  name: n\nspec:\n  node:\n    theirs: {{from: file:share:{from}}}\n  artifact:\n    theirs: {{node: theirs, to: out/theirs.md}}\n"
+            );
+            {
+                let mut l = h.projects["b"].live.lock().unwrap();
+                l.apply(vec![live::Op::Put(
+                    "render/n.yaml".into(),
+                    spec.into_bytes(),
+                )])
+                .unwrap();
+            }
+            let w = r(
+                "POST",
+                "b",
+                "b-writer",
+                "/api/tool/render",
+                r#"{"spec":"render/n.yaml","graph":"render/n.graph"}"#,
+            );
+            match w.status {
+                200 => Some(r("GET", "b", "b-reader", "/dav/out/theirs.md", "").body),
+                _ => None,
+            }
+        };
+        // pub/one.md is "alpha shared\n": two granted ranges, joined in
+        // order, as a merge of the share puts them.
+        issue("name=sec&to=b&scope=section:pub/one.md@6-12,0-2&right=merge&expires=600");
+        assert_eq!(draw("a/sec/pub/one.md"), Some(b"alshared".to_vec()));
+        // Another file than the section's: refused. A read section: refused.
+        assert_eq!(draw("a/sec/pub/two.md"), None);
+        issue("name=rsec&to=b&scope=section:pub/one.md@0-5&right=read&expires=600");
+        assert_eq!(draw("a/rsec/pub/one.md"), None);
+        // A fragments share: `fragments/<id>` for an id in its scope only.
+        let id = |path: &str| match h.projects["a"].live.lock().unwrap().stat(path).unwrap() {
+            Some((Kind::File, id)) => id.to_hex(),
+            other => panic!("{other:?}"),
+        };
+        let (two, secret) = (id("pub/two.md"), id("priv/secret.md"));
+        issue(&format!(
+            "name=fr&to=b&scope=fragments:{two}&right=merge&expires=600"
+        ));
+        assert_eq!(
+            draw(&format!("a/fr/fragments/{two}")),
+            Some(b"beta\n".to_vec())
+        );
+        assert_eq!(draw(&format!("a/fr/fragments/{secret}")), None);
+        assert_eq!(draw("a/fr/pub/two.md"), None);
+        // A merge of the section share still imports the same bytes.
+        let w = r("POST", "b", "b-owner", "/from/a/sec/merge", "");
+        assert_eq!(w.status, 200, "{}", String::from_utf8_lossy(&w.body));
+        assert_eq!(
+            r("GET", "b", "b-reader", "/dav/pub/one.md", "").body,
+            b"alshared"
+        );
         done(dirs);
     }
 

@@ -575,6 +575,39 @@ impl<S: Store> Repo<S> {
         }
     }
 
+    /// E586: the bytes a merge of `share` puts at `path`: a file of a
+    /// `Path` scope; a `Section` scope's granted ranges of its file, joined
+    /// in order; `fragments/<id>` of a `Fragments` scope. Anything else,
+    /// and a section whose file changed since the grant, is outside.
+    pub fn share_bytes(&self, share: &Share, path: &str) -> Result<Vec<u8>, Refused> {
+        match &share.scope {
+            Scope::Path(_) => self.share_read(share, path, None),
+            Scope::Section {
+                path: p,
+                id,
+                ranges,
+                ..
+            } if p == path => {
+                if self.share_files(share)?.is_empty() {
+                    return Err(Refused::Outside);
+                }
+                let mut bytes = Vec::new();
+                for r in joined(ranges) {
+                    bytes.extend(self.read_range(id, r.start, r.end - r.start)?.0);
+                }
+                Ok(bytes)
+            }
+            Scope::Fragments(_) => {
+                let id = path
+                    .strip_prefix("fragments/")
+                    .and_then(|h| h.parse::<Id>().ok())
+                    .ok_or(Refused::Outside)?;
+                self.share_fragment(share, &id)
+            }
+            _ => Err(Refused::Outside),
+        }
+    }
+
     /// Records with keys in `start..end`, clipped to a `Records` share.
     pub fn share_records(
         &mut self,
@@ -857,14 +890,8 @@ pub fn import_share_with<S: Store, T: Store>(
         Scope::Section { path, .. } | Scope::Graph { path, .. } if in_db(path) => {
             return Err(Refused::NotMergeable);
         }
-        Scope::Section { path, id, ranges } => {
-            if src.share_files(share)?.is_empty() {
-                return Err(Refused::Outside);
-            }
-            let mut bytes = Vec::new();
-            for r in joined(ranges) {
-                bytes.extend(src.read_range(id, r.start, r.end - r.start)?.0);
-            }
+        Scope::Section { path, .. } => {
+            let bytes = src.share_bytes(share, path)?;
             let id = dst.put_content(&bytes)?.id;
             let edits = [Edit::Put {
                 path: path.clone(),
