@@ -11595,3 +11595,21 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept** (a fix: one request without a sign-in could stop every tenant).
 - Not done: a body is still read whole before the caller is known, so with no `max-body` a client without a sign-in can fill memory by actually sending the bytes. Setting `max-body` for each project stops that today; reading the sign-in before the body (and refusing an unsigned body unread) would be an option. The read-only `ikam serve` reads its request line without a length cap (local only).
 - Run: `cargo test --bin ikam a_claimed_length`.
+### E595 json-depth (a writer's deeply nested JSON stopped a host and every tenant on it)
+
+- Branch / parent: exp/595-json-depth / main 3d206fc
+- Question: on a host with several projects, can a caller with the write role on one project harm the others with an odd request?
+- Found (a run against `ikam host` with two projects): yes. A writer of the first project posted 100,000 `[` (100 KB) to `/api/tool/write`. The JSON parser recursed once per level, overflowed the connection thread's stack, and the runtime aborted the process ("stack overflow, aborting"): the second project stopped answering too. 1,000 levels were refused as bad JSON; the stack ran out somewhere above that. The same parser reads every tool body, render specs (`/api/tool/render` on the day-run branch), view and search spec lines, and the db server's requests.
+- Hypothesis: a bound on how deep arrays and objects nest, checked as the parser opens each one, turns the crash into a 400 for that request only. Real JSON here nests a handful of levels; serde_json's default bound is 128.
+- Change: `json::MAX_DEPTH` (512). `Parser` counts the arrays and objects open around the current value and refuses one more past the bound ("nested deeper than 512 at N"). Siblings do not add up. Nothing to configure.
+- Checks: `nesting_past_the_bound_is_an_error_not_a_crash` (100,000 `[` and 100,000 `{"a":` are errors; 512 levels parse, 513 do not; 10,000 siblings of depth 3 parse). `cargo test --bin ikam` 113 pass, clippy clean.
+  - The run, before and after:
+
+  | step (writer of project A, host with A and B) | main 3d206fc | E595 |
+  |---|---|---|
+  | POST 1,000 `[` to `/api/tool/write` | 400 bad JSON | 400 bad JSON |
+  | POST 100,000 `[` | host aborted (stack overflow), B unreachable | 400 "nested deeper than 512", B answers |
+
+- Verdict: **kept** (a fix: one tenant's writer could stop every tenant).
+- Not done: see E596 for the other deep input found the same way (a very deep file path).
+- Run: `cargo test --bin ikam nesting_past_the_bound`.
