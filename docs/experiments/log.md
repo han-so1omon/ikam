@@ -11307,3 +11307,27 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept as an option**, off by default, and not worth turning on with today's block coding: `search.postings.order: bisection` makes a blocks view no smaller and slower to build and search. It waits on a coding that rewards it. From `BITS=1`, patched gaps (PFor: a block packed at a narrower width, its few wide gaps stored after it) would cost 6.46 bits a posting with bisection against 6.98 in key order at the READMEs, and 9.99 against 13.96 on topic rows; row lengths, now stored with every posting, are 13 to 14 of about 25 bits a posting at the READMEs and could be kept once a row.
 - Not measured: an Apple silicon run; OfficeQA's pages (on the Mac); 1M rows; patched gaps or lengths kept once a row (above, not built); BP's order kept across folds (each fold orders afresh); a store on disk, where fewer, more alike blocks a query might matter more.
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `ORDERS=keys,bisection RECORDS=0 cargo run --release --example bm25_blocks -- readmes DIR`, `-- zipf 100000` and `-- topics 100000` (`QUERIES=100` for the synthetic sets, `BITS=1` for the bits table, `BLOCK_GROUPS`, `PRUNINGS` and `BISECTION` as its comment says); `cargo test --release --test bm25_blocks`.
+
+### E603 view-shares (a View could not draw data another project shares with it)
+
+- Branch / parent: exp/603-view-shares / main 3d206fc
+- Question: one hosted project shares a folder with another (`/shares/issue`, read right, `scope=path:pub`), and the receiving project's owner writes a View over the shared CSV to chart it next to their own data. Does the view draw, and does it stay inside what the share allows?
+- Found (`ikam host` built from main and from the day-run branch, three projects: z shares `pub/` with b; b has a view over `file:share:z/s/pub/data.csv` and one over `file:share:z/s/priv/secret.csv`; c has the first view but no share): no view over a share drew for anyone. The reference parses (`Loc::Share` since E560), but the view reader takes only files of the project's own tree, so every page, SVG, Vega-Lite and Preview answered "is not a file of this tree". A dashboard over shared data could only be made by copying the data in, which leaves a copy that the share's scope, expiry and revoke no longer govern.
+- Change: `viewspec::share_refs` lists the share sources a spec names, and `viewspec::with_shared` hands the view reader, for one call, the bytes a host read for them. On `GET /view` and `POST /api/view` in a project with `view-specs` on, the host reads each named share as `/from` does (the source project's own lock, `checked` for read right to this project, `share_read` inside the share's scope at the share's commit) and passes what it got; anything it could not read is passed as unreadable. The reader draws the bytes keyed by their content (`share:ALIAS/SHARE/PATH`), so a cached drawing changes when the shared data does; outside a host, a share source is refused ("read only on a host"). Nothing is copied into the receiving project, and one message covers no share, a revoked or expired share and a path outside the scope, so a view cannot test whether a file it may not read exists. Nothing to configure: the share is the permission.
+- Result (the probe, one run each):
+
+  | step | main / day-run | E603 |
+  |---|---|---|
+  | b's owner and b's reader open the view | not drawn: "not a file of this tree" | drawn; Vega-Lite values 4, 9 |
+  | b's owner edits the title, Preview | 422, not a file of this tree | drawn |
+  | b's view over `priv/` (outside the scope) | not drawn | not drawn: "not readable through this project's shares" |
+  | c's view over the share to b | not drawn | not drawn, same message |
+  | z changes feb to 12 and commits | (422) | still 4, 9: a share is pinned at its commit |
+  | z issues the share again | (422) | 4, 12 |
+  | z revokes the share | not drawn | not drawn, same message |
+
+- Checks: `views_draw_what_a_share_gives` (host: the reader's Vega-Lite has 9 and not 777, SVG and page draw, Preview works, outside the scope, another project and after revoke are refused with 422 or the error on the page, and b stores no copy of the data) and `share_sources_read_what_a_host_gives` (viewspec: `share_refs`, refused outside a host, an unreadable share, the same points as the same data read locally, a new key for new bytes, nothing kept after the call). `cargo test --release --bin ikam` 114 pass; clippy clean.
+- Verdict: **kept** (a fix: share sources parsed since E560 but were never readable).
+- Merge note: on the day-run branch, the host's per-project request limits (E584) and tenancy checks (E581) apply to `/from` reads; `view_shares` should count its reads the same way when both are merged (a 429 when the source project is throttled).
+- Not done: a share is pinned at the commit it was issued at, so a view over it shows that commit until the share is issued again (as `/from` reads do); a share source is not offered in the view editor's pickers.
+- Run: `cargo test --release --bin ikam share`; the probe writes the two projects' files and views over WebDAV, issues, re-issues and revokes the share, and fetches each view as the owner and a reader of b and as c's owner.

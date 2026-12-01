@@ -95,7 +95,7 @@ use crate::http::{self, Request, Response};
 use crate::json::Json;
 use crate::live::{self, Live};
 use crate::tokens::{Bucket, Rate, Token};
-use crate::{dav, explorer, ui};
+use crate::{dav, explorer, ui, viewspec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
@@ -899,9 +899,59 @@ impl Host {
         }
         if req.path == dav::PREFIX || req.path.starts_with("/dav/") {
             dav::handle(&mut p.live.lock().unwrap(), req)
+        } else if let Some(shared) = self.view_shares(p, req) {
+            viewspec::with_shared(shared, || ui::handle(&p.live, req))
         } else {
             ui::handle(&p.live, req)
         }
+    }
+
+    /// E603: for a View drawn (`GET view`) or previewed (`POST api/view`),
+    /// the `share:` sources its spec names, read through `p`'s shares with
+    /// any right. Each project is locked on its own, one after the other,
+    /// so a drawing never holds two projects at once. `None`: not a view
+    /// request, views are off, or the spec names no share.
+    fn view_shares(&self, p: &Project, req: &Request) -> Option<BTreeMap<String, Option<Vec<u8>>>> {
+        let text = match (req.method.as_str(), req.path.as_str()) {
+            ("GET" | "HEAD", "/view") => {
+                let mut l = p.live.lock().unwrap();
+                if !l.view_specs {
+                    return None;
+                }
+                let path = live::norm(&req.param("path")?);
+                match l.stat(&path) {
+                    Ok(Some((Kind::File, id))) => {
+                        String::from_utf8(l.read(&id).ok()?.to_vec()).ok()?
+                    }
+                    _ => return None,
+                }
+            }
+            ("POST", "/api/view") => {
+                if !p.live.lock().unwrap().view_specs {
+                    return None;
+                }
+                String::from_utf8(req.body.clone()).ok()?
+            }
+            _ => return None,
+        };
+        let refs = viewspec::share_refs(&text);
+        if refs.is_empty() {
+            return None;
+        }
+        let mut out = BTreeMap::new();
+        for (src, name, path) in refs {
+            let bytes = self
+                .projects
+                .get(&src)
+                .filter(|s| s.name != p.name)
+                .and_then(|s| {
+                    let mut sl = s.live.lock().unwrap();
+                    let share = checked(&mut sl, s, &name, &p.name, Right::Read)?;
+                    sl.repo.share_read(&share, &live::norm(&path), None).ok()
+                });
+            out.insert(format!("share:{src}/{name}/{path}"), bytes);
+        }
+        Some(out)
     }
 
     fn list(&self, p: &Project) -> Response {
@@ -2427,6 +2477,89 @@ mod tests {
         for ext in ["paths", "f32"] {
             let _ = std::fs::remove_file(format!("{vecs}.{ext}"));
         }
+        done(dirs);
+    }
+
+    #[test]
+    fn views_draw_what_a_share_gives() {
+        // E603: b's view draws a file a shares with b (read right), for b's
+        // readers too; not a path outside the share, not for a project the
+        // share is not to, not after it is revoked.
+        let (h, dirs) = host_with("viewshare", "view-specs b\nview-specs c\n");
+        let get = |host: &str, who, path: &str| h.handle(req("GET", host, who, path, b""));
+        let post =
+            |host: &str, who, path: &str, body: &[u8]| h.handle(req("POST", host, who, path, body));
+        put_files(
+            &h,
+            "a",
+            &[
+                ("pub/data.csv", b"month,units\njan,4\nfeb,9\n"),
+                ("priv/secret.csv", b"month,units\njan,777\n"),
+            ],
+        );
+        let issue = "/shares/issue?name=s&to=b&scope=path:pub&right=read&expires=600";
+        assert_eq!(post("a.localhost", OA, issue, b"").status, 200);
+        let view = |src: &str| {
+            format!(
+                "apiVersion: ikam/v1\nkind: View\nspec:\n  title: Partner units\n  source:\n    s:\n      \
+                 from: file:share:{src}\n  mark: bar\n  x: {{field: month}}\n  y: {{field: units}}\n"
+            )
+        };
+        let (shared, secret) = (view("a/s/pub/data.csv"), view("a/s/priv/secret.csv"));
+        put_files(
+            &h,
+            "b",
+            &[
+                ("views/a.yaml", shared.as_bytes()),
+                ("views/secret.yaml", secret.as_bytes()),
+            ],
+        );
+        put_files(&h, "c", &[("views/a.yaml", shared.as_bytes())]);
+        let rb = Some(("b-reader", "pw"));
+        let body = |r: Response| (r.status, String::from_utf8(r.body).unwrap());
+        let (st, vl) = body(get(
+            "b.localhost",
+            rb,
+            "/view?path=views/a.yaml&as=vega-lite",
+        ));
+        assert!(
+            st == 200 && vl.contains("\"units\":9") && !vl.contains("777"),
+            "{st} {vl}"
+        );
+        assert_eq!(
+            get("b.localhost", rb, "/view?path=views/a.yaml&as=svg").status,
+            200
+        );
+        let (st, page) = body(get("b.localhost", rb, "/view?path=views/a.yaml"));
+        assert!(st == 200 && page.contains("<svg") && !page.contains("not readable"));
+        // A preview of unsaved text reads the share too.
+        let edited = shared.replace("Partner units", "Edited");
+        let (st, pre) = body(post("b.localhost", OB, "/api/view", edited.as_bytes()));
+        assert!(st == 200 && pre.contains(">Edited<"), "{st} {pre}");
+        // Refused: a path the share does not cover, a project it is not to.
+        let (st, e) = body(get(
+            "b.localhost",
+            OB,
+            "/view?path=views/secret.yaml&as=svg",
+        ));
+        assert!(
+            st == 422 && e.contains("not readable") && !e.contains("777"),
+            "{st} {e}"
+        );
+        let oc = Some(("c-owner", "pw"));
+        let (st, e) = body(get("c.localhost", oc, "/view?path=views/a.yaml&as=svg"));
+        assert!(st == 422 && e.contains("not readable"), "{st} {e}");
+        // Revoked: refused.
+        assert_eq!(
+            post("a.localhost", OA, "/shares/revoke?name=s", b"").status,
+            200
+        );
+        let (st, e) = body(get("b.localhost", rb, "/view?path=views/a.yaml&as=svg"));
+        assert!(st == 422 && e.contains("not readable"), "{st} {e}");
+        // Nothing of a's was stored in b.
+        let mut l = h.projects["b"].live.lock().unwrap();
+        assert!(l.stat("pub/data.csv").unwrap().is_none());
+        drop(l);
         done(dirs);
     }
 
