@@ -893,3 +893,72 @@ fn design_checks_are_a_node_whose_output_lists_defects() {
     let (d4, _) = step(&mut p, &d3, &["check"]);
     assert_eq!(p.artifact(&d4, "check"), "0 defects\n");
 }
+
+#[test]
+fn hand_edits_to_a_decomposed_page_go_back_into_its_fragments() {
+    let mut repo = Repo::new(MemStore::default());
+    let mut design = artifacts::Design::default();
+    let a = styled(STYLE_A, "Alpha");
+    let b = styled(STYLE_A, "Beta");
+    let c = "<html><body><h1>Gamma</h1>\n<p>Two lines.</p></body></html>\n";
+    let mut nodes = Vec::new();
+    for (name, html) in [("a", &a), ("b", &b)] {
+        nodes.extend(
+            artifacts::decompose_shared(
+                &mut repo,
+                name,
+                &format!("out/{name}.html"),
+                html.as_bytes(),
+                &mut design,
+            )
+            .unwrap(),
+        );
+    }
+    nodes.extend(artifacts::decompose(&mut repo, "c", "out/c.html", c.as_bytes()).unwrap());
+    let root = repo.put_graph(nodes).unwrap();
+    let (d, _) = artifacts::draw(&mut repo, root).unwrap();
+    let read =
+        |repo: &Repo<MemStore>, d: &Drawn, n: &str| repo.read_content(&d.artifacts()[n].1).unwrap();
+    // Words and layout changed by hand on a page whose design is shared.
+    let hand = a
+        .replace("Alpha", "Alpha (draft)")
+        .replace("<h1>", "<h1 class=\"wide\">");
+    let edits = artifacts::absorb(&mut repo, &root, &d, "a", hand.as_bytes()).unwrap();
+    let labels: BTreeSet<String> = edits.keys().cloned().collect();
+    assert_eq!(
+        labels,
+        BTreeSet::from(["src/a_skel01".to_string(), "src/a_t0000".to_string()])
+    );
+    let root2 = repo.graph_edit(&root, edits).unwrap();
+    let (d2, _) = artifacts::redraw(&mut repo, &d, root2).unwrap();
+    assert_eq!(read(&repo, &d2, "a"), hand.as_bytes());
+    assert_eq!(
+        artifacts::changed(&d, &d2),
+        BTreeSet::from(["a".to_string()])
+    );
+    // A plain decomposed page: its skeleton and a line of words.
+    let hand_c = c
+        .replace("Two lines.", "Two lines, edited.")
+        .replace("<body>", "<body class=\"x\">");
+    let edits = artifacts::absorb(&mut repo, &root2, &d2, "c", hand_c.as_bytes()).unwrap();
+    assert!(
+        edits.contains_key("src/c_skeleton") && edits.contains_key("src/c_t0001"),
+        "{edits:?}"
+    );
+    let root3 = repo.graph_edit(&root2, edits).unwrap();
+    let (d3, _) = artifacts::redraw(&mut repo, &d2, root3).unwrap();
+    assert_eq!(read(&repo, &d3, "c"), hand_c.as_bytes());
+    // Not taken back: a shared stylesheet, a new line of words, a page
+    // that is no longer markup, and an artifact that is not a page.
+    let style = a.replace("#1a1a1a", "#000000");
+    let e = artifacts::absorb(&mut repo, &root, &d, "a", style.as_bytes()).unwrap_err();
+    assert!(e.to_string().contains("src/design_0"), "{e}");
+    let more = a.replace("<p>One line.</p>", "<p>One line.</p><p>And another.</p>");
+    let e = artifacts::absorb(&mut repo, &root, &d, "a", more.as_bytes()).unwrap_err();
+    assert!(e.to_string().contains("runs"), "{e}");
+    assert!(artifacts::absorb(&mut repo, &root, &d, "a", b"plain words\n").is_err());
+    let (mut p, pd) = project();
+    let proot = pd.root().unwrap();
+    let e = artifacts::absorb(&mut p.repo, &proot, &pd, "report", b"<main>x</main>\n").unwrap_err();
+    assert!(e.to_string().contains("not a decomposed page"), "{e}");
+}

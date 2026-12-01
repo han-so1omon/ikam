@@ -1245,6 +1245,152 @@ pub fn decompose_shared<S: Store>(
     decompose_with(repo, name, to, bytes, Some(design))
 }
 
+/// A skeleton cut around its `<style>` blocks, in order: each piece and
+/// whether it is a style block. Empty pieces are left out.
+fn cut(skeleton: &[u8]) -> Vec<(bool, Range<usize>)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for r in style_spans(skeleton) {
+        if from < r.start {
+            out.push((false, from..r.start));
+        }
+        from = r.end;
+        out.push((true, r));
+    }
+    if from < skeleton.len() {
+        out.push((false, from..skeleton.len()));
+    }
+    out
+}
+
+/// The fragment edits that make artifact `name` of the chain graph `root`
+/// (drawn as `drawn`) draw to `bytes` (E583), for a page `decompose` made:
+/// each line of words that differs goes into its run's fragment, and a
+/// layout change into the skeleton's fragment or, for a page whose design
+/// is shared (`decompose_shared`), into the skeleton's own pieces. Refused,
+/// with nothing to apply, when the artifact is not a decomposed page, when
+/// its words or layout no longer line up with its fragments (a line of
+/// words added or split, a style block added or removed), or when the
+/// change is to a design fragment other pages may share: that is edited as
+/// the fragment itself, so the choice to change every page is made there.
+pub fn absorb<S: Store>(
+    repo: &mut Repo<S>,
+    root: &Id,
+    drawn: &Drawn,
+    name: &str,
+    bytes: &[u8],
+) -> Result<BTreeMap<String, Option<Node>>, Error> {
+    let no = |why: String| Err(spec_err(format!("{name}: {why}")));
+    let nodes = repo.graph_nodes(root)?;
+    let keys: HashMap<[u8; 8], &str> = nodes
+        .iter()
+        .map(|n| (node_key(&n.label), n.label.as_str()))
+        .collect();
+    let by: BTreeMap<&str, &Node> = nodes.iter().map(|n| (n.label.as_str(), n)).collect();
+    let inputs = |label: &str| -> Vec<String> {
+        let mut e: Vec<&Edge> = by
+            .get(label)
+            .map(|n| n.edges.iter().collect())
+            .unwrap_or_default();
+        e.sort_by(|a, b| a.label.cmp(&b.label));
+        e.iter()
+            .filter_map(|e| keys.get(&e.to).map(|l| l.to_string()))
+            .collect()
+    };
+    let value = |repo: &Repo<S>, label: &str| -> Result<Vec<u8>, Error> {
+        let id = drawn
+            .value(label)
+            .ok_or_else(|| spec_err(format!("{label}: not drawn")))?;
+        repo.read_content(&id)
+    };
+    let content = |label: &str| {
+        label.starts_with(SRC)
+            && matches!(
+                by.get(label).map(|n| &n.target),
+                Some(Target::Content(Arg::Whole(_)))
+            )
+    };
+    let out = format!("{OUT}{name}");
+    let [top] = &inputs(&out)[..] else {
+        return no("not an artifact of this graph".into());
+    };
+    let op = match by.get(top.as_str()).map(|n| &n.target) {
+        Some(Target::Content(Arg::Whole(id))) if top.starts_with(OP) => repo.read_content(id)?,
+        _ => return no("its changes cannot be taken back: it is not a decomposed page".into()),
+    };
+    let [skel_l, text_l] = &inputs(top)[..] else {
+        return no("its changes cannot be taken back: it is not a decomposed page".into());
+    };
+    if op.split(|&b| b == b'\n').next() != Some(&b"markup-build"[..]) {
+        return no("its changes cannot be taken back: it is not a decomposed page".into());
+    }
+    let Some((skel, text)) = markup::split(bytes) else {
+        return no("it is no longer markup with words in it".into());
+    };
+    let mut edits = BTreeMap::new();
+    let mut put = |repo: &mut Repo<S>, label: &str, b: &[u8]| -> Result<(), Error> {
+        let id = repo.put_content(b)?.id;
+        edits.insert(
+            label.to_string(),
+            Some(Node {
+                label: label.to_string(),
+                target: Target::Content(Arg::Whole(id)),
+                edges: vec![],
+            }),
+        );
+        Ok(())
+    };
+    if text != value(repo, text_l)? {
+        let runs = if text_l.starts_with(JOIN) {
+            inputs(text_l)
+        } else {
+            vec![text_l.clone()]
+        };
+        let lines: Vec<Range<usize>> = line_spans(&text);
+        if lines.len() != runs.len() || !runs.iter().all(|r| content(r)) {
+            return no(format!(
+                "its words have {} runs where its fragments hold {}; edit it by its fragments",
+                lines.len(),
+                runs.len()
+            ));
+        }
+        for (r, span) in runs.iter().zip(lines) {
+            if value(repo, r)? != text[span.clone()] {
+                put(repo, r, &text[span])?;
+            }
+        }
+    }
+    if skel != value(repo, skel_l)? {
+        if content(skel_l) {
+            put(repo, skel_l, &skel)?;
+        } else if skel_l.starts_with(JOIN) {
+            let parts = inputs(skel_l);
+            let pieces = cut(&skel);
+            let lined_up = pieces.len() == parts.len()
+                && parts
+                    .iter()
+                    .zip(&pieces)
+                    .all(|(p, (style, _))| content(p) && p.starts_with(DESIGN) == *style);
+            if !lined_up {
+                return no("its layout no longer lines up with its pieces (a style block added or removed); edit it by its fragments".into());
+            }
+            for (p, (style, r)) in parts.iter().zip(pieces) {
+                if value(repo, p)? != skel[r.clone()] {
+                    if style {
+                        return no(format!(
+                            "its stylesheet was changed, and {p} may be shared with other pages; edit {p} to change them all"
+                        ));
+                    }
+                    put(repo, p, &skel[r])?;
+                }
+            }
+        } else {
+            return no("its layout cannot be taken back".into());
+        }
+    }
+    Ok(edits)
+}
+
 /// A skeleton cut around its `<style>` blocks: the nodes (its pieces, the
 /// new design fragments, the join) and the join's label.
 fn shared_skeleton<S: Store>(
@@ -1256,35 +1402,25 @@ fn shared_skeleton<S: Store>(
     let mut nodes = Vec::new();
     let mut order = Vec::new();
     let mut piece = 0;
-    let mut from = 0;
-    let spans = style_spans(skeleton);
-    let ends = spans.iter().map(|r| r.end).chain([skeleton.len()]);
-    let starts = spans.iter().map(|r| r.start).chain([skeleton.len()]);
-    for (i, (start, end)) in starts.zip(ends).enumerate() {
-        if from < start {
-            let l = format!("{SRC}{name}_skel{piece:02}");
-            piece += 1;
-            let id = repo.put_content(&skeleton[from..start])?.id;
-            nodes.push(Node {
-                label: l.clone(),
-                target: Target::Content(Arg::Whole(id)),
-                edges: vec![],
-            });
-            order.push(l);
-        }
-        if i < spans.len() {
-            let id = repo.put_content(&skeleton[start..end])?.id;
+    for (style, r) in cut(skeleton) {
+        let id = repo.put_content(&skeleton[r])?.id;
+        let l = if style {
             let (l, fresh) = design.label(id);
-            if fresh {
-                nodes.push(Node {
-                    label: l.clone(),
-                    target: Target::Content(Arg::Whole(id)),
-                    edges: vec![],
-                });
+            if !fresh {
+                order.push(l);
+                continue;
             }
-            order.push(l);
-        }
-        from = end;
+            l
+        } else {
+            piece += 1;
+            format!("{SRC}{name}_skel{:02}", piece - 1)
+        };
+        nodes.push(Node {
+            label: l.clone(),
+            target: Target::Content(Arg::Whole(id)),
+            edges: vec![],
+        });
+        order.push(l);
     }
     let joined = format!("{JOIN}{name}_skeleton");
     nodes.push(Node {
