@@ -11307,3 +11307,28 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept as an option**, off by default, and not worth turning on with today's block coding: `search.postings.order: bisection` makes a blocks view no smaller and slower to build and search. It waits on a coding that rewards it. From `BITS=1`, patched gaps (PFor: a block packed at a narrower width, its few wide gaps stored after it) would cost 6.46 bits a posting with bisection against 6.98 in key order at the READMEs, and 9.99 against 13.96 on topic rows; row lengths, now stored with every posting, are 13 to 14 of about 25 bits a posting at the READMEs and could be kept once a row.
 - Not measured: an Apple silicon run; OfficeQA's pages (on the Mac); 1M rows; patched gaps or lengths kept once a row (above, not built); BP's order kept across folds (each fold orders afresh); a store on disk, where fewer, more alike blocks a query might matter more.
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `ORDERS=keys,bisection RECORDS=0 cargo run --release --example bm25_blocks -- readmes DIR`, `-- zipf 100000` and `-- topics 100000` (`QUERIES=100` for the synthetic sets, `BITS=1` for the bits table, `BLOCK_GROUPS`, `PRUNINGS` and `BISECTION` as its comment says); `cargo test --release --test bm25_blocks`.
+
+### E599 scoped-tokens (a read token meant for one folder read the whole project)
+
+- Branch / parent: exp/599-scoped-tokens / main 3d206fc
+- Question: a host that hands agents and programs a token to one project (E363) should keep projects separate by default and still give scoped access to fine-grained parts of one. E593 held a write token to some paths but left reads project-wide ("the bigger change"). Can a read token be held to a part of a project, a folder, a section of a file, some fragments, a range of records or part of a graph, the way a share holds another project?
+- Found (a probe against `ikam host` built from main: one project with `pub/brief.md` for an agent and `priv/salaries.md`, `priv/plan.md`, and a read token meant for `pub/`): no. The token read `priv/salaries.md` over WebDAV (200), listed `priv/` (207), read `priv/plan.md` through the tools (200), found both private files by a search for their words (200), saw their names in the history (200) and opened the project's pages (200). Nothing in the token's line could say "only `pub/`".
+- Hypothesis: the share read actions (`files`, `read`, `search`, `records`, `content`, `fragment`, `nodes`) already hold a reader to a scope, for every kind of scope, and are tested as the only way between projects. A token whose line names a scope can be served by those actions alone, over the project's own last commit, and refused everything else at one gate before any route. Filtering every page, tool and WebDAV answer instead would leave a gap with each new route.
+- Change (`scope=SCOPE` on a `read` token line, off: a token without it is as before): `tokens::Token::scope`; a scope on a write or owner token is refused when the config is read, as is a scope that is not `KIND:VALUE` with a share's kind. `Host::serve` sends a scoped token's request to `scoped`, after the password, rate and size checks: `GET`/`HEAD /scope/ACTION` builds a share of the project to itself at its last commit (`Live::head`) and answers with the same code as `/from/` (`share_get`, now shared by both), and every other request answers 403. A section is the file as last saved (`Repo::path_at`), so it follows the project's saves. A refusal inside the scope answers 404, as a share's does.
+- Result (the same probe, with `scope=path:pub`):
+
+  | the agent's read token | main 3d206fc | E599, no `scope=` | E599, `scope=path:pub` |
+  |---|---|---|---|
+  | GET `/dav/priv/salaries.md` | 200 | 200 | 403 |
+  | PROPFIND `/dav/priv/` | 207 | 207 | 403 |
+  | tool read `priv/plan.md` | 200 | 200 | 403 |
+  | tool search for the private words | 200, both files | 200, both files | 403 |
+  | tool history, project page | 200, 200 | 200, 200 | 403, 403 |
+  | GET `/scope/files`, `/scope/read?path=pub/brief.md` | 404 | 404 | 200, 200 |
+  | GET `/scope/read?path=priv/plan.md` | 404 | 404 | 404 |
+  | GET `/scope/search?q=PRIVATE` | 404 | 404 | 200, no hits |
+
+- Checks: `a_scoped_token_reads_its_scope_and_nothing_else` (host: a plain read token still reads `priv/`; the scoped one lists, reads and searches `pub/` only; `priv/` and `pub/../priv/` through `/scope/read` 404; WebDAV GET of `priv/` and of `pub/`, `/`, `/api/search`, a tool read, `/shares`, `/from/`, `/scope`, `/scope/propose` 403 or 404 with no private words; PROPFIND, PUT, DELETE, POST and a POST to `/scope/read` 403; the token opens no other project (401); a file saved later shows in `files`; a token held to `section:pub/one.md@0-5` reads those bytes only, follows a save of the file, and refuses another range, the whole file and another file; a write token with `scope=` refused by the config) and `a_scope_holds_only_a_read_token` (tokens: the word parsed, a write or owner token refused, `path:`, `paths:pub`, `:pub` and an empty scope refused).
+- Verdict: **kept as an option**, off by default (`scope=` on a read token line).
+- Not done: a scope for a person's password (a person in the explorer would want pages, which `/scope/` does not draw); a scoped write token (E593's `paths=` holds writes, but reads stay project-wide); ranking (`rank`, E416) through `/scope/`; changing a token's scope without a restart (as for every config line). A scoped token reads the last commit, so a save that waits to be committed shows once it is.
+- Run: `cargo test --bin ikam scoped`, `cargo test --bin ikam a_scope_holds`; the probe reads as a read token with and without `scope=`.

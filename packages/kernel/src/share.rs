@@ -384,6 +384,13 @@ impl<S: Store> Repo<S> {
         if ok { Ok(()) } else { Err(Refused::Right) }
     }
 
+    /// The entry at `path` in commit `commit`, if there is one (E599: a
+    /// scoped token reads a section of a file as the project last saved it).
+    pub fn path_at(&self, commit: &Id, path: &str) -> Result<Option<(Kind, Id)>, Error> {
+        let root = self.tree_at(commit)?;
+        self.entry(root, path)
+    }
+
     fn tree_at(&self, commit: &Id) -> Result<Id, Error> {
         match self.get(commit)? {
             Object::Commit(c) => Ok(c.tree),
