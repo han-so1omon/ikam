@@ -11756,3 +11756,26 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Merge note: PR #183 (E587) without this change makes the View page's Save refuse every save; merge this one first or with it.
 - Not done: the other pages' handlers are attributes (where `js` is right) and parse; there is no browser test in the suite, so a page script that does not parse is caught only by the string checks above.
 - Run: `cargo test --bin ikam ui::`; the probe writes `data/s.csv` and `views/sales.yaml` over WebDAV, fetches each page, checks its inline scripts with `node --check`, and runs the View page's scripts in node with `fetch` pointed at the host.
+### E603 view-shares (a View could not draw data another project shares with it)
+
+- Branch / parent: exp/603-view-shares / main 3d206fc
+- Question: one hosted project shares a folder with another (`/shares/issue`, read right, `scope=path:pub`), and the receiving project's owner writes a View over the shared CSV to chart it next to their own data. Does the view draw, and does it stay inside what the share allows?
+- Found (`ikam host` built from main and from the day-run branch, three projects: z shares `pub/` with b; b has a view over `file:share:z/s/pub/data.csv` and one over `file:share:z/s/priv/secret.csv`; c has the first view but no share): no view over a share drew for anyone. The reference parses (`Loc::Share` since E560), but the view reader takes only files of the project's own tree, so every page, SVG, Vega-Lite and Preview answered "is not a file of this tree". A dashboard over shared data could only be made by copying the data in, which leaves a copy that the share's scope, expiry and revoke no longer govern.
+- Change: `viewspec::share_refs` lists the share sources a spec names, and `viewspec::with_shared` hands the view reader, for one call, the bytes a host read for them. On `GET /view` and `POST /api/view` in a project with `view-specs` on, the host reads each named share as `/from` does (the source project's own lock, `checked` for read right to this project, `share_read` inside the share's scope at the share's commit) and passes what it got; anything it could not read is passed as unreadable. The reader draws the bytes keyed by their content (`share:ALIAS/SHARE/PATH`), so a cached drawing changes when the shared data does; outside a host, a share source is refused ("read only on a host"). Nothing is copied into the receiving project, and one message covers no share, a revoked or expired share and a path outside the scope, so a view cannot test whether a file it may not read exists. Nothing to configure: the share is the permission.
+- Result (the probe, one run each):
+
+  | step | main / day-run | E603 |
+  |---|---|---|
+  | b's owner and b's reader open the view | not drawn: "not a file of this tree" | drawn; Vega-Lite values 4, 9 |
+  | b's owner edits the title, Preview | 422, not a file of this tree | drawn |
+  | b's view over `priv/` (outside the scope) | not drawn | not drawn: "not readable through this project's shares" |
+  | c's view over the share to b | not drawn | not drawn, same message |
+  | z changes feb to 12 and commits | (422) | still 4, 9: a share is pinned at its commit |
+  | z issues the share again | (422) | 4, 12 |
+  | z revokes the share | not drawn | not drawn, same message |
+
+- Checks: `views_draw_what_a_share_gives` (host: the reader's Vega-Lite has 9 and not 777, SVG and page draw, Preview works, outside the scope, another project and after revoke are refused with 422 or the error on the page, and b stores no copy of the data) and `share_sources_read_what_a_host_gives` (viewspec: `share_refs`, refused outside a host, an unreadable share, the same points as the same data read locally, a new key for new bytes, nothing kept after the call). `cargo test --release --bin ikam` 114 pass; clippy clean.
+- Verdict: **kept** (a fix: share sources parsed since E560 but were never readable).
+- Merge note: on the day-run branch, the host's per-project request limits (E584) and tenancy checks (E581) apply to `/from` reads; `view_shares` should count its reads the same way when both are merged (a 429 when the source project is throttled).
+- Not done: a share is pinned at the commit it was issued at, so a view over it shows that commit until the share is issued again (as `/from` reads do); a share source is not offered in the view editor's pickers.
+- Run: `cargo test --release --bin ikam share`; the probe writes the two projects' files and views over WebDAV, issues, re-issues and revokes the share, and fetches each view as the owner and a reader of b and as c's owner.
