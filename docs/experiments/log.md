@@ -11322,3 +11322,17 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept** (a fix: a writer can no longer open or discard a draft in a host; with no draft open, every route answers as before).
 - Not measured: per-caller drafts (one working tree per user or token), which would let writers draft without moving the project; reads of `proposals/*` and the share log's ref by readers through `/api/tool/...?at=` (they can list and read them; noted, not changed here).
 - Run: `cargo test --bin ikam drafts_are_the_owners_and_shares_never_see_one`.
+
+### E581 share-limits (a proposal through a share meets the source's limits; `share-rate`, off)
+
+- Branch / parent: exp/581-share-limits / main 3d206fc
+- Question: a share lets another project on the same `ikam host` read a scope and propose changes into it. Do the source project's own limits (`max-body`, `max-store`, `rate`) hold for what comes through its shares?
+- Found (a test of the flow on main, projects a and b): with `max-body a 1K`, a's writer's 4 KiB PUT got 413 but b's writer proposed the same 4 KiB into a through a share and got 200 (the body limit taken was b's, which had none); a's `max-store` was never checked on a proposal, though a share merge already checks the receiver's (`has_room`); with `rate a 3/m`, b made ten share searches of a and all ten answered 200 (only b's rates are taken).
+- Hypothesis: a proposal is a write into the source, so the source's body and store limits should refuse it as they refuse its own users; a share's reads are work for the source, so its owner should be able to bound them per receiving project, without changing hosts that set nothing.
+- Change (host only):
+  - `/from/SOURCE/SHARE/propose` answers 413 when the body is over the source's `max-body`, and 507 when the source's store has no room for it (`Live::has_room`, as merges check the receiver). Always on: these enforce limits the source's config already sets.
+  - `share-rate NAME N/s` (off, new config line): each project that reads NAME's shares gets its own bucket at that rate; over it, every `/from/NAME/...` request from that project gets 429 with `Retry-After`. Without the line, share requests take only the receiver's rates, as before. A bucket per receiver keeps one busy receiver from starving the others; the total is bounded by the number of projects in the config.
+- Checks: `shares_hold_the_sources_limits`: a 2 KiB proposal from b into a (`max-body a 1K`) gets 413, as a's own writer's PUT does; a small one gets 200; with a's store limit set just above its use, a 100-byte proposal gets 507; with `share-rate a 4/m`, b's fifth request through a's shares gets 429 with `Retry-After`; c's request (no share) is not counted against b's bucket and still gets 404; a's own reads and b's own routes are not counted; `share-rate b 0/m` is refused. Each of the three checks fails with its line removed (three mutants). Host tests pass.
+- Verdict: **kept** (a fix for propose; `share-rate` is an option, off by default).
+- Not measured: a total rate across all receivers (one bucket for the source), proposals' count (each is a commit on `proposals/NAME`; the store limit bounds their bytes, not their number), and rates for share merges beyond the request itself (a merge's work is the size of the scope).
+- Run: `cargo test --bin ikam shares_hold_the_sources_limits`.
