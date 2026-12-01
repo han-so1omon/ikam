@@ -24,6 +24,7 @@ use ikam_kernel::{Id, Kind};
 use crate::corpus::{self, err};
 use crate::json::{self, Json};
 use crate::live::{self, Live, Op};
+use crate::render;
 use crate::text;
 
 /// E588: how many hex digits of a file's content id `read` shows as its
@@ -124,11 +125,15 @@ pub fn run(
     rank: &RankFlags,
     skills: Option<Option<String>>,
     frames: Option<bool>,
+    render_tools: bool,
+    hand_edits: crate::render::HandEdits,
     input: impl BufRead,
     mut output: impl Write,
 ) -> Result<(), String> {
     let mut s = Session::open(store_dir, refname)?;
     s.skills = skills;
+    s.live.render_tools = render_tools;
+    s.live.render_hand_edits = hand_edits;
     if let Some(sketch) = frames {
         write_frames(&mut s.live, sketch);
     }
@@ -173,12 +178,26 @@ impl Session {
 pub const HOLD: std::time::Duration = std::time::Duration::from_secs(600);
 
 pub const READ_TOOLS: &[&str] = &[
-    "list", "read", "search", "passages", "rank", "status", "history", "diff", "drafts",
+    "list",
+    "read",
+    "search",
+    "passages",
+    "rank",
+    "status",
+    "history",
+    "diff",
+    "drafts",
+    "render_nodes",
 ];
 
-/// The tool list with its schemas, as `tools/list` gives it.
-pub fn tool_list() -> Json {
-    Json::Arr(tools())
+/// The tool list with its schemas, as `tools/list` gives it: with the
+/// render tools when the `Live` has them on (E569).
+pub fn tool_list_for(render: bool) -> Json {
+    let mut t = tools();
+    if render {
+        t.extend(render_tools());
+    }
+    Json::Arr(t)
 }
 
 /// `text` cut to `MAX_TEXT`, as a tool result is.
@@ -210,7 +229,7 @@ impl<L: DerefMut<Target = Live>> Session<L> {
         let result = match method {
             "initialize" => initialize(&params, self.skills.is_some()),
             "ping" => Json::Obj(Vec::new()),
-            "tools/list" => obj(vec![("tools", Json::Arr(tools()))]),
+            "tools/list" => obj(vec![("tools", tool_list_for(self.live.render_tools))]),
             "tools/call" => self.tools_call(&params),
             _ => match self.skills_method(method, &params) {
                 Some(Ok(mut r)) => {
@@ -245,7 +264,10 @@ impl<L: DerefMut<Target = Live>> Session<L> {
                 obj(discover_fields(self.skills.is_some())),
                 Some(LIST_TTL_MS),
             ),
-            "tools/list" => (obj(vec![("tools", Json::Arr(tools()))]), Some(LIST_TTL_MS)),
+            "tools/list" => (
+                obj(vec![("tools", tool_list_for(self.live.render_tools))]),
+                Some(LIST_TTL_MS),
+            ),
             "tools/call" => (self.tools_call(params), None),
             // `initialize` and `ping` are gone from this era; every other
             // method is unknown to both.
@@ -347,6 +369,53 @@ impl<L: DerefMut<Target = Live>> Session<L> {
             "draft_open" => self.draft_open(&req(a, "name")?),
             "draft_promote" => self.draft_promote(opt(a, "message").as_deref()),
             "draft_discard" => self.draft_discard(),
+            n if render::RENDER_TOOLS.contains(&n) && !self.live.render_tools => Err(
+                "the render tools are off here (--render-tools, or render-tools in a host's config)"
+                    .into(),
+            ),
+            "render" => {
+                let t = render::render(
+                    &mut self.live,
+                    opt(a, "spec").as_deref(),
+                    &req(a, "graph")?,
+                    flag(a, "overwrite"),
+                )?;
+                Ok(self.held(t))
+            }
+            "render_nodes" => {
+                let tree = self.tree_at(opt(a, "at").as_deref())?;
+                render::nodes(
+                    &mut self.live,
+                    tree,
+                    &req(a, "graph")?,
+                    opt(a, "node").as_deref(),
+                    opt(a, "prefix").as_deref(),
+                )
+            }
+            "render_edit" => {
+                let e = render::NodeEdit {
+                    node: req(a, "node")?,
+                    text: opt(a, "text"),
+                    file: opt(a, "file"),
+                    inputs: opt(a, "inputs"),
+                    remove: flag(a, "remove"),
+                    overwrite: flag(a, "overwrite"),
+                };
+                let t = render::edit(&mut self.live, &req(a, "graph")?, e)?;
+                Ok(self.held(t))
+            }
+            "render_decompose" => {
+                let t = render::decompose(
+                    &mut self.live,
+                    &req(a, "path")?,
+                    &req(a, "name")?,
+                    &req(a, "graph")?,
+                    opt(a, "to").as_deref(),
+                    flag(a, "design"),
+                    flag(a, "overwrite"),
+                )?;
+                Ok(self.held(t))
+            }
             _ => Err(format!("no tool {name}")),
         }
     }
@@ -580,6 +649,17 @@ impl<L: DerefMut<Target = Live>> Session<L> {
             }
         }
         Ok(out)
+    }
+
+    /// E569: a render tool's answer, after its change: held for the
+    /// agent's own commit, as `apply` holds a write.
+    fn held(&mut self, text: String) -> String {
+        let n = self.live.pending();
+        if n == 0 {
+            return text;
+        }
+        self.live.hold_until = Some(std::time::Instant::now() + HOLD);
+        format!("{text}\n{n} change(s) pending, call commit to keep them")
     }
 
     fn apply(&mut self, op: Op, done: &str) -> Result<String, String> {
@@ -1628,6 +1708,108 @@ fn tools() -> Vec<Json> {
             "Delete the draft (its pending edits too) and move back to the ref.",
             &[],
             &[],
+        ),
+    ]
+}
+
+/// E569's render tools (`render.rs`), listed only where they are on.
+fn render_tools() -> Vec<Json> {
+    vec![
+        tool(
+            "render",
+            "Draw a Render chain into the project: lower the Render spec at spec (a YAML file here; its sources are file:PATH as they are now, file:PATH@REV or file:id:HEX), write each artifact to its path and the chain graph to graph. Without spec, draw the chain graph already at graph. Only what changed is redrawn and written; a chain that does not draw changes nothing.",
+            &[
+                (
+                    "spec",
+                    "string",
+                    "path of a Render spec (kind: Render) in the project",
+                ),
+                (
+                    "graph",
+                    "string",
+                    "path to keep the chain graph at, e.g. render/report.graph",
+                ),
+                (
+                    "overwrite",
+                    "boolean",
+                    "replace artifact files someone changed since the last draw, where the project keeps or takes in such changes (default false)",
+                ),
+            ],
+            &["graph"],
+        ),
+        tool(
+            "render_nodes",
+            "List a chain graph's nodes: each label, its inputs in order and what it holds (a fragment's first line, an op's text, an artifact's path). With node, that node in full.",
+            &[
+                ("graph", "string", "path of the chain graph"),
+                (
+                    "node",
+                    "string",
+                    "one node's label, e.g. src/intro_md, to show in full",
+                ),
+                (
+                    "prefix",
+                    "string",
+                    "only labels starting with this, e.g. src/",
+                ),
+                ("at", "string", "revision (default: the working tree)"),
+            ],
+            &["graph"],
+        ),
+        tool(
+            "render_edit",
+            "Edit one node of a chain graph and redraw what it reaches: set its content (text, or a project file's content), set its inputs (labels in order, comma-separated), add a node that is not there, or remove one. Labels start with src/, op/, wasm/, join/ or out/ (an out/ node's text is the artifact's path; a decomposed page's src/NAME_tNNNN node is one line of words). A graph that would not draw is refused and nothing changes.",
+            &[
+                ("graph", "string", "path of the chain graph"),
+                ("node", "string", "the node's label, e.g. src/page_t0003"),
+                ("text", "string", "the node's new content"),
+                (
+                    "file",
+                    "string",
+                    "a project file whose content the node takes",
+                ),
+                (
+                    "inputs",
+                    "string",
+                    "the node's inputs, labels in order, comma-separated",
+                ),
+                ("remove", "boolean", "remove the node"),
+                (
+                    "overwrite",
+                    "boolean",
+                    "replace artifact files someone changed since the last draw, where the project keeps or takes in such changes (default false)",
+                ),
+            ],
+            &["graph", "node"],
+        ),
+        tool(
+            "render_decompose",
+            "Turn an html, svg or text file into chain nodes named name (its layout, and one fragment per line of words), added to the chain graph at graph (made if missing), with the file as their artifact at to (default: the same path). Its words are then edited as fragments with render_edit.",
+            &[
+                ("path", "string", "the file to decompose"),
+                (
+                    "name",
+                    "string",
+                    "the artifact's name: letters, digits, _ and -",
+                ),
+                ("graph", "string", "path of the chain graph to add it to"),
+                (
+                    "to",
+                    "string",
+                    "where the artifact is drawn (default: path)",
+                ),
+                (
+                    "design",
+                    "boolean",
+                    "share the page's <style> blocks as src/design_N nodes with the pages already in the graph, so one edit to a design node redraws every page that uses it (default false)",
+                ),
+                (
+                    "overwrite",
+                    "boolean",
+                    "replace artifact files someone changed since the last draw, where the project keeps or takes in such changes (default false)",
+                ),
+            ],
+            &["path", "name", "graph"],
         ),
     ]
 }
