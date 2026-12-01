@@ -180,6 +180,10 @@ pub struct Live {
     /// `--view-specs` (E560, off): files of kind View are drawn at
     /// `/view?path=P`.
     pub view_specs: bool,
+    /// `--render-tools` (E569, off): the `render` tools (`render`,
+    /// `render_nodes`, `render_edit`, `render_decompose`) draw Render
+    /// chains into this tree.
+    pub render_tools: bool,
     /// Desktop metadata files (`is_junk`) a WebDAV client wrote: kept in
     /// memory for the client, never stored.
     pub junk: BTreeMap<String, (Vec<u8>, SystemTime)>,
@@ -301,6 +305,7 @@ impl Live {
             events: VecDeque::new(),
             llm: false,
             view_specs: false,
+            render_tools: false,
             junk: BTreeMap::new(),
             locks: HashMap::new(),
         };
@@ -580,6 +585,35 @@ impl Live {
             cost.store_ms + cost.tree_ms + cost.index_ms,
             cost.new_bytes
         ));
+        Ok(cost)
+    }
+
+    /// E569: apply `edits` whose contents are already stored (a drawn
+    /// chain's artifacts, its graph) as one change, as [`Live::apply`]
+    /// does: the work tree moves only once the journal holds them.
+    /// `summary` names the change in the activity log.
+    pub fn apply_edits(&mut self, edits: Vec<Edit>, summary: &str) -> Result<Cost, String> {
+        self.sync()?;
+        let mut cost = Cost::default();
+        if edits.is_empty() {
+            return Ok(cost);
+        }
+        let t = Instant::now();
+        for e in &edits {
+            if let Edit::Put { path, .. } | Edit::PutGraph { path, .. } = e {
+                self.mtimes.insert(path.clone(), SystemTime::now());
+            }
+        }
+        let work = self.repo.edit_tree(Some(self.work), &edits).map_err(err)?;
+        self.journal_edits(&edits)?;
+        self.work = work;
+        self.pending.extend(edits);
+        cost.tree_ms = t.elapsed().as_secs_f64() * 1e3;
+        self.last_edit = Instant::now();
+        let t = Instant::now();
+        self.refresh()?;
+        cost.index_ms = t.elapsed().as_secs_f64() * 1e3;
+        self.log(format!("{summary}: {:.0} ms", cost.tree_ms + cost.index_ms));
         Ok(cost)
     }
 

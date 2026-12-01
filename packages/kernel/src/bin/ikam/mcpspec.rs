@@ -60,6 +60,13 @@ pub const MCP_KEYS: &[Key] = &[
         doc: "store each written file as a frame against a related stored file when that is smaller (`--write-frames[=seeds]`)",
         since: "E461",
     },
+    Key {
+        name: "mcp.render.tools",
+        ty: Ty::Bool,
+        default: "false",
+        doc: "serve the render tools, which draw Render chains into the project (`--render-tools`)",
+        since: "E569",
+    },
 ];
 
 /// What a spec sets.
@@ -71,6 +78,8 @@ pub struct McpSpec {
     /// `None` off; `Some(true)` frames with the sketch index, `Some(false)`
     /// with the seed index (as `mcp::take_write_frames`).
     pub frames: Option<bool>,
+    /// E569: serve the render tools.
+    pub render_tools: bool,
     /// The lock's id, hex.
     pub id: String,
 }
@@ -121,6 +130,7 @@ pub fn parse(path: &str, text: &str) -> Result<McpSpec, String> {
         rank_files: on("mcp.rank.files"),
         rank_paths: on("mcp.rank.paths"),
         frames,
+        render_tools: on("mcp.render.tools"),
         id: lock.id.to_hex(),
     })
 }
@@ -182,6 +192,9 @@ mod tests {
         assert_eq!(seeds.frames, Some(false));
         let sketch = parse("s.yaml", &spec("mcp.write.frames: sketch")).unwrap();
         assert_eq!(sketch.frames, Some(true));
+        assert!(!empty.render_tools);
+        let render = parse("s.yaml", &spec("mcp:\n  render:\n    tools: true")).unwrap();
+        assert!(render.render_tools && !render.passages);
     }
 
     #[test]

@@ -46,6 +46,9 @@
 //!   as if the share did not exist.
 //! - E560 (off): `view-specs NAME` draws NAME's files of kind View at
 //!   `view?path=` (as `ikam live --view-specs` does).
+//! - E569 (off): `render-tools NAME` serves the render tools on NAME's
+//!   `/api/tool/` (as `ikam live --render-tools`): writers draw and edit
+//!   Render chains in the project; readers list a chain's nodes.
 //! - E416 (off): `share-rank NAME` lets NAME's folder (`path:`) shares
 //!   answer `GET /from/NAME/SHARE/rank?q=[&k=][&vector=X,Y,..][&fuse=rrf|
 //!   convex][&alpha=]`: the scope's files ranked as `ikam mcp`'s `rank`
@@ -166,6 +169,8 @@ pub struct ProjectConfig {
     pub file_vectors: Option<String>,
     /// E560 (`view-specs NAME`, off): the project's View files are drawn.
     pub view_specs: bool,
+    /// E569 (`render-tools NAME`, off): the render tools are served.
+    pub render_tools: bool,
 }
 
 pub struct Config {
@@ -267,6 +272,7 @@ impl Config {
                         share_rank: false,
                         file_vectors: None,
                         view_specs: false,
+                        render_tools: false,
                     });
                 }
                 ["host", name, host] => {
@@ -335,6 +341,10 @@ impl Config {
                 ["view-specs", name] => {
                     let i = project(&mut projects, name)?;
                     projects[i].view_specs = true;
+                }
+                ["render-tools", name] => {
+                    let i = project(&mut projects, name)?;
+                    projects[i].render_tools = true;
                 }
                 ["file-vectors", name, prefix] => {
                     let i = project(&mut projects, name)?;
@@ -683,6 +693,7 @@ impl Host {
             l.max_store = p.max_store;
             l.tree_cache_max = config.tree_cache;
             l.view_specs = p.view_specs;
+            l.render_tools = p.render_tools;
             l.index_all(false)?;
             if let Some(prefix) = &p.file_vectors {
                 l.load_file_vectors(prefix)?;
@@ -2650,7 +2661,12 @@ mod tests {
             "project a st\nuser a owner {owner}\nview-specs a\n"
         ))
         .unwrap();
-        assert!(c.projects[0].view_specs);
+        assert!(c.projects[0].view_specs && !c.projects[0].render_tools);
+        let c = Config::parse(&format!(
+            "project a st\nuser a owner {owner}\nrender-tools a\n"
+        ))
+        .unwrap();
+        assert!(c.projects[0].render_tools && !c.projects[0].view_specs);
         assert!(
             Config::parse(&format!(
                 "project a st\nuser a owner {owner}\nshare-rank b\n"
@@ -3551,6 +3567,84 @@ mod tests {
                 "round {round}: direct {d:.2} us, through the host {w:.2} us, one password check {a:.2} us"
             );
         }
+        done(dirs);
+    }
+
+    #[test]
+    fn render_tools_follow_roles_and_are_off_unless_configured() {
+        let (h, dirs) = host_with("render", "render-tools a\n");
+        let spec = "apiVersion: ikam/v1\nkind: Render\nmetadata:\n  name: n\nspec:\n  node:\n    one: {from: file:pub/one.md}\n    two: {from: file:pub/two.md}\n    both: {join: [one, two]}\n  artifact:\n    both: {node: both, to: out/both.md}\n";
+        for p in ["a", "b"] {
+            let mut l = h.projects[p].live.lock().unwrap();
+            l.apply(vec![
+                live::Op::Put("pub/one.md".into(), b"alpha shared\n".to_vec()),
+                live::Op::Put("pub/two.md".into(), b"beta\n".to_vec()),
+                live::Op::Put("render/n.yaml".into(), spec.as_bytes().to_vec()),
+            ])
+            .unwrap();
+        }
+        let r = |m: &str, p: &str, who: &str, path: &str, body: &str| {
+            h.handle(req(
+                m,
+                &format!("{p}.example-host"),
+                Some((who, "pw")),
+                path,
+                body.as_bytes(),
+            ))
+        };
+        let body = r#"{"spec":"render/n.yaml","graph":"render/n.graph"}"#;
+        assert_eq!(
+            r("POST", "a", "a-reader", "/api/tool/render", body).status,
+            403
+        );
+        assert_eq!(
+            r(
+                "GET",
+                "a",
+                "a-writer",
+                "/api/tool/render?graph=render/n.graph",
+                ""
+            )
+            .status,
+            405
+        );
+        let w = r("POST", "a", "a-writer", "/api/tool/render", body);
+        assert_eq!(w.status, 200, "{}", String::from_utf8_lossy(&w.body));
+        let got = r("GET", "a", "a-reader", "/dav/out/both.md", "");
+        assert_eq!(got.body, b"alpha shared\nbeta\n");
+        let nodes = r(
+            "GET",
+            "a",
+            "a-reader",
+            "/api/tool/render_nodes?graph=render/n.graph",
+            "",
+        );
+        assert_eq!(nodes.status, 200);
+        assert!(String::from_utf8_lossy(&nodes.body).contains("join/both"));
+        let e = r(
+            "POST",
+            "a",
+            "a-reader",
+            "/api/tool/render_edit",
+            r#"{"graph":"render/n.graph","node":"src/two","text":"gamma"}"#,
+        );
+        assert_eq!(e.status, 403);
+        // Project b has them off: listed nowhere, refused when called.
+        let off = r("POST", "b", "b-writer", "/api/tool/render", body);
+        assert_eq!(off.status, 404);
+        let listed = r("GET", "b", "b-reader", "/api/tools", "");
+        assert!(!String::from_utf8_lossy(&listed.body).contains("render_edit"));
+        let listed = r("GET", "a", "a-reader", "/api/tools", "");
+        assert!(String::from_utf8_lossy(&listed.body).contains("render_edit"));
+        assert!(
+            h.projects["b"]
+                .live
+                .lock()
+                .unwrap()
+                .stat("out")
+                .unwrap()
+                .is_none()
+        );
         done(dirs);
     }
 }
