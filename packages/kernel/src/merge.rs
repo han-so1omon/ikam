@@ -341,6 +341,11 @@ impl<S: Store> Repo<S> {
             } else {
                 format!("{path}/{name}")
             };
+            // E596: merged one level per call, so a tree past the bound is
+            // refused before the stack runs out.
+            if crate::worktree::depth_of(&sub) > crate::worktree::MAX_TREE_DEPTH {
+                return Err(crate::worktree::too_deep(&sub));
+            }
             let get = |m: &BTreeMap<String, (Kind, Id)>| m.get(name).copied();
             if let Some((kind, id)) =
                 self.merge_entry(&sub, get(&bm), get(&om), get(&tm), opts, found)?
