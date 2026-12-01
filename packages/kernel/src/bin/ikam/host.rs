@@ -97,6 +97,12 @@
 //! [rate=N/s] [expires=SECS]` lets a program in with `Authorization: Bearer`
 //! (`ikam token` makes one); `rate NAME N/s` limits all of a project's
 //! callers together. Over a rate, a request gets 429 and `Retry-After`.
+//! E599: `scope=SCOPE` on a read token (a share's scope: `path:pub`,
+//! `section:PATH@A-B`, `fragments:..`, `records:..`, `graph:..`) holds it
+//! to that part of the project: it reads it, as last saved, at
+//! `GET /scope/ACTION` with a share's read actions (`files`, `read`,
+//! `search`, `records`, `content`, `fragment`, `nodes`), and every other
+//! request answers 403. A token without `scope=` is as before.
 //!
 //! Limits through shares (E581): a proposal through a share is written into
 //! the source project, so the source's `max-body` and `max-store` hold for it
@@ -1174,12 +1180,15 @@ impl Host {
             return Response::text(413, "body too large for this project");
         }
         // E590: the edits this request makes are its caller's; E593: only
-        // inside its paths, if it has some.
+        // inside its paths, if it has some; E599: a scoped token reads its
+        // scope at `/scope/` and nothing else.
         let paths = write_paths(p, &req, role, token);
-        match catch_unwind(AssertUnwindSafe(|| {
-            live::as_caller(who, || {
+        let scope = token.and_then(|t| t.scope.as_deref());
+        match catch_unwind(AssertUnwindSafe(|| match scope {
+            Some(spec) => scoped(p, spec, &req),
+            None => live::as_caller(who, || {
                 live::writing_within(paths, || self.route(p, role, &req))
-            })
+            }),
         })) {
             Ok(r) => r,
             Err(_) => {
@@ -1580,59 +1589,10 @@ impl Host {
                 .collect::<Vec<_>>(),
         );
         let repo = &mut sl.repo;
+        if let Some(r) = share_get(repo, &share, action, req) {
+            return r.unwrap_or_else(refused);
+        }
         let r = match action {
-            "files" => repo.share_files(&share).map(|f| {
-                ok_json(Json::Arr(
-                    f.into_iter().map(|(p, _)| Json::Str(p)).collect(),
-                ))
-            }),
-            "read" => {
-                let path = live::norm(&req.param("path").unwrap_or_default());
-                let range = match req.param("range").map(|r| parse_range(&r)) {
-                    Some(Some(r)) => Some(r),
-                    Some(None) => return Response::text(400, "range=START-END"),
-                    None => None,
-                };
-                repo.share_read(&share, &path, range)
-                    .map(|b| Response::new(200).body("application/octet-stream", b))
-            }
-            "search" => {
-                let q = req.param("q").unwrap_or_default();
-                repo.share_search(&share, q.as_bytes())
-                    .map(|h| ok_json(Json::Arr(h.into_iter().map(Json::Str).collect())))
-            }
-            "records" => {
-                let start = req.param("start").unwrap_or_default();
-                let end = req.param("end").filter(|e| !e.is_empty());
-                repo.share_records(&share, &start, end.as_deref())
-                    .map(|rows| {
-                        ok_json(Json::Arr(
-                            rows.into_iter()
-                                .map(|(k, v)| Json::Arr(vec![Json::Str(k), crate::json::value(&v)]))
-                                .collect(),
-                        ))
-                    })
-            }
-            "content" => match req.param("id").and_then(|i| i.parse::<Id>().ok()) {
-                Some(id) => repo
-                    .share_content(&share, &id)
-                    .map(|b| Response::new(200).body("application/octet-stream", b)),
-                None => return Response::text(400, "id=HEX"),
-            },
-            "fragment" => match req.param("id").and_then(|i| i.parse::<Id>().ok()) {
-                Some(id) => repo
-                    .share_fragment(&share, &id)
-                    .map(|b| Response::new(200).body("application/octet-stream", b)),
-                None => return Response::text(400, "id=HEX"),
-            },
-            "nodes" => {
-                let prefix = req.param("prefix").unwrap_or_default();
-                repo.share_nodes(&share, &prefix).map(|n| {
-                    ok_json(Json::Arr(
-                        n.into_iter().map(|n| Json::Str(n.label)).collect(),
-                    ))
-                })
-            }
             "propose" => {
                 // E581: the proposal is written into the source, so the
                 // source's limits hold for it.
@@ -1920,6 +1880,118 @@ fn parse_range(s: &str) -> Option<std::ops::Range<u64>> {
     let (a, b) = s.split_once('-')?;
     let (a, b) = (a.parse().ok()?, b.parse().ok()?);
     (a <= b).then_some(a..b)
+}
+
+/// A share's read actions (`files`, `read`, `search`, `records`,
+/// `content`, `fragment`, `nodes`) on `share`; none for another action.
+fn share_get(
+    repo: &mut ikam_kernel::Repo<ikam_kernel::FsStore>,
+    share: &Share,
+    action: &str,
+    req: &Request,
+) -> Option<Result<Response, Refused>> {
+    Some(match action {
+        "files" => repo.share_files(share).map(|f| {
+            ok_json(Json::Arr(
+                f.into_iter().map(|(p, _)| Json::Str(p)).collect(),
+            ))
+        }),
+        "read" => {
+            let path = live::norm(&req.param("path").unwrap_or_default());
+            let range = match req.param("range").map(|r| parse_range(&r)) {
+                Some(Some(r)) => Some(r),
+                Some(None) => return Some(Ok(Response::text(400, "range=START-END"))),
+                None => None,
+            };
+            repo.share_read(share, &path, range)
+                .map(|b| Response::new(200).body("application/octet-stream", b))
+        }
+        "search" => {
+            let q = req.param("q").unwrap_or_default();
+            repo.share_search(share, q.as_bytes())
+                .map(|h| ok_json(Json::Arr(h.into_iter().map(Json::Str).collect())))
+        }
+        "records" => {
+            let start = req.param("start").unwrap_or_default();
+            let end = req.param("end").filter(|e| !e.is_empty());
+            repo.share_records(share, &start, end.as_deref())
+                .map(|rows| {
+                    ok_json(Json::Arr(
+                        rows.into_iter()
+                            .map(|(k, v)| Json::Arr(vec![Json::Str(k), crate::json::value(&v)]))
+                            .collect(),
+                    ))
+                })
+        }
+        "content" => match req.param("id").and_then(|i| i.parse::<Id>().ok()) {
+            Some(id) => repo
+                .share_content(share, &id)
+                .map(|b| Response::new(200).body("application/octet-stream", b)),
+            None => Ok(Response::text(400, "id=HEX")),
+        },
+        "fragment" => match req.param("id").and_then(|i| i.parse::<Id>().ok()) {
+            Some(id) => repo
+                .share_fragment(share, &id)
+                .map(|b| Response::new(200).body("application/octet-stream", b)),
+            None => Ok(Response::text(400, "id=HEX")),
+        },
+        "nodes" => {
+            let prefix = req.param("prefix").unwrap_or_default();
+            repo.share_nodes(share, &prefix).map(|n| {
+                ok_json(Json::Arr(
+                    n.into_iter().map(|n| Json::Str(n.label)).collect(),
+                ))
+            })
+        }
+        _ => return None,
+    })
+}
+
+/// E599: a request with a scoped token: `GET /scope/ACTION`, a share's read
+/// actions over the token's scope, read in the project's last commit (a
+/// section is the file as last saved). Every other request is refused, so
+/// the token reaches no file, page or tool outside its scope.
+fn scoped(p: &Project, spec: &str, req: &Request) -> Response {
+    let refuse = || {
+        Response::text(
+            403,
+            "this token reads only its scope: GET /scope/files, read, search, records, \
+             content, fragment or nodes",
+        )
+    };
+    let Some(action) = req.path.strip_prefix("/scope/") else {
+        return refuse();
+    };
+    if !matches!(req.method.as_str(), "GET" | "HEAD") {
+        return refuse();
+    }
+    let outside = || Response::text(404, "not in this token's scope");
+    let mut l = p.live.lock().unwrap();
+    // E580: the project's own ref, never a draft that is open.
+    let commit = match home_head(&l) {
+        Ok(Some(c)) => c,
+        Ok(None) => return outside(),
+        Err(e) => return Response::text(500, e),
+    };
+    // A section is pinned to its file in that commit (E580's parse_scope).
+    let scope = match parse_scope(&mut l, spec, commit) {
+        Ok(scope) => scope,
+        Err(_) => return outside(),
+    };
+    let share = Share {
+        name: "scope".into(),
+        from: p.name.clone(),
+        to: p.name.clone(),
+        commit,
+        scope,
+        right: Right::Read,
+        expires: u64::MAX,
+    };
+    match share_get(&mut l.repo, &share, action, req) {
+        Some(Ok(r)) => r,
+        Some(Err(Refused::Store(e))) => Response::text(500, e),
+        Some(Err(_)) | None => outside(),
+    }
 }
 
 /// `commit` is the commit the share pins: a section's file is the one there
@@ -2770,6 +2842,103 @@ mod tests {
                 assert!(st == 200 || st == 409, "{st}");
             }
         });
+        done(dirs);
+    }
+
+    #[test]
+    fn a_scoped_token_reads_its_scope_and_nothing_else() {
+        // E599: a read token held to `pub`, one held to a section of
+        // pub/one.md, and a plain read token for comparison.
+        let (pubs, tpub) = crate::tokens::make().unwrap();
+        let (sec, tsec) = crate::tokens::make().unwrap();
+        let (all, tall) = crate::tokens::make().unwrap();
+        let extra = format!(
+            "token a read {pubs} scope=path:pub\ntoken a read {sec} scope=section:pub/one.md@0-5\n\
+             token a read {all}\n"
+        );
+        let (h, dirs) = host_with("scoped", &extra);
+        let get = |t: &str, path: &str| {
+            let r = h.handle(bearer("GET", "a.localhost", t, path, b""));
+            (r.status, String::from_utf8_lossy(&r.body).into_owned())
+        };
+        // The plain read token reads the private file, as before.
+        assert_eq!(get(&tall, "/dav/priv/secret.md").0, 200);
+        // The scoped one lists and reads pub, and searches only there.
+        let (st, files) = get(&tpub, "/scope/files");
+        assert_eq!(
+            (st, files.as_str()),
+            (200, r#"["pub/one.md","pub/two.md"]"#)
+        );
+        assert_eq!(
+            get(&tpub, "/scope/read?path=pub/one.md"),
+            (200, "alpha shared\n".into())
+        );
+        assert_eq!(
+            get(&tpub, "/scope/search?q=alpha"),
+            (200, r#"["pub/one.md"]"#.into())
+        );
+        assert_eq!(get(&tpub, "/scope/read?path=priv/secret.md").0, 404);
+        assert_eq!(get(&tpub, "/scope/read?path=pub/../priv/secret.md").0, 404);
+        // Nothing else answers it: files, pages, tools, shares, writes.
+        for path in [
+            "/dav/priv/secret.md",
+            "/dav/pub/one.md",
+            "/",
+            "/api/search?q=alpha",
+            "/api/tool/read?path=priv/secret.md",
+            "/shares",
+            "/from/b/x/files",
+            "/scope",
+            "/scope/propose",
+        ] {
+            let (st, body) = get(&tpub, path);
+            assert!(st == 403 || st == 404, "{path}: {st}");
+            assert!(!body.contains("alpha private"), "{path}");
+        }
+        for m in ["PROPFIND", "PUT", "DELETE", "POST"] {
+            let mut r = bearer(m, "a.localhost", &tpub, "/dav/priv/secret.md", b"x");
+            r.headers.push(("X-Ikam".into(), "1".into()));
+            assert_eq!(h.handle(r).status, 403, "{m}");
+        }
+        let mut r = bearer(
+            "POST",
+            "a.localhost",
+            &tpub,
+            "/scope/read?path=pub/one.md",
+            b"",
+        );
+        r.headers.push(("X-Ikam".into(), "1".into()));
+        assert_eq!(h.handle(r).status, 403);
+        // It opens project a only.
+        assert_eq!(
+            h.handle(bearer("GET", "b.localhost", &tpub, "/scope/files", b""))
+                .status,
+            401
+        );
+        // It follows what the project saves.
+        put_files(&h, "a", &[("pub/three.md", b"gamma\n")]);
+        assert!(get(&tpub, "/scope/files").1.contains("pub/three.md"));
+        // A section: its granted bytes only, as last saved.
+        assert_eq!(
+            get(&tsec, "/scope/read?path=pub/one.md&range=0-5"),
+            (200, "alpha".into())
+        );
+        assert_eq!(get(&tsec, "/scope/read?path=pub/one.md&range=0-6").0, 404);
+        assert_eq!(get(&tsec, "/scope/read?path=pub/one.md").0, 404);
+        assert_eq!(get(&tsec, "/scope/read?path=pub/two.md&range=0-2").0, 404);
+        put_files(&h, "a", &[("pub/one.md", b"omega shared\n")]);
+        assert_eq!(
+            get(&tsec, "/scope/read?path=pub/one.md&range=0-5"),
+            (200, "omega".into())
+        );
+        // A write or owner token cannot be scoped.
+        let (w, _) = crate::tokens::make().unwrap();
+        let text = format!(
+            "project z {}\ntoken z write {w} scope=path:pub\n",
+            dirs[0].display()
+        );
+        let e = Config::parse(&text).err().unwrap_or_default();
+        assert!(e.contains("scope="), "{e}");
         done(dirs);
     }
 

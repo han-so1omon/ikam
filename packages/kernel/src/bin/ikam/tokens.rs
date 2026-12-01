@@ -18,10 +18,14 @@
 //! - A write token may be limited to some paths (`paths=notes/agent,out`,
 //!   E593): it may write only those paths and below; it reads the whole
 //!   project, as any reader does.
+//! - A read token may be held to a part of the project (`scope=SCOPE`,
+//!   E599, with a share's scope syntax: `path:pub`, `section:PATH@A-B,..`,
+//!   `fragments:ID,..`, `records:START..END`, `records-content:..`,
+//!   `graph:PATH:PREFIX`): it reads that part, as the project last saved
+//!   it, at `/scope/ACTION` with a share's read actions, and nothing else.
 //!
-//! Not here: tokens that read only a part of a project (a path or a share's
-//! scope); limits on failed checks; keeping counts across a restart
-//! (buckets start full).
+//! Not here: a scope for a person's password or for a write token; limits
+//! on failed checks; keeping counts across a restart (buckets start full).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -117,6 +121,9 @@ pub struct Token {
     pub bucket: Option<Mutex<Bucket>>,
     /// E593: the paths it may write (and below); none: any.
     pub paths: Option<Vec<String>>,
+    /// E599: the part of the project a read token is held to, as a share's
+    /// scope (`path:pub`); none: the whole project, as its role gives.
+    pub scope: Option<String>,
 }
 
 /// E593: `paths=`'s list, `a/b,c`: each a path in the project, normalized;
@@ -180,7 +187,7 @@ pub fn make() -> Result<(String, String), String> {
 }
 
 impl Token {
-    /// `ID:HASH` with its role, `rate=` and `expires=` words.
+    /// `ID:HASH` with its role, `rate=`, `expires=` and `scope=` words.
     pub fn parse(role: Role, line: &str, words: &[&str], now: Instant) -> Result<Token, String> {
         let bad = || "a token is ID:HASH from `ikam token`".to_string();
         let (id, hash) = line.split_once(':').ok_or_else(bad)?;
@@ -195,6 +202,7 @@ impl Token {
             expires: None,
             bucket: None,
             paths: None,
+            scope: None,
         };
         for w in words {
             match w.split_once('=') {
@@ -207,6 +215,29 @@ impl Token {
                         .parse()
                         .map_err(|_| "expires= is seconds since 1970".to_string())?;
                     t.expires = Some(e);
+                }
+                Some(("scope", spec)) => {
+                    if role != Role::Read {
+                        return Err("scope= is for a read token: a scoped token only reads".into());
+                    }
+                    let kinds = [
+                        "path",
+                        "section",
+                        "fragments",
+                        "records",
+                        "records-content",
+                        "graph",
+                    ];
+                    if !spec
+                        .split_once(':')
+                        .is_some_and(|(k, v)| kinds.contains(&k) && !v.is_empty())
+                    {
+                        return Err(format!(
+                            "scope= is KIND:VALUE, KIND one of {}",
+                            kinds.join(", ")
+                        ));
+                    }
+                    t.scope = Some(spec.to_string());
                 }
                 _ => return Err(format!("not understood: {w}")),
             }
@@ -296,5 +327,29 @@ mod tests {
         }
         assert!(Token::parse(Role::Read, &line, &["rate=9"], now).is_err());
         assert!(Token::parse(Role::Read, &line, &["scope=x"], now).is_err());
+    }
+
+    #[test]
+    fn a_scope_holds_only_a_read_token() {
+        // E599
+        let now = Instant::now();
+        let (line, _) = make().unwrap();
+        let t = Token::parse(Role::Read, &line, &["scope=path:pub", "rate=5/s"], now).unwrap();
+        assert_eq!(t.scope.as_deref(), Some("path:pub"));
+        assert!(
+            Token::parse(Role::Read, &line, &[], now)
+                .unwrap()
+                .scope
+                .is_none()
+        );
+        for role in [Role::Write, Role::Owner] {
+            assert!(Token::parse(role, &line, &["scope=path:pub"], now).is_err());
+        }
+        for bad in ["scope=path:", "scope=paths:pub", "scope=:pub", "scope="] {
+            assert!(
+                Token::parse(Role::Read, &line, &[bad], now).is_err(),
+                "{bad}"
+            );
+        }
     }
 }
