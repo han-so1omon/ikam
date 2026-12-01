@@ -892,6 +892,12 @@ pub fn with_shared<R>(shared: BTreeMap<String, Option<Vec<u8>>>, f: impl FnOnce(
     f()
 }
 
+/// E609: what a host read for `key` (`share:SOURCE/SHARE/PATH`): `None`
+/// outside a host, `Some(None)` when this project may not read it.
+pub fn shared_bytes(key: &str) -> Option<Option<Vec<u8>>> {
+    SHARED.with(|s| s.borrow().as_ref().map(|m| m.get(key).cloned().flatten()))
+}
+
 /// E605: a reference inside a file read through `from`. In a file read
 /// through a share, `file:PATH` is that path in the source project, read
 /// through the same share (its scope and commit hold); anything else is
@@ -3072,12 +3078,24 @@ pub fn starter(name: &str, data: &str, bytes: &[u8]) -> Result<String, String> {
         .collect();
     let s = |v: &str| Value::Str(v.to_string());
     let word = |v: &str| Value::Word(v.to_string());
-    let from = Value::Ref(Ref {
-        kind: RefKind::File,
-        loc: Loc::Path {
+    // E609: a file another project shares is named as the share's source.
+    let loc = match data
+        .strip_prefix("share:")
+        .map(|r| r.splitn(3, '/').collect::<Vec<_>>())
+    {
+        Some(parts) if parts.len() == 3 => Loc::Share {
+            alias: parts[0].to_string(),
+            share: parts[1].to_string(),
+            path: parts[2].to_string(),
+        },
+        _ => Loc::Path {
             path: data.to_string(),
             rev: None,
         },
+    };
+    let from = Value::Ref(Ref {
+        kind: RefKind::File,
+        loc,
     });
     let mut e = BTreeMap::new();
     e.insert("source.data.from".to_string(), from.clone());

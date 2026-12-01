@@ -861,6 +861,10 @@ impl Host {
         if let Some(rest) = req.path.strip_prefix("/from/") {
             return self.from(p, role, req, rest);
         }
+        // E609: any user of the project sees what others share with it.
+        if req.path == "/shared" && matches!(req.method.as_str(), "GET" | "HEAD") {
+            return self.shared_page(p);
+        }
         let admin = post && matches!(req.path.as_str(), "/api/repack" | "/api/gc" | "/api/fsck");
         if admin && role < Role::Owner {
             return Response::text(403, "the project's owner runs maintenance");
@@ -891,7 +895,7 @@ impl Host {
             return std::thread::scope(|s| {
                 s.spawn(|| {
                     set_nice(n);
-                    ui::handle(&p.live, req)
+                    ui::hosted(|| ui::handle(&p.live, req))
                 })
                 .join()
                 .unwrap_or_else(|e| std::panic::resume_unwind(e))
@@ -900,9 +904,9 @@ impl Host {
         if req.path == dav::PREFIX || req.path.starts_with("/dav/") {
             dav::handle(&mut p.live.lock().unwrap(), req)
         } else if let Some(shared) = self.view_shares(p, req) {
-            viewspec::with_shared(shared, || ui::handle(&p.live, req))
+            viewspec::with_shared(shared, || ui::hosted(|| ui::handle(&p.live, req)))
         } else {
-            ui::handle(&p.live, req)
+            ui::hosted(|| ui::handle(&p.live, req))
         }
     }
 
@@ -914,6 +918,7 @@ impl Host {
     /// so a drawing never holds two projects at once. `None`: not a view
     /// request, views are off, or the spec names no share.
     fn view_shares(&self, p: &Project, req: &Request) -> Option<BTreeMap<String, Option<Vec<u8>>>> {
+        let mut start: Option<String> = None;
         let text = match (req.method.as_str(), req.path.as_str()) {
             ("GET" | "HEAD", "/view") => {
                 let mut l = p.live.lock().unwrap();
@@ -924,6 +929,12 @@ impl Host {
                 match l.stat(&path) {
                     Ok(Some((Kind::File, id))) => {
                         String::from_utf8(l.read(&id).ok()?.to_vec()).ok()?
+                    }
+                    // E609: a new view over a file another project shares.
+                    Ok(None) => {
+                        start = req.param("from").filter(|f| f.starts_with("share:"));
+                        start.as_ref()?;
+                        String::new()
                     }
                     _ => return None,
                 }
@@ -938,7 +949,16 @@ impl Host {
         };
         // E605: the view's shares, its design's and the designs' own files,
         // each project locked on its own, one read at a time.
-        let out = viewspec::share_closure(
+        let mut shared = |src: &str, name: &str, path: &str| {
+            let s = self.projects.get(src).filter(|s| s.name != p.name)?;
+            let mut sl = s.live.lock().unwrap();
+            let share = checked(&mut sl, s, name, &p.name, Right::Read)?;
+            // E607: a section share gives its granted ranges, joined,
+            // and a fragments share its `fragments/<id>`, as a merge
+            // of the share would; nothing else of the file.
+            sl.repo.share_bytes(&share, &live::norm(path)).ok()
+        };
+        let mut out = viewspec::share_closure(
             &text,
             |path| {
                 let mut l = p.live.lock().unwrap();
@@ -947,17 +967,130 @@ impl Host {
                     _ => None,
                 }
             },
-            |src, name, path| {
-                let s = self.projects.get(src).filter(|s| s.name != p.name)?;
-                let mut sl = s.live.lock().unwrap();
-                let share = checked(&mut sl, s, name, &p.name, Right::Read)?;
-                // E607: a section share gives its granted ranges, joined,
-                // and a fragments share its `fragments/<id>`, as a merge
-                // of the share would; nothing else of the file.
-                sl.repo.share_bytes(&share, &live::norm(path)).ok()
-            },
+            &mut shared,
         );
+        // E609: the shared file a new view starts from.
+        if let Some(key) = start {
+            let parts: Vec<&str> = key["share:".len()..].splitn(3, '/').collect();
+            let bytes = match parts[..] {
+                [src, name, path] => shared(src, name, path),
+                _ => None,
+            };
+            out.insert(key, bytes);
+        }
         (!out.is_empty()).then_some(out)
+    }
+
+    /// E609: what other projects of the host share with `p`, for any of
+    /// its users: each share (from, name, right, what it covers, when it
+    /// ends) and its files, a data file with a link that starts a view
+    /// over it in `p`, saved only when Save is pressed. Each project is
+    /// locked on its own, one after the other.
+    fn shared_page(&self, p: &Project) -> Response {
+        const LISTED: usize = 200;
+        let mut found: Vec<(String, Share, Vec<String>)> = Vec::new();
+        for s in self.projects.values().filter(|s| s.name != p.name) {
+            let mut sl = s.live.lock().unwrap();
+            let Ok(rows) = sl.repo.shares() else {
+                continue;
+            };
+            for share in rows.iter().filter_map(|(_, b)| Share::decode(b)) {
+                if share.to != p.name {
+                    continue;
+                }
+                let Some(share) = checked(&mut sl, s, &share.name, &p.name, Right::Read) else {
+                    continue;
+                };
+                let files = match &share.scope {
+                    Scope::Fragments(ids) => ids
+                        .iter()
+                        .map(|i| format!("fragments/{}", i.to_hex()))
+                        .collect(),
+                    _ => sl
+                        .repo
+                        .share_files(&share)
+                        .map(|f| f.into_iter().map(|(path, _)| path).collect())
+                        .unwrap_or_default(),
+                };
+                found.push((s.name.clone(), share, files));
+            }
+        }
+        let mut l = p.live.lock().unwrap();
+        let at = now();
+        let mut taken: Vec<String> = Vec::new();
+        let mut body = String::from(
+            "<p class=s>Files other projects of this host share with this one, as they were \
+             when shared. Chart starts a view here over a data file; nothing is saved until Save.</p>",
+        );
+        if found.is_empty() {
+            body.push_str("<p>Nothing is shared with this project.</p>");
+        }
+        for (src, share, files) in &found {
+            let covers = match &share.scope {
+                Scope::Path(p) if p.is_empty() => "the whole project".to_string(),
+                Scope::Path(p) => format!("the folder or file {p}"),
+                Scope::Section { path, .. } => format!("part of {path}"),
+                Scope::Fragments(ids) => format!("{} fragments", ids.len()),
+                Scope::Records { start, end, .. } => {
+                    format!("records {start} to {}", end.as_deref().unwrap_or("the end"))
+                }
+                Scope::Graph { path, prefix } => format!("graph {path}, {prefix}"),
+            };
+            let ends = share.expires.saturating_sub(at);
+            let ends = if ends < 7200 {
+                format!("{} min", ends.div_ceil(60))
+            } else if ends < 2 * 86400 {
+                format!("{} h", ends / 3600)
+            } else {
+                format!("{} days", ends / 86400)
+            };
+            body.push_str(&format!(
+                "<h2>{} from {}</h2><p class=s>{} · {} · ends in {}</p><ul>",
+                http::esc(&share.name),
+                http::esc(src),
+                http::esc(&format!("{:?}", share.right).to_lowercase()),
+                http::esc(&covers),
+                ends,
+            ));
+            for f in files.iter().take(LISTED) {
+                let key = format!("share:{src}/{}/{f}", share.name);
+                let data = f.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase());
+                let chart = if l.view_specs
+                    && matches!(data.as_deref(), Some("csv" | "tsv" | "jsonl" | "ndjson"))
+                {
+                    let file = f.rsplit('/').next().unwrap_or(f);
+                    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+                    let view = (1..100)
+                        .map(|n| match n {
+                            1 => format!("{stem}.view.yaml"),
+                            n => format!("{stem}-{n}.view.yaml"),
+                        })
+                        .find(|v| !taken.contains(v) && matches!(l.stat(v), Ok(None)));
+                    match view {
+                        Some(v) => {
+                            let link = format!(
+                                " · <a href=\"view?path={}&amp;from={}\">chart</a>",
+                                http::enc(&v),
+                                http::enc(&key)
+                            );
+                            taken.push(v);
+                            link
+                        }
+                        None => String::new(),
+                    }
+                } else {
+                    String::new()
+                };
+                body.push_str(&format!("<li><code>{}</code>{chart}</li>", http::esc(f)));
+            }
+            if files.len() > LISTED {
+                body.push_str(&format!("<li>and {} more</li>", files.len() - LISTED));
+            }
+            body.push_str("</ul>");
+        }
+        drop(l);
+        let page = ui::hosted(|| ui::page("Shared with this project", &body));
+        Response::new(200).body("text/html; charset=utf-8", page)
     }
 
     fn list(&self, p: &Project) -> Response {
@@ -2791,6 +2924,131 @@ mod tests {
         assert_eq!(post("/shares/revoke?name=sec"), 200);
         let (st, e) = vl("sec");
         assert!(st == 422 && e.contains("not readable"), "{st} {e}");
+        done(dirs);
+    }
+
+    #[test]
+    fn views_start_from_files_shared_with_the_project() {
+        // E609: b's users list what other projects share with b and start
+        // a view over a shared data file; nothing of other shares, nothing
+        // for c, nothing after revoke.
+        let (h, dirs) = host_with("sharedpage", "view-specs b\nview-specs c\n");
+        let call = |p: &str, who: &str, method: &str, path: &str, body: &[u8]| {
+            let r = h.handle(req(
+                method,
+                &format!("{p}.localhost"),
+                Some((who, "pw")),
+                path,
+                body,
+            ));
+            (r.status, String::from_utf8(r.body).unwrap())
+        };
+        put_files(
+            &h,
+            "a",
+            &[(
+                "pub/units.csv",
+                b"region,units\nnorth,4\nsouth,9\neast,777\n",
+            )],
+        );
+        for (name, to, scope) in [
+            ("s", "b", "path:pub"),
+            ("sec", "b", "section:pub/units.csv@0-29"),
+            ("other", "c", "path:priv"),
+        ] {
+            let issue =
+                format!("/shares/issue?name={name}&to={to}&scope={scope}&right=read&expires=600");
+            assert_eq!(call("a", "a-owner", "POST", &issue, b"").0, 200);
+        }
+        let (st, page) = call("b", "b-reader", "GET", "/shared", b"");
+        let chart = "view?path=units.view.yaml&amp;from=share%3Aa/s/pub/units.csv\">chart<";
+        assert!(
+            st == 200
+                && page.contains("s from a")
+                && page.contains("sec from a")
+                && page.contains(chart)
+                && page.contains("<code>pub/one.md</code></li>")
+                && page.contains("part of pub/units.csv")
+                && !page.contains("other from")
+                && !page.contains("priv"),
+            "{st} {page}"
+        );
+        // The section's chart gets the next free name.
+        assert!(page.contains("view?path=units-2.view.yaml&amp;from=share%3Aa/sec/"));
+        let (st, page) = call("c", "c-owner", "GET", "/shared", b"");
+        assert!(st == 200 && page.contains("other from a") && !page.contains("units"));
+        assert!(
+            call("b", "b-reader", "GET", "/", b"")
+                .1
+                .contains("shared with us")
+        );
+        // Chart: the new view's page, its spec naming the share, drawn.
+        let start = "/view?path=units.view.yaml&from=share:a/s/pub/units.csv";
+        let (st, page) = call("b", "b-reader", "GET", start, b"");
+        assert!(
+            st == 200 && page.contains("file:share:a/s/pub/units.csv") && page.contains("<svg"),
+            "{st} {page}"
+        );
+        let (st, spec) = call("b", "b-writer", "GET", &format!("{start}&as=spec"), b"");
+        assert_eq!(st, 200);
+        let (st, vl) = call(
+            "b",
+            "b-reader",
+            "GET",
+            &format!("{start}&as=vega-lite"),
+            b"",
+        );
+        assert!(st == 200 && vl.contains("\"units\":777"), "{st} {vl}");
+        let sec = "/view?path=units-2.view.yaml&from=share:a/sec/pub/units.csv&as=vega-lite";
+        let (st, vl) = call("b", "b-reader", "GET", sec, b"");
+        assert!(
+            st == 200 && vl.contains("\"units\":9") && !vl.contains("777"),
+            "{st} {vl}"
+        );
+        // Saved, it draws as any view; c cannot start one over b's share.
+        let (st, _) = call(
+            "b",
+            "b-writer",
+            "PUT",
+            "/dav/units.view.yaml",
+            spec.as_bytes(),
+        );
+        assert!(st == 201 || st == 204, "{st}");
+        let (st, vl) = call(
+            "b",
+            "b-reader",
+            "GET",
+            "/view?path=units.view.yaml&as=vega-lite",
+            b"",
+        );
+        assert!(st == 200 && vl.contains("\"units\":4"), "{st} {vl}");
+        let (st, e) = call(
+            "c",
+            "c-owner",
+            "GET",
+            &start.replace("units.view", "x.view"),
+            b"",
+        );
+        assert!(
+            st == 422 && e.contains("not readable") && !e.contains("777"),
+            "{st} {e}"
+        );
+        assert_eq!(
+            call("a", "a-owner", "POST", "/shares/revoke?name=s", b"").0,
+            200
+        );
+        let (_, page) = call("b", "b-reader", "GET", "/shared", b"");
+        assert!(!page.contains("s from a</h2>") || page.contains("sec from a"));
+        assert!(!page.contains("from=share%3Aa/s/"), "{page}");
+        // Without view-specs the page lists the files and offers no chart.
+        put_files(&h, "b", &[("t.csv", b"k,v\nx,1\n")]);
+        let issue = "/shares/issue?name=back&to=a&scope=path:t.csv&right=read&expires=600";
+        assert_eq!(call("b", "b-owner", "POST", issue, b"").0, 200);
+        let (st, page) = call("a", "a-owner", "GET", "/shared", b"");
+        assert!(
+            st == 200 && page.contains("<code>t.csv</code></li>") && !page.contains("chart</a>"),
+            "{st} {page}"
+        );
         done(dirs);
     }
 
