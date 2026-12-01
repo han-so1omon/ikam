@@ -11,7 +11,7 @@ use ikam_kernel::{Id, Kind};
 
 use crate::http::{Request, Response, enc, esc};
 use crate::json::{Json, quote};
-use crate::live::{Live, humantime, norm};
+use crate::live::{self, Live, humantime, norm};
 use crate::{ask, corpus, json as jsonfmt, mcp, serve, text, viewspec};
 
 const PREVIEW: usize = 256 * 1024;
@@ -89,10 +89,10 @@ button{font:inherit}textarea{width:100%;font:13px/1.4 ui-monospace,monospace}.ev
 /// Edits through WebDAV; the mutating API calls carry `X-Ikam: 1`, which a
 /// cross-site form cannot send.
 const SCRIPT: &str = r#"
-async function dav(method, path, body, headers) {
+async function dav(method, path, body, headers, also) {
   const r = await fetch('dav/' + path.split('/').map(encodeURIComponent).join('/'),
     {method, body, headers: Object.assign({'X-Ikam': '1'}, headers || {})});
-  if (!r.ok) { alert(method + ' ' + path + ': ' + r.status); throw r.status; }
+  if (!r.ok && !(also || []).includes(r.status)) { alert(method + ' ' + path + ': ' + r.status); throw r.status; }
   return r;
 }
 async function api(name) {
@@ -100,13 +100,19 @@ async function api(name) {
   const t = await r.text(); alert(t); location.reload();
 }
 async function upload(dir, input) {
-  for (const f of input.files) await dav('PUT', (dir ? dir + '/' : '') + f.name, f);
+  for (const f of input.files) {
+    const p = (dir ? dir + '/' : '') + f.name;
+    const r = await dav('PUT', p, f, {'If-None-Match': '*'}, [412]);
+    if (r.status == 412 && confirm(p + ' is already there. Replace it?')) await dav('PUT', p, f);
+  }
   location.reload();
 }
 async function newfile(dir) {
   const n = prompt('New file name'); if (!n) return;
   const p = (dir ? dir + '/' : '') + n;
-  await dav('PUT', p, ''); location = 'edit?path=' + encodeURIComponent(p);
+  const r = await dav('PUT', p, '', {'If-None-Match': '*'}, [412]);
+  if (r.status == 412) alert(p + ' is already there, so it opens as it is.');
+  location = 'edit?path=' + encodeURIComponent(p);
 }
 async function newdir(dir) {
   const n = prompt('New folder name'); if (!n) return;
@@ -115,11 +121,17 @@ async function newdir(dir) {
 async function rm(p) { if (confirm('Delete ' + p + '?')) { await dav('DELETE', p); location.reload(); } }
 async function mv(p) {
   const to = prompt('Move or rename to', p); if (!to || to == p) return;
-  await dav('MOVE', p, null, {Destination: new URL('dav/' + to.split('/').map(encodeURIComponent).join('/'), document.baseURI).pathname});
+  const r = await dav('MOVE', p, null, {Overwrite: 'F', Destination: new URL('dav/' + to.split('/').map(encodeURIComponent).join('/'), document.baseURI).pathname}, [412]);
+  if (r.status == 412) { alert(to + ' is already there, so nothing moved.'); return; }
   location.reload();
 }
-async function save(p) {
-  await dav('PUT', p, document.getElementById('body').value);
+async function save(p, tag) {
+  const r = await dav('PUT', p, document.getElementById('body').value,
+    tag ? {'If-Match': '"' + tag + '"'} : {'If-None-Match': '*'}, [412]);
+  if (r.status == 412) {
+    alert(p + ' changed after you opened it, so your text was not saved. It is still in the box: copy it, then open the file again to see the other change.');
+    return;
+  }
   location = 'file?path=' + encodeURIComponent(p);
 }
 "#;
@@ -267,19 +279,23 @@ fn floor(s: &str, n: usize) -> usize {
 
 fn edit_page(l: &mut Live, path: &str) -> Result<Response, String> {
     let path = norm(path);
-    let text = match l.stat(&path)? {
+    // E587: the page keeps the version it shows, and its save is refused
+    // if the file has changed since (someone else's save is not lost).
+    let (text, tag) = match l.stat(&path)? {
         Some((Kind::File, id)) => {
             let b = l.read(&id)?;
-            String::from_utf8(b.to_vec()).map_err(|_| format!("{path} is not text"))?
+            let t = String::from_utf8(b.to_vec()).map_err(|_| format!("{path} is not text"))?;
+            (t, id.to_hex())
         }
-        _ => String::new(),
+        _ => (String::new(), String::new()),
     };
     Ok(html(
         &format!("edit {path}"),
         &format!(
-            "<textarea id=body rows=30>{}</textarea><p><button onclick='save({})'>Save</button></p>",
+            "<textarea id=body rows=30>{}</textarea><p><button onclick='save({}, {})'>Save</button></p>",
             esc(&text),
-            js(&path)
+            js(&path),
+            js(&tag)
         ),
     ))
 }
@@ -355,10 +371,22 @@ fn ask_page(live: &Mutex<Live>, q: &str, llm: bool) -> Result<Response, String> 
 fn log_page(l: &mut Live) -> Result<Response, String> {
     let mut body = format!("<p>{} change(s) not yet committed.</p>", l.pending());
     for (id, msg, changes) in l.history(50)? {
+        // E590: the callers a commit names show under its message.
+        let by: Vec<&str> = msg
+            .lines()
+            .filter_map(|x| x.strip_prefix(live::CHANGED_BY))
+            .map(str::trim)
+            .collect();
+        let (head, by) = if l.attribute && !by.is_empty() {
+            let head = msg.lines().next().unwrap_or("");
+            (head, format!("<p>changed by {}</p>", esc(&by.join(", "))))
+        } else {
+            (msg.as_str(), String::new())
+        };
         body += &format!(
-            "<h3><code>{}</code> {}</h3><pre>",
+            "<h3><code>{}</code> {}</h3>{by}<pre>",
             &id.to_hex()[..12],
-            esc(&msg)
+            esc(head)
         );
         for c in changes.iter().take(100) {
             body += &esc(c);
@@ -402,7 +430,8 @@ fn num(x: f64) -> Json {
 /// with `"error": true`. Drafts move the whole served session onto the
 /// draft until it is promoted or discarded.
 fn tool(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
-    let known = mcp::tool_list();
+    let render = live.lock().unwrap().render_tools;
+    let known = mcp::tool_list_for(render);
     let known = known
         .as_arr()
         .iter()
@@ -548,7 +577,7 @@ fn api(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
                 }
                 json(Json::Obj(fields))
             }
-            ("GET", "tools") => json(mcp::tool_list()),
+            ("GET", "tools") => json(mcp::tool_list_for(live.lock().unwrap().render_tools)),
             (_, t) if t.starts_with("tool/") => tool(live, &t["tool/".len()..], req),
             ("POST", "commit") => {
                 // E360: `?message=` names the commit.
@@ -809,6 +838,55 @@ mod tests {
             body: body.as_bytes().to_vec(),
         };
         handle(live, &req)
+    }
+
+    /// E587: the edit page carries the version it shows, its save sends it
+    /// as `If-Match`, and a save over a version changed since is refused.
+    #[test]
+    fn the_edit_page_saves_only_over_the_version_it_showed() {
+        let dir = std::env::temp_dir().join(format!("ikam-ui-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut l = Live::open(dir.to_str().unwrap(), "main").unwrap();
+        l.apply(vec![Op::Put("notes/a.md".into(), b"one".to_vec())])
+            .unwrap();
+        let Some((_, id)) = l.stat("notes/a.md").unwrap() else {
+            unreachable!()
+        };
+        let live = Mutex::new(l);
+        let page =
+            String::from_utf8(send(&live, "GET", "/edit?path=notes/a.md", "", false).body).unwrap();
+        let tag = id.to_hex();
+        assert!(
+            page.contains(&format!("save(&quot;notes/a.md&quot;, &quot;{tag}&quot;)")),
+            "{page}"
+        );
+        assert!(page.contains("'If-Match': '\"' + tag + '\"'"));
+        assert!(page.contains("{'If-None-Match': '*'}") && page.contains("Overwrite: 'F'"));
+        let put = |body: &str, tag: &str| {
+            let mut r = Request {
+                method: "PUT".into(),
+                path: "/dav/notes/a.md".into(),
+                query: String::new(),
+                headers: vec![("If-Match".into(), format!("\"{tag}\""))],
+                body: body.as_bytes().to_vec(),
+            };
+            r.headers.push(("X-Ikam".into(), "1".into()));
+            crate::dav::handle(&mut live.lock().unwrap(), &r).status
+        };
+        // Someone saves first; the page's save from "one" is then refused.
+        assert_eq!(put("two", &tag), 204);
+        assert_eq!(put("mine", &tag), 412);
+        let mut l = live.lock().unwrap();
+        let Some((_, now)) = l.stat("notes/a.md").unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(&l.read(&now).unwrap()[..], b"two");
+        // A file that is not there yet opens with no version.
+        drop(l);
+        let page = String::from_utf8(send(&live, "GET", "/edit?path=notes/new.md", "", false).body)
+            .unwrap();
+        assert!(page.contains("save(&quot;notes/new.md&quot;, &quot;&quot;)"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// E602: no text in a string put inside a `<script>` element can end
