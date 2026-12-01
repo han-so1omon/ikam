@@ -65,6 +65,14 @@
 //! in a fresh store, byte for byte; no artifact the edit does not reach
 //! changes; `decompose` then a draw gives back the bytes it was given.
 //!
+//! A design shared (E568): `decompose_shared` cuts a page's `<style>`
+//! blocks out as `src/design_N` fragments, one for every page that holds
+//! the same block, so one edit to a design redraws every page that uses
+//! it. The `design-check` op lists an artifact's defects against a palette
+//! (colours off it, text below a contrast floor) as its output, so a check
+//! is a node like any other and is redrawn when the page or the palette
+//! changes.
+//!
 //! Off by default: nothing here runs unless a caller lowers a Render spec
 //! or draws a chain graph.
 
@@ -1056,6 +1064,16 @@ pub fn decompose<S: Store>(
     to: &str,
     bytes: &[u8],
 ) -> Result<Vec<Node>, Error> {
+    decompose_with(repo, name, to, bytes, None)
+}
+
+fn decompose_with<S: Store>(
+    repo: &mut Repo<S>,
+    name: &str,
+    to: &str,
+    bytes: &[u8],
+    design: Option<&mut Design>,
+) -> Result<Vec<Node>, Error> {
     split_path(to)?;
     let src = |repo: &mut Repo<S>, label: String, b: &[u8]| -> Result<Node, Error> {
         Ok(Node {
@@ -1077,8 +1095,18 @@ pub fn decompose<S: Store>(
     let mut nodes = Vec::new();
     let top = match markup::split(bytes) {
         Some((skeleton, text)) => {
-            let skel = format!("{SRC}{name}_skeleton");
-            nodes.push(src(repo, skel.clone(), &skeleton)?);
+            let skel = match design {
+                Some(d) if !style_spans(&skeleton).is_empty() => {
+                    let (parts, top) = shared_skeleton(repo, name, &skeleton, d)?;
+                    nodes.extend(parts);
+                    top
+                }
+                _ => {
+                    let skel = format!("{SRC}{name}_skeleton");
+                    nodes.push(src(repo, skel.clone(), &skeleton)?);
+                    skel
+                }
+            };
             let mut lines = Vec::new();
             for (i, r) in line_spans(&text).into_iter().enumerate() {
                 let l = format!("{SRC}{name}_t{i:04}");
@@ -1127,6 +1155,287 @@ pub fn decompose<S: Store>(
         edges: ins(&[top]),
     });
     Ok(nodes)
+}
+
+/// The label prefix of a shared design fragment (E568): `src/design_N`.
+pub const DESIGN: &str = "src/design_";
+
+/// The design fragments a chain graph holds (E568), for
+/// `decompose_shared`: each `src/design_N` label by the content it holds,
+/// and every label taken.
+#[derive(Clone, Debug, Default)]
+pub struct Design {
+    pub by_id: BTreeMap<Id, String>,
+    pub taken: BTreeSet<String>,
+}
+
+impl Design {
+    /// The design fragments among a chain graph's `nodes`.
+    pub fn of(nodes: &[Node]) -> Design {
+        let mut d = Design::default();
+        for n in nodes {
+            d.taken.insert(n.label.clone());
+            if let (true, Target::Content(Arg::Whole(id))) =
+                (n.label.starts_with(DESIGN), &n.target)
+            {
+                d.by_id.entry(*id).or_insert_with(|| n.label.clone());
+            }
+        }
+        d
+    }
+
+    /// The label for a design fragment holding `id`: the one already
+    /// holding it, else the next free `src/design_N` (`true`: new).
+    fn label(&mut self, id: Id) -> (String, bool) {
+        if let Some(l) = self.by_id.get(&id) {
+            return (l.clone(), false);
+        }
+        let l = (0..)
+            .map(|n| format!("{DESIGN}{n}"))
+            .find(|l| !self.taken.contains(l))
+            .expect("a free label");
+        self.taken.insert(l.clone());
+        self.by_id.insert(id, l.clone());
+        (l, true)
+    }
+}
+
+/// Each `<style>...</style>` block of `b` (ASCII case ignored).
+fn style_spans(b: &[u8]) -> Vec<Range<usize>> {
+    let low = b.to_ascii_lowercase();
+    let find = |from: usize, pat: &[u8]| {
+        low[from..]
+            .windows(pat.len())
+            .position(|w| w == pat)
+            .map(|i| from + i)
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(s) = find(at, b"<style") {
+        let after = low.get(s + 6).copied();
+        if !matches!(after, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            at = s + 6;
+            continue;
+        }
+        let Some(e) = find(s, b"</style") else { break };
+        let Some(close) = low[e..].iter().position(|&c| c == b'>') else {
+            break;
+        };
+        out.push(s..e + close + 1);
+        at = e + close + 1;
+    }
+    out
+}
+
+/// `decompose` with the page's design shared (E568, off unless a caller
+/// asks): each `<style>` block of a markup page's skeleton is its own
+/// fragment, `src/design_N`, and a block equal to one `design` holds takes
+/// that one's label, so pages that share a stylesheet share one node and
+/// an edit to it redraws every page that reads it. The rest of the
+/// skeleton is cut around the blocks (`src/NAME_skelNN`) and joined back
+/// (`join/NAME_skeleton`), so the page draws to the same bytes. Only new
+/// design nodes are returned; `design` takes their labels.
+pub fn decompose_shared<S: Store>(
+    repo: &mut Repo<S>,
+    name: &str,
+    to: &str,
+    bytes: &[u8],
+    design: &mut Design,
+) -> Result<Vec<Node>, Error> {
+    decompose_with(repo, name, to, bytes, Some(design))
+}
+
+/// A skeleton cut around its `<style>` blocks, in order: each piece and
+/// whether it is a style block. Empty pieces are left out.
+fn cut(skeleton: &[u8]) -> Vec<(bool, Range<usize>)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for r in style_spans(skeleton) {
+        if from < r.start {
+            out.push((false, from..r.start));
+        }
+        from = r.end;
+        out.push((true, r));
+    }
+    if from < skeleton.len() {
+        out.push((false, from..skeleton.len()));
+    }
+    out
+}
+
+/// The fragment edits that make artifact `name` of the chain graph `root`
+/// (drawn as `drawn`) draw to `bytes` (E583), for a page `decompose` made:
+/// each line of words that differs goes into its run's fragment, and a
+/// layout change into the skeleton's fragment or, for a page whose design
+/// is shared (`decompose_shared`), into the skeleton's own pieces. Refused,
+/// with nothing to apply, when the artifact is not a decomposed page, when
+/// its words or layout no longer line up with its fragments (a line of
+/// words added or split, a style block added or removed), or when the
+/// change is to a design fragment other pages may share: that is edited as
+/// the fragment itself, so the choice to change every page is made there.
+pub fn absorb<S: Store>(
+    repo: &mut Repo<S>,
+    root: &Id,
+    drawn: &Drawn,
+    name: &str,
+    bytes: &[u8],
+) -> Result<BTreeMap<String, Option<Node>>, Error> {
+    let no = |why: String| Err(spec_err(format!("{name}: {why}")));
+    let nodes = repo.graph_nodes(root)?;
+    let keys: HashMap<[u8; 8], &str> = nodes
+        .iter()
+        .map(|n| (node_key(&n.label), n.label.as_str()))
+        .collect();
+    let by: BTreeMap<&str, &Node> = nodes.iter().map(|n| (n.label.as_str(), n)).collect();
+    let inputs = |label: &str| -> Vec<String> {
+        let mut e: Vec<&Edge> = by
+            .get(label)
+            .map(|n| n.edges.iter().collect())
+            .unwrap_or_default();
+        e.sort_by(|a, b| a.label.cmp(&b.label));
+        e.iter()
+            .filter_map(|e| keys.get(&e.to).map(|l| l.to_string()))
+            .collect()
+    };
+    let value = |repo: &Repo<S>, label: &str| -> Result<Vec<u8>, Error> {
+        let id = drawn
+            .value(label)
+            .ok_or_else(|| spec_err(format!("{label}: not drawn")))?;
+        repo.read_content(&id)
+    };
+    let content = |label: &str| {
+        label.starts_with(SRC)
+            && matches!(
+                by.get(label).map(|n| &n.target),
+                Some(Target::Content(Arg::Whole(_)))
+            )
+    };
+    let out = format!("{OUT}{name}");
+    let [top] = &inputs(&out)[..] else {
+        return no("not an artifact of this graph".into());
+    };
+    let op = match by.get(top.as_str()).map(|n| &n.target) {
+        Some(Target::Content(Arg::Whole(id))) if top.starts_with(OP) => repo.read_content(id)?,
+        _ => return no("its changes cannot be taken back: it is not a decomposed page".into()),
+    };
+    let [skel_l, text_l] = &inputs(top)[..] else {
+        return no("its changes cannot be taken back: it is not a decomposed page".into());
+    };
+    if op.split(|&b| b == b'\n').next() != Some(&b"markup-build"[..]) {
+        return no("its changes cannot be taken back: it is not a decomposed page".into());
+    }
+    let Some((skel, text)) = markup::split(bytes) else {
+        return no("it is no longer markup with words in it".into());
+    };
+    let mut edits = BTreeMap::new();
+    let mut put = |repo: &mut Repo<S>, label: &str, b: &[u8]| -> Result<(), Error> {
+        let id = repo.put_content(b)?.id;
+        edits.insert(
+            label.to_string(),
+            Some(Node {
+                label: label.to_string(),
+                target: Target::Content(Arg::Whole(id)),
+                edges: vec![],
+            }),
+        );
+        Ok(())
+    };
+    if text != value(repo, text_l)? {
+        let runs = if text_l.starts_with(JOIN) {
+            inputs(text_l)
+        } else {
+            vec![text_l.clone()]
+        };
+        let lines: Vec<Range<usize>> = line_spans(&text);
+        if lines.len() != runs.len() || !runs.iter().all(|r| content(r)) {
+            return no(format!(
+                "its words have {} runs where its fragments hold {}; edit it by its fragments",
+                lines.len(),
+                runs.len()
+            ));
+        }
+        for (r, span) in runs.iter().zip(lines) {
+            if value(repo, r)? != text[span.clone()] {
+                put(repo, r, &text[span])?;
+            }
+        }
+    }
+    if skel != value(repo, skel_l)? {
+        if content(skel_l) {
+            put(repo, skel_l, &skel)?;
+        } else if skel_l.starts_with(JOIN) {
+            let parts = inputs(skel_l);
+            let pieces = cut(&skel);
+            let lined_up = pieces.len() == parts.len()
+                && parts
+                    .iter()
+                    .zip(&pieces)
+                    .all(|(p, (style, _))| content(p) && p.starts_with(DESIGN) == *style);
+            if !lined_up {
+                return no("its layout no longer lines up with its pieces (a style block added or removed); edit it by its fragments".into());
+            }
+            for (p, (style, r)) in parts.iter().zip(pieces) {
+                if value(repo, p)? != skel[r.clone()] {
+                    if style {
+                        return no(format!(
+                            "its stylesheet was changed, and {p} may be shared with other pages; edit {p} to change them all"
+                        ));
+                    }
+                    put(repo, p, &skel[r])?;
+                }
+            }
+        } else {
+            return no("its layout cannot be taken back".into());
+        }
+    }
+    Ok(edits)
+}
+
+/// A skeleton cut around its `<style>` blocks: the nodes (its pieces, the
+/// new design fragments, the join) and the join's label.
+fn shared_skeleton<S: Store>(
+    repo: &mut Repo<S>,
+    name: &str,
+    skeleton: &[u8],
+    design: &mut Design,
+) -> Result<(Vec<Node>, String), Error> {
+    let mut nodes = Vec::new();
+    let mut order = Vec::new();
+    let mut piece = 0;
+    for (style, r) in cut(skeleton) {
+        let id = repo.put_content(&skeleton[r])?.id;
+        let l = if style {
+            let (l, fresh) = design.label(id);
+            if !fresh {
+                order.push(l);
+                continue;
+            }
+            l
+        } else {
+            piece += 1;
+            format!("{SRC}{name}_skel{:02}", piece - 1)
+        };
+        nodes.push(Node {
+            label: l.clone(),
+            target: Target::Content(Arg::Whole(id)),
+            edges: vec![],
+        });
+        order.push(l);
+    }
+    let joined = format!("{JOIN}{name}_skeleton");
+    nodes.push(Node {
+        label: joined.clone(),
+        target: Target::None,
+        edges: order
+            .iter()
+            .enumerate()
+            .map(|(i, l)| Edge {
+                to: node_key(l),
+                label: format!("in/{i:03}"),
+            })
+            .collect(),
+    });
+    Ok((nodes, joined))
 }
 
 // ---- Render ops (the builtin `artifact-op/1`) ----
@@ -1183,7 +1492,7 @@ impl OpText {
 }
 
 /// The ops `artifact-op/1` runs, by name.
-pub const OPS: [&str; 8] = [
+pub const OPS: [&str; 9] = [
     "slots",
     "escape-html",
     "md-html",
@@ -1192,6 +1501,7 @@ pub const OPS: [&str; 8] = [
     "sum",
     "svg-bars",
     "markup-build",
+    "design-check",
 ];
 
 /// Run a render op: `args[0]` is the op's text, the rest its inputs.
@@ -1233,6 +1543,12 @@ pub(crate) fn run_op(args: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
         "markup-build" => match inputs {
             [skeleton, text] => markup::build(skeleton, text),
             _ => Err(op_err("markup-build takes a skeleton and its text")),
+        },
+        "design-check" => match inputs {
+            [palette, rest @ ..] if !rest.is_empty() => design_check(&op, palette, &rest.concat()),
+            _ => Err(op_err(
+                "design-check takes a palette and the artifact it checks",
+            )),
         },
         other => Err(op_err(format!("unknown op {other} ({})", OPS.join(", ")))),
     }
@@ -1462,6 +1778,234 @@ fn table_html(op: &OpText, t: &Table) -> Result<Vec<u8>, Error> {
 
 /// A horizontal bar chart as SVG: one bar per row, `label` and `value`
 /// columns, scaled to the largest value.
+/// A colour written `#rgb` or `#rrggbb` at the start of `s`, as
+/// `#rrggbb` in lower case, and how many bytes it took.
+fn hex_at(s: &[u8]) -> Option<(String, usize)> {
+    if s.first() != Some(&b'#') {
+        return None;
+    }
+    let n = s[1..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+    let next = s.get(1 + n).copied();
+    if next.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
+        return None;
+    }
+    let h = std::str::from_utf8(&s[1..1 + n]).ok()?.to_ascii_lowercase();
+    let full = match n {
+        3 => h.chars().flat_map(|c| [c, c]).collect(),
+        6 => h,
+        _ => return None,
+    };
+    Some((format!("#{full}"), 1 + n))
+}
+
+/// Every hex colour in `s`, in order.
+fn hex_colours(s: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        match hex_at(&s[i..]) {
+            Some((c, n)) if i == 0 || !s[i - 1].is_ascii_alphanumeric() => {
+                out.push(c);
+                i += n;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// WCAG relative luminance of `#rrggbb`.
+fn luminance(c: &str) -> f64 {
+    let ch = |i: usize| {
+        let v = u8::from_str_radix(&c[i..i + 2], 16).unwrap_or(0) as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * ch(1) + 0.7152 * ch(3) + 0.0722 * ch(5)
+}
+
+/// WCAG contrast ratio of two `#rrggbb` colours (1 to 21).
+fn contrast(a: &str, b: &str) -> f64 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// CSS `text` as `(selector, declarations)` rules, innermost blocks only
+/// (so a rule inside `@media` keeps its own selector); comments dropped.
+fn css_rules(text: &str) -> Vec<(String, String)> {
+    let mut clean = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("/*") {
+        clean.push_str(&rest[..i]);
+        rest = rest[i + 2..]
+            .find("*/")
+            .map_or("", |j| &rest[i + 2 + j + 2..]);
+    }
+    clean.push_str(rest);
+    let mut out = Vec::new();
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    let (mut start, mut inner) = (0, false);
+    for (i, c) in clean.char_indices() {
+        match c {
+            '{' => {
+                stack.push((clean[start..i].trim().to_string(), i + 1));
+                start = i + 1;
+                inner = true;
+            }
+            '}' => {
+                if let Some((sel, open)) = stack.pop()
+                    && inner
+                {
+                    out.push((sel, clean[open..i].to_string()));
+                }
+                start = i + 1;
+                inner = false;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The CSS an artifact carries: its `<style>` blocks and `style`
+/// attributes (as `[style]` rules), or all of it if it holds no markup.
+fn artifact_css(art: &[u8]) -> Vec<(String, String)> {
+    if !art.contains(&b'<') {
+        return css_rules(&String::from_utf8_lossy(art));
+    }
+    let mut rules = Vec::new();
+    for r in style_spans(art) {
+        let b = &art[r];
+        let open = b.iter().position(|&c| c == b'>').map_or(0, |i| i + 1);
+        let close = b.len() - b.iter().rev().position(|&c| c == b'<').map_or(0, |i| i + 1);
+        rules.extend(css_rules(&String::from_utf8_lossy(
+            &b[open..close.max(open)],
+        )));
+    }
+    let low = art.to_ascii_lowercase();
+    let mut i = 0;
+    while let Some(j) = low[i..].windows(6).position(|w| w == b"style=") {
+        let at = i + j;
+        i = at + 6;
+        if at > 0 && !low[at - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let Some(&q) = art.get(i).filter(|q| matches!(q, b'"' | b'\'')) else {
+            continue;
+        };
+        if let Some(end) = art[i + 1..].iter().position(|&c| c == q) {
+            rules.push((
+                "[style]".to_string(),
+                String::from_utf8_lossy(&art[i + 1..i + 1 + end]).into_owned(),
+            ));
+            i += 1 + end;
+        }
+    }
+    rules
+}
+
+/// SVG paint attributes' hex colours (`fill`, `stroke`, `stop-color`,
+/// `color`).
+fn svg_paints(art: &[u8]) -> Vec<String> {
+    let low = art.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for attr in [&b"fill="[..], b"stroke=", b"stop-color=", b" color="] {
+        let mut i = 0;
+        while let Some(j) = low[i..].windows(attr.len()).position(|w| w == attr) {
+            i += j + attr.len();
+            if matches!(art.get(i), Some(b'"' | b'\''))
+                && let Some((c, _)) = hex_at(&art[i + 1..])
+            {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// `design-check` (E568): an artifact's defects against a design system,
+/// a list like any other output, so a chain can show it, place it or feed
+/// it on. Its first input is the palette (every `#rgb` or `#rrggbb` in it
+/// is on the system); the rest is the artifact. The output's first line
+/// counts the defects; then one a line: each colour the artifact's CSS or
+/// SVG paints with that the palette lacks (`off-system`), and each CSS
+/// rule whose text colour on its background (its own, else
+/// `with.background`, else the `body` or `html` rule's, else `#ffffff`)
+/// is below `with.min-contrast` (default 4.5, WCAG AA for body text).
+/// Only hex colours are read: named colours, `rgb()`, layout, overflow
+/// and text fit are not checked.
+fn design_check(op: &OpText, palette: &[u8], art: &[u8]) -> Result<Vec<u8>, Error> {
+    let on: BTreeSet<String> = hex_colours(palette).into_iter().collect();
+    let min = op.num("min-contrast", 4.5)?;
+    let rules = artifact_css(art);
+    let first = |decls: &str, props: &[&str]| -> Option<String> {
+        decls.split(';').find_map(|d| {
+            let (k, v) = d.split_once(':')?;
+            props
+                .contains(&k.trim().to_ascii_lowercase().as_str())
+                .then(|| hex_colours(v.as_bytes()).into_iter().next())
+                .flatten()
+        })
+    };
+    let page = match op.get("background") {
+        Some(b) => Some(
+            hex_colours(b.as_bytes())
+                .into_iter()
+                .next()
+                .ok_or_else(|| op_err(format!("design-check: background {b:?} is not a colour")))?,
+        ),
+        None => rules
+            .iter()
+            .filter(|(sel, _)| {
+                sel.split(',')
+                    .any(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "body" | "html"))
+            })
+            .find_map(|(_, d)| first(d, &["background-color", "background"])),
+    }
+    .unwrap_or_else(|| "#ffffff".to_string());
+    let mut uses: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, d) in &rules {
+        for c in hex_colours(d.as_bytes()) {
+            *uses.entry(c).or_default() += 1;
+        }
+    }
+    for c in svg_paints(art) {
+        *uses.entry(c).or_default() += 1;
+    }
+    let mut defects = Vec::new();
+    for (c, n) in &uses {
+        if !on.contains(c) {
+            defects.push(format!(
+                "off-system {c} ({n} use{})",
+                if *n == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    for (sel, d) in &rules {
+        let Some(fg) = first(d, &["color"]) else {
+            continue;
+        };
+        let bg = first(d, &["background-color", "background"]).unwrap_or_else(|| page.clone());
+        let r = contrast(&fg, &bg);
+        if r < min {
+            defects.push(format!("contrast {r:.2} < {min:.2}: {sel} ({fg} on {bg})"));
+        }
+    }
+    let mut out = format!(
+        "{} defect{}\n",
+        defects.len(),
+        if defects.len() == 1 { "" } else { "s" }
+    );
+    for d in defects {
+        out.push_str(&d);
+        out.push('\n');
+    }
+    Ok(out.into_bytes())
+}
+
 fn svg_bars(op: &OpText, t: &Table) -> Result<Vec<u8>, Error> {
     let (lc, vc) = (t.col(op.need("label")?)?, t.col(op.need("value")?)?);
     let width = op.num("width", 480.0)?;
