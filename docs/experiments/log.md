@@ -11915,3 +11915,22 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Merge note: contains E603, E605, E607 (PRs #200, #202, #204) and E604 (PR #201); open after them or with them. With E608 (PR #205, the owner's shares page) both change `ui::page` to add a nav link; keep both links. On the day-run branch `view_shares` also keeps a read cache and a throttle (E581, E584); the starter's file goes through the same reads.
 - Not done: the page lists files as of each share's commit, not what changed since; it offers no way to ask the source project for more, or to decline a share; a fragments share's fragments chart only with `source.NAME.as: csv` written in by hand.
 - Run: `cargo test --release --bin ikam views_start_from`; the probe writes a's files over WebDAV, issues a share to b and one to c, then opens `/shared`, the home page and the chart link as b's reader and c's owner.
+
+### E610 frame-guard (any site could show a hosted project's pages in a frame)
+
+- Branch / parent: exp/610-frame-guard / main 3d206fc
+- Question: a hosted project's pages carry buttons that change things for other people: issuing and revoking shares, accepting proposals, Save on a view or a design, repack. Can a site the owner happens to visit show those pages inside its own, under a decoy, and steer a click?
+- Found (`ikam host` built from the day-run branch, two projects and an explorer; headers of eight answers, from the home page and a view to WebDAV, a 401 and the explorer): every answer could be framed. None carried `Content-Security-Policy: frame-ancestors` or `X-Frame-Options`, and only WebDAV said `nosniff`. Whether a browser sends the saved password into a frame on another site varies by browser; where it does, the framed page is the owner's own page with the owner's rights.
+- Change: an off-by-default host line, `frame-ancestors SOURCE...`. With it, every answer of every project and the explorer, refusals and 404s included, gets `Content-Security-Policy: frame-ancestors SOURCE...`, `X-Frame-Options: DENY` for `'none'` or `SAMEORIGIN` for `'self'` (older browsers read only that), and `X-Content-Type-Options: nosniff` unless the answer has it. Answers that had a policy keep it (WebDAV's `sandbox`, a drawing's `default-src 'none'`); browsers apply both. A source is `'none'` alone, `'self'`, a scheme such as `https:`, or `http(s)://` and a host that may start with `*.`; anything else, including a `;` or `,` that would end the policy, is refused at start with the line's number. Without the line the answers are as before, so a deployment that embeds the pages somewhere keeps working until it names that site.
+- Result (the probe, one run each):
+
+  | answers (8) | day-run, no line | E610, `frame-ancestors 'none'` |
+  |---|---|---|
+  | any site may frame | 8 | 0 |
+  | `nosniff` | 1 (WebDAV) | 8, once each |
+
+  With `frame-ancestors 'self'` the same eight answers carry `frame-ancestors 'self'` and `SAMEORIGIN`. Without the line, the E610 build answers as the day-run build did: 8 of 8 framable. The answers' statuses are the same in all three runs (the View page over a missing view answers 422 on main, with or without the line).
+- Checks: `frame_ancestors_says_which_sites_may_frame_the_pages` (host: no headers without the line; with `'none'`, nine answers across both projects, a 401, a wrong password, an unknown host, the explorer and WebDAV each carry the policy, `DENY` and one `nosniff`, and WebDAV keeps `sandbox`; `'self'` gives `SAMEORIGIN`, a list gives no `X-Frame-Options`; eight bad lines refused). `cargo test --bin ikam` 113 passed, 4 ignored; in a first run beside a release build, main's `http::tests::limits_refuse_large_bodies_long_headers_and_extra_connections` failed once ("closed early" while opening its first idle connection) and passed alone and in the rerun. Clippy `-D warnings` clean.
+- Verdict: **kept** (an option: the pages had no say over who frames them).
+- Not done: refusals the HTTP layer answers before the host sees the request (a full server, a body over the limit) carry no headers; they have no page to frame. `ikam live` and `ikam db serve` take no such line.
+- Run: `cargo test --release --bin ikam frame_ancestors`; the probe starts a host with two projects and an explorer, with and without the line, and reads the headers of eight answers.
