@@ -11934,3 +11934,23 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept** (an option: the pages had no say over who frames them).
 - Not done: refusals the HTTP layer answers before the host sees the request (a full server, a body over the limit) carry no headers; they have no page to frame. `ikam live` and `ikam db serve` take no such line.
 - Run: `cargo test --release --bin ikam frame_ancestors`; the probe starts a host with two projects and an explorer, with and without the line, and reads the headers of eight answers.
+
+### E611 read-only-pages (a reader's pages offered every control, and the host refused each one)
+
+- Branch / parent: exp/611-read-only-pages / main 3d206fc
+- Question: a hosted project has an owner, a writer and a reader. Each opens the folder page, a file, its edit page and a View page, and uses what the page offers. Does a page offer each user only what the host lets that user do?
+- Found (`ikam host` built from main, one project with the three users, `view-specs` on; each page fetched as each user, then the request behind each control sent as that user): no. Every user got the owner's pages. Over five pages the reader was offered 21 controls (Upload, New file, New folder, Commit now, Repack, move, delete, the edit link, Save, Preview, Write the sliders into the spec) and the host answered 403 "this user may only read" to all 21, which the page shows as an alert with the bare status. The writer was offered Repack twice, which only the owner may run. The host's checks held: nothing a reader sent changed the project.
+- Change: `ui::with_rights(write, maintain, f)` draws pages for what the user may do; the host sets it from the user's role for every page (`write` from write up, `maintain` for the owner), and outside a host the one user does both, as before. With `write` off, the folder page has no bar and no move or delete buttons and says "You may read this project but not change it."; a file page has no edit link, move or delete; the edit page shows the text read-only with no Save; a View page keeps its sliders and replay (which only read) and shows the spec read-only with no Preview, Write the sliders or Save. Without `maintain` the folder page has no Repack. The host's checks are unchanged. Nothing to configure: a page offering what the host refuses is a fault, not a setting.
+- Result (the probe below, debug builds):
+
+  | user | main 3d206fc: offered / refused | E611: offered / refused |
+  |---|---|---|
+  | owner | 21 / 0 | 21 / 0 |
+  | writer | 21 / 2 (Repack) | 19 / 0 |
+  | reader | 21 / 21 | 0 / 0 |
+
+- Checks: `pages_offer_only_what_the_user_may_do` (host: the owner is offered all eight kinds of control, the writer all but Repack, the reader none and reads the read-only lines, and a reader's PUT is still 403; it fails on main, where the writer is offered Repack). `cargo test --bin ikam` 113 passed, 4 ignored; clippy `--bin ikam --tests -D warnings` clean.
+- Verdict: **kept** (a fix: pages drawn for each role).
+- Merge note: the day run's later pages (the design page, new-view link, shares and shared-with-us pages) follow the same rule on the reference branch.
+- Not done: Preview on a View page draws without saving but is a POST, so the host refuses it for readers; letting readers preview would be a change to what a reader may do, left as a decision. A writer limited to some paths (E593) is still offered controls for the others.
+- Run: `python3 probe2.py IKAM WORK PORT` (in the run's scratch folder): writes a CSV, a View over it and a text file as the owner, fetches five pages as each user, counts the controls each page offers and sends the request behind each one as the writer and the reader.

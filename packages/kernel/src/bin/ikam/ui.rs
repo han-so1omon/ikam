@@ -75,6 +75,10 @@ thread_local! {
     /// E609: whether the page is drawn for a project on a host, whose
     /// users see what other projects share with it (`GET /shared`).
     static HOSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// E611: what the user a page is drawn for may do: change the project,
+    /// and run its maintenance (repack). A host sets both for each call
+    /// from the user's role; outside a host the one user does both.
+    static RIGHTS: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((true, true)) };
 }
 
 /// E608: run `f` with the nav linking the shares page when `owner`.
@@ -100,6 +104,27 @@ pub fn hosted<T>(f: impl FnOnce() -> T) -> T {
     let _reset = Reset(HOSTED.with(|o| o.replace(true)));
     f()
 }
+
+/// E611: run `f` with pages drawn for a user who may `write` and
+/// `maintain`; controls the user may not use are left off the pages.
+pub fn with_rights<T>(write: bool, maintain: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset((bool, bool));
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RIGHTS.with(|r| r.set(self.0));
+        }
+    }
+    let _reset = Reset(RIGHTS.with(|r| r.replace((write, maintain))));
+    f()
+}
+
+/// E611: whether the page's user may change the project.
+fn may_write() -> bool {
+    RIGHTS.with(|r| r.get().0)
+}
+
+/// E611: what a page says in place of the controls a reader may not use.
+const READ_ONLY: &str = "<p class=ev>You may read this project but not change it.</p>";
 
 pub fn page(title: &str, body: &str) -> Vec<u8> {
     let shares = if OWNER.with(|o| o.get()) {
@@ -219,19 +244,34 @@ fn dir_page(l: &mut Live, dir: &str) -> Result<Response, String> {
         acc = join(&acc, part);
         crumbs += &format!(" <a href=\"?dir={}\">{}</a> /", enc(&acc), esc(part));
     }
-    let mut body = format!(
-        "<p>{crumbs}</p><div class=bar><label><button onclick=\"this.nextElementSibling.click()\">Upload</button><input type=file multiple hidden onchange='upload({d},this)'></label>\
+    let (write, maintain) = RIGHTS.with(|r| r.get());
+    let repack = if maintain {
+        "<button onclick=\"api('repack')\">Repack</button>"
+    } else {
+        ""
+    };
+    let bar = if write {
+        format!(
+            "<div class=bar><label><button onclick=\"this.nextElementSibling.click()\">Upload</button><input type=file multiple hidden onchange='upload({d},this)'></label>\
 <button onclick='newfile({d})'>New file</button><button onclick='newdir({d})'>New folder</button>\
-<button onclick=\"api('commit')\">Commit now ({})</button><button onclick=\"api('repack')\">Repack</button></div><table>",
-        l.pending(),
-        d = js(&dir),
-    );
+<button onclick=\"api('commit')\">Commit now ({})</button>{repack}</div>",
+            l.pending(),
+            d = js(&dir),
+        )
+    } else {
+        READ_ONLY.to_string()
+    };
+    let mut body = format!("<p>{crumbs}</p>{bar}<table>");
     for e in entries.iter() {
         let path = join(&dir, &e.name);
-        let actions = format!(
-            "<button onclick='mv({p})'>move</button> <button onclick='rm({p})'>delete</button>",
-            p = js(&path)
-        );
+        let actions = if write {
+            format!(
+                "<button onclick='mv({p})'>move</button> <button onclick='rm({p})'>delete</button>",
+                p = js(&path)
+            )
+        } else {
+            String::new()
+        };
         match e.kind {
             Kind::Tree => {
                 body += &format!(
@@ -278,12 +318,21 @@ fn file_page(l: &mut Live, path: Option<&str>, id: Id) -> Result<Response, Strin
         } else {
             String::new()
         };
+        let (edit, actions) = if may_write() {
+            (
+                format!(" · <a href=\"edit?path={}\">edit</a>", enc(path)),
+                format!(
+                    " <button onclick='mv({j})'>move</button> <button onclick='rm({j})'>delete</button>",
+                    j = js(path)
+                ),
+            )
+        } else {
+            (String::new(), String::new())
+        };
         body += &format!(
-            "<p class=bar>{} bytes · <a href=\"dav/{p}\">download</a> · <a href=\"edit?path={p}\">edit</a>{draw} \
-<button onclick='mv({j})'>move</button> <button onclick='rm({j})'>delete</button></p>",
+            "<p class=bar>{} bytes · <a href=\"dav/{p}\">download</a>{edit}{draw}{actions}</p>",
             bytes.len(),
             p = enc(path),
-            j = js(path),
         );
     }
     body += &serve::storage(&l.repo, &id)?;
@@ -346,12 +395,19 @@ fn edit_page(l: &mut Live, path: &str) -> Result<Response, String> {
     };
     Ok(html(
         &format!("edit {path}"),
-        &format!(
-            "<textarea id=body rows=30>{}</textarea><p><button onclick='save({}, {})'>Save</button></p>",
-            esc(&text),
-            js(&path),
-            js(&tag)
-        ),
+        &if may_write() {
+            format!(
+                "<textarea id=body rows=30>{}</textarea><p><button onclick='save({}, {})'>Save</button></p>",
+                esc(&text),
+                js(&path),
+                js(&tag)
+            )
+        } else {
+            format!(
+                "{READ_ONLY}<textarea id=body rows=30 readonly>{}</textarea>",
+                esc(&text)
+            )
+        },
     ))
 }
 
@@ -837,7 +893,9 @@ fn view_page(
         ),
     };
     // E604: a new view says where Save will write it, with its spec open.
-    let (head, open) = if fresh {
+    let (head, open) = if fresh && !may_write() {
+        ("<p class=bar>New view, not saved.</p>".to_string(), " open")
+    } else if fresh {
         (
             format!(
                 "<p class=bar>New view, not saved: Save writes {name}. Change the spec, Preview, then Save.</p>",
@@ -858,13 +916,23 @@ fn view_page(
     };
     let body = format!(
         "{head}<div id=chart>{chart}</div><div class=bar id=controls>{controls}</div>\
-<details{open}><summary>spec</summary><textarea id=body rows=24>{src}</textarea>\
-<p class=bar><button onclick='preview()'>Preview</button> <button onclick='knobsIn()'>Write the sliders into the spec</button> \
-<button onclick='save({j}, {v})'>Save</button></p><pre class=ev>{help}</pre></details>\
+<details{open}><summary>spec</summary>{spec}<pre class=ev>{help}</pre></details>\
 <script>const VIEW={s};{VIEW_SCRIPT}</script>",
-        src = esc(text),
-        j = js(path),
-        v = js(version),
+        spec = if may_write() {
+            format!(
+                "<textarea id=body rows=24>{src}</textarea>\
+<p class=bar><button onclick='preview()'>Preview</button> <button onclick='knobsIn()'>Write the sliders into the spec</button> \
+<button onclick='save({j}, {v})'>Save</button></p>",
+                src = esc(text),
+                j = js(path),
+                v = js(version),
+            )
+        } else {
+            format!(
+                "<p class=ev>You may move the sliders but not change or save the spec.</p><textarea id=body rows=24 readonly>{}</textarea>",
+                esc(text)
+            )
+        },
         s = js_in_script(path),
         help = esc(&viewspec::keys_help()),
     );
@@ -1030,17 +1098,28 @@ fn design_route(live: &Mutex<Live>, req: &Request) -> Response {
         return Response::text(422, format!("{path} is not a Design"));
     }
     let effect = design_effect(&mut l, &path);
-    let body = format!(
-        "<p class=bar><a href=\"file?path={p}\">{name}</a> · <a href=\"edit?path={p}\">edit as text</a></p>\
+    // E611: a reader sees the design and its views, not the controls.
+    let body = if may_write() {
+        format!(
+            "<p class=bar><a href=\"file?path={p}\">{name}</a> · <a href=\"edit?path={p}\">edit as text</a></p>\
 <div id=effect>{effect}</div>\
 <details><summary>Change it</summary><p class=s>Preview draws the views above with your text; nothing is saved until Save.</p>\
 <textarea id=body rows=18 data-path=\"{name}\" data-version=\"{version}\">{src}</textarea>\
 <p class=bar><button onclick='previewDesign()'>Preview</button> <button onclick='saveDesign()'>Save</button></p></details>\
 <script>{DESIGN_SCRIPT}</script>",
-        p = enc(&path),
-        name = esc(&path),
-        src = esc(&text),
-    );
+            p = enc(&path),
+            name = esc(&path),
+            src = esc(&text),
+        )
+    } else {
+        format!(
+            "<p class=bar><a href=\"file?path={p}\">{name}</a></p><div id=effect>{effect}</div>{READ_ONLY}\
+<details><summary>Text</summary><textarea id=body rows=18 readonly>{src}</textarea></details>",
+            p = enc(&path),
+            name = esc(&path),
+            src = esc(&text),
+        )
+    };
     html(&format!("design {path}"), &body)
 }
 
