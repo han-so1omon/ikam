@@ -11650,3 +11650,22 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept** (a fix: one tenant's writer could stop every tenant).
 - Not done: the bound is a constant, not a setting; a host that wants it lower, or per project, would need a config line. Edits within the bound still each build a full copy of the file, so many concurrent edits of large files can still use memory in proportion to file size times callers; `max-store` (E588) bounds what is kept, not what is built in passing.
 - Run: `cargo test --bin ikam an_edit_that_would_grow`.
+### E598 merge-at (two projects with the same folder names could never merge each other's shares)
+
+- Branch / parent: exp/598-merge-at / main 3d206fc
+- Question: found running many tenants on one host at once (four projects, each with an owner, two writers and a reader, each sharing its `pub/` folder with its two neighbours to read and to merge, for 20 to 45 seconds, about 600 requests a second): does the normal pattern of projects taking in each other's shared folders work when they keep their files the same way?
+- Found: everything else held (no leak of a `priv/` marker through any route, no read through a share outside `pub/`, no 5xx, no lost write, fsck clean on every store), but every one of 162 to 216 merges answered 409. A share's files land at the paths they have in the source, so a receiver with its own `pub/note0.md` conflicts on each such file, and there was no way to say where they should go. Projects kept the same way (a `docs/`, a `README.md`, a `site/`) could read each other's shares but never take them in.
+- Hypothesis: the receiver choosing a folder for what a share brings (`from/acme/`) keeps the merge clear of its own files. The import ref already holds the scope as a tree merged three-way against the last import, so putting that tree under the folder is all a merge needs; merging again with another folder moves what came before like any other change.
+- Change: `share::import_share_at(src, share, dst, into, message, opts, at)`; `import_share_with` is `import_share_at` with `at` empty, so nothing changes without it. Path, section, fragment and graph scopes put their paths under `at`; a records scope goes to the project's records and refuses an `at` (`NotMergeable`); an `at` that is not a path (`..`, `.`) is refused. `ikam host`: `POST /from/SOURCE/SHARE/merge?at=FOLDER` (receiver's owner, merge right), 400 for a bad folder or a records share, and the merge commit's message names the folder. Nothing to configure: the receiver chooses per merge, as with `into=` and `lines=1`.
+- Checks: `a_merge_at_a_folder_keeps_clear_of_the_receivers_own_paths` (tests/share.rs: both have `pub/one.md`; at the source's paths a conflict, at `from/a` a clean merge with the receiver's own file kept and no `priv/` or `pubx/`; a second merge there follows the source's change and removal while the receiver's own edit stays; a third at `lib/a` moves the copy; `x/../y` and a records scope refused with nothing written; fsck clean), `section_and_graph_merges_go_under_the_folder` (a section at `from/a/pub/one.md` beside the receiver's own; a graph share at `from/a/g` beside the receiver's own graph `g`), and `a_merge_at_a_folder_keeps_clear_of_the_receivers_own_files` (host: 409 without `at`, 400 for `..`, `x/../y`, `x/./..` and a records share, 200 at `from/a` and again after the source changes).
+  - The runs, before and after (soak, six projects with an owner, two writers and a reader each, 90 s, about 50,000 requests, the owners merging under `from/SOURCE` with E598):
+
+  | | main 3d206fc | E598 |
+  |---|---|---|
+  | merges of a neighbour's `pub/` | 720, all 409 | 719, all 200 |
+  | latency p50 / p99 / max | 15 / 349 / 1053 ms | 16 / 344 / 1055 ms |
+  | leaks, reads outside a scope, 5xx, lost writes | none | none |
+
+- Verdict: **kept** (a capability: a receiver chooses where a share's files go).
+- Not done: a proposal through a share still goes to the source's paths (the source's owner reviews it there); `/from/` reads still name the source's paths; a receiver that wants the share's files at their own paths and its own edits kept still merges with `lines=1` as before.
+- Run: `cargo test --test share merge_at` and `cargo test --test share section_and_graph`; `cargo test --bin ikam a_merge_at`.
