@@ -71,6 +71,27 @@ impl Bucket {
         }
     }
 
+    /// E592: what is left at `now`, after refilling.
+    pub fn left(&mut self, now: Instant) -> f64 {
+        let per_sec = self.rate.per as f64 / self.rate.every.as_secs_f64();
+        let gained = now.saturating_duration_since(self.at).as_secs_f64() * per_sec;
+        self.left = (self.left + gained).min(self.rate.per as f64);
+        self.at = now;
+        self.left
+    }
+
+    /// E592: whether one is left at `now`, taking none; if not, how long
+    /// until one is.
+    pub fn ready(&mut self, now: Instant) -> Result<(), Duration> {
+        let left = self.left(now);
+        if left >= 1.0 {
+            Ok(())
+        } else {
+            let per_sec = self.rate.per as f64 / self.rate.every.as_secs_f64();
+            Err(Duration::from_secs_f64((1.0 - left) / per_sec))
+        }
+    }
+
     /// Take one request at `now`; if none is left, how long until one is.
     pub fn take(&mut self, now: Instant) -> Result<(), Duration> {
         let per_sec = self.rate.per as f64 / self.rate.every.as_secs_f64();
