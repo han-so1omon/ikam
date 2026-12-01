@@ -907,8 +907,8 @@ impl Host {
     }
 
     /// E603: for a View drawn (`GET view`) or previewed (`POST api/view`),
-    /// the `share:` sources its spec names, read through `p`'s shares with
-    /// any right. Each project is locked on its own, one after the other,
+    /// the `share:` sources its spec names (and its designs' shared files,
+    /// E605), read through `p`'s shares with any right. Each project is locked on its own, one after the other,
     /// so a drawing never holds two projects at once. `None`: not a view
     /// request, views are off, or the spec names no share.
     fn view_shares(&self, p: &Project, req: &Request) -> Option<BTreeMap<String, Option<Vec<u8>>>> {
@@ -934,24 +934,25 @@ impl Host {
             }
             _ => return None,
         };
-        let refs = viewspec::share_refs(&text);
-        if refs.is_empty() {
-            return None;
-        }
-        let mut out = BTreeMap::new();
-        for (src, name, path) in refs {
-            let bytes = self
-                .projects
-                .get(&src)
-                .filter(|s| s.name != p.name)
-                .and_then(|s| {
-                    let mut sl = s.live.lock().unwrap();
-                    let share = checked(&mut sl, s, &name, &p.name, Right::Read)?;
-                    sl.repo.share_read(&share, &live::norm(&path), None).ok()
-                });
-            out.insert(format!("share:{src}/{name}/{path}"), bytes);
-        }
-        Some(out)
+        // E605: the view's shares, its design's and the designs' own files,
+        // each project locked on its own, one read at a time.
+        let out = viewspec::share_closure(
+            &text,
+            |path| {
+                let mut l = p.live.lock().unwrap();
+                match l.stat(&live::norm(path)) {
+                    Ok(Some((Kind::File, id))) => l.read(&id).ok().map(|b| b.to_vec()),
+                    _ => None,
+                }
+            },
+            |src, name, path| {
+                let s = self.projects.get(src).filter(|s| s.name != p.name)?;
+                let mut sl = s.live.lock().unwrap();
+                let share = checked(&mut sl, s, name, &p.name, Right::Read)?;
+                sl.repo.share_read(&share, &live::norm(path), None).ok()
+            },
+        );
+        (!out.is_empty()).then_some(out)
     }
 
     fn list(&self, p: &Project) -> Response {
@@ -2560,6 +2561,143 @@ mod tests {
         let mut l = h.projects["b"].live.lock().unwrap();
         assert!(l.stat("pub/data.csv").unwrap().is_none());
         drop(l);
+        done(dirs);
+    }
+
+    #[test]
+    fn views_use_designs_a_share_gives() {
+        // E605: b's view takes a's brand design through a share, with the
+        // CSS and base design next to it in a; not b's files of the same
+        // names, not a file outside the share, not for c, not after revoke.
+        let (h, dirs) = host_with("designshare", "view-specs b\nview-specs c\n");
+        let get = |host: &str, who, path: &str| {
+            let r = h.handle(req("GET", host, who, path, b""));
+            (r.status, String::from_utf8(r.body).unwrap())
+        };
+        let post = |host: &str, path: &str| h.handle(req("POST", host, OA, path, b"")).status;
+        let design = |name: &str, css: &str| {
+            format!(
+                "apiVersion: ikam/v1\nkind: Design\nmetadata:\n  name: {name}\nspec:\n  \
+                 use: file:designs/base.yaml\n  css.from: file:{css}\n  \
+                 css.palette: [\"--chart-1\", \"--chart-2\"]\n"
+            )
+        };
+        let (brand, leaky) = (
+            design("brand", "designs/tokens.css"),
+            design("leaky", "priv/tokens.css"),
+        );
+        let base =
+            "apiVersion: ikam/v1\nkind: Design\nmetadata:\n  name: base\nspec:\n  font.size: 13\n";
+        put_files(
+            &h,
+            "a",
+            &[
+                ("designs/brand.yaml", brand.as_bytes()),
+                ("designs/leaky.yaml", leaky.as_bytes()),
+                ("designs/base.yaml", base.as_bytes()),
+                (
+                    "designs/tokens.css",
+                    b":root { --chart-1: #0b6e4f; --chart-2: #c2410c; }\n",
+                ),
+                (
+                    "priv/tokens.css",
+                    b":root { --chart-1: #123456; --chart-2: #654321; }\n",
+                ),
+            ],
+        );
+        let issue = "/shares/issue?name=s&to=b&scope=path:designs&right=read&expires=600";
+        assert_eq!(post("a.localhost", issue), 200);
+        let view = |d: &str| {
+            format!(
+                "apiVersion: ikam/v1\nkind: View\nspec:\n  title: Units\n  design: file:{d}\n  \
+                 source:\n    s:\n      from: file:data/s.csv\n  mark: line\n  x: {{field: step}}\n  \
+                 y: {{field: units}}\n  color: {{field: team}}\n"
+            )
+        };
+        let mine = "apiVersion: ikam/v1\nkind: Design\nmetadata:\n  name: mine\nspec:\n  \
+            use: file:share:a/s/designs/brand.yaml\n  font.size: 17\n";
+        let own: [(&str, &[u8]); 3] = [
+            (
+                "data/s.csv",
+                b"step,units,team\n1,4,x\n2,9,x\n1,3,y\n2,5,y\n",
+            ),
+            (
+                "designs/tokens.css",
+                b":root { --chart-1: #ff00ff; --chart-2: #00ffff; }\n",
+            ),
+            (
+                "designs/base.yaml",
+                b"apiVersion: ikam/v1\nkind: Design\nspec:\n  font.size: 21\n",
+            ),
+        ];
+        let views = [
+            view("share:a/s/designs/brand.yaml"),
+            view("share:a/s/designs/leaky.yaml"),
+            view("designs/mine.yaml"),
+        ];
+        for p in ["b", "c"] {
+            let mut files = own.to_vec();
+            files.extend([
+                ("views/brand.yaml", views[0].as_bytes()),
+                ("views/leaky.yaml", views[1].as_bytes()),
+                ("views/mine.yaml", views[2].as_bytes()),
+                ("designs/mine.yaml", mine.as_bytes()),
+            ]);
+            put_files(&h, p, &files);
+        }
+        let rb = Some(("b-reader", "pw"));
+        let svg = |p: &str, who, v: &str| {
+            get(
+                &format!("{p}.localhost"),
+                who,
+                &format!("/view?path=views/{v}.yaml&as=svg"),
+            )
+        };
+        let (st, s) = svg("b", rb, "brand");
+        assert!(
+            st == 200 && s.contains("stroke=\"#0b6e4f\"") && s.contains("stroke=\"#c2410c\""),
+            "{st} {s}"
+        );
+        assert!(
+            s.contains("font-size=\"13\"")
+                && !s.contains("#ff00ff")
+                && !s.contains("font-size=\"21\"")
+        );
+        let (st, page) = get("b.localhost", rb, "/view?path=views/brand.yaml");
+        assert!(st == 200 && page.contains("#0b6e4f"), "{st}");
+        let (st, s) = svg("b", rb, "mine");
+        assert!(
+            st == 200 && s.contains("#0b6e4f") && s.contains("font-size=\"17\""),
+            "{st} {s}"
+        );
+        // CSS outside the share's scope, and a project the share is not to.
+        let (st, e) = svg("b", OB, "leaky");
+        assert!(
+            st == 422 && e.contains("not readable") && !e.contains("#123456"),
+            "{st} {e}"
+        );
+        let oc = Some(("c-owner", "pw"));
+        let (st, e) = svg("c", oc, "brand");
+        assert!(st == 422 && e.contains("not readable"), "{st} {e}");
+        // A share is pinned: a's new color shows once a issues it again.
+        put_files(
+            &h,
+            "a",
+            &[(
+                "designs/tokens.css",
+                b":root { --chart-1: #1d4ed8; --chart-2: #c2410c; }\n",
+            )],
+        );
+        assert!(svg("b", rb, "brand").1.contains("#0b6e4f"));
+        assert_eq!(post("a.localhost", issue), 200);
+        let (st, s) = svg("b", rb, "brand");
+        assert!(
+            st == 200 && s.contains("#1d4ed8") && !s.contains("#0b6e4f"),
+            "{st} {s}"
+        );
+        assert_eq!(post("a.localhost", "/shares/revoke?name=s"), 200);
+        let (st, e) = svg("b", rb, "mine");
+        assert!(st == 422 && e.contains("not readable"), "{st} {e}");
         done(dirs);
     }
 

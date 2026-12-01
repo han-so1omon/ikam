@@ -11331,3 +11331,25 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Merge note: on the day-run branch, the host's per-project request limits (E584) and tenancy checks (E581) apply to `/from` reads; `view_shares` should count its reads the same way when both are merged (a 429 when the source project is throttled).
 - Not done: a share is pinned at the commit it was issued at, so a view over it shows that commit until the share is issued again (as `/from` reads do); a share source is not offered in the view editor's pickers.
 - Run: `cargo test --release --bin ikam share`; the probe writes the two projects' files and views over WebDAV, issues, re-issues and revokes the share, and fetches each view as the owner and a reader of b and as c's owner.
+
+### E605 shared-designs (a View could not use a design another project shares)
+
+- Branch / parent: exp/605-shared-designs / exp/603-view-shares 3665bed (E603, PR #200, on main 3d206fc)
+- Question: one project keeps the brand design (a Design with its tokens in a CSS file next to it) and shares its `designs/` folder, read only, with the projects that draw charts. Can their views use it, and does the share's scope still hold?
+- Found (`ikam host` built from the day-run branch, which has E603; projects z, b and c, z sharing `designs/` with b): no. A view's `design: file:share:z/s/designs/brand.yaml` answered 422 "share sources are read only on a host" on the host itself, for b as for c, before and after revoke: E603 reads a view's share *sources* for it, not its design. Had the design been read, its `css.from: file:designs/tokens.css` would have been looked up in b, the project drawing, so b's own `tokens.css` (or none) would have set the brand colors, and a design could not name files beside it at all.
+- Change: a view's `design`, and a design's `use` and `css.from`, may name a share as a source may. A design read through a share names its own files as `file:PATH` in the source project, read through the same share, so the share's scope and commit hold; any other reference in it (another share, `PATH@REV`, `id:`, another kind) is refused, as it would reach a file of the project drawing or a share only the source was given. `viewspec::share_closure` (replacing E603's `share_refs`) lists every file a drawing will read through a share: its share sources, then its design and the designs and CSS those use, followed through the project's own designs and shared ones, each shared file read once, at most 64 designs and 8 deep. The host reads them before drawing as E603 does (the source project's own lock, read right to this project, `share_read` in scope), one project locked at a time. A design of the project may `use:` a shared one and override its tokens. Nothing to configure: the share is the permission.
+- Result (the probe, one run each; b and c each have a `designs/tokens.css` of their own with other colors):
+
+  | case | day-run (E603) | E605 |
+  |---|---|---|
+  | b's view, z's brand design | 422 "read only on a host" | 200, z's colors (#0b6e4f, #c2410c), none of b's |
+  | b's view, a z design whose CSS is outside the share | 422 "read only on a host" | 422 "not readable" for that CSS |
+  | c's view (no share to c) | 422 "read only on a host" | 422 "not readable" |
+  | z changes a color and issues the share again | 422 "read only on a host" | 200, the new color |
+  | after revoke | 422 "read only on a host" | 422 "not readable" |
+
+- Checks: `views_use_designs_a_share_gives` (host: the brand design's colors and base design's font, not b's own files; the page draws; b's own design using the shared one and overriding a token; CSS outside the scope, another project and after revoke are refused; a share is pinned until issued again) and `shared_designs_read_their_own_files_through_the_share` (viewspec: what a host reads, a file outside the scope refused rather than read locally, other references in a shared design refused, a local design using a shared one, a local design's references left as they are). `cargo test --release --bin ikam` 116 pass; clippy clean.
+- Verdict: **kept** (a fix: designs were the one View reference a share could not reach, and a shared design's own files would have been read in the wrong project).
+- Merge note: contains E603's commit (PR #200) and replaces its `share_refs`; open after #200 or with it. On the day-run branch, `view_shares` calls `throttled` (E581/E584) before each read; with E605 that goes in the `shared` closure.
+- Not done: a share is pinned at its commit, so a design change shows in other projects when the share is issued again; the View editor does not list shared designs to pick from.
+- Run: `cargo test --release --bin ikam designs`; the probe writes the three projects' files over WebDAV, issues, re-issues and revokes the share, and fetches each view's SVG as the owner.
