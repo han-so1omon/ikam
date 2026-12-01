@@ -69,6 +69,15 @@
 //! comes back to it on the next round (a quarter second later); when the
 //! host stops, it still waits for every project.
 //!
+//! Framing (E610, off): `frame-ancestors SOURCE...` says which sites may
+//! show the host's pages in a frame, for every project and the explorer:
+//! each answer gets `Content-Security-Policy: frame-ancestors SOURCE...`,
+//! `X-Frame-Options` (`DENY` for `'none'`, `SAMEORIGIN` for `'self'`) for
+//! browsers that read only that, and `X-Content-Type-Options: nosniff`.
+//! Without the line any site may frame the pages, as before. A source is
+//! `'none'` (alone), `'self'`, a scheme such as `https:`, or a host such as
+//! `https://example-host` or `https://*.example-host`.
+//!
 //! Memory (E418): each project caches every tree version it reads, so a
 //! host's memory grows with the number of edits, not with the files kept.
 //! `tree-cache ENTRIES` (off) empties a project's tree cache when it would
@@ -151,6 +160,8 @@ pub struct Config {
     pub tree_cache: Option<usize>,
     /// E418: the nice value maintenance jobs run at.
     pub heavy_nice: Option<i32>,
+    /// E610: the sites that may frame the host's pages.
+    pub frame_ancestors: Option<String>,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -175,6 +186,7 @@ impl Config {
         let mut skip_busy_commits = false;
         let mut tree_cache = None;
         let mut heavy_nice = None;
+        let mut frame_ancestors = None;
         for (n, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -193,6 +205,14 @@ impl Config {
                     _ => return Err(bad("heavy-jobs N, at least 1")),
                 },
                 ["skip-busy-commits"] => skip_busy_commits = true,
+                ["frame-ancestors", sources @ ..] => {
+                    frame_ancestors = Some(frame_sources(sources).ok_or_else(|| {
+                        bad(
+                            "frame-ancestors 'none', or one or more of 'self', a scheme \
+                             such as https: or a host such as https://example-host",
+                        )
+                    })?)
+                }
                 ["heavy-nice", n] => match n.parse() {
                     Ok(n) if (1..=19).contains(&n) && cfg!(target_os = "linux") => {
                         heavy_nice = Some(n)
@@ -354,8 +374,58 @@ impl Config {
             skip_busy_commits,
             tree_cache,
             heavy_nice,
+            frame_ancestors,
         })
     }
+}
+
+/// E610: the sources of a `frame-ancestors` line, joined, or `None` when
+/// one is not a source a browser reads there (or would end the header).
+fn frame_sources(sources: &[&str]) -> Option<String> {
+    let source = |s: &str| {
+        matches!(s, "'self'")
+            || (s.len() > 1
+                && s.ends_with(':')
+                && s[..s.len() - 1]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)))
+            || s.split_once("://").is_some_and(|(scheme, rest)| {
+                matches!(scheme, "http" | "https")
+                    && !rest.is_empty()
+                    && rest
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-.:*/".contains(&b))
+            })
+    };
+    match sources {
+        [] => None,
+        ["'none'"] => Some("'none'".into()),
+        all if all.iter().all(|s| source(s)) => Some(all.join(" ")),
+        _ => None,
+    }
+}
+
+/// E610: an answer with the `frame-ancestors` headers added: the policy
+/// (as well as any policy the answer has), `X-Frame-Options` where one
+/// value says the same, and `nosniff` unless the answer has it.
+fn framed(mut r: Response, sources: &str) -> Response {
+    let has = |r: &Response, k: &str| r.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(k));
+    r = r.with(
+        "Content-Security-Policy",
+        format!("frame-ancestors {sources}"),
+    );
+    if let Some(x) = match sources {
+        "'none'" => Some("DENY"),
+        "'self'" => Some("SAMEORIGIN"),
+        _ => None,
+    } && !has(&r, "X-Frame-Options")
+    {
+        r = r.with("X-Frame-Options", x);
+    }
+    if !has(&r, "X-Content-Type-Options") {
+        r = r.with("X-Content-Type-Options", "nosniff");
+    }
+    r
 }
 
 /// A host name as the config gives it, lower case, without a port.
@@ -433,6 +503,8 @@ pub struct Host {
     explorers: Vec<String>,
     skip_busy_commits: bool,
     heavy_nice: Option<i32>,
+    /// E610: `frame-ancestors` sources, added to every answer.
+    frame_ancestors: Option<String>,
 }
 
 /// E362: at most `max` heavy jobs at once across the host's projects; the
@@ -684,6 +756,7 @@ impl Host {
             explorers: config.explorers,
             skip_busy_commits: config.skip_busy_commits,
             heavy_nice: config.heavy_nice,
+            frame_ancestors: config.frame_ancestors,
         })
     }
 
@@ -739,6 +812,14 @@ impl Host {
     }
 
     pub fn handle(&self, req: Request) -> Response {
+        let r = self.answer(req);
+        match &self.frame_ancestors {
+            Some(sources) => framed(r, sources),
+            None => r,
+        }
+    }
+
+    fn answer(&self, req: Request) -> Response {
         if self
             .explorers
             .contains(&bare_host(req.header("host").unwrap_or("")))
@@ -1461,6 +1542,142 @@ mod tests {
     fn done(dirs: Vec<PathBuf>) {
         for d in dirs {
             let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn frame_ancestors_says_which_sites_may_frame_the_pages() {
+        // E610: off, no answer says who may frame it; on, every answer of
+        // every project and the explorer does, with nosniff once.
+        let head = |r: &Response, k: &str| {
+            r.headers
+                .iter()
+                .filter(|(h, _)| h.eq_ignore_ascii_case(k))
+                .map(|(_, v)| v.clone())
+                .collect::<Vec<_>>()
+        };
+        let (h, dirs) = host_with("frames-off", "");
+        let r = h.handle(req(
+            "GET",
+            "a.example-host",
+            Some(("a-owner", "pw")),
+            "/",
+            b"",
+        ));
+        assert_eq!(r.status, 200);
+        assert!(
+            head(&r, "Content-Security-Policy").is_empty()
+                && head(&r, "X-Frame-Options").is_empty()
+        );
+        done(dirs);
+        let (h, dirs) = host_with(
+            "frames",
+            "frame-ancestors 'none'\nexplorer explore.example-host\n",
+        );
+        let answers = [
+            h.handle(req(
+                "GET",
+                "a.example-host",
+                Some(("a-owner", "pw")),
+                "/",
+                b"",
+            )),
+            h.handle(req(
+                "GET",
+                "a.example-host",
+                Some(("a-owner", "pw")),
+                "/shares",
+                b"",
+            )),
+            h.handle(req(
+                "GET",
+                "b.example-host",
+                Some(("b-reader", "pw")),
+                "/file?path=x",
+                b"",
+            )),
+            h.handle(req("GET", "a.example-host", None, "/", b"")),
+            h.handle(req(
+                "GET",
+                "a.example-host",
+                Some(("a-owner", "nope")),
+                "/",
+                b"",
+            )),
+            h.handle(req("GET", "zz.example-host", None, "/", b"")),
+            h.handle(req(
+                "GET",
+                "explore.example-host",
+                Some(("a-owner", "pw")),
+                "/",
+                b"",
+            )),
+            h.handle(req(
+                "GET",
+                "explore.example-host",
+                Some(("a-owner", "pw")),
+                "/p/a/",
+                b"",
+            )),
+            h.handle(req(
+                "GET",
+                "a.example-host",
+                Some(("a-reader", "pw")),
+                "/dav/pub/one.md",
+                b"",
+            )),
+        ];
+        for r in &answers {
+            let csp = head(r, "Content-Security-Policy");
+            assert!(
+                csp.iter().any(|v| v == "frame-ancestors 'none'")
+                    && head(r, "X-Frame-Options") == ["DENY"]
+                    && head(r, "X-Content-Type-Options") == ["nosniff"],
+                "{} {:?}",
+                r.status,
+                r.headers
+            );
+        }
+        // WebDAV keeps its own sandbox policy beside the framing one.
+        assert!(
+            head(&answers[8], "Content-Security-Policy")
+                .iter()
+                .any(|v| v == "sandbox")
+        );
+        let statuses: Vec<u16> = answers.iter().map(|r| r.status).collect();
+        assert_eq!(statuses, [200, 200, 404, 401, 401, 404, 200, 200, 200]);
+        done(dirs);
+        for (line, xfo) in [
+            ("'self'", Some("SAMEORIGIN")),
+            ("'self' https://*.example-host https:", None),
+        ] {
+            let (h, dirs) = host_with("frames-self", &format!("frame-ancestors {line}\n"));
+            let r = h.handle(req(
+                "GET",
+                "a.example-host",
+                Some(("a-owner", "pw")),
+                "/",
+                b"",
+            ));
+            assert_eq!(
+                head(&r, "Content-Security-Policy"),
+                [format!("frame-ancestors {line}")]
+            );
+            assert_eq!(head(&r, "X-Frame-Options").first().map(String::as_str), xfo);
+            done(dirs);
+        }
+        for bad in [
+            "frame-ancestors",
+            "frame-ancestors 'none' 'self'",
+            "frame-ancestors https://x;script-src",
+            "frame-ancestors https://a,b",
+            "frame-ancestors example-host",
+            "frame-ancestors 'unsafe-inline'",
+            "frame-ancestors ftp://example-host",
+            "frame-ancestors https://",
+        ] {
+            let err = Config::parse(bad).err().unwrap_or_default();
+            assert!(err.contains("frame-ancestors 'none'"), "{bad}: {err}");
         }
     }
 
