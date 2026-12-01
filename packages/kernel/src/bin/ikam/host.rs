@@ -1455,8 +1455,9 @@ impl Host {
     }
 
     /// E603: for a View drawn (`GET view`) or previewed (`POST api/view`),
-    /// the `share:` sources its spec names (and its designs' shared files,
-    /// E605), read through `p`'s shares with any right. Each project is
+    /// and the views a design page draws (`GET design`, `POST api/design`,
+    /// E606), the `share:` sources their specs name (and their designs'
+    /// shared files, E605), read through `p`'s shares with any right. Each project is
     /// locked on its own, one after the other, so a drawing never holds two
     /// projects at once, and each read takes the source's share rate for
     /// `p` (E581), as `/from/` does. `None`: not a view request, views are
@@ -1467,7 +1468,10 @@ impl Host {
         p: &Project,
         req: &Request,
     ) -> Result<Option<BTreeMap<String, Option<Vec<u8>>>>, Response> {
-        let text = match (req.method.as_str(), req.path.as_str()) {
+        // The view texts the request draws, and for a design preview the
+        // unsaved design (E606), read in place of the file.
+        let mut draft: Option<(String, Vec<u8>)> = None;
+        let texts: Vec<String> = match (req.method.as_str(), req.path.as_str()) {
             ("GET" | "HEAD", "/view") => {
                 let mut l = p.live.lock().unwrap();
                 if !l.view_specs {
@@ -1481,7 +1485,7 @@ impl Host {
                     _ => None,
                 };
                 match bytes.and_then(|b| String::from_utf8(b.to_vec()).ok()) {
-                    Some(t) => t,
+                    Some(t) => vec![t],
                     None => return Ok(None),
                 }
             }
@@ -1490,39 +1494,69 @@ impl Host {
                     return Ok(None);
                 }
                 match String::from_utf8(req.body.clone()) {
-                    Ok(t) => t,
+                    Ok(t) => vec![t],
                     Err(_) => return Ok(None),
+                }
+            }
+            ("GET" | "HEAD", "/design") | ("POST", "/api/design") => {
+                let mut l = p.live.lock().unwrap();
+                if !l.view_specs {
+                    return Ok(None);
+                }
+                let path = live::norm(&req.param("path").unwrap_or_default());
+                if req.method == "POST" {
+                    draft = Some((path.clone(), req.body.clone()));
+                    let body = req.body.clone();
+                    viewspec::with_draft(&path, body, || ui::design_drawn(&mut l, &path))
+                } else {
+                    ui::design_drawn(&mut l, &path)
                 }
             }
             _ => return Ok(None),
         };
         // E605: the view's shares, its design's and the designs' own files,
         // each project locked on its own, one read at a time; the first
-        // source over its rate stops the rest.
+        // source over its rate stops the rest. Each shared file is read once
+        // for the request, however many views name it.
         let mut limited: Option<Response> = None;
-        let out = viewspec::share_closure(
-            &text,
-            |path| {
-                let mut l = p.live.lock().unwrap();
-                match l.stat(&live::norm(path)) {
-                    Ok(Some((Kind::File, id))) => l.read(&id).ok().map(|b| b.to_vec()),
-                    _ => None,
-                }
-            },
-            |src, name, path| {
-                if limited.is_some() {
-                    return None;
-                }
-                let s = self.projects.get(src).filter(|s| s.name != p.name)?;
-                if let Some(r) = throttled(s, p) {
-                    limited = Some(r);
-                    return None;
-                }
-                let mut sl = s.live.lock().unwrap();
-                let share = checked(&mut sl, s, name, &p.name, Right::Read)?;
-                sl.repo.share_read(&share, &live::norm(path), None).ok()
-            },
-        );
+        let mut read: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+        let mut out: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+        for text in &texts {
+            out.extend(viewspec::share_closure(
+                text,
+                |path| {
+                    if let Some((d, b)) = &draft
+                        && *d == live::norm(path)
+                    {
+                        return Some(b.clone());
+                    }
+                    let mut l = p.live.lock().unwrap();
+                    match l.stat(&live::norm(path)) {
+                        Ok(Some((Kind::File, id))) => l.read(&id).ok().map(|b| b.to_vec()),
+                        _ => None,
+                    }
+                },
+                |src, name, path| {
+                    let key = format!("share:{src}/{name}/{path}");
+                    if let Some(b) = read.get(&key) {
+                        return b.clone();
+                    }
+                    if limited.is_some() {
+                        return None;
+                    }
+                    let s = self.projects.get(src).filter(|s| s.name != p.name)?;
+                    if let Some(r) = throttled(s, p) {
+                        limited = Some(r);
+                        return None;
+                    }
+                    let mut sl = s.live.lock().unwrap();
+                    let b = checked(&mut sl, s, name, &p.name, Right::Read)
+                        .and_then(|share| sl.repo.share_read(&share, &live::norm(path), None).ok());
+                    read.insert(key, b.clone());
+                    b
+                },
+            ));
+        }
         match limited {
             Some(r) => Err(r),
             None => Ok((!out.is_empty()).then_some(out)),
@@ -4476,6 +4510,26 @@ mod tests {
         assert!(
             st == 200 && s.contains("#1d4ed8") && !s.contains("#0b6e4f"),
             "{st} {s}"
+        );
+        // E606: b's design page draws b's views over the shared design, and
+        // a preview of b's design reads the share too; each file once.
+        let (st, page) = get("b.localhost", rb, "/design?path=designs/mine.yaml");
+        assert!(
+            st == 200 && page.contains("Views that use it (1)") && page.contains("#1d4ed8"),
+            "{st} {page}"
+        );
+        let draft = mine.replace("17", "19");
+        let r = h.handle(req(
+            "POST",
+            "b.localhost",
+            OB,
+            "/api/design?path=designs/mine.yaml",
+            draft.as_bytes(),
+        ));
+        let out = String::from_utf8(r.body).unwrap();
+        assert!(
+            r.status == 200 && out.contains("font-size=\"19\"") && out.contains("#1d4ed8"),
+            "{out}"
         );
         assert_eq!(post("a.localhost", "/shares/revoke?name=s"), 200);
         let (st, e) = svg("b", rb, "mine");
