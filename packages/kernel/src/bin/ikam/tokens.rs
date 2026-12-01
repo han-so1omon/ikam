@@ -15,9 +15,13 @@
 //!   in whole seconds, before it reaches the project. Rates count requests
 //!   that passed the password or token check only.
 //!
-//! Not here: tokens for a part of a project (a path or a share's scope);
-//! limits on failed checks; keeping counts across a restart (buckets start
-//! full).
+//! - A write token may be limited to some paths (`paths=notes/agent,out`,
+//!   E593): it may write only those paths and below; it reads the whole
+//!   project, as any reader does.
+//!
+//! Not here: tokens that read only a part of a project (a path or a share's
+//! scope); limits on failed checks; keeping counts across a restart
+//! (buckets start full).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -67,6 +71,27 @@ impl Bucket {
         }
     }
 
+    /// E592: what is left at `now`, after refilling.
+    pub fn left(&mut self, now: Instant) -> f64 {
+        let per_sec = self.rate.per as f64 / self.rate.every.as_secs_f64();
+        let gained = now.saturating_duration_since(self.at).as_secs_f64() * per_sec;
+        self.left = (self.left + gained).min(self.rate.per as f64);
+        self.at = now;
+        self.left
+    }
+
+    /// E592: whether one is left at `now`, taking none; if not, how long
+    /// until one is.
+    pub fn ready(&mut self, now: Instant) -> Result<(), Duration> {
+        let left = self.left(now);
+        if left >= 1.0 {
+            Ok(())
+        } else {
+            let per_sec = self.rate.per as f64 / self.rate.every.as_secs_f64();
+            Err(Duration::from_secs_f64((1.0 - left) / per_sec))
+        }
+    }
+
     /// Take one request at `now`; if none is left, how long until one is.
     pub fn take(&mut self, now: Instant) -> Result<(), Duration> {
         let per_sec = self.rate.per as f64 / self.rate.every.as_secs_f64();
@@ -90,6 +115,28 @@ pub struct Token {
     /// Seconds since 1970; none: never.
     pub expires: Option<u64>,
     pub bucket: Option<Mutex<Bucket>>,
+    /// E593: the paths it may write (and below); none: any.
+    pub paths: Option<Vec<String>>,
+}
+
+/// E593: `paths=`'s list, `a/b,c`: each a path in the project, normalized;
+/// a write role only, since reads are not limited.
+pub fn parse_paths(role: Role, list: &str) -> Result<Vec<String>, String> {
+    if role != Role::Write {
+        return Err("paths= limits a write role only (reads stay the whole project's)".into());
+    }
+    let mut out = Vec::new();
+    for p in list.split(',') {
+        if p.split('/').any(|part| part == "..") {
+            return Err(format!("paths=: {p} leaves the project"));
+        }
+        let p = crate::live::norm(p);
+        if p.is_empty() {
+            return Err("paths= takes paths in the project, a,b/c; not the whole project".into());
+        }
+        out.push(p);
+    }
+    Ok(out)
 }
 
 fn digest(secret: &[u8]) -> blake3::Hash {
@@ -147,12 +194,14 @@ impl Token {
             role,
             expires: None,
             bucket: None,
+            paths: None,
         };
         for w in words {
             match w.split_once('=') {
                 Some(("rate", r)) => {
                     t.bucket = Some(Mutex::new(Bucket::new(Rate::parse(r)?, now)));
                 }
+                Some(("paths", list)) => t.paths = Some(parse_paths(role, list)?),
                 Some(("expires", e)) => {
                     let e = e
                         .parse()
