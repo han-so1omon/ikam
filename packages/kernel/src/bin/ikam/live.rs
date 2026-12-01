@@ -812,6 +812,12 @@ impl Live {
         prefix: &str,
         out: &mut BTreeMap<String, Id>,
     ) -> Result<(), String> {
+        // E596: one level per call, so what lies past the bound (a tree
+        // grown that deep by copies) is left out of the path view and the
+        // text index, not walked until the stack runs out.
+        if ikam_kernel::worktree::depth_of(prefix) >= ikam_kernel::worktree::MAX_TREE_DEPTH {
+            return Ok(());
+        }
         for e in self.entries(tree)?.iter() {
             let path = format!("{prefix}{}", e.name);
             match e.kind {
@@ -1090,6 +1096,11 @@ impl Live {
         out: &mut Vec<String>,
     ) -> Result<(), String> {
         if a == b {
+            return Ok(());
+        }
+        // E596: as in `walk`, said once where the comparison stops.
+        if ikam_kernel::worktree::depth_of(prefix) >= ikam_kernel::worktree::MAX_TREE_DEPTH {
+            out.push(format!("! {}", ikam_kernel::worktree::too_deep(prefix)));
             return Ok(());
         }
         let ea = match a {

@@ -355,9 +355,14 @@ fn diff_trees<S: Store>(
     old: &Id,
     new: &Id,
     out: &mut Vec<(Id, Id)>,
+    depth: usize,
 ) -> Result<bool, Error> {
     if old == new {
         return Ok(true);
+    }
+    // E596: one level per call; past the bound, build the view again.
+    if depth > crate::worktree::MAX_TREE_DEPTH {
+        return Ok(false);
     }
     let (Object::Tree(a), Object::Tree(b)) = (repo.get(old)?, repo.get(new)?) else {
         return Err(Error::WrongKind(*new));
@@ -371,7 +376,7 @@ fn diff_trees<S: Store>(
         }
         match x.kind {
             Kind::Tree => {
-                if !diff_trees(repo, &x.id, &y.id, out)? {
+                if !diff_trees(repo, &x.id, &y.id, out, depth + 1)? {
                     return Ok(false);
                 }
             }
@@ -528,7 +533,7 @@ impl<S: Store> Repo<S> {
         }
         let tree = crate::snapshot::tree_of(self, commit)?;
         let mut pairs = Vec::new();
-        if !diff_trees(self, &old.tree, &tree, &mut pairs)? {
+        if !diff_trees(self, &old.tree, &tree, &mut pairs, 0)? {
             return Ok(None);
         }
         let mut map: HashMap<Id, Id> = HashMap::new();
