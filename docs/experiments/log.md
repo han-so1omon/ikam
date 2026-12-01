@@ -11455,3 +11455,24 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept** (a fix: clients that send a condition get the answer HTTP promises them, and the explorer sends one).
 - Not done: WebDAV locks are still advisory (a LOCK does not stop another user's PUT; enforcing it needs lock timeouts so a crashed client cannot hold a file forever, which would be an option); the agent tools' file writes (`ikam mcp`, `/api/tool/write`) take no expected version, so an agent can still write over a person's save made a moment before; a real browser run (the explorer's script ran in node with the browser's calls stubbed).
 - Run: `cargo test --bin ikam conditional_writes` and `cargo test --bin ikam the_edit_page`.
+
+### E588 tool-expect (an agent's write no longer replaces a person's save made after the agent read)
+
+- Branch / parent: exp/588-tool-expect / main 3d206fc
+- Question: on a host, an agent (the `ikam mcp` tools, here over `/api/tool/`) and a person (WebDAV or the explorer) edit the same project. An agent reads a file, works out a new version and writes it whole. If the person saves in between, is their save kept?
+- Found (an end-to-end run against `ikam host`: an agent user and a person user, both writers of one project): no. The agent read `plan.md`, the person saved a line, the agent's `write` answered 200 and the person's line was gone. The agent had no way to say which version it read: `read` showed none and `write` took none. `move` onto a file that is there also replaced it silently.
+- Hypothesis: as for WebDAV (E587), a write that names the version it was made from can be refused when the file has moved on. The tool calls are stateless over HTTP (each call opens its own session), so the version has to travel with the call rather than be remembered by the server.
+- Change: `read` ends its first line with ` (version V)`, V being the first 12 hex digits of the file's content id. `write`, `remove` and `move` take an optional `expect`: the version read showed (8 or more hex digits, so a WebDAV ETag works too), or `new` for create only. When the file has changed or gone since, the call is refused with the version it is now, and nothing changes; a `move` with `expect` also refuses to replace a file at `to`. Without `expect`, every tool behaves as before. The tool descriptions and the built-in skill say when to give it.
+- Checks: `writes_given_expect_refuse_a_file_changed_since_it_was_read`: a write from a version a person has since replaced is refused and their line kept; a write from the version read again, or from the whole id, goes through; `new` refuses an existing file and creates a missing one; a stale remove and a stale move are refused; a move with `expect` onto an existing file is refused and that file kept; a file that is gone and expects that are not versions are refused; a write without `expect` is unchanged. Mutants: any version accepted, short prefixes accepted, the `to` check dropped and no check on write each fail it. `cargo test --bin ikam` 113 pass, clippy clean.
+  - The end-to-end run, before and after (the agent gives the version it read wherever `read` showed one):
+
+  | step | main 3d206fc | E588 |
+  |---|---|---|
+  | agent reads plan.md | `plan.md: lines 1-1 of 1` | `plan.md: lines 1-1 of 1 (version c25475b62892)` |
+  | person saves a line, then the agent writes | 200, the person's line lost | 400 "changed since you read it (it is now version 1d0d1ca20ae0)", the person's line kept |
+  | agent moves plan.md onto other.md, which is there | 200, other.md replaced | 400 "other.md is already there", other.md kept |
+
+- Verdict: **kept** (no setting: `expect` is per call, so a caller asks for the check, and nothing changes for callers that do not; `read` gains one clause on its first line).
+- Not done: `edit` takes no `expect` (it already fails unless its `old` text is there, which catches most changes in between); the render tools' draws (E583 covers hand edits there); a `move` without `expect` still replaces a file at `to`.
+- Found on the way, not fixed here: `dict::tests::a_reused_dictionary_compressor_writes_the_same_frames` panics on main in a debug build (`i * 2654435761` overflows `u32`), so `cargo test --lib` fails there before this change.
+- Run: `cargo test --bin ikam writes_given_expect`.
