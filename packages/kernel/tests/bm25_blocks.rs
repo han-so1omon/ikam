@@ -3,7 +3,7 @@
 //! live view over a blocks base keeps doing so through updates, removals
 //! and folds. E538: so does one whose rows are numbered by bisection.
 
-use ikam_kernel::bm25::{Bisection, Blocks, Bm25Spec, Layout, Order, Pruning, Split};
+use ikam_kernel::bm25::{Bisection, Blocks, Bm25Spec, Gaps, Layout, Order, Pruning, Split};
 use ikam_kernel::{Event, MemStore, Repo};
 
 struct Lcg(u64);
@@ -56,26 +56,29 @@ fn queries(rng: &mut Lcg, vocab: usize) -> Vec<String> {
 }
 
 /// Small sizes, so lists span many blocks and groups; rows in key order
-/// and by bisection (E538), with small parts and every term counted.
+/// and by bisection (E538), with small parts and every term counted; each
+/// with gaps packed and patched (E539).
 fn layouts() -> Vec<Layout> {
     let small = Bisection {
         iters: 4,
         leaf: 3,
         min_df: 1,
     };
-    vec![
+    let packed = vec![
         Layout::Blocks(Blocks::default()),
         Layout::Blocks(Blocks {
             block: 16,
             group_bytes: 64,
             keys: 7,
             order: Order::Keys,
+            gaps: Gaps::Packed,
         }),
         Layout::Blocks(Blocks {
             block: 5,
             group_bytes: 300,
             keys: 1,
             order: Order::Keys,
+            gaps: Gaps::Packed,
         }),
         Layout::Blocks(Blocks {
             order: Order::Bisection(Bisection::default()),
@@ -86,14 +89,27 @@ fn layouts() -> Vec<Layout> {
             group_bytes: 64,
             keys: 7,
             order: Order::Bisection(small),
+            gaps: Gaps::Packed,
         }),
         Layout::Blocks(Blocks {
             block: 5,
             group_bytes: 300,
             keys: 1,
             order: Order::Bisection(small),
+            gaps: Gaps::Packed,
         }),
-    ]
+    ];
+    let patched: Vec<Layout> = packed
+        .iter()
+        .map(|l| match *l {
+            Layout::Blocks(b) => Layout::Blocks(Blocks {
+                gaps: Gaps::Patched,
+                ..b
+            }),
+            l => l,
+        })
+        .collect();
+    packed.into_iter().chain(patched).collect()
 }
 
 #[test]
@@ -249,13 +265,18 @@ fn a_blocks_spec_searches_as_the_records_spec() {
         max_df: Some(0.5),
         ..Bm25Spec::default()
     };
-    for order in [Order::Keys, Order::Bisection(Bisection::default())] {
+    let orders = [Order::Keys, Order::Bisection(Bisection::default())];
+    for (order, gaps) in orders
+        .into_iter()
+        .flat_map(|o| [(o, Gaps::Packed), (o, Gaps::Patched)])
+    {
         let blocks_spec = Bm25Spec {
             layout: Layout::Blocks(Blocks {
                 block: 32,
                 group_bytes: 128,
                 keys: 16,
                 order,
+                gaps,
             }),
             ..spec.clone()
         };
@@ -335,6 +356,17 @@ fn bisection_renumbers_rows_the_same_way_each_time() {
     let b = repo.bm25_view_build_spec(&db, "doc/", &bp).unwrap();
     assert_eq!(a, b);
     assert_ne!(a, keys);
+    // E539: patched gaps on top, a view of its own with the same answers.
+    let patched = Bm25Spec {
+        layout: Layout::Blocks(Blocks {
+            order: Order::Bisection(Bisection::default()),
+            gaps: Gaps::Patched,
+            ..Blocks::default()
+        }),
+        ..Bm25Spec::default()
+    };
+    let ap = repo.bm25_view_build_spec(&db, "doc/", &patched).unwrap();
+    assert_ne!(ap, a);
     let mut qs: Vec<String> = (0..6).map(|t| format!("x{t}y1 x{t}y2")).collect();
     qs.push("x0y1 x3y7 x5y39".into());
     for q in &qs {
@@ -343,16 +375,19 @@ fn bisection_renumbers_rows_the_same_way_each_time() {
                 .bm25_view_search_spec(&keys, q, k, &spec(Order::Keys))
                 .unwrap();
             for p in [Pruning::None, Pruning::MaxScore, Pruning::BlockMax] {
-                let s = Bm25Spec {
-                    pruning: p,
-                    ..bp.clone()
-                };
-                let got = repo.bm25_view_search_spec(&a, q, k, &s).unwrap();
-                assert_eq!(bits(&got), bits(&want), "{p:?} {q:?} k={k}");
+                for (v, s) in [(&a, &bp), (&ap, &patched)] {
+                    let s = Bm25Spec {
+                        pruning: p,
+                        ..s.clone()
+                    };
+                    let got = repo.bm25_view_search_spec(v, q, k, &s).unwrap();
+                    assert_eq!(bits(&got), bits(&want), "{p:?} {q:?} k={k}");
+                }
             }
         }
     }
     assert_eq!(Order::default(), Order::Keys);
+    assert_eq!(Blocks::default().gaps, Gaps::Packed);
 }
 
 #[test]

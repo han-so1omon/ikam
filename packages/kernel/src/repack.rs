@@ -1351,7 +1351,7 @@ pub(crate) struct ReadModel {
 
 /// Names the fingerprint of the store as the last repack left it (E067).
 /// The ref holds the fingerprint itself, not a stored object.
-const REPACKED_REF: &str = "meta/repacked";
+pub(crate) const REPACKED_REF: &str = "meta/repacked";
 
 /// Smallest content worth a related-content context (E057).
 const RELATED_MIN: usize = 2048;

@@ -118,7 +118,12 @@ Each would be a search-spec field (E501), off by default with today's results bi
 **H9. Row reordering by recursive graph bisection (source 1).** Measured in **E538**.
 - Change: `search.postings.order: keys | bisection` on a blocks view, with `bisection_rounds`, `bisection_leaf` and `bisection_min_df` (20, 32 and 2). BP renumbers the rows at each build and fold; the row map stays in key order, and maps from row to rank and back keep ties and results in key order.
 - Result: every result the same, keys and score bits. Log-gap bits a posting 15 to 20% fewer at the READMEs and 45% on rows written to have topics, but H2's blocks pack each block at its widest gap and BP makes gaps uneven, so packed gaps grew 1 to 6% and views were 2% smaller to 0.7% larger. Builds and folds 1.5 to 3.3 times as long, queries 1.2 to 2.6 times slower, and block-max still skipped nothing.
-- Status: kept as an option, off by default. It waits on a coding that rewards it: patched gaps, or row lengths kept once a row instead of with every posting.
+- Status: kept as an option, off by default. With H10's patched gaps it pays in bytes everywhere, by 0.9 to 3.5%, for builds 1.4 to 3.3 times as long and queries about 1.3 times slower (E539, each layout timed alone; E538's 1.2 to 2.6 times came from runs that timed key order first). Still off: row lengths, kept with every posting, are the larger share left.
+
+**H10. Patched gaps for blocks (PFor; from E538's finding).** Measured in **E539**.
+- Change: `search.postings.gaps: packed | patched` on a blocks view. Each block packs its gaps at the width that takes fewest bytes and keeps the wider gaps' high bits after them with their places, only where the block gets smaller; its skip entry marks it. PFor is Zukowski et al. (ICDE 2006); Yan, Ding and Suel (WWW 2009) paired such codes with reordered documents (neither read in this session).
+- Result: every result the same, keys and score bits; queries, builds and folds unchanged within noise. Views 0.3 to 1.0% smaller in key order and 1.1 to 3.5% with H9's order, two thirds to three quarters of E538's estimate, since gaps are a quarter (READMEs) to over half (topic rows) of a posting's bits and postings half or less of a view's bytes.
+- Status: kept as an option, off by default; a candidate for the blocks default.
 
 ## Not borrowed
 

@@ -11396,6 +11396,52 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Not measured: an Apple silicon run; OfficeQA's pages (on the Mac); 1M rows; patched gaps or lengths kept once a row (above, not built); BP's order kept across folds (each fold orders afresh); a store on disk, where fewer, more alike blocks a query might matter more.
 - Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then `ORDERS=keys,bisection RECORDS=0 cargo run --release --example bm25_blocks -- readmes DIR`, `-- zipf 100000` and `-- topics 100000` (`QUERIES=100` for the synthetic sets, `BITS=1` for the bits table, `BLOCK_GROUPS`, `PRUNINGS` and `BISECTION` as its comment says); `cargo test --release --test bm25_blocks`.
 
+### E539 bm25-patched-gaps (a blocks view's wide row gaps stored apart, PFor)
+- Branch / parent: exp/539-bm25-patched-gaps / exp/538-bm25-order (E538's reordering, unmerged)
+- Question: E531 packs each block's row gaps at its widest gap, so one long jump widens all 128. E538 found that bisection cuts the log-gap bits a posting 15 to 45% but makes gaps uneven (runs of small gaps, a few long jumps), so packed gap bits rose and views shrank 2% at most. With patched gaps (PFor: a block packed at a narrower width, its few wider gaps' high bits kept apart), how much smaller are views in key order and with bisection, does bisection then pay off, and what do they cost in speed?
+- Hypothesis: from E538's `BITS=1` estimate, patched gaps cut gap bits a little in key order (0 to 0.5 bits a posting) and more with bisection (0.7 to 1.0 at the READMEs and synthetic rows, 4.1 on topic rows), so bisection's views shrink a few percent more than key order's. PFor is Zukowski et al. (ICDE 2006); Yan, Ding and Suel (WWW 2009) paired PFor-like codes with reordered documents. Neither paper was read in this session.
+- Change: `Gaps { Packed, Patched }` on `Blocks::gaps`, default `Packed` (E531's blocks, byte for byte: the same graphs and the same view names). With `Patched`, each block picks the gap width that takes fewest bytes: every gap's low bits at that width, then the places of the gaps that do not fit (at the bits a place in the block needs) and their high bits; it is kept only when smaller than packing every gap at the widest, its skip entry's two extra bytes counted, so no block grows. The skip entry marks a patched block with the gap width's high bit and adds the count (a varint) and the high bits' width (a byte); a reader before E539 refuses such a header rather than misread it. Decoding writes the high bits into the block's gaps in place, with no allocation. Spec key `search.postings.gaps: packed | patched` (default packed); patched is part of a blocks view's name, so it keeps a view of its own, and packed keeps E531's and E538's names. The bench (`examples/bm25_blocks.rs`) gains `GAPS=packed,patched` and prints stored MB to two places.
+- Tests: `bm25::blocks` (a list with a jump every 40 postings: patched under 70% of packed's bytes, read back, sought and counted as records; even gaps give packed's bytes exactly; a patched entry with no exceptions, more than the block holds, high bits of no width or past 32 bits refused). `tests/bm25_blocks.rs`: every E531 and E538 layout again with patched gaps (the records view's keys and score bits for every pruning, k and (k1, b)), live edits and folds in key order and with bisection, packed and patched, and E538's topic rows with bisection and patched gaps, a view of its own with key order's bits. `searchspec`: the key read back, a bad value refused, patched a view of its own in either order, packed the default's name.
+- Result (a 4-core cloud Xeon; the served live view, 64 KiB groups; the four layouts' results the same to the bit on every query, in one process with all four). Run order mattered: in one process, whichever layout was timed first ran 10 to 40% faster uncached than the next (the READMEs, key order packed and patched, swapped: each faster when first), so each layout was timed alone, in a process of its own, and one more process built and searched all four to check the results. Stored MB (exact, `QUERIES=0 UPDATES=0`):
+
+  | Rows | keys, packed | keys, patched | bisection, packed | bisection, patched | bisection against keys, packed then patched |
+  |---|---|---|---|---|---|
+  | 11,000 PyPI READMEs (E530's) | 18.99 | 18.92 (-0.4%) | 18.60 | 18.40 (-1.1%) | -2.1%, -2.7% |
+  | 12,000 PyPI READMEs (E535's) | 19.21 | 19.08 (-0.7%) | 18.92 | 18.70 (-1.2%) | -1.5%, -2.0% |
+  | 100k topic rows (`topics`) | 67.48 | 67.30 (-0.3%) | 67.29 | 64.92 (-3.5%) | -0.3%, -3.5% |
+  | 100k synthetic rows (E530's `zipf`) | 29.01 | 28.72 (-1.0%) | 29.22 | 28.47 (-2.6%) | +0.7%, -0.9% |
+
+  Gap bits a posting saved, built against E538's estimate: key order 0.19, 0.34, 0.21 and 0.31 (estimated 0.10, 0.38, none and 0.46); bisection 0.53, 0.57, 2.72 and 0.79 (estimated 0.71, 0.80, 4.07 and 1.01). A built block pays for whole bytes in each of its parts and two bytes in its skip entry, which the estimate did not count.
+
+  Build, updates and folds, each layout alone (same rounds as E538):
+
+  | Rows | Build s (keys packed, keys patched, bisection packed, bisection patched) | Update ms | Fold s |
+  |---|---|---|---|
+  | 11,000 READMEs | 6.3, 5.7, 8.9, 9.2 | 304, 276, 313, 294 | 8.1, 7.9, 10.7, 10.8 |
+  | 12,000 PyPI READMEs | 5.9, 5.0, 8.7, 9.0 | 498, 443, 512, 524 | 6.6, 5.9, 9.7, 10.0 |
+  | 100k topic rows | 16.4, 15.9, 28.6, 27.9 | 1,353, 1,328, 1,575, 1,479 | 16.4, 19.3, 28.0, 29.0 |
+  | 100k synthetic rows | 7.5, 7.6, 24.6, 24.5 | 986, 1,019, 1,030, 1,006 | 7.6, 8.0, 23.7, 24.1 |
+
+  Queries, uncached p50 ms in the same layout order (READMEs E530's 1,100 summaries and their first two terms, PyPI's 1,163; synthetic sets 100 queries a length; reads are store reads a query with maxscore, key order then bisection; patched reads the same contents as packed):
+
+  | Rows, queries | k | none | maxscore | reads |
+  |---|---|---|---|---|
+  | READMEs, 2 terms | 10 | 0.46, 0.45, 0.60, 0.58 | 0.53, 0.47, 0.57, 0.54 | 36.9, 44.5 |
+  | READMEs, summary | 10 | 1.34, 1.33, 1.37, 1.38 | 1.21, 1.20, 1.26, 1.26 | 68.2, 75.6 |
+  | READMEs, summary | 100 | 1.30, 1.31, 1.42, 1.40 | 1.67, 1.68, 1.60, 1.65 | 81.7, 90.5 |
+  | PyPI, summary | 10 | 1.28, 1.31, 1.40, 1.37 | 1.17, 1.15, 1.33, 1.28 | 64.3, 74.3 |
+  | topic rows, 2 words | 10 | 0.45, 0.44, 0.68, 0.67 | 0.47, 0.47, 0.68, 0.69 | 38.4, 54.7 |
+  | topic rows, 8 words | 10 | 0.76, 0.74, 1.07, 0.96 | 0.72, 0.66, 1.39, 1.28 | 57.1, 73.3 |
+  | topic rows, 8 words | 100 | 1.47, 1.28, 2.04, 2.18 | 1.41, 1.34, 2.48, 2.48 | 125.3, 165.6 |
+  | synthetic, 2 words | 100 | 1.29, 1.44, 2.87, 2.63 | 1.22, 1.26, 2.41, 2.70 | 103.1, 170.2 |
+  | synthetic, 8 words | 10 | 2.17, 2.23, 2.45, 2.46 | 1.81, 2.04, 2.34, 2.33 | 67.0, 81.6 |
+
+  Over every query set, k and pruning, patched gaps took 0.88 to 1.13 times packed's p50 in key order (median 0.99) and 0.90 to 1.31 with bisection (median 1.00). Bisection took 0.96 to 2.54 times key order's p50 (median 1.31; READMEs 1.08, PyPI 1.17, topic rows 1.42, synthetic rows 1.46). E538 reported 1.18 to 2.63 from runs that timed key order first in the same process; timed alone the READMEs and PyPI gap is smaller, and E538's updates "16 to 63% longer" are 3 to 16% longer here.
+- Trade-off: patched gaps cost nothing measurable (builds, updates, folds and queries within this machine's noise, one run each) and never make a block larger, but gaps are a small part of what a view stores: E538's packed postings are 9.7 of 19.0 MB at the READMEs and 20.2 of 67.5 MB on topic rows, of which gaps are about a quarter at the READMEs and over half on topic rows. So patched gaps take 0.3 to 1.0% off in key order and 1.1 to 3.5% with bisection. With them bisection pays in bytes everywhere (0.9 to 3.5% smaller than key order patched, where E538 found -2.1% to +0.7% against packed), at 1.4 to 3.3 times the build, 1.3 to 3.1 times the fold and about 1.3 times the query time. Hypothesis: patched gaps smaller, confirmed, by two thirds to three quarters of the estimate with bisection; bisection paying off, confirmed for bytes only, and by little.
+- Verdict: **kept as an option**, off by default. `search.postings.gaps: patched` is a free 0.3 to 3.5% on blocks views and could be the blocks default (the owner's call). Bisection stays off: on these sets it saves 1 to 3.5% for builds 1.4 to 3.3 times as long and slower queries. The larger share left is row lengths, stored raw with every posting (13 to 14 of about 25 bits a posting at the READMEs, E538's `BITS=1`), and what a view stores beside its postings.
+- Not measured: an Apple silicon run; OfficeQA's pages (on the Mac); 1M rows; tf or row lengths patched (gaps only); SIMD decoding; lengths kept once a row; where the rest of a view's bytes go.
+- Run: `python3 experiments/bm25-pruning/readmes.py DIR 11000`, then for each of `ORDERS=keys` and `bisection` and each of `GAPS=packed` and `patched` alone, `RECORDS=0 BLOCK_GROUPS=65536 cargo run --release --example bm25_blocks -- readmes DIR`, `-- zipf 100000` and `-- topics 100000` (`QUERIES=100` for the synthetic sets), and `ORDERS=keys,bisection GAPS=packed,patched UPDATES=0` once for the same-to-the-bit check and the sizes (`QUERIES=0` for sizes alone); `cargo test --release --test bm25_blocks`.
+
 ### E580 host-drafts (a draft in `ikam host` is the whole project's, and shares never see one)
 
 - Branch / parent: exp/580-host-drafts / main 3d206fc
@@ -12037,3 +12083,36 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Merge note: with E587 (PR #183) the same helper also takes the statuses a caller handles itself (`also`); keep both: the reason is read only when the alert is shown.
 - Not done: a refusal's text is plain text from the host; the pages do not suggest what to do next.
 - Run: `cargo test --bin ikam refused_edits`; the node probe evaluates the page's `SCRIPT` with a stubbed `fetch` and `alert`.
+
+### E579 backup-snapshots (a store copied into another as incremental, numbered snapshots of its refs)
+- Branch / parent: exp/579-backups / main (gc, repack and `FsStore::open_deferred`, E227)
+- Question: a store has no backup of its own: a copy of its directory is as large as the store each time, and a copy taken while it is written or repacked can miss objects. Can a store be backed up into another ikam store so that each later snapshot costs about what its edits cost, every snapshot restores exactly, and a run needs no pause while the store is written, collected or repacked?
+- Hypothesis: copying each stored encoding by id keeps what the store already learned (deltas against earlier content, derivations, groups, dictionary frames), so a series of snapshots of ikam's own history comes within 2x of git's packed history and far below a compressed copy a snapshot, the gap Shilane et al. measured for delta compression over dedup when backups are replicated (1.9 to 4.4x; office-gap.md source 6). One ref written last can commit a snapshot of many refs, as git's reftable commits several refs with one rename (store-backends.md source 2). (Source: office-gap.md source 6, store-backends.md source 2.)
+- Change: `src/backup.rs` (library) and `src/bin/ikam/backupcmd.rs` (`ikam backup`), off unless run. A run copies every id the backup does not hold, reads the source's refs, copies again, checks, then records snapshot `n` as refs `backup/<n>/<ref>` and last `backup-info/<n>` (when it was taken and what it added), the snapshot's commit point: a run cut off before it leaves nothing listed, restored or kept. The check (`verify: new | all | fsck | none`, default `new`: what this snapshot reaches that the last did not) needs every object a ref reaches held and every file read back to its id; when it fails (the source repacked or collected mid-run) the run copies again, up to `passes` (default 3), and otherwise fails without recording. `keep N` (default 0, all) forgets older snapshots and `gc`s the backup; `repack` (default off) re-plans the backup's storage after the run. `ikam backup list --from DEST` lists snapshots; `ikam backup restore --from DEST [--snapshot N] --to NEWDIR [--prune]` restores into a store with no refs, checks every object and file, and `--prune` collects what the snapshot does not reach. The backup is a plain ikam store, so `log`, `ls` and `checkout` work on `backup/<n>/<ref>`. Settings as flags or a YAML build spec (`--spec FILE`, `kind: Build`, keys `backup.to`, `backup.verify`, `backup.keep`, `backup.repack`, `backup.passes`; a flag wins). A pack store is refused, and so is a backup into the store it backs up. `repack.rs`: `REPACKED_REF` is `pub(crate)`. Measurement script `scripts/backup_edits.py`.
+- Tests: `tests/backup.rs` (7): a later run copies only what is new and every snapshot restores exactly; `keep` forgets old snapshots and collects only what they alone reached; a store with no refs refused and a snapshot cut off before its info ref not listed; a repacked backup copies back only the source plan pieces its repack dropped, the same small amount each run; a store committed to, its scratch ref deleted, and `gc` plus `repack` every 10 commits by another thread while it is backed up about 1,200 times, every snapshot restored and checked; a backup on disk reopened; a store that hides an object from its first two listings takes 3 passes and with `passes: 2` fails and records nothing. `backupcmd` (2): a spec sets what flags set and unknown keys are refused; back up, list and restore on disk. Clippy clean on lib, bin and tests.
+- Result (a 4-core cloud Xeon; ikam's own history replayed round by round: `packages/kernel/src` at 40 first-parent commits, 3.3 MB the last tree, 108.7 MB of trees summed; `docs/experiments` at 40 commits, mostly appends to the log, 2.1 MB the last tree, 79.2 MB summed. Each round: `ikam commit` and `ikam backup` with defaults; a `zstd -19` archive of the round; a git commit, `git gc --aggressive --prune=now` at the end; a restic snapshot at `--compression max`. Apparent bytes, allocated on disk in brackets):
+
+  | Kept | kernel src | docs/experiments |
+  |---|---|---|
+  | ikam source store | 1,168,485 (4,710,400) | 831,845 (2,621,440) |
+  | ikam backup, 40 snapshots | 1,513,432 (5,783,552) | 838,824 (3,317,760) |
+  | that backup repacked once | 804,826 (4,919,296) | 641,456 (2,965,504) |
+  | git, packed | 951,083 (974,848) | 749,863 (774,144) |
+  | restic | 2,835,826 (4,382,720) | 11,520,770 (13,131,776) |
+  | zstd -19, an archive a round | 21,419,844 | 21,922,999 |
+
+  | Per round | kernel src | docs/experiments |
+  |---|---|---|
+  | backup's first round | 646,676 | 614,023 |
+  | a later round, median (largest) | 16,976 (143,852) | 5,745 (12,593) |
+  | zstd archive of a later round, median | 547,476 | 556,577 |
+  | snapshots restored, byte for byte with the round's files, fsck clean | 40/40 | 40/40 |
+  | seconds, 40 rounds: ikam commit, ikam backup, git commits, restic | 2.2, 2.4, 4.4, 35.0 | 3.9, 1.7, 4.6, 37.4 |
+  | seconds once: git gc, ikam repack of the backup | 2.2, 11.7 | 1.6, 31.5 |
+
+  Concurrent (`--concurrent`): another process committed 20 rounds of kernel src to the store, with `gc` and `repack` after every fifth, while `ikam backup` ran in a loop: 740 runs, 0 failed, 740 snapshots, each restored and fsck clean.
+
+- Trade-off: a later snapshot costs 1 to 3% of a compressed archive of the round, and a repacked backup of 40 rounds is 14 to 15% smaller than git's aggressively packed history on both sets. Restic, which dedups chunks and compresses them but keeps no deltas, is 3.0 and 15.4x git. Unrepacked, the backup is 1.6x git on kernel src and 1.1x on the log: the source later replaces some stored copies with deltas against newer content, and the backup holds both until it is repacked (repacking it took 12 and 32 s). One file per object costs disk blocks: the backup takes 3.8 to 5.9x git on disk although its bytes are fewer, which a pack layout for backups would remove (not built). With `repack` on, the source's own plan pieces that the backup's plan dropped are copied again each run, a few hundred bytes in the tests. The default check reads only what is new, so a run's time follows its edits (1.7 to 2.4 s for 40 rounds). Hypothesis confirmed: within 2x of git unrepacked and below it repacked, and 32 to 97x below an archive a round at the median.
+- Verdict: **kept as a capability**, off unless `ikam backup` is run; nothing on the default write or read paths changes, so neither score moves.
+- Not done: a pack layout for the backup's objects; encryption; pushing a backup to remote storage; backing up a store a server holds open as packs (refused); an Apple silicon run; business-case projects.
+- Run: `cargo build --release`, then from `packages/kernel`: `python3 scripts/backup_edits.py --git REPO --path packages/kernel/src --rounds 40 --work DIR --ikam target/release/ikam`, the same with `--path docs/experiments --all-commits`, and with `--concurrent --rounds 20`; `cargo test --release --test backup`, `cargo test --release --bin ikam backupcmd`.

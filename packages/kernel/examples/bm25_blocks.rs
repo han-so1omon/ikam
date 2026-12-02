@@ -11,7 +11,8 @@
 //! draw most of their words from one of many topics, keys in no topic's
 //! order). `BLOCK_GROUPS=4096,16384,65536` sets the blocks layouts' group
 //! sizes, `ORDERS=keys,bisection` how their rows are numbered (E538;
-//! `BISECTION=rounds,leaf,min_df`, default 20,32,2), `PRUNINGS=none,maxscore`
+//! `BISECTION=rounds,leaf,min_df`, default 20,32,2), `GAPS=packed,patched`
+//! how their blocks' gaps are stored (E539), `PRUNINGS=none,maxscore`
 //! the prunings timed; `UPDATES=0` leaves out the update rounds,
 //! `QUERIES=N` keeps each set's first N queries (0, none) and `RECORDS=0`
 //! leaves out the records layout (the first layout is then the one the
@@ -19,9 +20,10 @@
 //! store, so none shares a content. `BITS=1` builds no view: it prints
 //! what each order does to the postings' bits, under the log-gap model and
 //! bitpacked as blocks of 128 keep them (gaps, tf and lengths apart), and
-//! two codings blocks do not use: gaps patched (each block packed at the
-//! width that costs least, larger gaps kept apart with their places, as
-//! PFor does) and lengths less the block's smallest.
+//! two other codings: gaps patched (each block packed at the width that
+//! costs least, larger gaps kept apart with their places, as PFor does;
+//! estimated, and built since E539 as `GAPS=patched`) and lengths less the
+//! block's smallest (not built).
 
 #[path = "db_common/mod.rs"]
 mod db_common;
@@ -31,7 +33,7 @@ use std::time::Instant;
 
 use db_common::Counting;
 use ikam_kernel::bm25::{
-    Bisection, Blocks, Bm25Live, Bm25Spec, Layout, Order, Pruning, bisection_order, terms,
+    Bisection, Blocks, Bm25Live, Bm25Spec, Gaps, Layout, Order, Pruning, bisection_order, terms,
 };
 use ikam_kernel::{Db, Event, Repo, Store};
 
@@ -387,6 +389,15 @@ fn main() {
             _ => panic!("ORDERS: keys, bisection"),
         })
         .collect();
+    let gaps: Vec<Gaps> = std::env::var("GAPS")
+        .unwrap_or("packed".into())
+        .split(',')
+        .map(|g| match g {
+            "packed" => Gaps::Packed,
+            "patched" => Gaps::Patched,
+            _ => panic!("GAPS: packed, patched"),
+        })
+        .collect();
     let updates = std::env::var("UPDATES").map(|v| v != "0").unwrap_or(true);
     let prunings: Vec<Pruning> = std::env::var("PRUNINGS")
         .unwrap_or("none,maxscore".into())
@@ -449,19 +460,26 @@ fn main() {
     }
     for &g in &groups {
         for &order in &orders {
-            let spec = Bm25Spec {
-                layout: Layout::Blocks(Blocks {
-                    group_bytes: g,
-                    order,
-                    ..Blocks::default()
-                }),
-                ..Bm25Spec::default()
-            };
-            let by = match order {
-                Order::Keys => String::new(),
-                Order::Bisection(_) => " bisection".into(),
-            };
-            layouts.push((format!("blocks {}K{by}", g / 1024), spec));
+            for &gaps in &gaps {
+                let spec = Bm25Spec {
+                    layout: Layout::Blocks(Blocks {
+                        group_bytes: g,
+                        order,
+                        gaps,
+                        ..Blocks::default()
+                    }),
+                    ..Bm25Spec::default()
+                };
+                let by = match order {
+                    Order::Keys => "",
+                    Order::Bisection(_) => " bisection",
+                };
+                let gp = match gaps {
+                    Gaps::Packed => "",
+                    Gaps::Patched => " patched",
+                };
+                layouts.push((format!("blocks {}K{by}{gp}", g / 1024), spec));
+            }
         }
     }
     let mut built = Vec::new();
@@ -488,7 +506,7 @@ fn main() {
             repo.store().inner.ids().unwrap().len(),
         );
         built.push(format!(
-            "| {name} | {s:.1} | {:.1} | {} |",
+            "| {name} | {s:.1} | {:.2} | {} |",
             (b1 - b0) as f64 / 1e6,
             n1 - n0
         ));
