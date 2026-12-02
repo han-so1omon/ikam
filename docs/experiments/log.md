@@ -10329,9 +10329,53 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   - `all`: lucene, split, drop and context.
 - Bench: `officeqa_bench.py` takes `--spec NAME=FILE` (arm `ikam-bm25 spec=NAME`, and a `first-query spec=NAME` step with the build's time and bytes), `--fuse-spec-with SET` (arm `fused SET alpha=0.7 spec=NAME`), `--vectors SET` (load only those sets) and `--no-hnsw`.
 - Checks: `tests/bm25_spec.rs`: every field alone and together (8 specs), built in one pass and kept up over 4 rounds of edits, scores as the formula over the spec's terms (within 1e-4, 8 queries); the default spec's views and score bits equal the plain API's. `searchspec.rs`: an empty spec is `Bm25Spec::default()` on the plain view; the lock lists every key in order with data by id; the same files give the same id and keep the ref as it was, a changed file a new id; nested and dotted keys, with or without metadata, give the same lock; a kept spec comes back with its data; bad specs are refused with what is wrong (unknown key, out-of-range weights, unknown rule or stem, a missing file, a reference of the wrong kind, a bad context line, an unfilled `~`, a key set twice, a list where a mapping goes, JSON keys outside `search.*`, a key outside the envelope, no or another apiVersion, a kind other than Build); a kept lock with an unknown key is refused. `dbserve.rs`: a split, weights and context spec answers as built, a weights-only spec on the plain view, unknown spec 404, bad name 400, `spec=` with `vsearch` 400, each view on its own ref, a restart serves the kept spec by name. On a synthetic fixture in the dataset's shape (360 pages, 30 documents, 40 questions) all six specs ran: lucene, drop and common built nothing; split, context and all kept a view each. The fixture is too easy to rank (every arm finds every gold page in its top 100), so it checks the run, not the scores.
-- Results on OfficeQA: pending (the run needs the dataset).
-- Verdict: partial: settings as a run-time spec built and checked; the OfficeQA scores are not yet measured.
-- Run: as E500, then `python3 -I experiments/officeqa/doc_context.py PREP SPECS/doc-context.tsv` beside a copy of `experiments/officeqa/specs`, and `python3 -I experiments/officeqa/officeqa_bench.py target/release/ikam WORK PREP --spec lucene=SPECS/lucene.yaml` (and the other five) `--vectors ikam-wordllama-l3 --fuse-spec-with ikam-wordllama-l3 --no-hnsw`. Raw outputs are not committed.
+- Method: as E500 (an Apple M3 Pro laptop, 18 GB, macOS 26.2, data and builds on an external SSD, one run at a time, on power); Dec 1, at 874e18c, the run line below; 291 s in all, at least 5.8 GB free throughout, swap 2.5 GB, memory pressure normal. 90 questions, 88 with a page score (2 have none, as in E500); means over those; paired differences against `plain-bm25` with their standard error. The arms E500 also ran gave E500's scores (latencies within a few percent).
+- Results, retrieval (every arm of the run; `fused` is ikam-wordllama-l3, cut at 512 tokens, alpha 0.7 unless named):
+
+  | ranking | p50 ms | MRR | page R@10 | page R@100 | page hit@100 | doc R@10 | page R@100 vs plain (se) |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | plain-bm25 | 214.5 | 0.0929 | 0.0537 | 0.1469 | 0.2727 | 0.1929 | |
+  | plain-bm25 k1=0.9 b=0.4 | 215.8 | 0.0693 | 0.0310 | 0.1082 | 0.2159 | 0.1745 | -0.0387 (0.0146) |
+  | grep-words | 62.5 | 0.0430 | 0.0143 | 0.0729 | 0.1818 | 0.1451 | -0.0740 (0.0218) |
+  | vectors ikam-wordllama-l3 | 2.3 | 0.0114 | 0.0033 | 0.0408 | 0.1364 | 0.1085 | -0.1061 (0.0341) |
+  | ikam-bm25 | 109.8 | 0.0693 | 0.0310 | 0.1082 | 0.2159 | 0.1745 | -0.0387 (0.0146) |
+  | fused alpha=0.5 | 110.5 | 0.0473 | 0.0206 | 0.1208 | 0.2614 | 0.1593 | -0.0261 (0.0190) |
+  | fused | 107.5 | 0.0668 | 0.0310 | 0.1222 | 0.2727 | 0.1714 | -0.0247 (0.0163) |
+  | fused rrf | 106.9 | 0.0424 | 0.0117 | 0.1177 | 0.2614 | 0.1529 | -0.0291 (0.0191) |
+  | ikam-bm25 spec=lucene | 105.1 | 0.0929 | 0.0537 | 0.1469 | 0.2727 | 0.1929 | +0.0000 (0.0000) |
+  | fused spec=lucene | 109.0 | 0.0938 | 0.0465 | 0.1449 | 0.3068 | 0.1910 | -0.0019 (0.0113) |
+  | ikam-bm25 spec=split | 110.4 | 0.0676 | 0.0327 | 0.1179 | 0.2273 | 0.1876 | -0.0289 (0.0149) |
+  | fused spec=split | 110.2 | 0.0637 | 0.0309 | 0.1232 | 0.2727 | 0.1937 | -0.0237 (0.0164) |
+  | ikam-bm25 spec=drop | 52.1 | 0.1052 | 0.0621 | 0.1913 | 0.3750 | 0.2209 | +0.0444 (0.0158) |
+  | fused spec=drop | 53.0 | 0.0836 | 0.0573 | 0.1676 | 0.3409 | 0.2197 | +0.0207 (0.0187) |
+  | ikam-bm25 spec=common | 77.2 | 0.0711 | 0.0427 | 0.1194 | 0.2500 | 0.1767 | -0.0274 (0.0132) |
+  | fused spec=common | 78.3 | 0.0683 | 0.0392 | 0.1291 | 0.2841 | 0.1787 | -0.0178 (0.0171) |
+  | ikam-bm25 spec=context | 120.3 | 0.0964 | 0.0497 | 0.1161 | 0.2386 | 0.1836 | -0.0308 (0.0137) |
+  | fused spec=context | 118.8 | 0.0849 | 0.0473 | 0.1281 | 0.2841 | 0.1774 | -0.0188 (0.0167) |
+  | ikam-bm25 spec=all | 62.9 | 0.1541 | 0.0786 | 0.2968 | 0.5341 | 0.3335 | +0.1499 (0.0287) |
+  | fused spec=all | 63.2 | 0.1382 | 0.0746 | 0.2487 | 0.4659 | 0.3166 | +0.1019 (0.0243) |
+
+  Per question, page R@100 of each spec against the same ranking without it (above / equal / below, of 88):
+
+  | spec | ikam-bm25 | fused |
+  | --- | --- | --- |
+  | lucene | 12 / 76 / 0 | 9 / 78 / 1 |
+  | split | 1 / 87 / 0 | 2 / 85 / 1 |
+  | drop | 21 / 66 / 1 | 17 / 69 / 2 |
+  | common | 7 / 81 / 0 | 6 / 80 / 2 |
+  | context | 6 / 82 / 0 | 5 / 82 / 1 |
+  | all | 38 / 49 / 1 | 31 / 56 / 1 |
+
+- Results, cost: load 115,329 rows (394.5 MB of text) 8.3 s, store 335.4 MB; the first `search` builds the plain view in 17.9 s (198.9 MB written). `lucene`, `drop` and `common` built nothing (under 0.1 s at their first query); `split` built its view in 22.6 s (184.8 MB written), `context` in 18.3 s (201.4 MB), `all` in 23.6 s (199.9 MB). Resident grew from 2.7 GB after the plain view to 3.6 GB with all four views held; store at the end 1,120.3 MB.
+- Readings:
+  - Weights: `spec=lucene` gives `plain-bm25`'s scores on every measure, and `plain-bm25 k1=0.9 b=0.4` gives `ikam-bm25`'s, so E500's gap is the weights, now measured rather than inferred.
+  - Query words: `drop` is the largest single fix (+0.044, se 0.016, at the kernel's weights; 21 questions up, 1 down), and with fewer query terms it halves the query time (52 against 110 ms). `common` (`max_df` 0.2) does less (0.119, 7 up).
+  - Split and context alone, at the kernel's weights, end a little above the default (0.118 and 0.116 against 0.108; 1 and 6 questions up, none down).
+  - Together: `all` finds twice plain BM25's gold pages (0.297 against 0.147, +0.150, se 0.029), nearly three times the default's (0.108), and at least one gold page in the top 100 for 47 questions against 24; above the default on 38 questions, below on 1; 63 against 110 ms. The fixes do not add (lucene 0, drop +0.044 alone): they compound, and which ones carry `all` is not yet measured.
+  - Vectors: fusing WordLlama at alpha 0.7 helps the default (0.122 against 0.108) but lowers page recall@100 wherever a spec brings BM25 to plain's level or above (`lucene` 0.145 against 0.147, `drop` 0.168 against 0.191, `all` 0.249 against 0.297).
+- Verdict: measured. E500's fixes 1 to 4 (4 without the neighbouring page's header) are data given at run time, with only general machinery in the kernel, and together they close E500's gap and double plain BM25's page recall@100 on OfficeQA Pro V2 (0.297 against 0.147), at about half the served default's query time. The default is unchanged; `all` is kept as a spec, not a default: its drop list was written by hand with E500's misses on this benchmark in mind, so it is measured here only.
+- What to try next: `all` less one fix at a time, and `lucene` with `drop`, to find what carries it; the drop list and weights on other question sets (agents' reads, E050) before any default; a k1 and b sweep with `drop`; the neighbouring page's header in `context` (E500 fix 4's second half, not built); chunked or contextual page vectors (E500 fix 5) before fusing again; the 41 questions with no gold page in `all`'s top 100, read by hand.
+- Run: as E500, then `python3 -I experiments/officeqa/doc_context.py PREP SPECS/doc-context.tsv` beside a copy of `experiments/officeqa/specs`, and `python3 -I experiments/officeqa/officeqa_bench.py target/release/ikam WORK PREP --spec lucene=SPECS/lucene.yaml` (and the other five) `--vectors ikam-wordllama-l3 --fuse-spec-with ikam-wordllama-l3 --no-hnsw`. Raw outputs, the context table and the dataset are not committed.
 
 ### E510 build-specs (an inventory of compiled-in choices, and a design for giving them at run time)
 
