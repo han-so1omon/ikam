@@ -24,8 +24,11 @@
 //!   `graph:PATH:PREFIX`): it reads that part, as the project last saved
 //!   it, at `/scope/ACTION` with a share's read actions, and nothing else.
 //!
-//! Not here: a scope for a person's password or for a write token; limits
-//! on failed checks; keeping counts across a restart (buckets start full).
+//! Limits on failed checks are `auth::Fails` (E592, E570), counted by the
+//! name a request sends, before its role or rate is known.
+//!
+//! Not here: a scope for a person's password or for a write token; keeping
+//! counts across a restart (buckets start full).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

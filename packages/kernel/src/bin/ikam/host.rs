@@ -180,7 +180,7 @@
 //! so the scheduler serves other projects' reads first while it runs. The
 //! job takes longer when the machine has other work.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -191,7 +191,7 @@ use ikam_kernel::merge::{MergeOptions, Merged};
 use ikam_kernel::share::{Refused, Right, SHARES_REF, Scope, Share, import_share_at};
 use ikam_kernel::{Id, Kind};
 
-use crate::auth::{self, Auth};
+use crate::auth::{self, Auth, Fails, named};
 use crate::http::{self, Request, Response};
 use crate::json::Json;
 use crate::live::{self, Live};
@@ -771,72 +771,6 @@ pub struct Host {
     frame_ancestors: Option<String>,
 }
 
-/// E592: the most names whose failed sign-ins are counted at once.
-const FAIL_NAMES: usize = 4096;
-
-/// E592: each name's failed sign-ins, as a bucket of the ones it may make.
-struct Fails {
-    rate: Rate,
-    by: Mutex<HashMap<String, Bucket>>,
-}
-
-impl Fails {
-    /// Whether `name` may try to sign in now; if not, how long until it may.
-    fn ready(&self, name: &str) -> Result<(), Duration> {
-        let now = std::time::Instant::now();
-        match self.by.lock().unwrap().get_mut(name) {
-            Some(b) => b.ready(now),
-            None => Ok(()),
-        }
-    }
-
-    /// Count a failed sign-in by `name`.
-    fn failed(&self, name: &str) {
-        let now = std::time::Instant::now();
-        let mut by = self.by.lock().unwrap();
-        if !by.contains_key(name) && by.len() >= FAIL_NAMES {
-            // Forget the name with the fewest failures, so names sent once
-            // each cannot push out one being guessed.
-            let most = by
-                .iter_mut()
-                .map(|(k, b)| (b.left(now), k.clone()))
-                .max_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, k)| k);
-            if let Some(k) = most {
-                by.remove(&k);
-            }
-        }
-        let b = by
-            .entry(name.to_string())
-            .or_insert_with(|| Bucket::new(self.rate, now));
-        if b.take(now).is_ok() && b.left(now) < 1.0 {
-            say!(
-                "{} sign-ins for {} paused after {} failures",
-                live::stamp(),
-                name.escape_debug(),
-                self.rate.per
-            );
-        }
-    }
-}
-
-/// E592: whom a request's credentials name: `user NAME` for a password or
-/// `token PREFIX` for a bearer token (its id part), cut short so a long
-/// header cannot fill memory.
-fn named(req: &Request) -> Option<String> {
-    let (scheme, rest) = req.header("authorization")?.split_once(' ')?;
-    let rest = rest.trim();
-    if scheme.eq_ignore_ascii_case("basic") {
-        let s = String::from_utf8(crate::auth::base64(rest)?).ok()?;
-        let (u, _) = s.split_once(':')?;
-        Some(format!("user {}", &u[..u.floor_char_boundary(64)]))
-    } else if scheme.eq_ignore_ascii_case("bearer") {
-        Some(format!("token {}", &rest[..rest.floor_char_boundary(20)]))
-    } else {
-        None
-    }
-}
-
 /// E362: at most `max` heavy jobs at once across the host's projects; the
 /// rest wait in the order they came, each for up to `wait`.
 pub struct Heavy {
@@ -1154,10 +1088,7 @@ impl Host {
             skip_busy_commits: config.skip_busy_commits,
             heavy_nice: config.heavy_nice,
             reload_auth: config.reload_auth,
-            fails: config.auth_fails.map(|rate| Fails {
-                rate,
-                by: Mutex::new(HashMap::new()),
-            }),
+            fails: config.auth_fails.map(Fails::new),
             frame_ancestors: config.frame_ancestors,
         })
     }
@@ -1283,11 +1214,9 @@ impl Host {
         // E592: a name past its failed sign-ins waits, whatever it sends.
         let name = self.fails.as_ref().and_then(|_| named(&req));
         if let (Some(f), Some(n)) = (&self.fails, &name)
-            && let Err(wait) = f.ready(n)
+            && let Some(r) = f.paused(n)
         {
-            let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
-            return Response::text(429, "too many failed sign-ins; try again later")
-                .with("Retry-After", secs.to_string());
+            return r;
         }
         let r = self.route_host(req);
         if r.status == 401
@@ -7007,19 +6936,8 @@ mod tests {
         assert_eq!(named(&with("Basic !!")), None);
         // Names failed once each push out one another, not a name being
         // guessed.
-        let f = Fails {
-            rate: Rate::parse("3/m").unwrap(),
-            by: Mutex::new(HashMap::new()),
-        };
-        for _ in 0..3 {
-            f.failed("user victim");
-        }
-        for i in 0..FAIL_NAMES + 500 {
-            f.failed(&format!("user n{i}"));
-        }
-        assert!(f.by.lock().unwrap().len() <= FAIL_NAMES);
-        assert!(f.ready("user victim").is_err());
-        assert!(f.ready("user n1").is_ok());
+        // The bound on names counted at once is auth.rs's test
+        // (`fails_keep_a_name_being_guessed_within_the_bound`).
     }
 
     #[test]
