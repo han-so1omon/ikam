@@ -1,0 +1,16 @@
+# E640: Lucene's weights and Lucene's 33 English stop words dropped from
+# queries, nothing else: plain BM25 as Lucene's English analyzer would run it
+# (without its stemmer), a stronger baseline than plain-bm25.
+apiVersion: ikam/v1
+kind: Build
+metadata:
+  name: lucene-stop
+  labels:
+    experiment: E640
+spec:
+  search:
+    bm25:
+      k1: 1.2
+      b: 0.75
+    query:
+      drop: file:local:lucene-stop-words.txt

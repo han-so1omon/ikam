@@ -1,0 +1,16 @@
+# E640: E501's all without the document context (lucene, split, drop).
+apiVersion: ikam/v1
+kind: Build
+metadata:
+  name: all-nocontext
+  labels:
+    experiment: E640
+spec:
+  search:
+    bm25:
+      k1: 1.2
+      b: 0.75
+    terms:
+      split: [letter-digit]
+    query:
+      drop: file:local:question-words.txt

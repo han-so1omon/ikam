@@ -1,0 +1,15 @@
+# E640: E501's all at the kernel's BM25 weights (split, drop, context).
+apiVersion: ikam/v1
+kind: Build
+metadata:
+  name: all-nolucene
+  labels:
+    experiment: E640
+spec:
+  search:
+    terms:
+      split: [letter-digit]
+    query:
+      drop: file:local:question-words.txt
+    rows:
+      context: file:local:doc-context.tsv

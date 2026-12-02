@@ -12116,3 +12116,67 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: **kept as a capability**, off unless `ikam backup` is run; nothing on the default write or read paths changes, so neither score moves.
 - Not done: a pack layout for the backup's objects; encryption; pushing a backup to remote storage; backing up a store a server holds open as packs (refused); an Apple silicon run; business-case projects.
 - Run: `cargo build --release`, then from `packages/kernel`: `python3 scripts/backup_edits.py --git REPO --path packages/kernel/src --rounds 40 --work DIR --ikam target/release/ikam`, the same with `--path docs/experiments --all-commits`, and with `--concurrent --rounds 20`; `cargo test --release --test backup`, `cargo test --release --bin ikam backupcmd`.
+
+### E640 spec-second-corpus (does E501's `all` search spec hold on a second benchmark?)
+
+- Branch / parent: `claude/project-thread-8d3vmo` / main 1efb81e (E501's results).
+- Question: E501's `all` spec doubled plain BM25's page recall@100 on OfficeQA Pro V2 (0.297 against 0.147), but its drop list was written by hand with E500's misses on that benchmark in mind, and E501 measured it there only. Does the gain hold on a corpus nobody looked at when the list was written, and how much of it is the drop list?
+- Corpus: FinanceBench's open sample (Islam et al. 2023, arXiv 2311.11944; github.com/patronus-ai/financebench, a depth-1 clone): 150 questions over 368 public filings of 40 companies (10-K, 10-Q, 8-K, earnings releases), each question's evidence naming a document and a page (115 questions with one gold page, 33 with two, 2 with three; 187 in all). Why this one: the same task as OfficeQA (find the page of a long financial report that answers a question, in one store of every document), written by other people, and holding what each of `all`'s fixes acts on: questions with instructions ("Give a response to the question by relying on...", "Round your answer to..."), fiscal years written `FY2018` (103 of 150 questions) where pages write 2018, and file names that carry company and year. It is public on GitHub. Hugging Face and BEIR's host were refused by the machine's network proxy, so no corpus of another shape (short passages, open-domain questions) was run.
+- Setup: `experiments/financebench/prepare.py` (new) takes each PDF's text page by page with poppler's `pdftotext` 24.02 and writes E500's `pages.tsv` and `queries.tsv`, so `officeqa_bench.py`, `doc_context.py` and E501's specs run unchanged. 53,901 pages of 366 documents, 180.3 MB of text (two PDFs in the repository are damaged, give no text and hold no gold page), every gold page present. The dataset says evidence pages count from 0; checked: for all 189 evidence entries the page that base names is the closest, by shared words, to the entry's own full-page text (median overlap 1.0), and never the page after. The context table is `doc_context.py`'s (the file name, such as `3M 2018 10K`, and the first line of the first page).
+- Specs: E501's six, unchanged (`question-words.txt` as written for E501, not edited after seeing this corpus), and seven new ones beside them in `experiments/officeqa/specs` (label `experiment: E640`), so they also run on OfficeQA:
+  - `all` less one fix at a time: `all-nodrop`, `all-nolucene`, `all-nosplit`, `all-nocontext`;
+  - `all-stop`: `all` with only Lucene's 33 English stop words (`lucene-stop-words.txt`, the words that open `question-words.txt`) as its drop list, to tell the standard stop words from the hand-written question and instruction words;
+  - `lucene-drop`: lucene and drop together;
+  - `lucene-stop`: Lucene's weights and its 33 stop words, BM25 as Lucene's English analyzer runs it (without its stemmer), a stronger baseline than `plain-bm25`.
+- Method: a 4-core x86-64 cloud container (Xeon at 2.3 GHz, 15 GB), Dec 2, a release build at 1efb81e. Run 1 every spec but `lucene-stop` (180 s in all); run 2 `lucene-stop` and `all` again (`all` gave the same scores to the last digit; latencies within 30%). 150 questions, every one with a page score; means over them; paired differences with their standard error. No vector arms (below).
+- Results, retrieval (run 1; `lucene-stop` from run 2):
+
+  | ranking | p50 ms | MRR | page R@10 | page R@100 | page hit@100 | doc R@10 | page R@100 vs plain (se) |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | plain-bm25 | 121.9 | 0.0827 | 0.1233 | 0.2567 | 0.2667 | 0.5733 | |
+  | plain-bm25 k1=0.9 b=0.4 | 138.2 | 0.0789 | 0.1233 | 0.2333 | 0.2467 | 0.5533 | -0.0233 (0.0166) |
+  | grep-words | 39.1 | 0.0353 | 0.0567 | 0.1267 | 0.1333 | 0.2333 | -0.1300 (0.0285) |
+  | ikam-bm25 | 55.3 | 0.0789 | 0.1233 | 0.2333 | 0.2467 | 0.5533 | -0.0233 (0.0166) |
+  | spec=lucene | 48.6 | 0.0827 | 0.1233 | 0.2567 | 0.2667 | 0.5733 | +0.0000 (0.0000) |
+  | spec=lucene-stop | 21.8 | 0.0872 | 0.1233 | 0.2500 | 0.2600 | 0.5533 | -0.0067 (0.0067) |
+  | spec=split | 49.4 | 0.0826 | 0.1267 | 0.2689 | 0.2867 | 0.6267 | +0.0122 (0.0230) |
+  | spec=drop | 15.3 | 0.0880 | 0.1233 | 0.2767 | 0.2933 | 0.5533 | +0.0200 (0.0170) |
+  | spec=common | 26.3 | 0.0722 | 0.1167 | 0.2333 | 0.2467 | 0.5467 | -0.0233 (0.0173) |
+  | spec=context | 45.5 | 0.0776 | 0.1300 | 0.2167 | 0.2267 | 0.5667 | -0.0400 (0.0192) |
+  | spec=lucene-drop | 13.6 | 0.0988 | 0.1233 | 0.2933 | 0.3133 | 0.5733 | +0.0367 (0.0171) |
+  | spec=all | 18.4 | 0.0913 | 0.1300 | 0.4022 | 0.4400 | 0.6333 | +0.1456 (0.0308) |
+  | spec=all-nodrop | 60.9 | 0.0903 | 0.1467 | 0.3456 | 0.3600 | 0.6400 | +0.0889 (0.0254) |
+  | spec=all-stop | 18.7 | 0.0898 | 0.1400 | 0.3722 | 0.4000 | 0.6267 | +0.1156 (0.0273) |
+  | spec=all-nolucene | 18.4 | 0.0893 | 0.1333 | 0.3756 | 0.4000 | 0.6467 | +0.1189 (0.0274) |
+  | spec=all-nosplit | 16.3 | 0.1002 | 0.1367 | 0.3033 | 0.3200 | 0.5600 | +0.0467 (0.0213) |
+  | spec=all-nocontext | 16.0 | 0.0901 | 0.1400 | 0.3689 | 0.4067 | 0.6067 | +0.1122 (0.0246) |
+
+  Page recall@100, paired (difference, se; questions above / equal / below, of 150):
+
+  | comparison | difference | above / equal / below |
+  | --- | --- | --- |
+  | all against plain-bm25 | +0.1456 (0.0308) | 29 / 118 / 3 |
+  | all against lucene-stop | +0.1522 (0.0313) | 30 / 117 / 3 |
+  | all against ikam-bm25 (the default) | +0.1689 (0.0340) | 33 / 113 / 4 |
+  | all against all-nodrop | +0.0567 (0.0192) | 13 / 136 / 1 |
+  | all against all-stop (the hand-written words) | +0.0300 (0.0159) | 7 / 142 / 1 |
+  | all-stop against all-nodrop (the 33 stop words) | +0.0267 (0.0114) | 6 / 144 / 0 |
+  | all against all-nosplit | +0.0989 (0.0287) | 22 / 124 / 4 |
+  | all against all-nolucene | +0.0267 (0.0188) | 10 / 136 / 4 |
+  | all against all-nocontext | +0.0333 (0.0225) | 9 / 137 / 4 |
+  | drop against ikam-bm25 | +0.0433 (0.0189) | 8 / 141 / 1 |
+  | split against ikam-bm25 | +0.0356 (0.0205) | 9 / 138 / 3 |
+  | context against ikam-bm25 | -0.0167 (0.0137) | 1 / 145 / 4 |
+
+- Results, cost: load 53,901 rows 4.2 s, store 88.6 MB; the plain view 12.3 s (68.6 MB written); `split` built its view in 16.3 s, `context` in 11.6 s, `all` in 13.9 s; every other spec shares one of those views and built nothing. Resident 685 MB with all four views; store at the end 358.1 MB.
+- Readings:
+  - The gain holds: `all` 0.402 against plain BM25's 0.257 (+0.146, se 0.031), Lucene with its stop words 0.250 (+0.152) and the default 0.233 (+0.169); a gold page in the top 100 for 66 questions against 40; 29 questions up and 3 down against plain. In absolute terms it is OfficeQA's gain again (+0.150 there); relative to plain it is smaller (1.6 times against 2.0).
+  - It sits at depth: page recall@10 0.130 against 0.123, @20 0.179 against 0.140, @50 0.286 against 0.163; MRR 0.091 against 0.083. A reader of the first ten pages gets little of it.
+  - The drop list: taking it out of `all` costs 0.057 (se 0.019; 13 questions down, 1 up). About half of that is Lucene's 33 standard stop words (+0.027, se 0.011) and half the hand-written question and instruction words (+0.030, se 0.016; 7 up, 1 down), under two standard errors on its own. `all` with no drop list still gains +0.089 (se 0.025) over plain BM25. So the words written with OfficeQA in mind carry about a fifth of the gain here, not most of it.
+  - What carries it here is the split: `all` without it loses 0.099 (se 0.029), because questions write `FY2018` where pages write 2018 (OfficeQA's split alone did little). Lucene's weights and the context add about 0.03 each inside `all`, neither clear of noise; context alone lowers recall (-0.017), and Lucene's stop words alone do nothing at Lucene's weights but add inside `all`: the fixes compound, as in E501.
+  - `common` (`max_df` 0.2) changes nothing on average.
+  - With fewer query terms, `all` answers in 18 ms at the median against the default's 55.
+- Vectors: not run. ikam's WordLlama arm uses the l3 weights, which come from Hugging Face (refused here); the Python package with l2 weights bundled would have to be installed on the machine, and was not without the owner's word. E501's reading that fusing WordLlama lowers recall once BM25 is fixed is not tested on this corpus.
+- Verdict: measured. `all`'s gain over plain BM25 holds on a second corpus that was written by others and not seen when its drop list was written: +0.146 page recall@100 (se 0.031), against +0.150 on OfficeQA. It is not mainly the hand-written drop list (about a fifth of the gain here); the letter-digit split carries most of it on this corpus. The default stays as it is: both corpora are financial reports with questions that carry instructions, and the gain is at depth 100, not in the top ten.
+- What to try next: the seven new specs on OfficeQA (the machine with that dataset), to see what carries `all` there; the WordLlama fused arm on this corpus; a corpus of another shape once one is reachable; Porter stemming (`search.terms.stem`); a k1 and b sweep under `all`; why the top ten barely moves.
+- Run: `git clone --depth 1 https://github.com/patronus-ai/financebench FB`; `cargo build --release --bin ikam`; `python3 -I experiments/financebench/prepare.py FB PREP`; a copy `SPECS` of `experiments/officeqa/specs` with `python3 -I experiments/officeqa/doc_context.py PREP SPECS/doc-context.tsv`; `python3 -I experiments/officeqa/officeqa_bench.py target/release/ikam WORK PREP --spec NAME=SPECS/NAME.yaml` for each of lucene, split, drop, common, context, all, all-nodrop, all-nolucene, all-nosplit, all-nocontext, all-stop, lucene-drop and lucene-stop, `--no-hnsw`. The dataset, its text, the context table and raw outputs are not committed.

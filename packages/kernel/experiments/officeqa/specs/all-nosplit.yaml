@@ -1,0 +1,16 @@
+# E640: E501's all without the letter-digit split (lucene, drop, context).
+apiVersion: ikam/v1
+kind: Build
+metadata:
+  name: all-nosplit
+  labels:
+    experiment: E640
+spec:
+  search:
+    bm25:
+      k1: 1.2
+      b: 0.75
+    query:
+      drop: file:local:question-words.txt
+    rows:
+      context: file:local:doc-context.tsv

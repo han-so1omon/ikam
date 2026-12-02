@@ -1,0 +1,6 @@
+# E640: Lucene's English stop set (EnglishAnalyzer.ENGLISH_STOP_WORDS_SET),
+# the same 33 words that open question-words.txt, and nothing else: a
+# standard list, to tell its part of the drop list from the hand-written
+# question and instruction words.
+a an and are as at be but by for if in into is it no not of on or such
+that the their then there these they this to was will with
