@@ -427,3 +427,18 @@ is the guide.
 | versions as commits or side-by-side copies | the same bytes; copies crowd search | copies: 2.37 projects in a rank top 10, the newest first at most 66 of 550 times; commits search as newest-only (E552) |
 | filling a project through the MCP or `ingest` | an agent's file-by-file writes against a store that waits for `repack` | 531 text files: MCP 806,263 B before repack (4.30x ingest), 200,878 after repack and gc (1.07x) (E554) |
 
+
+## Backups (E579)
+
+`ikam [--store SRC] backup --to DEST`, as flags or in a YAML build spec
+(`--spec FILE`, `kind: Build`, under `backup:`); a flag wins over the spec.
+`ikam backup list --from DEST` and `ikam backup restore --from DEST
+[--snapshot N] --to NEWDIR [--prune]` read the backup.
+
+| Setting | Default | Trade | Measured |
+|---|---|---|---|
+| `backup.to`, `--to DIR` | none (required) | the backup store, an ikam store on disk of its own; a pack store and the store being backed up are refused | 40 rounds of kernel src: 1,513,432 B against git's packed 951,083 (E579) |
+| `backup.verify`, `--verify new\|all\|fsck\|none` | `new` | what a run reads back before it records a snapshot: what the snapshot reaches that the last one did not, all of it, all of it plus `fsck` over the backup, or nothing; `none` records a snapshot it has not read | `new`: 2.4 s for 40 rounds of kernel src, 740 runs during commits, gc and repack with 0 failed and every snapshot restored (E579) |
+| `backup.keep`, `--keep N` | 0 (all) | forgets all but the newest N snapshots and collects what only the forgotten ones reached; restore then reaches back only N | tests only (E579) |
+| `backup.repack`, `--repack` | off | re-plans the backup's storage after the run, so it can keep an edit against content the source no longer holds; the next run copies back the source plan's pieces the repack dropped (a few hundred bytes in the tests) | repacked once after 40 rounds: 1,513,432 to 804,826 B (kernel src), 838,824 to 641,456 (docs), 12 and 32 s (E579) |
+| `backup.passes`, `--passes N` | 3 | the most copy passes a run makes when its check finds an object missing (the source moved it mid-run) before it fails and records nothing | about 1,200 runs in the concurrent test never needed a third pass; a store hiding an object twice needs 3 (E579) |
