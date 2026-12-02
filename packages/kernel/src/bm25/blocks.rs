@@ -26,6 +26,13 @@
 //! and two maps beside it give each row's rank and each rank's row,
 //! bitpacked `keys` to a content. Ties are ranked by rank, so the rows,
 //! scores and ties are still the records layout's.
+//!
+//! E539: a block's gaps may instead be patched (`Gaps`): packed at a
+//! narrower width where that takes fewer bytes, each wider gap's high bits
+//! kept after the block with its place (patched frame of reference, PFor;
+//! Zukowski et al., ICDE 2006). Its skip entry marks it (the gap width's
+//! high bit) and gives the count and width of those high bits; a block
+//! that would not be smaller is packed as before.
 
 use std::cell::{Cell, OnceCell};
 
@@ -55,6 +62,29 @@ pub struct Blocks {
     pub keys: usize,
     /// How rows are numbered (E538): in key order, or by bisection.
     pub order: Order,
+    /// How a block's gaps are packed (E539): at its widest, or patched.
+    pub gaps: Gaps,
+}
+
+/// How a block's row gaps are packed (E539, an option; packed by default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Gaps {
+    /// Every gap at the block's widest (E531, as before).
+    #[default]
+    Packed,
+    /// At a narrower width where that makes the block smaller, each wider
+    /// gap's high bits kept after it with its place.
+    Patched,
+}
+
+impl Gaps {
+    /// The option's name, as a search spec writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Gaps::Packed => "packed",
+            Gaps::Patched => "patched",
+        }
+    }
 }
 
 impl Default for Blocks {
@@ -64,6 +94,7 @@ impl Default for Blocks {
             group_bytes: 64 * 1024,
             keys: 512,
             order: Order::Keys,
+            gaps: Gaps::Packed,
         }
     }
 }
@@ -85,6 +116,51 @@ fn width(max: u32) -> u8 {
 
 fn packed_len(n: usize, w: u8) -> usize {
     (n * w as usize).div_ceil(8)
+}
+
+/// A patched block's skip entry marks its gap width with this bit.
+const PATCHED: u8 = 0x80;
+
+/// Bytes `n` takes as a varint.
+fn varint_len(mut n: usize) -> usize {
+    let mut len = 1;
+    while n >= 0x80 {
+        n >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Bytes a block of `n` gaps at width `w` takes, patched with `e` wider
+/// gaps whose high bits take `hw` (none when `e` is 0).
+fn gaps_len(n: usize, w: u8, e: usize, hw: u8) -> usize {
+    let mut len = packed_len(n, w);
+    if e > 0 {
+        len += packed_len(e, width(n as u32 - 1)) + packed_len(e, hw);
+    }
+    len
+}
+
+/// The width `gaps` (widest `w`) take fewest bytes at patched, with the
+/// count of gaps wider than it, its skip entry's extra bytes counted; none
+/// if no width takes fewer than packing them all at `w`.
+fn patch_width(gaps: &[u32], w: u8) -> Option<(u8, usize)> {
+    let mut wider = [0usize; 33];
+    for &g in gaps {
+        wider[width(g) as usize] += 1;
+    }
+    let (mut best, mut least) = (None, packed_len(gaps.len(), w));
+    let mut e = 0;
+    // Widest first, so of two widths that take as many bytes the one with
+    // fewer exceptions is kept.
+    for b in (0..w).rev() {
+        e += wider[b as usize + 1];
+        let len = gaps_len(gaps.len(), b, e, w - b) + varint_len(e) + 1;
+        if len < least {
+            (best, least) = (Some((b, e)), len);
+        }
+    }
+    best
 }
 
 /// `vals` in `w` bits each, lowest bits first.
@@ -183,18 +259,45 @@ pub(crate) fn encode_term(post: &[(u32, u32, u32)], b: &Blocks) -> Encoded {
             dls.push(dl);
         }
         let last = prev.unwrap();
-        let w = [
+        let mut w = [
             width(*gaps.iter().max().unwrap()),
             width(*tfs.iter().max().unwrap()),
             width(*dls.iter().max().unwrap()),
         ];
+        let patch = match b.gaps {
+            Gaps::Packed => None,
+            Gaps::Patched => patch_width(&gaps, w[0]),
+        };
         put_varint(&mut header, (last - base) as usize);
-        header.extend_from_slice(&w);
+        let mut d = Vec::with_capacity(packed_len(chunk.len(), w[0] + w[1] + w[2]) + 3);
+        match patch {
+            None => {
+                header.extend_from_slice(&w);
+                pack(&gaps, w[0], &mut d);
+            }
+            Some((lo, e)) => {
+                let hw = w[0] - lo;
+                w[0] = lo;
+                header.extend_from_slice(&[lo | PATCHED, w[1], w[2]]);
+                put_varint(&mut header, e);
+                header.push(hw);
+                let mask = (1u32 << lo) - 1;
+                let (mut at, mut high) = (Vec::with_capacity(e), Vec::with_capacity(e));
+                for (i, g) in gaps.iter_mut().enumerate() {
+                    if *g > mask {
+                        at.push(i as u32);
+                        high.push(*g >> lo);
+                        *g &= mask;
+                    }
+                }
+                pack(&gaps, lo, &mut d);
+                pack(&at, width(chunk.len() as u32 - 1), &mut d);
+                pack(&high, hw, &mut d);
+            }
+        }
         let (tf_max, dl_min) = meta_block(&meta, bi);
         put_varint(&mut header, tf_max as usize);
         put_varint(&mut header, dl_min as usize);
-        let mut d = Vec::with_capacity(packed_len(chunk.len(), w[0] + w[1] + w[2]) + 3);
-        pack(&gaps, w[0], &mut d);
         pack(&tfs, w[1], &mut d);
         pack(&dls, w[2], &mut d);
         datas.push(d);
@@ -248,6 +351,9 @@ pub(crate) struct Header {
     last: Vec<u32>,
     base: Vec<u32>,
     widths: Vec<[u8; 3]>,
+    /// Per block, when its gaps are patched (E539): how many are wider
+    /// than its gap width and the bits their high parts take; else 0s.
+    patch: Vec<(u32, u8)>,
     group: Vec<u32>,
     offset: Vec<u32>,
     /// The blocks kept after the header, when it has no groups.
@@ -272,18 +378,34 @@ impl Header {
         if nb != df.div_ceil(block) {
             return None;
         }
-        let (mut last, mut base, mut widths, mut bounds) = (
+        let (mut last, mut base, mut widths, mut patch, mut bounds) = (
+            Vec::with_capacity(nb),
             Vec::with_capacity(nb),
             Vec::with_capacity(nb),
             Vec::with_capacity(nb),
             Vec::with_capacity(nb),
         );
         let mut start = 0u32;
-        for _ in 0..nb {
+        for i in 0..nb {
             let l = start.checked_add(varint(b)? as u32)?;
             let s: &[u8] = b;
-            let w: [u8; 3] = s.get(..3)?.try_into().ok()?;
+            let mut w: [u8; 3] = s.get(..3)?.try_into().ok()?;
             *b = &s[3..];
+            if w[0] & PATCHED != 0 {
+                // Patched gaps: 1 to n wider than the gap width, whose high
+                // bits and the width come to at most 32.
+                w[0] &= !PATCHED;
+                let n = (df - i * block).min(block);
+                let e = varint(b)?;
+                let (&hw, s) = b.split_first()?;
+                *b = s;
+                if e == 0 || e > n || hw == 0 || w[0] as u32 + hw as u32 > 32 {
+                    return None;
+                }
+                patch.push((e as u32, hw));
+            } else {
+                patch.push((0, 0));
+            }
             if w.iter().any(|&x| x > 32) {
                 return None;
             }
@@ -300,7 +422,10 @@ impl Header {
         let mut ids = Vec::with_capacity(ng);
         let size = |i: usize| -> usize {
             let n = (df - i * block).min(block);
-            widths[i].iter().map(|&w| packed_len(n, w)).sum()
+            let (e, hw) = patch[i];
+            gaps_len(n, widths[i][0], e as usize, hw)
+                + packed_len(n, widths[i][1])
+                + packed_len(n, widths[i][2])
         };
         let inline = if ng == 0 {
             let mut at = 0usize;
@@ -338,6 +463,7 @@ impl Header {
             last,
             base,
             widths,
+            patch,
             group,
             offset,
             inline,
@@ -413,7 +539,24 @@ impl<'a> BlockList<'a> {
         let w = h.widths[b];
         let at = self.group_bytes(b)?.get(h.offset[b] as usize..)?;
         unpack(at, m, w[0], rows)?;
-        let rest = at.get(packed_len(m, w[0])..)?;
+        let (e, hw) = h.patch[b];
+        if e > 0 {
+            // Each wider gap's high bits, at its place (E539): places and
+            // high bits read after the gaps in `rows`, then cut off.
+            let (e, pw) = (e as usize, width(m as u32 - 1));
+            let s = at.get(packed_len(m, w[0])..)?;
+            unpack(s, e, pw, rows)?;
+            unpack(s.get(packed_len(e, pw)..)?, e, hw, rows)?;
+            for j in 0..e {
+                let (p, x) = (rows[m + j] as usize, rows[m + e + j]);
+                if p >= m {
+                    return None;
+                }
+                rows[p] |= x << w[0];
+            }
+            rows.truncate(m);
+        }
+        let rest = at.get(gaps_len(m, w[0], e as usize, hw)..)?;
         let mut row = h.base[b];
         for (i, g) in rows.iter_mut().enumerate() {
             row = if i == 0 {
@@ -754,12 +897,16 @@ mod tests {
             row += 1 + (i * 37 % 11) + if i % 300 == 0 { 5000 } else { 0 };
             post.push((row, 1 + i % 5, 10 + i % 300));
         }
-        for group_bytes in [1 << 20, 64, 200] {
+        for (group_bytes, gaps) in [1 << 20, 64, 200]
+            .into_iter()
+            .flat_map(|g| [(g, Gaps::Packed), (g, Gaps::Patched)])
+        {
             let b = Blocks {
                 block: 16,
                 group_bytes,
                 keys: 4,
                 order: Order::Keys,
+                gaps,
             };
             let e = encode_term(&post, &b);
             let h = Header::decode(&e.header).unwrap();
@@ -781,6 +928,87 @@ mod tests {
                 assert_eq!((l.key(i), l.tf_dl(i)), (p.0, (p.1, p.2)));
             }
             assert!(!failed.get());
+        }
+    }
+
+    /// Patched gaps (E539): a block with a few wide gaps is packed
+    /// narrower and reads back the same; one without is packed as before.
+    #[test]
+    fn patched_gaps_read_back_smaller() {
+        let mut post = Vec::new();
+        let mut row = 0u32;
+        for i in 0..1000u32 {
+            // Small gaps, and every 40th a jump of up to 2^20.
+            row += 1
+                + i % 3
+                + if i % 40 == 7 {
+                    (i * 7919) % (1 << 20)
+                } else {
+                    0
+                };
+            post.push((row, 1 + i % 4, 50 + i % 9));
+        }
+        let packed = Blocks {
+            block: 128,
+            ..Blocks::default()
+        };
+        let patched = Blocks {
+            gaps: Gaps::Patched,
+            ..packed
+        };
+        let (a, b) = (encode_term(&post, &packed), encode_term(&post, &patched));
+        assert!(a.groups.is_empty() && b.groups.is_empty());
+        assert!(
+            b.header.len() * 10 < a.header.len() * 7,
+            "{} {}",
+            b.header.len(),
+            a.header.len()
+        );
+        let h = Header::decode(&b.header).unwrap();
+        assert!(h.patch.iter().all(|&(e, _)| (1..=4).contains(&e)));
+        let load = |_: &Id| None;
+        let failed = Cell::new(false);
+        let l = BlockList::new(&h, &load, &failed);
+        let mut back = Vec::new();
+        l.for_each(|r, tf, dl| back.push((r, tf, dl)));
+        assert_eq!(back, post);
+        assert_eq!(l.count_in(&[post[7].0, post[300].0, post[999].0]), 3);
+        assert!(!failed.get());
+        // Even gaps: no block is smaller patched, so the bytes are packed's.
+        let even: Vec<_> = (0..500u32).map(|i| (i * 3, 1, 9)).collect();
+        assert_eq!(
+            encode_term(&even, &patched).header,
+            encode_term(&even, &packed).header
+        );
+    }
+
+    /// A patched skip entry whose count or widths cannot be is refused.
+    #[test]
+    fn bad_patches_are_refused() {
+        let post: Vec<_> = (0..20u32)
+            .map(|i| (i * 2 + if i >= 9 { 100_000 } else { 0 }, 1, 9))
+            .collect();
+        let b = Blocks {
+            block: 20,
+            gaps: Gaps::Patched,
+            ..Blocks::default()
+        };
+        let e = encode_term(&post, &b);
+        let h = Header::decode(&e.header).unwrap();
+        assert_eq!(h.patch, [(1, 16)]);
+        // Gap width 1 patched, tf 0 bits (every tf 1), lengths 4 bits.
+        let at = e
+            .header
+            .windows(3)
+            .position(|w| w == [1 | PATCHED, 0, 4])
+            .unwrap();
+        // The entry reads: gap width | PATCHED, tf, length widths, the
+        // count (a varint), the high bits' width.
+        assert_eq!(&e.header[at + 3..at + 5], &[1, 16]);
+        for (off, v) in [(3, 0), (3, 21), (4, 0), (4, 33 - (e.header[at] & !PATCHED))] {
+            let mut bad = e.header.clone();
+            bad[at + off] = v;
+            assert!(Header::decode(&bad).is_none(), "{off} {v}");
         }
     }
 

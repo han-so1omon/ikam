@@ -40,7 +40,7 @@ mod bisect;
 mod blocks;
 mod prune;
 pub use bisect::{Bisection, Order, bisection_order};
-pub use blocks::{Blocks, Layout};
+pub use blocks::{Blocks, Gaps, Layout};
 pub use prune::{BLOCK, Counts, Pruning};
 
 pub const K1: f32 = 0.9;

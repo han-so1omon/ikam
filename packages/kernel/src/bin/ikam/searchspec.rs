@@ -86,7 +86,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ikam_kernel::bm25::{
-    Analyzer, Bisection, Blocks, Bm25Spec, Layout, Order, Pruning, Split, Writes,
+    Analyzer, Bisection, Blocks, Bm25Spec, Gaps, Layout, Order, Pruning, Split, Writes,
 };
 use ikam_kernel::clusters::{ClusterSpec, Codes};
 use ikam_kernel::filters::{Choose, FilterSpec, Lists, Plan};
@@ -173,6 +173,13 @@ pub const SEARCH_KEYS: &[Key] = &[
         default: "2",
         doc: "with bisection, rows a term must be in to count toward the order (1 to 1000000000)",
         since: "E538",
+    },
+    Key {
+        name: "search.postings.gaps",
+        ty: Ty::Word(&["packed", "patched"]),
+        default: "packed",
+        doc: "with blocks, how a block's row gaps are stored: packed (all at the block's widest) or patched (at a narrower width where the block is smaller so, the few wider gaps' high bits kept after it; the same rows and scores)",
+        since: "E539",
     },
     Key {
         name: "search.view.writes",
@@ -550,6 +557,11 @@ fn build<S: Store>(repo: &Repo<S>, entries: &BTreeMap<String, Value>) -> Result<
                 }),
                 _ => return Err("search.postings.order is keys or bisection".into()),
             },
+            gaps: match word("search.postings.gaps")?.as_str() {
+                "packed" => Gaps::Packed,
+                "patched" => Gaps::Patched,
+                _ => return Err("search.postings.gaps is packed or patched".into()),
+            },
         }),
         _ => return Err("search.postings.layout is records or blocks".into()),
     };
@@ -723,8 +735,8 @@ fn vectors(
 /// The index the terms keys, context and postings layout give: none when
 /// rows become terms as in the plain view, kept as records. A records
 /// layout adds nothing to the hash, so views kept before E531 keep their
-/// names, and nor does rows in key order, so blocks views kept before
-/// E538 keep theirs.
+/// names, and nor do rows in key order or packed gaps, so blocks views
+/// kept before E538 and E539 keep theirs.
 fn view_of(
     stem: &str,
     split: &[String],
@@ -765,6 +777,9 @@ fn view_of(
             h.update(
                 format!("\0order\0bisection\0{}\0{}\0{}", p.iters, p.leaf, p.min_df).as_bytes(),
             );
+        }
+        if b.gaps == Gaps::Patched {
+            h.update(b"\0gaps\0patched");
         }
     }
     Some(h.finalize().to_hex().to_string())
@@ -1167,6 +1182,7 @@ mod tests {
                 "search.postings.row_keys is a whole number",
             ),
             ("search.postings.order: random", "random is not one of"),
+            ("search.postings.gaps: zigzag", "zigzag is not one of"),
             (
                 "search.postings.layout: blocks\nsearch.postings.order: bisection\nsearch.postings.bisection_rounds: 0",
                 "search.postings.bisection_rounds is a whole number, 1 to 1000",
@@ -1430,6 +1446,7 @@ mod tests {
                 group_bytes: 4096,
                 keys: 64,
                 order: Order::Keys,
+                gaps: Gaps::Packed,
             })
         );
         assert!(small.view.is_some() && small.view != blocks.view);
@@ -1464,6 +1481,34 @@ mod tests {
         );
         assert_eq!(records_bp.spec.layout, Layout::Records);
         assert!(records_bp.view.is_none());
+        // E539: patched gaps keep a view of their own, in either order;
+        // packed, the default, names the view as before.
+        let packed = put_body(
+            "packed",
+            "search.postings:\n  layout: blocks\n  gaps: packed",
+        );
+        assert_eq!(packed.view, blocks.view);
+        let patched = put_body(
+            "patched",
+            "search.postings:\n  layout: blocks\n  gaps: patched",
+        );
+        assert_eq!(
+            patched.spec.layout,
+            Layout::Blocks(Blocks {
+                gaps: Gaps::Patched,
+                ..Blocks::default()
+            })
+        );
+        assert!(patched.view.is_some() && patched.view != blocks.view);
+        let bp_patched = put_body(
+            "bisection-patched",
+            "search.postings:\n  layout: blocks\n  order: bisection\n  gaps: patched",
+        );
+        assert!(
+            bp_patched.view.is_some()
+                && bp_patched.view != bp.view
+                && bp_patched.view != patched.view
+        );
         // Block sizes with records change nothing.
         let records = put_body(
             "records",
