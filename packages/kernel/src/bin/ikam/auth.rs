@@ -7,10 +7,18 @@
 //! The password is kept as `IKAM_AUTH=user:salt:hash`, made by `ikam passwd`,
 //! where hash is BLAKE3 over salt and the password. BLAKE3 is fast, so the
 //! line should stay in a file only its owner can read.
+//!
+//! Failed sign-ins ([`Fails`], E592 for `ikam host`, E570 for `ikam live`
+//! and `ikam db serve`, off unless asked) are counted by the name a request
+//! sends, so a password cannot be guessed faster than a set rate.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::http::{Request, Response};
+use crate::tokens::{Bucket, Rate};
 
 /// Hosts a request may name: 127.0.0.1 and localhost on the port, and each
 /// allowed name with or without a port (a proxy such as Tailscale Serve may
@@ -126,6 +134,96 @@ impl Auth {
     }
 }
 
+/// The most names whose failed sign-ins are counted at once (E592).
+pub const FAIL_NAMES: usize = 4096;
+
+/// Failed sign-ins counted by the name a request sends: `auth-fails N/m`
+/// in an `ikam host` config (E592), `--auth-fails N/m` or a spec's
+/// `auth.fails` for `ikam live` and `ikam db serve` (E570). Each name may
+/// fail N times at once, then once more each minute/N (a [`Bucket`]); past
+/// that, every request naming it, the right password included, gets
+/// [`Fails::paused`]'s 429 before any password is checked. Any name sent is
+/// counted, known or not, so the answers do not tell which names exist.
+pub struct Fails {
+    rate: Rate,
+    by: Mutex<HashMap<String, Bucket>>,
+}
+
+impl Fails {
+    pub fn new(rate: Rate) -> Fails {
+        Fails {
+            rate,
+            by: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether `name` may try to sign in now; if not, how long until it may.
+    pub fn ready(&self, name: &str) -> Result<(), Duration> {
+        let now = Instant::now();
+        match self.by.lock().unwrap().get_mut(name) {
+            Some(b) => b.ready(now),
+            None => Ok(()),
+        }
+    }
+
+    /// The answer to a request naming `name` while it has no failures
+    /// left: 429 with `Retry-After` in whole seconds.
+    pub fn paused(&self, name: &str) -> Option<Response> {
+        let wait = self.ready(name).err()?;
+        let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
+        Some(
+            Response::text(429, "too many failed sign-ins; try again later")
+                .with("Retry-After", secs.to_string()),
+        )
+    }
+
+    /// Count a failed sign-in by `name`.
+    pub fn failed(&self, name: &str) {
+        let now = Instant::now();
+        let mut by = self.by.lock().unwrap();
+        if !by.contains_key(name) && by.len() >= FAIL_NAMES {
+            // Forget the name with the fewest failures, so names sent once
+            // each cannot push out one being guessed.
+            let most = by
+                .iter_mut()
+                .map(|(k, b)| (b.left(now), k.clone()))
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, k)| k);
+            if let Some(k) = most {
+                by.remove(&k);
+            }
+        }
+        let b = by
+            .entry(name.to_string())
+            .or_insert_with(|| Bucket::new(self.rate, now));
+        if b.take(now).is_ok() && b.left(now) < 1.0 {
+            say!(
+                "{} sign-ins for {} paused after {} failures",
+                crate::live::stamp(),
+                name.escape_debug(),
+                self.rate.per
+            );
+        }
+    }
+}
+
+/// Whom a request's credentials name: `user NAME` for a password or
+/// `token PREFIX` for a bearer token (its id part), cut short so a long
+/// header cannot fill memory (E592).
+pub fn named(req: &Request) -> Option<String> {
+    let (scheme, rest) = req.header("authorization")?.split_once(' ')?;
+    let rest = rest.trim();
+    if scheme.eq_ignore_ascii_case("basic") {
+        let s = String::from_utf8(base64(rest)?).ok()?;
+        let (u, _) = s.split_once(':')?;
+        Some(format!("user {}", &u[..u.floor_char_boundary(64)]))
+    } else if scheme.eq_ignore_ascii_case("bearer") {
+        Some(format!("token {}", &rest[..rest.floor_char_boundary(20)]))
+    } else {
+        None
+    }
+}
+
 fn digest(salt: &[u8], password: &str) -> blake3::Hash {
     let mut h = blake3::Hasher::new_derive_key("ikam live basic auth v1");
     h.update(salt);
@@ -224,8 +322,26 @@ pub fn stopping() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// An `Authorization` value for `user` and `password` (HTTP Basic).
+    pub(crate) fn basic(user: &str, password: &str) -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::from("Basic ");
+        for c in format!("{user}:{password}").as_bytes().chunks(3) {
+            let n = (c[0] as u32) << 16
+                | (*c.get(1).unwrap_or(&0) as u32) << 8
+                | *c.get(2).unwrap_or(&0) as u32;
+            for i in 0..4 {
+                out.push(match i <= c.len() {
+                    true => T[(n >> (18 - 6 * i) & 63) as usize] as char,
+                    false => '=',
+                });
+            }
+        }
+        out
+    }
 
     fn req(auth: Option<&str>) -> Request {
         Request {
@@ -237,6 +353,32 @@ mod tests {
                 .unwrap_or_default(),
             body: Vec::new(),
         }
+    }
+
+    #[test]
+    fn fails_keep_a_name_being_guessed_within_the_bound() {
+        let f = Fails::new(Rate::parse("3/m").unwrap());
+        assert!(f.paused("user victim").is_none());
+        for _ in 0..3 {
+            f.failed("user victim");
+        }
+        let r = f.paused("user victim").expect("paused");
+        assert_eq!(r.status, 429);
+        let wait: u64 = r
+            .headers
+            .iter()
+            .find(|(k, _)| k == "Retry-After")
+            .map(|(_, v)| v.parse().unwrap())
+            .unwrap();
+        assert!((1..=20).contains(&wait), "{wait}");
+        // Names failed once each push out one another, not a name being
+        // guessed (E592).
+        for i in 0..FAIL_NAMES + 500 {
+            f.failed(&format!("user n{i}"));
+        }
+        assert!(f.by.lock().unwrap().len() <= FAIL_NAMES);
+        assert!(f.ready("user victim").is_err());
+        assert!(f.ready("user n1").is_ok());
     }
 
     #[test]

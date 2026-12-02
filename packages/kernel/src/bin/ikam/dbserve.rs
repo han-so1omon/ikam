@@ -42,15 +42,20 @@
 //!
 //! A password: `IKAM_AUTH` for every request, as in `ikam live`;
 //! `IKAM_READ_AUTH` (another `ikam passwd` line) may also read.
+//! `--auth-fails N/m` (E570, off; or a spec's `auth.fails`, `servespec.rs`)
+//! lets each user name fail N times, then once each minute/N; past that,
+//! every request naming it waits (429 with `Retry-After`), the right
+//! password included, as `auth-fails` does in `ikam host` (E592).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use ikam_kernel::{Db, Error, Event, Id, Op, Repo, Store};
 
-use crate::auth::{Auth, Hosts};
+use crate::auth::{Auth, Fails, Hosts, named};
 use crate::http::{self, Request, Response};
 use crate::json::quote;
+use crate::tokens::Rate;
 
 pub const EVENTS: &str = "application/x-ikam-events";
 pub const FRAMES: &str = "application/x-ikam-kv";
@@ -945,6 +950,36 @@ fn append_once<S: Store>(
     Ok(Response::new(200).body("application/json", head_json(Some(c), new.ids_at)))
 }
 
+/// The answer that refuses `req`, if any: `auth` (IKAM_AUTH) lets in
+/// everything, `reader` (IKAM_READ_AUTH) GETs. With `fails` (E570,
+/// `--auth-fails`) a name past its failed sign-ins gets 429 whatever it
+/// sends, and a refused request whose password neither line takes counts
+/// one; the reader's right password sent with a write is refused without
+/// counting.
+pub(crate) fn gate(
+    auth: Option<&Auth>,
+    reader: Option<&Auth>,
+    fails: Option<&Fails>,
+    req: &Request,
+) -> Option<Response> {
+    let a = auth?;
+    let name = fails.and_then(|_| named(req));
+    if let (Some(f), Some(n)) = (fails, &name)
+        && let Some(r) = f.paused(n)
+    {
+        return Some(r);
+    }
+    let refused = a.check(req)?;
+    let reads = reader.is_some_and(|r| r.check(req).is_none());
+    if reads && req.method == "GET" {
+        return None;
+    }
+    if !reads && let (Some(f), Some(n)) = (fails, &name) {
+        f.failed(n);
+    }
+    Some(refused)
+}
+
 /// Serve `repo`'s databases on 127.0.0.1:PORT until stopped; with
 /// `readers`, reads use their own `Repo`s (E232).
 pub fn serve<S: Store + Send + 'static>(
@@ -957,7 +992,7 @@ pub fn serve<S: Store + Send + 'static>(
         Vec<crate::searchspec::Loaded>,
     ),
     port: u16,
-    allowed: Vec<String>,
+    (allowed, auth_fails): (Vec<String>, Option<Rate>),
     log_requests: bool,
 ) -> Result<(), String> {
     let auth = Auth::from_env()?;
@@ -968,6 +1003,10 @@ pub fn serve<S: Store + Send + 'static>(
     if reader.is_some() && auth.is_none() {
         return Err("IKAM_READ_AUTH needs IKAM_AUTH too".into());
     }
+    if auth_fails.is_some() && auth.is_none() {
+        return Err(crate::servespec::NEEDS_AUTH.into());
+    }
+    let fails = auth_fails.map(Fails::new);
     // A handle set to see other writers' objects (`--shared-store`) is one
     // whose appends must not overwrite theirs either.
     let shared = repo.refresh_ledger;
@@ -1003,12 +1042,9 @@ pub fn serve<S: Store + Send + 'static>(
         let resp = if !req.header("host").is_some_and(|h| hosts.ok(h)) {
             Response::text(403, "unknown Host")
         } else {
-            let refused = auth.as_ref().and_then(|a| a.check(&req));
-            let read_ok =
-                req.method == "GET" && reader.as_ref().is_some_and(|r| r.check(&req).is_none());
-            match refused {
-                Some(r) if !read_ok => r,
-                _ => handle(&state, &req),
+            match gate(auth.as_ref(), reader.as_ref(), fails.as_ref(), &req) {
+                Some(r) => r,
+                None => handle(&state, &req),
             }
         };
         if log_requests {
@@ -1027,6 +1063,9 @@ pub fn serve<S: Store + Send + 'static>(
     say!("{t} databases on http://127.0.0.1:{port}/db/");
     if password {
         say!("{t} password required (IKAM_AUTH)");
+    }
+    if let Some(r) = auth_fails {
+        say!("{t} {}", crate::servespec::fails_line(r));
     }
     http::serve(port, handler, http::Limits::default())
 }
@@ -1096,6 +1135,73 @@ pub(crate) mod tests {
                 "plain \u{e9}t\u{e9} \u{1f600} \"q\"\n".as_bytes().to_vec(),
             ),
         ]
+    }
+
+    #[test]
+    fn db_serve_counts_failed_sign_ins_when_asked() {
+        use crate::auth::tests::basic;
+        let line = |u: &str| Auth::parse(&Auth::line(u, "right").unwrap()).unwrap();
+        let (writer, reader) = (line("app"), line("viewer"));
+        let ask = |fails: Option<&Fails>, method: &str, who: Option<(&str, &str)>| {
+            let h: Vec<(String, String)> = who
+                .map(|(u, p)| vec![("Authorization".into(), basic(u, p))])
+                .unwrap_or_default();
+            let hs: Vec<(&str, &str)> = h.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            gate(
+                Some(&writer),
+                Some(&reader),
+                fails,
+                &req(method, "/db/t/head", b"", &hs),
+            )
+            .map(|r| r.status)
+        };
+        // Without --auth-fails, as before: wrong passwords cost a 401 each.
+        for _ in 0..50 {
+            assert_eq!(ask(None, "GET", Some(("app", "wrong"))), Some(401));
+        }
+        assert_eq!(ask(None, "POST", Some(("app", "right"))), None);
+        assert_eq!(ask(None, "GET", Some(("viewer", "right"))), None);
+        assert_eq!(ask(None, "POST", Some(("viewer", "right"))), Some(401));
+
+        let fails = Fails::new(Rate::parse("3/m").unwrap());
+        let f = Some(&fails);
+        // The reader's right password sent with a write is refused, and is
+        // no guess: it never pauses the reader.
+        for _ in 0..10 {
+            assert_eq!(ask(f, "POST", Some(("viewer", "right"))), Some(401));
+        }
+        assert_eq!(ask(f, "GET", Some(("viewer", "right"))), None);
+        // No password sent: refused, not counted.
+        for _ in 0..10 {
+            assert_eq!(ask(f, "GET", None), Some(401));
+        }
+        // Three wrong passwords for the writer, then even the right one waits.
+        for _ in 0..3 {
+            assert_eq!(ask(f, "POST", Some(("app", "wrong"))), Some(401));
+        }
+        let paused = gate(
+            Some(&writer),
+            Some(&reader),
+            f,
+            &req(
+                "POST",
+                "/db/t/append",
+                b"",
+                &[("Authorization", &basic("app", "right"))],
+            ),
+        )
+        .unwrap();
+        assert_eq!(paused.status, 429);
+        assert!(paused.headers.iter().any(|(k, _)| k == "Retry-After"));
+        assert_eq!(ask(f, "GET", Some(("app", "right"))), Some(429));
+        // The reader, and a name that does not exist, are counted apart.
+        assert_eq!(ask(f, "GET", Some(("viewer", "right"))), None);
+        for _ in 0..3 {
+            assert_eq!(ask(f, "GET", Some(("ghost", "x"))), Some(401));
+        }
+        assert_eq!(ask(f, "GET", Some(("ghost", "x"))), Some(429));
+        // No IKAM_AUTH: nothing to check.
+        assert!(gate(None, None, f, &req("POST", "/db/t/append", b"", &[])).is_none());
     }
 
     #[test]

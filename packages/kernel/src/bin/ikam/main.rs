@@ -31,6 +31,7 @@ mod render;
 mod netcmd;
 mod searchspec;
 mod serve;
+mod servespec;
 mod viewspec;
 mod text;
 mod tokens;
@@ -56,7 +57,7 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    restore --from DEST [--snapshot N] --to NEWDIR [--prune]
   grep TEXT [REV]                  files of REV containing TEXT, with lines
   stats [REV]                      objects and bytes the store holds
-  db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]... [--keep-on-hangup] [PORT]
+  db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]... [--keep-on-hangup] [--auth-fails N/m] [--spec FILE] [PORT]
                                    the store's databases over HTTP, for programs
                                    (default port 8740, 127.0.0.1 only; dbserve.rs);
                                    --live turns on the options a live database
@@ -77,6 +78,12 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    --search-spec NAME=FILE locks a search build spec
                                    (YAML, and the files it names) for search?spec=NAME
                                    (E501, searchspec.rs; none: search as before)
+                                   --auth-fails N/m lets each user name fail its
+                                   password N times, then once each minute/N; past
+                                   that it waits (429), the right password included
+                                   (E570, off; N/s and N/h too); --spec FILE sets it
+                                   from a YAML build spec (auth.fails.per,
+                                   auth.fails.every; servespec.rs); a flag wins
   db squash [--cold [--group]]     on a stopped pack store: drop each database's
                                    history before its head and what only that
                                    reached (earlier view versions), then clean
@@ -122,7 +129,7 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
        [--max-body BYTES] [--max-store BYTES] [--max-conns N] [--gc-every N]
        [--deferred-sync] [--no-object-templates] [--passage-index] [--keep-on-hangup]
        [--rank-files] [--file-vectors PREFIX] [--edit-journal] [--view-specs]
-       [--render-tools] [--render-hand-edits MODE]
+       [--render-tools] [--render-hand-edits MODE] [--auth-fails N/m] [--spec FILE]
                                    run REF (default main) as a live filesystem:
                                    WebDAV at http://127.0.0.1:PORT/dav/ (mount it
                                    in Finder: Go > Connect to Server), a web page
@@ -175,6 +182,13 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    --render-tools serves the render tools at
                                    /api/tool/ (as `mcp --render-tools`; E569,
                                    off); --render-hand-edits as for mcp.
+                                   --auth-fails N/m (needs IKAM_AUTH) lets each
+                                   user name fail its password N times, then once
+                                   each minute/N; past that it waits (429), the
+                                   right password included; guests are not
+                                   counted (E570, off). --spec FILE sets it from a
+                                   YAML build spec (auth.fails.per and
+                                   auth.fails.every; servespec.rs); a flag wins.
   passwd USER                      read a password from stdin, print the
                                    IKAM_AUTH line for it
   token                            a new host token (E363): the config's
@@ -444,6 +458,10 @@ fn main() -> ExitCode {
 /// `--no-keep-search` keeps search views in memory only. It implies
 /// `--packs`, so use it on a new store or a pack store.
 ///
+/// `--auth-fails N/m` (E570, off) pauses a user name after N failed
+/// sign-ins, as `ikam host`'s `auth-fails` line does (E592); `--spec FILE`
+/// sets it from a YAML build spec instead (`servespec.rs`).
+///
 /// SIGTERM, SIGINT and SIGHUP stop the server with a line naming the signal
 /// (E374: a SIGHUP, sent when the terminal that started it closes, used to
 /// end it with no line logged). `--keep-on-hangup` (off) ignores SIGHUP, as
@@ -455,7 +473,7 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
         return db_squash(store_dir, &args[1..]);
     }
     if args.first().map(String::as_str) != Some("serve") {
-        return Err("usage: ikam [--store DIR] db squash [--cold [--group]] | db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]... [--allow-host NAME]... [--log-requests] [--keep-on-hangup] [PORT]".into());
+        return Err("usage: ikam [--store DIR] db squash [--cold [--group]] | db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]... [--allow-host NAME]... [--log-requests] [--keep-on-hangup] [--auth-fails N/m] [--spec FILE] [PORT]".into());
     }
     args.remove(0);
     let keep_on_hangup = take_switch(&mut args, "--keep-on-hangup");
@@ -528,6 +546,7 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
     };
     let (packs, log_requests, mut serve_opts) =
         db_flags(&mut args, keep_counts, defer_kv, seed_index_max);
+    serve_opts.auth_fails = servespec::take(&mut args)?.auth_fails;
     if let Some(n) = fold_flush {
         if serve_opts.defer_kv == 0 {
             return Err("--fold-flush needs --defer-kv N (or --live)".into());
@@ -673,6 +692,7 @@ fn db_flags(
         lean_ledger,
         bm25_pack: 0,
         fold_idle: 0,
+        auth_fails: None,
     };
     (packs, log_requests, opts)
 }
@@ -718,6 +738,9 @@ struct DbServeOpts {
     bm25_pack: usize,
     /// E413: fold deferred appends after this many ms without one (0: off).
     fold_idle: u64,
+    /// E570: failed sign-ins each name may make (`--auth-fails`, a spec's
+    /// `auth.fails`); none: not counted.
+    auth_fails: Option<tokens::Rate>,
 }
 
 /// `db serve` on `store`; with `concurrent_reads` the store is shared, so
@@ -798,7 +821,7 @@ fn serve_db<S: ikam_kernel::Store + Send + Sync + 'static>(
             (o.keep_counts, o.defer_kv, o.skip_unchanged, o.fold_idle),
             (search(o), views, specs),
             port,
-            allowed,
+            (allowed, o.auth_fails),
             log_requests,
         )
     } else {
@@ -810,7 +833,7 @@ fn serve_db<S: ikam_kernel::Store + Send + Sync + 'static>(
             (o.keep_counts, o.defer_kv, o.skip_unchanged, o.fold_idle),
             (search(o), views, specs),
             port,
-            allowed,
+            (allowed, o.auth_fails),
             log_requests,
         )
     }
@@ -1310,6 +1333,11 @@ fn live_cmd(
     args.retain(|a| a != "--public");
     let public = args.len() != before;
     let auth = auth::Auth::from_env()?;
+    let fails_rate = servespec::take(&mut args)?.auth_fails;
+    if fails_rate.is_some() && auth.is_none() {
+        return Err(servespec::NEEDS_AUTH.into());
+    }
+    let fails = fails_rate.map(auth::Fails::new);
     let llm = match args.iter().position(|a| a == "--llm") {
         Some(i) => {
             args.remove(i);
@@ -1410,14 +1438,8 @@ fn live_cmd(
         if req.path == "/robots.txt" && matches!(req.method.as_str(), "GET" | "HEAD") {
             return robots(public);
         }
-        if let Some(refusal) = auth.as_ref().and_then(|a| a.check(req)) {
-            // With --public, a guest (no password sent) may read; Claude
-            // answers are dropped from what it asks.
-            let guest = public && req.header("authorization").is_none() && !writes(req);
-            if !guest {
-                return refusal;
-            }
-            req.query = without_param(&req.query, "llm");
+        if let Some(refusal) = live_gate(auth.as_ref(), fails.as_ref(), public, req) {
+            return refusal;
         }
         if req.path == dav::PREFIX || req.path.starts_with("/dav/") {
             dav::handle(&mut live.lock().unwrap(), req)
@@ -1456,6 +1478,9 @@ fn live_cmd(
     if public {
         say!("{t} public: guests may read; writes, admin and Claude answers need the password");
     }
+    if let Some(r) = fails_rate {
+        say!("{t} {}", servespec::fails_line(r));
+    }
     let show = |n: Option<u64>| n.map_or("no limit".to_string(), |n| format!("{n} bytes"));
     if limits.max_body.is_some() || limits.max_conns.is_some() || max_store.is_some() || public {
         say!(
@@ -1468,6 +1493,36 @@ fn live_cmd(
         );
     }
     http::serve(port, handler, limits)
+}
+
+/// The answer that refuses `req` before `ikam live` serves it, if any. With
+/// `--public` a guest (no password sent) may read, and Claude answers are
+/// dropped from what it asks. With `fails` (E570, `--auth-fails`) a name
+/// past its failed sign-ins gets 429 whatever it sends, and each request
+/// that names someone and is refused counts one.
+fn live_gate(
+    auth: Option<&auth::Auth>,
+    fails: Option<&auth::Fails>,
+    public: bool,
+    req: &mut http::Request,
+) -> Option<http::Response> {
+    let a = auth?;
+    let name = fails.and_then(|_| auth::named(req));
+    if let (Some(f), Some(n)) = (fails, &name)
+        && let Some(r) = f.paused(n)
+    {
+        return Some(r);
+    }
+    let refusal = a.check(req)?;
+    let guest = public && req.header("authorization").is_none() && !writes(req);
+    if !guest {
+        if let (Some(f), Some(n)) = (fails, &name) {
+            f.failed(n);
+        }
+        return Some(refusal);
+    }
+    req.query = without_param(&req.query, "llm");
+    None
 }
 
 /// `/robots.txt`, answered before the password check: crawlers and web
@@ -1816,6 +1871,7 @@ mod tests {
             lean_ledger: false,
             bm25_pack: 0,
             fold_idle: 0,
+            auth_fails: None,
         };
         let mut a = v(&["--live", "8752"]);
         assert_eq!(db_flags(&mut a, 0, None, None), (true, false, all));
@@ -1868,6 +1924,7 @@ mod tests {
             lean_ledger: false,
             bm25_pack: 0,
             fold_idle: 0,
+            auth_fails: None,
         };
         assert_eq!(db_flags(&mut a, 0, None, None), (false, false, off));
         // E357: `--plain-writes` is its own option, not part of `--live`.
@@ -2018,6 +2075,79 @@ mod tests {
         assert_eq!(parse_bytes("M"), None);
         assert_eq!(parse_bytes("-1M"), None);
         assert_eq!(parse_bytes("99999999999G"), None);
+    }
+
+    #[test]
+    fn live_counts_failed_sign_ins_when_asked() {
+        use crate::auth::tests::basic;
+        let owner = auth::Auth::parse(&auth::Auth::line("owner", "right").unwrap()).unwrap();
+        let req = |method: &str, who: Option<(&str, &str)>| http::Request {
+            method: method.into(),
+            path: "/api/search".into(),
+            query: "q=x&llm=1".into(),
+            headers: who
+                .map(|(u, p)| vec![("Authorization".to_string(), basic(u, p))])
+                .unwrap_or_default(),
+            body: Vec::new(),
+        };
+        let gate = |fails: Option<&auth::Fails>, method: &str, who: Option<(&str, &str)>| {
+            live_gate(Some(&owner), fails, true, &mut req(method, who)).map(|r| r.status)
+        };
+        // Without --auth-fails, a wrong password costs a 401 however often.
+        for _ in 0..50 {
+            assert_eq!(gate(None, "GET", Some(("owner", "wrong"))), Some(401));
+        }
+        assert_eq!(gate(None, "GET", Some(("owner", "right"))), None);
+
+        let fails = auth::Fails::new(tokens::Rate::parse("3/m").unwrap());
+        let f = Some(&fails);
+        // A guest reads and is refused writes as before, and neither counts.
+        for _ in 0..5 {
+            assert_eq!(gate(f, "GET", None), None);
+            assert_eq!(gate(f, "PUT", None), Some(401));
+        }
+        let mut guest = req("GET", None);
+        assert!(live_gate(Some(&owner), f, true, &mut guest).is_none());
+        assert_eq!(guest.query, "q=x");
+        // Three wrong passwords, then the right one waits too.
+        for _ in 0..3 {
+            assert_eq!(gate(f, "GET", Some(("owner", "wrong"))), Some(401));
+        }
+        let paused = live_gate(
+            Some(&owner),
+            f,
+            true,
+            &mut req("PUT", Some(("owner", "right"))),
+        )
+        .unwrap();
+        assert_eq!(paused.status, 429);
+        assert!(paused.headers.iter().any(|(k, _)| k == "Retry-After"));
+        assert_eq!(gate(f, "GET", Some(("owner", "right"))), Some(429));
+        // A name that does not exist is paused the same way; guests and
+        // other names are not.
+        for _ in 0..3 {
+            assert_eq!(gate(f, "GET", Some(("nobody", "x"))), Some(401));
+        }
+        assert_eq!(gate(f, "GET", Some(("nobody", "x"))), Some(429));
+        assert_eq!(gate(f, "GET", None), None);
+        assert_eq!(gate(f, "GET", Some(("other", "x"))), Some(401));
+        // No password configured: nothing to check, nothing counted.
+        assert!(live_gate(None, f, false, &mut req("PUT", Some(("owner", "wrong")))).is_none());
+
+        // Past the wait, the right password works again.
+        let fast = auth::Fails::new(tokens::Rate::parse("2/s").unwrap());
+        for _ in 0..2 {
+            assert_eq!(
+                gate(Some(&fast), "GET", Some(("owner", "wrong"))),
+                Some(401)
+            );
+        }
+        assert_eq!(
+            gate(Some(&fast), "GET", Some(("owner", "right"))),
+            Some(429)
+        );
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(gate(Some(&fast), "GET", Some(("owner", "right"))), None);
     }
 
     #[test]
