@@ -31,3 +31,4 @@ A paper's claim stays *unverified for this kernel* until an experiment reproduce
 - `experiment-loop.md`: running the experiment loop with little input on IKAM itself: a gap queue from the records, ranking, a Petri net of experiment states, and execution modes for it (E275 on).
 - `mcp-2026-07-28.md`: MCP's 2026-07-28 revision (stateless requests, `server/discover`) and its skills, tasks and elicitation extensions, for `ikam mcp` (E406 on).
 - `reduction-orders.md`: orders for adding up floats (pairwise, fixed lanes, Kahan and Neumaier, a wider accumulator, binned and exact sums, integer accumulation) and what XLA, PyTorch, oneDNN and oneMKL promise, for the graph's reference order (E469).
+- `web-ingest.md`: Firecrawl Local, Firecrawl's Alexandria, alexandria.org, spider, Crawl4AI, Trafilatura, Jina Reader and open web indexes, for a web loader, a fetcher bake-off and web corpora (E690 to E696).
