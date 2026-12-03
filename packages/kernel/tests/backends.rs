@@ -536,6 +536,94 @@ fn pack_store_ref_log() {
     assert_eq!(s.refs().unwrap(), vec![("heads/old".to_string(), id(3))]);
 }
 
+/// E676: the store's own mode wins, and a move from ref files to the log
+/// is durable before it is marked, so no crash loses a ref.
+#[test]
+fn pack_store_moves_its_refs_to_the_log_once() {
+    use ikam_kernel::backends::PackOptions;
+    let log = PackOptions {
+        ref_log: true,
+        lazy_checkpoint: true,
+        filters: true,
+    };
+    let files = PackOptions {
+        ref_log: false,
+        ..log
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    {
+        let mut s = PackStore::open_with(p, files).unwrap();
+        for i in 1..=3 {
+            s.write(id(i), format!("object {i}").as_bytes()).unwrap();
+        }
+        s.set_ref("heads/a", None, id(1)).unwrap();
+        s.set_ref("steps/g/pinned", None, id(2)).unwrap();
+        assert!(!s.ref_log());
+    }
+    // Opened with the log: the files' refs are records, then the marker.
+    {
+        let mut s = PackStore::open_with(p, log).unwrap();
+        assert!(s.ref_log());
+        assert!(p.join("REFLOG").exists());
+        assert_eq!(s.get_ref("steps/g/pinned").unwrap(), Some(id(2)));
+        s.set_ref("heads/a", Some(id(1)), id(3)).unwrap();
+    }
+    // As after a kill: no snapshot. The records carry every ref.
+    std::fs::remove_file(p.join("refs.snap")).unwrap();
+    {
+        // Opened without the log, the store's mode wins: no stale ref file.
+        let s = PackStore::open_with(p, files).unwrap();
+        assert!(s.ref_log());
+        assert_eq!(
+            s.refs().unwrap(),
+            vec![
+                ("heads/a".to_string(), id(3)),
+                ("steps/g/pinned".to_string(), id(2))
+            ]
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(p.join("refs/heads/a")).unwrap().trim(),
+        id(1).to_hex(),
+        "the ref files are left as they were"
+    );
+
+    // A move cut short before its marker: the files stay in charge, and if
+    // they moved since, their values win over the records the move left.
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    {
+        let mut s = PackStore::open_with(p, files).unwrap();
+        s.write(id(1), b"one").unwrap();
+        s.write(id(2), b"two").unwrap();
+        s.set_ref("heads/a", None, id(1)).unwrap();
+    }
+    drop(PackStore::open_with(p, log).unwrap());
+    std::fs::remove_file(p.join("REFLOG")).unwrap();
+    std::fs::remove_file(p.join("refs.snap")).unwrap();
+    {
+        let mut s = PackStore::open_with(p, files).unwrap();
+        assert!(!s.ref_log());
+        s.set_ref("heads/a", Some(id(1)), id(2)).unwrap();
+    }
+    {
+        let s = PackStore::open_with(p, log).unwrap();
+        assert_eq!(s.get_ref("heads/a").unwrap(), Some(id(2)));
+    }
+    std::fs::remove_file(p.join("refs.snap")).unwrap();
+    let s = PackStore::open(p).unwrap();
+    assert!(s.ref_log());
+    assert_eq!(s.get_ref("heads/a").unwrap(), Some(id(2)));
+    drop(s);
+
+    // A new store opened with the log is marked at once.
+    let dir = tempfile::tempdir().unwrap();
+    drop(PackStore::open_with(dir.path(), log).unwrap());
+    let s = PackStore::open(dir.path()).unwrap();
+    assert!(s.ref_log());
+}
+
 /// E175: with filters, every stored id is found and no other, through a
 /// lazy checkpoint's filter; a damaged filter is rebuilt, never trusted.
 /// (Sealed packs' filters are tested in the crate, at a smaller scale.)

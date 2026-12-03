@@ -192,7 +192,7 @@ Each backend sits behind the `Store` trait; `FsStore` (one file per object) stay
 | fjall, with or without key-value separation | `fjall` | LSM; fast writes, slow open (640 ms to 1.8 s) | 330 MB/s writes separated |
 | RocksDB, with or without blobs | `rocksdb` | LSM; needs a C++ toolchain to build; 3.7 s open at 10M | cold p50 142 us at 10M |
 | PackStore, `lazy_checkpoint` (E171) | default, off | open searches the open pack's checkpoint in place; cold reads one read slower until cached | 1M open 205 ms to 1.1 ms; cold read p50 38 to 79 us |
-| PackStore, `ref_log` (E172) | default, off | refs as records in the pack: one flush and no rename a commit; a format addition (ref records, `refs.snap`) | swap p50 495 to 143 us; 100 kills clean |
+| PackStore, `ref_log` (E172) | default, off; on in `db serve --live` (E676); a store that logs its refs is opened with the log whatever the option says (E676) | refs as records in the pack: one flush and no rename a commit; a format addition (ref records, `refs.snap`, and from E676 a `REFLOG` marker); a store with ref files opened with it moves its refs into the pack once (records synced before the marker), leaving the files unread | swap p50 495 to 143 us; 100 kills clean; compute's per-node steps on a first run 0.16 to 0.89x the memo with ref files, 1.46 to 2.72x with the log (E674) |
 | `hybrid::RefsHybrid` (E170) | `store-rocksdb` | objects in packs, refs in RocksDB; still two flushes a commit | 1M open 252 ms; swap p50 189 us |
 | `hybrid::IndexHybrid` (E170) | `store-rocksdb` | own packs, object places and refs in RocksDB; one flush for a swap, two for new objects | 1M open 663 ms; 10k batch 7.5 s |
 | PackStore, `filters` (E175) | default, off | a Bloom filter beside each pack index (`.flt`, `.cflt`): lookups skip packs that cannot hold the id; derived files, rebuilt when missing or damaged, but a format addition | 10M cold read p50 about 160 to 80 us; missing id about 140 to under 1 us; 0.3% more disk |
@@ -378,6 +378,7 @@ One setting for every corpus tried (E216): `columns`, `numbers`, `siblings`, `ne
 | Flag | Default | Trade-off | Measured |
 | --- | --- | --- | --- |
 | `--packs` | off (FsStore) | many small events in a few pack files (E122) against a store only a pack-aware handle opens | used by every E229 run |
+| `--ref-log` (E676) | off; on in `--live`, `--no-ref-log` turns it off there (a store that logs its refs keeps logging them) | the pack store's refs are records in its packs (E172), one sync a commit, in place of a ref file each; moving an existing store reads every ref file once at its first open | E674: compute's per-node steps beat the memo on first runs with it (1.46 to 2.72x) and lose without it (0.16 to 0.89x); E676 times the move |
 | `--plain-events` | off | `Repo::plain_db_events`: faster appends against plans that could save room on similar rows | 2,000-row batches 368 to 140 us an event, 79 with the next flag; same bytes |
 | `--no-object-templates` | off | `Repo::object_templates` off (E144): view chunks planned only as slices | 368 to 312 us an event |
 | `--concurrent-reads` | off | reads on sibling handles of a shared store (E232): appends stop waiting for page reads, at a lock per object read and a handle per concurrent reader | 3 readers and a writer: appends p50 305 to 7.5 ms, reads 10.5 to 31.3 a second |
@@ -450,7 +451,7 @@ is the guide.
 
 | Setting | Default | Trade | Measured |
 |---|---|---|---|
-| `compute.records` | `steps` (E671; `memo` before) | `memo`: compute's own database, no platform key, no check steps or lineage | steps beat the memo in every phase on `MemStore`, `FsStore` and the `PackStore` ref log, ties aside; on a `PackStore` with ref files, per-node first runs 0.16 to 0.89x (a ref file and directory a step) and every other phase wins (E674, E675) |
+| `compute.records` | `steps` (E671; `memo` before) | `memo`: compute's own database, no platform key, no check steps or lineage | steps beat the memo in every phase on `MemStore`, `FsStore` and the `PackStore` ref log, ties aside; on a `PackStore` with ref files, per-node first runs 0.16 to 0.89x (a ref file and directory a step) and every other phase wins (E674, E675); `db serve --live` logs its refs from E676 |
 | `compute.steps.platform`, `compute.steps.salt` | `pinned`, empty | part of every step's key: another platform or salt records apart and finds none of the old steps | (E670) |
 | `compute.steps.batch` | on | a run's step refs (and on `FsStore` its objects) are made durable together at its end, so a crash mid-run keeps none of that run's refs; off, each ref is synced as it is filed | per-node first runs on disk 1.1 to 8.7x faster; nothing gained on `MemStore` (E671, E674) |
 | `compute.steps.plain_writes` | on | step values are stored without the planner's search during a run, so more bytes until the cold pass or a repack plans them | per-node first runs on `MemStore` 1.4 to 3.3x faster (E672, E674) |

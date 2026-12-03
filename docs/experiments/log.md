@@ -12608,3 +12608,32 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Checks: compute `cargo test --release` 54 pass (1 new); the kernel is unchanged from E674 (832 pass, 7 ignored); clippy clean on both; privacy scan clean.
 - Not done: as E674.
 - Run: from `packages/compute`: `E670_SKIP=chain E670_METHODS=1,8 cargo run --release --example e670_steps -- 8` and `-- 6 fs DIR` (and `packs DIR`, `packs-log DIR`); `E670_ONLY=chain E670_METHODS=0,1,7,8 cargo run --release --example e670_steps -- 8` (and `E670_ONLY=matrix`).
+
+### E676 live-ref-log (the live pack store logs its refs; the store's mode wins)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / E675
+- Question: E674 left one loss: compute's per-node steps on a first run on the live `PackStore` (`db serve --live`, refs as files) were 0.16 to 0.89x the memo, because each step ref is a new file in a new directory, and with the ref log (E172) they win 1.46 to 2.72x. The owner chose to turn the ref log on for the live store (E674's owner's choice 1). The live store holds refs as files today, and a store written with the log keeps its refs only in its packs, which a handle opened without the log does not see. Can the switch be made safely on a store in use, by any command that opens it?
+- Hypothesis: if the store, not the caller, decides how its refs are kept, and a store with ref files moves to the log once at its first open with it (each ref file written as a record and synced before the store is marked), no handle sees stale refs and no crash loses one; the move costs one read of the ref files.
+- Change:
+  1. Kernel: `PackStore::open_with` opens a store that logs its refs with the log whatever `PackOptions::ref_log` says: a store is logging once it has a `REFLOG` marker, or a `refs.snap` from before E676. `PackStore::ref_log()` says which mode a store is in.
+  2. Kernel: a store with ref files opened with the log moves its refs: every ref file becomes a ref record in the open pack, the pack is synced, then the `REFLOG` marker is written and synced (and its folder), then a snapshot. Until the marker is there the files are in charge: a crash part way leaves them so, and the next open with the log moves them again, their values after the records an earlier try left, so a file moved since wins. Moving skips the replay of every pack's records (a store with ref files has none but a cut-short move's). The ref files are left as they were and never read again. E172's move kept the files' refs in memory only, written as records when each next moved; a crash before the first checkpoint, after another ref's record, lost them (the replay found a record, so the files were not read again). A new store opened with the log is marked at once.
+  3. `ikam db serve`: `--live` turns on `--ref-log` (new; the pack store's refs are records in its packs); `--no-ref-log` turns it off for a store with ref files; with `--packs`, `--ref-log` turns it on; `--ref-log` without a pack store is refused. A store that logs its refs keeps logging them under `--no-ref-log`, and the server says so at start. `db squash` and every other handle follow the store's mode.
+  4. Tests: kernel `pack_store_moves_its_refs_to_the_log_once` (the move, a kill after it with no snapshot, a handle opened without the log seeing the log's refs, the files left unread, a move cut short before its marker with a ref file moved since, a new store marked at once); `db_flags` (`--live` has the ref log, `--no-ref-log`, `--packs --ref-log`).
+- Method: `examples/e676_ref_log_move.rs` (Linux cloud, 4 CPUs, ext4 on a virtual disk): a `PackStore` with ref files (E674's live options) holding N refs named as the step cache names them (`steps/<group>/<platform>`, a directory a ref), filed 1,000 at a time; then the first open with the log, the next open, and an open after a kill (snapshot removed, so the pack's records are replayed).
+- Results (ms, one run each):
+
+| refs | make with ref files (1,000 a sync round) | first open with the log (the move) | next open | open after a kill (replay) | refs after |
+| --- | --- | --- | --- | --- | --- |
+| 100 | 15.9 | 8.7 | 0.11 | 0.10 | 100 |
+| 1,000 | 59.8 | 25.0 | 0.22 | 0.47 | 1,000 |
+| 10,000 | 602.4 | 260.0 | 2.43 | 3.71 | 10,000 |
+| 50,000 | 4,142.5 | 1,248.9 | 10.00 | 20.27 | 50,000 |
+
+- Findings:
+  1. The move is one read of every ref file and one sync: 25 ms at 1,000 refs, 1.25 s at 50,000 (about 25 us a ref, the file reads), once; every later open reads the refs from the snapshot (10 ms at 50,000) or, after a kill, replays the pack's records (20 ms). Each of the 50,000 ref files had cost about 83 us to write in sync rounds of 1,000.
+  2. No ref is lost or stale (the new test): after the move a kill with no snapshot replays every ref; a handle opened without the log (as `db squash` and E674's live options open it) reads the log; a move cut short before its marker leaves the files in charge, and a ref file moved in between wins at the next move.
+  3. With the ref log on the live store, E674's one loss is gone: compute's per-node steps on a first run there are E674's ref log column, 1.46 to 2.72x the memo, in place of 0.16 to 0.89x. The ties E674 and E675 measured with the log stay: whole-graph first runs, one durable commit on each side, and checked reruns, the same arithmetic on each side.
+- Verdict: **kept**: `db serve --live` logs its refs; compute's per-node steps beat the memo on first runs there as on every other store (E674's ref log figures).
+- Checks: kernel tests 833 pass, 0 fail (7 ignored, `--release --features embed`); `cargo clippy --release --features embed --all-targets` clean; privacy scan clean.
+- Not done: a way back from the log to ref files (a store, once logging, stays so; `--no-ref-log` does not move refs back); the live store on the owner's machine is not moved here (it moves at its first start with this build).
+- Run: from `packages/kernel`: `cargo run --release --example e676_ref_log_move -- DIR 100 1000 10000 50000`.

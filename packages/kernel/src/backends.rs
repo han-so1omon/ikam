@@ -954,6 +954,14 @@ pub struct PackOptions {
     /// then a ref file written, synced and renamed). A format addition: a
     /// store written this way keeps its refs only in its packs, and code
     /// without this option does not see them.
+    ///
+    /// E676: the store's own mode wins. A store that logs its refs (it has
+    /// a `REFLOG` marker, or a `refs.snap` from before E676) is opened with
+    /// the log whatever this says. A store that keeps refs as files and is
+    /// opened with this on moves to the log once: each ref file becomes a
+    /// record in the pack, synced, then the marker is written and synced, so
+    /// a crash part way leaves the files in charge and the next open starts
+    /// again. The ref files are left as they were, unread from then on.
     pub ref_log: bool,
     /// E175: a Bloom filter beside each sealed index (`.flt`) and lazy
     /// checkpoint (`.cflt`), held in memory, so a lookup searches on disk
@@ -1099,6 +1107,9 @@ fn parse_ref_body(b: &[u8]) -> Option<(String, Id)> {
 
 const SNAP_MAGIC: &[u8; 8] = b"ikamref1";
 
+/// E676: the file that marks a pack store as logging its refs (E172).
+const REFLOG: &str = "REFLOG";
+
 /// E172: every ref as of a point in the packs (pack number, offset); open
 /// loads it and replays the ref records after that point. Losing it only
 /// means a longer replay: the records stay in the packs.
@@ -1225,6 +1236,10 @@ impl PackStore {
             .open(root.join("LOCK"))?;
         lock.try_lock()
             .map_err(|_| Error::RefConflict("LOCK".into()))?;
+        // E676: a store that logs its refs is opened with the log.
+        let logged = root.join(REFLOG).exists() || root.join("refs.snap").exists();
+        let mut opts = opts;
+        opts.ref_log |= logged;
         let mut nos: Vec<u32> = fs::read_dir(root.join("packs"))?
             .filter_map(|e| {
                 e.ok()?
@@ -1293,7 +1308,10 @@ impl PackStore {
             .write(true)
             .open(&path)?;
         let mut log_refs = BTreeMap::new();
-        if opts.ref_log {
+        // E676: a store moving from ref files has no ref records but those a
+        // cut-short move left, which its files outrank: no scan of its packs.
+        let moving = opts.ref_log && !logged && !file_refs(&root)?.is_empty();
+        if opts.ref_log && !moving {
             let snap = read_snap(&root.join("refs.snap"));
             let (from_pack, from_off) = match snap {
                 Some((p, c, r)) => {
@@ -1307,12 +1325,6 @@ impl PackStore {
                 let start = if n == from_pack { from_off } else { 0 };
                 let p = root.join(format!("packs/{n:08}.pack"));
                 scan_with(&p, start, HashMap::new(), Some(&mut log_refs))?;
-            }
-            if log_refs.is_empty() && snap_missing_and_ref_files(&root) {
-                // A store that kept refs as files: carry them over.
-                for (name, id) in file_refs(&root)? {
-                    log_refs.insert(name, id);
-                }
             }
         }
         let base = match base_ckpt {
@@ -1353,6 +1365,9 @@ impl PackStore {
             ckpt_at: ckpt_end.min(good),
             _lock: lock,
         };
+        if store.opts.ref_log && !logged {
+            store.adopt_ref_files()?;
+        }
         // E179: a store killed before each 64 MiB checkpoint would otherwise
         // rescan an ever longer tail on every open. Save it now.
         if store.flushed - store.ckpt_at >= PACK_CKPT_BYTES {
@@ -1360,6 +1375,52 @@ impl PackStore {
             store.checkpoint()?;
         }
         Ok(store)
+    }
+
+    /// Whether this store keeps its refs as records in its packs (E172):
+    /// asked for, or the store's own mode (E676).
+    pub fn ref_log(&self) -> bool {
+        self.opts.ref_log
+    }
+
+    /// E676: move a store's refs from files to the log, or mark a new store
+    /// as logging its refs. Every ref file becomes a record in the pack (a
+    /// file's value wins over a record a cut-short move left), the pack is
+    /// synced, and only then is the marker written and synced: until it is
+    /// there the files are in charge, and the next open does this again.
+    fn adopt_ref_files(&mut self) -> Result<(), Error> {
+        let files = file_refs(&self.root)?;
+        for (name, id) in &files {
+            check_ref_name(name)?;
+            self.append_ref_record(name, id);
+            self.log_refs.insert(name.clone(), *id);
+        }
+        self.flush()?;
+        self.active.sync_data()?;
+        let path = self.root.join(REFLOG);
+        let mut f = File::create(&path)?;
+        f.write_all(b"refs are records in the packs (E172, E676)\n")?;
+        f.sync_all()?;
+        sync_dir(&self.root)?;
+        // A hint, as at a checkpoint: the next open replays from here.
+        write_snap(
+            &self.root.join("refs.snap"),
+            self.active_no,
+            self.flushed,
+            &self.log_refs,
+        )
+    }
+
+    /// The bytes of a ref record (E172), appended after what is buffered.
+    fn append_ref_record(&mut self, name: &str, new: &Id) {
+        let body = ref_body(name, new);
+        let marker = ref_marker();
+        let len = body.len() as u32;
+        self.buf.extend_from_slice(marker.as_bytes());
+        self.buf.extend_from_slice(&len.to_le_bytes());
+        self.buf.extend_from_slice(&body);
+        self.buf
+            .extend_from_slice(&crc(&marker, len, &body).to_le_bytes());
     }
 
     fn append(&mut self, id: Id, bytes: Option<&[u8]>) -> Result<(), Error> {
@@ -2405,11 +2466,6 @@ impl Store for PackStore {
         }
         file_refs(&self.root)
     }
-}
-
-fn snap_missing_and_ref_files(root: &Path) -> bool {
-    !root.join("refs.snap").exists()
-        && fs::read_dir(root.join("refs")).is_ok_and(|mut d| d.next().is_some())
 }
 
 /// Refs kept as files under `root/refs`, sorted by name.
