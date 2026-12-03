@@ -12170,7 +12170,7 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 
   | id | what | needs |
   |---|---|---|
-  | E661 eval-spec | a YAML eval spec (suites: tasks, runner, metrics, gates, tolerances) and a `cli` runner that runs Harbor-format task directories on the host; the same rewards as Harbor on E660's task, at a small fraction of the time | nothing |
+  | E661 eval-spec | a YAML eval spec (suites: tasks, runner, metrics, gates, tolerances) and a `cli` runner that runs Harbor-format task directories on the host, outside the kernel, on its step layer: trials as recorded steps through the step cache (E441, E443), scores as pure derivations; the same rewards as Harbor on E660's task, at a small fraction of the time; a second run with nothing changed is all cache hits, a changed scorer reruns only scoring | nothing |
   | E662 eval-facts | each trial's `reward.json`, spec lock and trajectory committed as facts to the findings graph (E401); stored bytes over 30 repeated runs against the raw files and zstd; replay exact | E661 |
   | E663 retrieval-suites | OfficeQA Pro V2 and FinanceBench as eval specs (runner `retrieval`); the same recall@k and MRR as E501 and E640 | E661; the data on the Mac |
   | E664 regression-watch | an `eval.net` run on each merge to main: replay the merges of PRs 161 to 213 and count regressions flagged against the ones found by hand, and false alarms under the two-run rule | E661, E662 |

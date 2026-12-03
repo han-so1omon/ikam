@@ -70,6 +70,19 @@ Build an eval layer as configuration, the way E401 made the self-loop configurat
 4. **Any suite can score the self-loop.** Candidates become spec variants once components read build specs (E510), so a candidate costs no build; proposers stay pluggable: the catalog (today), a GEPA-style proposer that reads the hints' text and metric deltas, and later a Maestro-style one that changes a net's structure with its parameters.
 5. **Off by default, and optional.** Harbor and any LLM proposer or judge are options a spec names; nothing in the kernel depends on Python or containers.
 
+### Where it sits: on top of the compute layer, using it, not part of it
+
+The owner asked (Dec 3) whether the eval engine should be part of the compute engine, built on top of it, or make use of it. Built on top and using it:
+
+- **Not in the kernel.** The kernel stays generic: it has no notion of a suite, a metric or a keep rule. Eval specs, runners, scoring files and the eval net are configuration plus a runner outside the kernel (as the self-loop is `experiments/self-loop` driven by `ikam net`), so the layer can be swapped or left out, in line with the owner's rule that self-improvement is configured, not a tightly coupled feature.
+- **Not in `ikam-compute` either.** That crate holds tensors and op graphs (E430 on). A trial runs a program (ikam on a corpus, Harbor, an agent); it is not a float op, so it does not belong in an op graph.
+- **Using the kernel's step layer, which is already on main:**
+  - A suite is a spec (`spec.rs`, E510), so its lock id names every run made under it. E661 first tries the existing kinds (a `Case` spec at a suite's root); an `Eval` kind would be a small kernel change, made only if a `Case` cannot carry a suite.
+  - A trial that runs a program is a recorded step (`record_step`, E441): its output kept as bytes, a rerun a check. Trials go through the step cache (`stepcache.rs`, E428 and E443): the key is the runner, the inputs (the ikam binary's id, the corpus tree, the spec lock) and the platform's properties. A timing is reused only on the same platform; agent and LLM-judge trials are marked do-not-cache or salted, so each run is new evidence, not a cache hit.
+  - Scoring is a pure derivation (`apply`): a score is a function of the answer, the gold and the scorer, memoized in the ledger and recomputed by fsck. Changing a scorer or a gate rescores stored answers without rerunning a trial.
+  - The eval net fires its transitions through steps (`net_fire_step`, E441), so every firing names the step that made its output and `net_verify_steps` re-checks a history. Every number traces back to a firing, a step, its inputs and the spec lock.
+- **What incremental buys, and what it does not.** A rerun with the same binary, corpus and spec is a cache hit; a changed scorer reruns only scoring; a changed corpus reruns only the trials that read it. A new ikam binary changes every trial's key, so every trial reruns after a code change [inference: a narrower key, such as a hash of only the crates a runner calls, would make that incremental too; not built]. Op-graph features (E450 incremental graph compute, E458 traced evaluation) apply only where a scorer is itself a compute graph, such as an embedding-based metric.
+
 ## Hypotheses
 
 - **H1. Harbor can drive ikam from a task directory with no model and no change to ikam.** Source: Harbor's task and verifier docs. Status: confirmed by E660 (`experiments/eval-engine/ikam-search`: the oracle scored recall, precision and F1 of 1.0 on 6 of 6 trials, `nop` 0.0; about 17.5 s a trial, 5.5 s of setup and 10.8 s after the check).
