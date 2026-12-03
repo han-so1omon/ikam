@@ -3,12 +3,31 @@
 //! `steps::eval_graph_steps`, one step per graph) against E431's memo
 //! (`memo::eval_stored`, `memo::eval_graph_stored`), on E458's sweeps over
 //! the compute crate's own graphs: a first run, an exact rerun, a checked
-//! rerun, and reruns after one input changes, on a MemStore, an FsStore or
-//! a PackStore. The memo's database is committed to a ref after each run
+//! rerun, reruns after one input changes and (E674) a first run on a store
+//! in use, every input changed after the sweep, on a MemStore, an FsStore
+//! or a PackStore. The memo's database is committed to a ref after each run
 //! that adds records, as a live server keeps it; a step moves its own ref.
-//! Every run's output ids are checked equal across the four and against
-//! `eval`. `checks` adds E442's bounded checks on an unrolled damped
-//! chain, on the memo and on steps.
+//! Every run's output ids are checked equal across the methods and
+//! against `eval`. `checks` adds E442's bounded checks on an unrolled
+//! damped chain, on the memo and on steps.
+//!
+//! Methods 2 and 3 have every option off (no batch, planned writes, no
+//! kept lookups), as E670 ran; 4 turns on E671's batch; 5 and 6 E672's
+//! plain writes; 7 and 8 are the defaults, which add E673's kept lookups.
+//! What is not an option applies to every steps method: the miss path
+//! without a second lookup and the checked rerun that writes nothing
+//! (E672), values hashed where they are encoded, a graph's input names
+//! kept and, with the batch, object writes held for its syncs (E674), and a
+//! whole graph's output list kept by its id (E675). On
+//! disk, `cold` is an exact rerun by a new handle on the same store after
+//! the sweep, as after a restart, and each method starts after a `sync`,
+//! so none pays for the teardown of the one before it. An exact and a
+//! checked rerun are each the mean of a run of them in a row, at least
+//! three and as many as take 5 ms (E674; E670 timed one of each). Each
+//! default runs next to the memo of its kind in every repetition, first in
+//! even ones and second in odd ones, and is set against it by the median
+//! of each repetition's own ratio (E674): on disk a first run's time
+//! swings 2 to 5x over minutes with the machine's disk.
 //!
 //! `cargo run --release --example e670_steps -- [reps] [mem|fs DIR|packs DIR|packs-log DIR] [hot] [checks]`
 //! (`hot`: `Repo::plain_hot_writes`, content stored plain with no search
@@ -32,12 +51,43 @@ use ikam_kernel::{Db, FsStore, Id, MemStore, Repo, Store};
 mod workloads;
 use workloads::{Work, chain_step, median, works};
 
-const METHODS: [&str; 4] =
-    ["memo per node (eval_stored)", "memo whole graph (eval_graph_stored)", "steps per node (eval_steps)", "steps whole graph (eval_graph_steps)"];
+const METHODS: [&str; 9] = [
+    "memo per node (eval_stored)",
+    "memo whole graph (eval_graph_stored)",
+    "steps per node, options off (eval_steps)",
+    "steps whole graph, options off (eval_graph_steps)",
+    "steps per node, batch (E671)",
+    "steps per node, batch, plain writes (E672)",
+    "steps whole graph, plain writes (E672)",
+    "steps per node, defaults (E671 to E674)",
+    "steps whole graph, defaults (E671 to E674)",
+];
+
+/// The fewest exact or checked reruns timed in a row (E674).
+const RERUNS: usize = 3;
+
+/// Whether method `m` is per node.
+fn per_node(m: usize) -> bool {
+    matches!(m, 0 | 2 | 4 | 5 | 7)
+}
+
+/// The step options of method `m`, and the lookups its repo keeps.
+fn options(m: usize) -> (StepOptions, usize) {
+    let d = StepOptions::default();
+    let keep = Repo::new(MemStore::default()).step_keep;
+    match m {
+        2 | 3 => (StepOptions { batch: false, plain_writes: false, ..d }, 0),
+        4 => (StepOptions { plain_writes: false, ..d }, 0),
+        5 | 6 => (d, 0),
+        _ => (d, keep),
+    }
+}
 
 #[derive(Default, Clone)]
 struct Row {
+    cold: f64,
     first: f64,
+    used: f64,
     exact: f64,
     check: f64,
     sweep: f64,
@@ -72,17 +122,36 @@ fn counts<S: Store>(s: &S) -> (usize, usize) {
     (s.ids().unwrap().len(), s.refs().unwrap().len())
 }
 
-fn run<S: Store>(mk: &dyn Fn() -> Repo<S>, size: &dyn Fn(&Repo<S>) -> u64, w: &Work, method: usize, hot: bool) -> Row {
+fn run<S: Store>(
+    mk: &dyn Fn() -> Repo<S>,
+    size: &dyn Fn(&Repo<S>) -> u64,
+    w: &Work,
+    method: usize,
+    hot: bool,
+    disk: bool,
+) -> Row {
+    let (o, keep) = options(method);
+    let mk = || {
+        let mut r = mk();
+        r.plain_hot_writes = hot;
+        r.step_keep = keep;
+        r
+    };
     let mut repo = mk();
-    repo.plain_hot_writes = hot;
     let gid = w.g.put(&mut repo).unwrap();
     let mut db: Db = repo.db_empty().unwrap();
-    let o = StepOptions::default();
+    // On disk, each method starts with nothing waiting to be written
+    // (E674): the previous method's teardown (its directory removed) is
+    // flushed by whichever sync comes next, and a batch's one syncfs
+    // (E671) flushes the whole filesystem, so without this a method would
+    // pay for the one before it.
+    if disk {
+        let _ = std::process::Command::new("sync").status();
+    }
     let want: Vec<Vec<Id>> =
         w.sweep.iter().map(|e| eval(&w.g, e).unwrap().iter().map(|t| Id::of_content(&t.encode())).collect()).collect();
     let ops = w.g.nodes.iter().filter(|n| !matches!(n.op, Op::Input(_))).count();
-    let once = |repo: &mut Repo<S>, db: &mut Db, i: usize, check: bool| -> (f64, usize) {
-        let e = &w.sweep[i];
+    let run_env = |repo: &mut Repo<S>, db: &mut Db, e: &Env, want: &[Id], check: bool| -> (f64, usize) {
         let t0 = Instant::now();
         let (ids, computed) = match method {
             0 | 1 => {
@@ -99,7 +168,7 @@ fn run<S: Store>(mk: &dyn Fn() -> Repo<S>, size: &dyn Fn(&Repo<S>) -> u64, w: &W
                 }
                 (ids, computed)
             }
-            2 => {
+            m if per_node(m) => {
                 let (ids, s) = eval_steps(repo, &w.g, e, check, &o).unwrap();
                 (ids, s.misses)
             }
@@ -109,13 +178,27 @@ fn run<S: Store>(mk: &dyn Fn() -> Repo<S>, size: &dyn Fn(&Repo<S>) -> u64, w: &W
             }
         };
         let us = t0.elapsed().as_secs_f64() * 1e6;
-        assert_eq!(ids, want[i], "{} method {method}", w.name);
+        assert_eq!(ids, want, "{} method {method}", w.name);
         (us, computed)
     };
+    let once = |repo: &mut Repo<S>, db: &mut Db, i: usize, check: bool| run_env(repo, db, &w.sweep[i], &want[i], check);
     let (first, _) = once(&mut repo, &mut db, 0, false);
-    let (exact, c) = once(&mut repo, &mut db, 0, false);
-    assert_eq!(c, 0, "{} method {method}: an exact rerun computes nothing", w.name);
-    let (check, _) = once(&mut repo, &mut db, 0, true);
+    // Exact and checked reruns write nothing, so each is the mean of a
+    // run of them in a row (E674): at least RERUNS, and more until they
+    // took 5 ms. A single one of a few microseconds is mostly the noise
+    // of a first call.
+    let repeat = |repo: &mut Repo<S>, db: &mut Db, check: bool| -> f64 {
+        let (mut total, mut n) = (0.0, 0);
+        while n < RERUNS || (total < 5000.0 && n < 10_000) {
+            let (us, c) = once(repo, db, 0, check);
+            assert!(check || c == 0, "{} method {method}: an exact rerun computes nothing", w.name);
+            total += us;
+            n += 1;
+        }
+        total / n as f64
+    };
+    let exact = repeat(&mut repo, &mut db, false);
+    let check = repeat(&mut repo, &mut db, true);
     let b0 = size(&repo);
     let (o0, r0) = counts(repo.store());
     let mut ts = Vec::new();
@@ -127,6 +210,20 @@ fn run<S: Store>(mk: &dyn Fn() -> Repo<S>, size: &dyn Fn(&Repo<S>) -> u64, w: &W
     }
     let (o1, r1) = counts(repo.store());
     let b1 = size(&repo);
+    // A first run on a store in use (E674): every input changed from the
+    // first run's, after the sweep's records, as a new problem on a live
+    // store. An empty store is the memo's best case, whose first commit
+    // writes a small database.
+    let fresh: Env = (w.sweep[0].iter())
+        .map(|(k, t)| (k.clone(), Tensor { shape: t.shape.clone(), data: t.data.iter().map(|x| x * 1.25 + 0.125).collect() }))
+        .collect();
+    let used = match eval(&w.g, &fresh) {
+        Ok(out) => {
+            let ids: Vec<Id> = out.iter().map(|t| Id::of_content(&t.encode())).collect();
+            run_env(&mut repo, &mut db, &fresh, &ids, false).0
+        }
+        Err(_) => f64::NAN,
+    };
     // What a store's upkeep pays for the records: listing every ref (gc,
     // backup and fsck start there), then a gc.
     let t0 = Instant::now();
@@ -136,9 +233,21 @@ fn run<S: Store>(mk: &dyn Fn() -> Repo<S>, size: &dyn Fn(&Repo<S>) -> u64, w: &W
     repo.gc().unwrap();
     let gc = t0.elapsed().as_secs_f64() * 1e3;
     assert_eq!(repo.store().refs().unwrap().len(), nrefs);
+    // A new handle's exact rerun, as after a restart (disk stores).
+    let cold = if disk {
+        drop(repo);
+        let mut repo = mk();
+        let (cold, c) = once(&mut repo, &mut db, 0, false);
+        assert_eq!(c, 0);
+        cold
+    } else {
+        f64::NAN
+    };
     let k = (w.sweep.len() - 1) as f64;
     Row {
+        cold,
         first,
+        used,
         exact,
         check,
         sweep: median(ts),
@@ -165,7 +274,7 @@ fn one(kind: &Kind, w: &Work, m: usize, r: usize, hot: bool) -> Row {
         dir
     };
     match kind {
-        Kind::Mem => run(&|| Repo::new(MemStore::default()), &|r| logical_bytes(r.store()), w, m, hot),
+        Kind::Mem => run(&|| Repo::new(MemStore::default()), &|r| logical_bytes(r.store()), w, m, hot, false),
         Kind::Fs(d) => {
             let dir = dir(d);
             let row = run(
@@ -174,6 +283,7 @@ fn one(kind: &Kind, w: &Work, m: usize, r: usize, hot: bool) -> Row {
                 w,
                 m,
                 hot,
+                true,
             );
             let _ = std::fs::remove_dir_all(&dir);
             row
@@ -188,6 +298,7 @@ fn one(kind: &Kind, w: &Work, m: usize, r: usize, hot: bool) -> Row {
                 w,
                 m,
                 hot,
+                true,
             );
             let _ = std::fs::remove_dir_all(&dir);
             row
@@ -197,9 +308,9 @@ fn one(kind: &Kind, w: &Work, m: usize, r: usize, hot: bool) -> Row {
 
 fn sweeps(kind: &Kind, reps: usize, hot: bool) {
     println!(
-        "| workload (nodes) | method | first run | exact rerun | checked rerun | after one input changes | ops computed | objects | refs | store bytes | store after | list refs ms | gc ms | vs memo per node |"
+        "| workload (nodes) | method | first run | exact rerun | checked rerun | after one input changes | cold exact rerun | ops computed | objects | refs | store bytes | store after | list refs ms | gc ms | first run, store in use | vs memo per node |"
     );
-    println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     // `E670_METHODS`: the methods to run, by number (as METHODS), comma separated.
     let methods: Vec<usize> = std::env::var("E670_METHODS")
         .map(|s| s.split(',').map(|m| m.trim().parse().unwrap()).collect())
@@ -208,17 +319,47 @@ fn sweeps(kind: &Kind, reps: usize, hot: bool) {
     let skip = std::env::var("E670_SKIP").ok().filter(|s| !s.is_empty());
     for w in works().into_iter().filter(|w| w.name.contains(&only) && !skip.as_ref().is_some_and(|s| w.name.contains(s))) {
         let mut rows: Vec<Vec<Row>> = vec![Vec::new(); METHODS.len()];
+        // Each default runs next to the memo of its kind, first on even
+        // repetitions and second on odd ones (E674): on disk a first run's
+        // time swings 2 to 5x over minutes with the machine's disk, so the
+        // pair is timed under the same conditions and neither always goes
+        // first.
+        const ORDER: [[usize; 9]; 2] = [[0, 7, 1, 8, 2, 3, 4, 5, 6], [7, 0, 8, 1, 6, 5, 4, 3, 2]];
         for r in 0..reps {
-            for (m, rs) in rows.iter_mut().enumerate().filter(|(m, _)| methods.contains(m)) {
-                rs.push(one(kind, &w, m, r, hot));
+            for m in ORDER[r % 2].into_iter().filter(|m| methods.contains(m)) {
+                rows[m].push(one(kind, &w, m, r, hot));
             }
         }
         let med = |rs: &[Row], f: fn(&Row) -> f64| median(rs.iter().map(f).collect());
+        // Each of the defaults against the memo of its kind, every phase:
+        // memo time over steps time (above 1, steps are faster), the
+        // median of each repetition's own ratio (E674; E670 divided the
+        // medians).
+        for (s, m) in [(7, 0), (8, 1), (5, 0), (6, 1)] {
+            if rows[s].is_empty() || rows[m].is_empty() {
+                continue;
+            }
+            let x = |f: fn(&Row) -> f64| median(rows[m].iter().zip(&rows[s]).map(|(a, b)| f(a) / f(b)).collect());
+            let v = [x(|r| r.first), x(|r| r.exact), x(|r| r.check), x(|r| r.sweep), x(|r| r.cold), x(|r| r.used)];
+            let lost = v.iter().any(|v| *v < 1.0);
+            eprintln!(
+                "VS\t{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}{}",
+                w.name,
+                METHODS[s],
+                v[0],
+                v[1],
+                v[2],
+                v[3],
+                v[4],
+                v[5],
+                if lost { "\tLOSES" } else { "" }
+            );
+        }
         let base = if rows[0].is_empty() { f64::NAN } else { med(&rows[0], |r| r.sweep) };
         for (m, rs) in rows.iter().enumerate().filter(|(_, rs)| !rs.is_empty()) {
             let sweep = med(rs, |r| r.sweep);
             println!(
-                "| {} ({}) | {} | {:.0} | {:.0} | {:.0} | {:.0} | {:.1} | {:.1} | {:.1} | {:.0} | {:.0} | {:.2} | {:.1} | {} |",
+                "| {} ({}) | {} | {:.0} | {:.0} | {:.0} | {:.0} | {:.0} | {:.1} | {:.1} | {:.1} | {:.0} | {:.0} | {:.2} | {:.1} | {:.0} | {} |",
                 w.name,
                 w.g.nodes.len(),
                 METHODS[m],
@@ -226,6 +367,7 @@ fn sweeps(kind: &Kind, reps: usize, hot: bool) {
                 med(rs, |r| r.exact),
                 med(rs, |r| r.check),
                 sweep,
+                med(rs, |r| r.cold),
                 med(rs, |r| r.computed),
                 med(rs, |r| r.objects),
                 med(rs, |r| r.refs),
@@ -233,6 +375,7 @@ fn sweeps(kind: &Kind, reps: usize, hot: bool) {
                 med(rs, |r| r.total),
                 med(rs, |r| r.list),
                 med(rs, |r| r.gc),
+                med(rs, |r| r.used),
                 if base.is_nan() { "-".to_string() } else { format!("{:.2}x", base / sweep) }
             );
         }
@@ -308,9 +451,10 @@ fn checks() {
             "| {label} | memo per node | {} | {rec:.1} | {exact:.1} | {bp:.1} | {bh:.1} | {memo} | - | {added} |",
             g.nodes.len()
         );
-        // Steps.
+        // Steps, E670's options and the defaults.
+        for (name, (o, keep)) in [("steps per node, E670", options(2)), ("steps per node, defaults", options(7))] {
         let mut repo = Repo::new(MemStore::default());
-        let o = StepOptions::default();
+        repo.step_keep = keep;
         let (_, rec) = ms(|| eval_steps(&mut repo, &g, &env, false, &o).unwrap());
         let (_, exact) = ms(|| eval_steps(&mut repo, &g, &env, true, &o).unwrap());
         let (sp, bp) = ms(|| check_steps_bounded(&mut repo, &g, &env, Arith::Pinned, &o).unwrap());
@@ -335,7 +479,8 @@ fn checks() {
             }
             Err(e) => (format!("refused: {e}"), "-".into()),
         };
-        println!("| {label} | steps per node | {} | {rec:.1} | {exact:.1} | {bp:.1} | {bh:.1} | {v} | {kernel} | {added} |", g.nodes.len());
+        println!("| {label} | {name} | {} | {rec:.1} | {exact:.1} | {bp:.1} | {bh:.1} | {v} | {kernel} | {added} |", g.nodes.len());
+        }
     }
 }
 

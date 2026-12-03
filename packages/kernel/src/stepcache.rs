@@ -32,12 +32,29 @@
 //!   is a miss. The properties, the timeout, the salt and what ran the
 //!   step (`ran-by`, which is not part of the key, as Bazel's worker is not)
 //!   are stored with each result.
+//!
+//! Batches (E671): every ref a result is filed under is moved on its own,
+//! and a store that syncs each ref move (files, packs without the ref log)
+//! pays a round of syncs per result. Inside [`Repo::step_batch`] results
+//! are written as before but their refs wait in memory, where lookups find
+//! them, and move together when the batch closes, with one round of syncs
+//! for all (`Store::set_refs`). A crash before then loses those refs, not
+//! anything a ref names: the results are computed again.
+
+use std::collections::HashMap;
 
 use crate::store::check_ref_name;
 use crate::{Arg, Check, Error, Id, Object, Repo, Run, Store};
 
 /// Where cache entries live among the refs.
 pub const STEP_CACHE_REFS: &str = "steps/";
+
+/// The step refs an open batch holds (E671), in the order they were filed.
+#[derive(Default)]
+pub(crate) struct StepBatch {
+    names: HashMap<String, Id>,
+    order: Vec<String>,
+}
 
 /// What runs a cached step (part of its key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,7 +287,22 @@ impl<S: Store> Repo<S> {
     /// The cached result of `key`, if there is one: the record's id and the
     /// record. A record that is not the step its key names is refused.
     pub fn step_cache_get(&self, key: &StepKey) -> Result<Option<(Id, Run)>, Error> {
-        let Some(record) = self.store.get_ref(&key.ref_name()?)? else {
+        let name = key.ref_name()?;
+        // E673: a lookup this handle kept, while its record is stored (the
+        // name is a hash of the whole key, so the record was checked
+        // against this key when it was kept).
+        if self.step_keep > 0 {
+            let kept = self.step_kept.lock().unwrap().get(&name).cloned();
+            if let Some((record, run)) = kept {
+                if self.store.has(&record) {
+                    return Ok(Some((record, run)));
+                }
+                self.step_kept.lock().unwrap().remove(&name);
+            }
+        }
+        let batched = (self.step_batch.as_ref()).and_then(|b| b.names.get(&name).copied());
+        let Some(record) = batched.map_or_else(|| self.store.get_ref(&name), |r| Ok(Some(r)))?
+        else {
             return Ok(None);
         };
         match self.get(&record)? {
@@ -280,10 +312,23 @@ impl<S: Store> Repo<S> {
                     && run.args == key.args
                     && platform_props(&run.props) == key.sorted_properties()? =>
             {
+                self.keep_step(name, record, &run);
                 Ok(Some((record, run)))
             }
             _ => Err(Error::Corrupt(record)),
         }
+    }
+
+    /// Keep a lookup (E673), dropping every kept one when the limit is met.
+    fn keep_step(&self, name: String, record: Id, run: &Run) {
+        if self.step_keep == 0 {
+            return;
+        }
+        let mut kept = self.step_kept.lock().unwrap();
+        if kept.len() >= self.step_keep {
+            kept.clear();
+        }
+        kept.insert(name, (record, run.clone()));
     }
 
     /// Run `key`'s step through the cache. On a hit, nothing runs and the
@@ -342,21 +387,132 @@ impl<S: Store> Repo<S> {
             }
         };
         let output = self.put_content(&bytes)?.id;
-        let record = self.write_run(Run {
+        self.file_step(key, name, props, check, output)
+    }
+
+    /// File `bytes` as the recorded output of `key`'s step, without
+    /// looking the key up first: for a caller that looked and missed
+    /// (E672), which saves the lookup [`Repo::step_cached`] makes. Only a
+    /// [`StepKind::Recorded`] key is filed this way. If a result is filed
+    /// under the key meanwhile, the ref is refused as `set_ref` refuses it,
+    /// in a batch too.
+    pub fn step_put(
+        &mut self,
+        key: &StepKey,
+        check: Option<Check>,
+        bytes: &[u8],
+    ) -> Result<Cached, Error> {
+        recorded_only(key)?;
+        let output = self.put_content(bytes)?.id;
+        let (name, props) = (key.ref_name()?, key.props(None)?);
+        self.file_step(key, name, props, check, output)
+    }
+
+    /// [`Repo::step_put`] of an output already stored, by its id (E674):
+    /// for a caller that stored it itself, as with
+    /// [`Repo::put_content_written`]. Refused if the content is not here.
+    pub fn step_put_stored(
+        &mut self,
+        key: &StepKey,
+        check: Option<Check>,
+        output: Id,
+    ) -> Result<Cached, Error> {
+        recorded_only(key)?;
+        if !self.has_content(&output)? {
+            return Err(Error::NotFound(output));
+        }
+        let (name, props) = (key.ref_name()?, key.props(None)?);
+        self.file_step(key, name, props, check, output)
+    }
+
+    /// File `output` (stored) as the result of `key`'s step.
+    fn file_step(
+        &mut self,
+        key: &StepKey,
+        name: String,
+        props: Vec<(String, String)>,
+        check: Option<Check>,
+        output: Id,
+    ) -> Result<Cached, Error> {
+        let run = Run {
             output,
             func: key.func,
             args: key.args.clone(),
             check,
             props,
-        })?;
+        };
+        let kept = (!key.do_not_cache && self.step_keep > 0).then(|| run.clone());
+        let record = self.write_run(run)?;
         if !key.do_not_cache {
-            self.store.set_ref(&name, None, record)?;
+            match self.step_batch.as_mut() {
+                // As `set_ref` refuses a second result, so does a batch.
+                Some(batch) => {
+                    if batch.names.contains_key(&name) {
+                        return Err(Error::RefConflict(name));
+                    }
+                    batch.names.insert(name.clone(), record);
+                    batch.order.push(name.clone());
+                }
+                None => self.store.set_ref(&name, None, record)?,
+            }
+        }
+        if let Some(run) = kept {
+            self.keep_step(name, record, &run);
         }
         Ok(Cached {
             output,
             record,
             hit: false,
         })
+    }
+
+    /// Run `f` with a step batch open (E671): the step refs it files wait
+    /// in memory, where lookups find them, and are written together when
+    /// it returns, with one round of syncs for all, whether `f` succeeded
+    /// or not (each result it filed is complete). Inside a batch already
+    /// open, `f` joins it. `gc` writes an open batch's refs first. The
+    /// store holds its object writes for the batch's round of syncs too
+    /// (`Store::hold_writes`, E674): on a store that syncs each object,
+    /// what `f` writes is durable when the batch closes, not at each write.
+    pub fn step_batch<T, E: From<Error>>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<T, E> {
+        if self.step_batch.is_some() {
+            return f(self);
+        }
+        let held = self.store.hold_writes(true)?;
+        self.step_batch = Some(StepBatch::default());
+        let out = f(self);
+        let batch = self.step_batch.take();
+        let written = self.write_step_batch(batch);
+        let released = if held { Ok(false) } else { self.store.hold_writes(false) };
+        let out = out?;
+        written?;
+        released?;
+        Ok(out)
+    }
+
+    /// Write an open batch's refs now and keep it open, empty (E671).
+    pub(crate) fn flush_step_batch(&mut self) -> Result<(), Error> {
+        if self.step_batch.is_none() {
+            return Ok(());
+        }
+        let batch = self.step_batch.replace(StepBatch::default());
+        self.write_step_batch(batch)
+    }
+
+    fn write_step_batch(&mut self, batch: Option<StepBatch>) -> Result<(), Error> {
+        let Some(mut batch) = batch else {
+            return Ok(());
+        };
+        let mut refs = Vec::with_capacity(batch.order.len());
+        for name in batch.order {
+            // Another writer filed the same step meanwhile: its result is
+            // as good, and stays.
+            if self.store.get_ref(&name)?.is_none() {
+                let record = batch.names.remove(&name).expect("filed");
+                refs.push((name, None, record));
+            }
+        }
+        self.store.set_refs(&refs)
     }
 
     /// Every platform's cached result of `key`'s step (its platform aside),
@@ -389,4 +545,12 @@ fn platform_props(props: &[(String, String)]) -> Vec<(String, String)> {
         .collect();
     p.sort();
     p
+}
+
+/// Only a [`StepKind::Recorded`] step's output is filed from outside.
+fn recorded_only(key: &StepKey) -> Result<(), Error> {
+    if key.kind != StepKind::Recorded {
+        return Err(Error::Exec(format!("a {} step takes no outside work", key.kind.name())));
+    }
+    Ok(())
 }

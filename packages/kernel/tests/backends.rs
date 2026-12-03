@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use ikam_kernel::backends::PackStore;
-use ikam_kernel::{Event, FsStore, Id, Repo, Store};
+use ikam_kernel::{Error, Event, FsStore, Id, Repo, Store};
 
 fn id(n: u8) -> Id {
     Id::from_bytes([n; 32])
@@ -50,6 +50,29 @@ fn contract<S: Store>(open: &dyn Fn(&Path) -> S) {
         s.set_ref("heads/main", Some(id(1)), id(2)).unwrap();
         assert!(s.set_ref("bad/.name", None, id(1)).is_err());
         assert_eq!(s.refs().unwrap(), vec![("heads/main".to_string(), id(2))]);
+        // E671: several refs at once. Every expectation is checked before
+        // any ref moves, so a stale one moves none.
+        let batch = |refs: &[(&str, Option<Id>, Id)]| -> Vec<(String, Option<Id>, Id)> {
+            refs.iter().map(|(n, e, new)| (n.to_string(), *e, *new)).collect()
+        };
+        let stale = batch(&[("steps/a", None, id(1)), ("heads/main", None, id(1))]);
+        assert!(matches!(s.set_refs(&stale), Err(Error::RefConflict(_))));
+        assert_eq!(s.get_ref("steps/a").unwrap(), None);
+        assert!(s.set_refs(&batch(&[("steps/a", None, id(1)), ("bad/.name", None, id(1))])).is_err());
+        assert_eq!(s.get_ref("steps/a").unwrap(), None);
+        s.set_refs(&batch(&[
+            ("steps/a", None, id(1)),
+            ("steps/b/x", None, id(2)),
+            ("heads/main", Some(id(2)), id(1)),
+        ]))
+        .unwrap();
+        s.set_refs(&batch(&[("heads/main", Some(id(1)), id(2))])).unwrap();
+        s.set_refs(&[]).unwrap();
+        assert_eq!(s.get_ref("steps/a").unwrap(), Some(id(1)));
+        assert_eq!(s.get_ref("steps/b/x").unwrap(), Some(id(2)));
+        let mut refs = s.refs().unwrap();
+        refs.sort();
+        assert_eq!(refs.len(), 3);
         // Written after the last ref move: must still survive a clean close.
         assert!(s.write(id(4), b"four").unwrap());
     }
@@ -62,6 +85,8 @@ fn contract<S: Store>(open: &dyn Fn(&Path) -> S) {
     ids.sort();
     assert_eq!(ids, vec![id(1), id(2), id(4)]);
     assert_eq!(s.get_ref("heads/main").unwrap(), Some(id(2)));
+    assert_eq!(s.get_ref("steps/a").unwrap(), Some(id(1)));
+    assert_eq!(s.get_ref("steps/b/x").unwrap(), Some(id(2)));
 }
 
 /// A repository over the store: files and a database round trip byte-exact,

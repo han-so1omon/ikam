@@ -1,7 +1,9 @@
 //! Stored evaluation on kernel steps (E670): the same output ids as the
 //! memo, reruns that hit, checks the kernel judges, bounds as check
 //! steps, platforms and salts in the key, lineage back to the inputs,
-//! records kept through gc, and the choice read from a build spec.
+//! records kept through gc, and the choice read from a build spec; the
+//! batch (E671) and plain writes (E672) change speed, not records; a
+//! whole graph's kept output list (E675) still needs its outputs here.
 
 use std::collections::BTreeMap;
 
@@ -17,7 +19,7 @@ use ikam_compute::steps::{
 use ikam_compute::Error;
 use ikam_kernel::stepcache::{StepKey, StepKind};
 use ikam_kernel::step::Found;
-use ikam_kernel::{Arg, Id, MemStore, Repo, Store, func};
+use ikam_kernel::{Arg, Id, MemStore, Repo, SharedStore, Store, func};
 
 fn rod(n: usize) -> (Graph, Env) {
     let mut g = Graph::new();
@@ -99,6 +101,25 @@ fn steps_give_the_memos_ids_and_reruns_hit() {
     let (mids, _, _) = eval_graph_stored(&mut repo, &db, &g, &gid, &env, false).unwrap();
     assert_eq!(mids, want);
     assert!(repo.fsck().unwrap().is_empty());
+}
+
+#[test]
+fn a_kept_output_list_still_needs_its_outputs() {
+    // E675: an exact whole-graph rerun finds its output list in memory,
+    // and computes again when an output has gone from the store.
+    let (g, env) = rod(12);
+    let want = ids_of(&eval(&g, &env).unwrap());
+    let shared = SharedStore::new(MemStore::default());
+    let mut repo = Repo::new(shared.clone());
+    let o = StepOptions::default();
+    let gid = g.put(&mut repo).unwrap();
+    assert_eq!(eval_graph_steps(&mut repo, &g, &gid, &env, false, &o).unwrap(), (want.clone(), false));
+    assert_eq!(eval_graph_steps(&mut repo, &g, &gid, &env, false, &o).unwrap(), (want.clone(), true));
+    let mut store = shared.clone();
+    store.delete(&want[0]).unwrap();
+    assert!(!repo.has_content(&want[0]).unwrap());
+    assert_eq!(eval_graph_steps(&mut repo, &g, &gid, &env, false, &o).unwrap(), (want.clone(), true));
+    assert!(repo.has_content(&want[0]).unwrap());
 }
 
 #[test]
@@ -220,13 +241,22 @@ fn lineage_walks_back_to_the_inputs_and_gc_keeps_the_records() {
 #[test]
 fn records_come_from_a_build_spec() {
     let head = "apiVersion: ikam/v1\nkind: Build\n";
-    assert_eq!(Records::from_spec(&format!("{head}spec: {{}}\n")).unwrap(), Records::Memo);
+    // Steps are the default (E671); the memo is a choice.
+    assert_eq!(Records::from_spec(&format!("{head}spec: {{}}\n")).unwrap(), Records::default());
+    assert_eq!(Records::default(), Records::Steps(StepOptions::default()));
     assert_eq!(Records::from_spec(&format!("{head}spec:\n  compute.records: memo\n")).unwrap(), Records::Memo);
     let steps = Records::from_spec(&format!(
         "{head}spec:\n  compute:\n    records: steps\n    steps:\n      platform: m3-pro\n      salt: \"2\"\n"
     ))
     .unwrap();
-    assert_eq!(steps, Records::Steps(StepOptions { platform: "m3-pro".into(), salt: "2".into() }));
+    assert_eq!(steps, Records::Steps(StepOptions { platform: "m3-pro".into(), salt: "2".into(), ..StepOptions::default() }));
+    let (o, d) = (StepOptions::default(), StepOptions::default());
+    assert!(o.batch && o.plain_writes);
+    assert_eq!(
+        Records::from_spec(&format!("{head}spec:\n  compute.steps.batch: false\n  compute.steps.plain_writes: false\n"))
+            .unwrap(),
+        Records::Steps(StepOptions { batch: false, plain_writes: false, ..d })
+    );
     assert_eq!(
         Records::from_spec(&format!("{head}spec:\n  compute.records: steps\n")).unwrap(),
         Records::Steps(StepOptions::default())
@@ -249,4 +279,50 @@ fn records_come_from_a_build_spec() {
         assert_eq!((gids, hit), (want.clone(), false));
         assert!(repo.store().refs().unwrap().iter().any(|(n, _)| n.starts_with("steps/")) == (records != Records::Memo));
     }
+}
+
+#[test]
+fn batch_and_plain_writes_change_speed_not_records() {
+    use ikam_kernel::backends::{PackOptions, PackStore};
+    use ikam_kernel::FsStore;
+    let (g, env) = rod(12);
+    let want = ids_of(&eval(&g, &env).unwrap());
+    let mut refs_of = Vec::new();
+    for batch in [false, true] {
+        for plain_writes in [false, true] {
+            let o = StepOptions { batch, plain_writes, ..StepOptions::default() };
+            let mut repo = Repo::new(MemStore::default());
+            let (ids, s) = eval_steps(&mut repo, &g, &env, false, &o).unwrap();
+            assert_eq!(ids, want);
+            assert!(s.misses > 0);
+            assert!(!repo.plain_hot_writes, "the repo's writes are put back");
+            let (_, s) = eval_steps(&mut repo, &g, &env, true, &o).unwrap();
+            assert_eq!(s.misses, 0);
+            let mut refs = repo.store().refs().unwrap();
+            refs.sort();
+            refs_of.push(refs);
+            assert!(repo.fsck().unwrap().is_empty());
+        }
+    }
+    assert!(refs_of.windows(2).all(|w| w[0] == w[1]), "the same steps every way");
+    // A failed run puts the writes back too.
+    let mut repo = Repo::new(MemStore::default());
+    let mut bad = env.clone();
+    bad.remove("load");
+    assert!(eval_steps(&mut repo, &g, &bad, false, &StepOptions::default()).is_err());
+    assert!(!repo.plain_hot_writes);
+    // On disk the batch's refs are there for the next process.
+    fn reopened<S: Store>(open: impl Fn() -> Repo<S>, g: &Graph, env: &Env, want: &[Id]) {
+        let o = StepOptions::default();
+        assert_eq!(eval_steps(&mut open(), g, env, false, &o).unwrap().0, want);
+        let mut repo = open();
+        let (ids, s) = eval_steps(&mut repo, g, env, false, &o).unwrap();
+        assert_eq!((ids.as_slice(), s.misses), (want, 0));
+        assert!(repo.fsck().unwrap().is_empty());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    reopened(|| Repo::new(FsStore::open(dir.path()).unwrap()), &g, &env, &want);
+    let dir = tempfile::tempdir().unwrap();
+    let live = PackOptions { lazy_checkpoint: true, filters: true, ref_log: false };
+    reopened(|| Repo::new(PackStore::open_with(dir.path(), live).unwrap()), &g, &env, &want);
 }

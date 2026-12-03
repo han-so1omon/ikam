@@ -183,3 +183,294 @@ fn a_failed_run_records_nothing_and_bad_platform_names_are_refused() {
         assert!(matches!(k.ref_name(), Err(Error::InvalidName(_))), "{bad}");
     }
 }
+
+/// E671: inside a step batch, results are filed as before and found by
+/// lookups, but their refs move together when the batch closes: the same
+/// records as without one, kept through a gc inside the batch and through
+/// a failure after they were filed.
+#[test]
+fn a_step_batch_moves_its_refs_when_it_closes() {
+    fn keys(repo: &mut Repo<MemStore>, n: u8) -> Vec<StepKey> {
+        let func = repo.put_content(b"one recorded step").unwrap().id;
+        (0..n)
+            .map(|i| {
+                let d = repo.put_content(&[i; 16]).unwrap().id;
+                key(func, &[Arg::Whole(d)], StepKind::Recorded, "pinned")
+            })
+            .collect()
+    }
+    let mut repo = Repo::new(MemStore::default());
+    let ks = keys(&mut repo, 4);
+    let runs = Cell::new(0);
+    let records = repo
+        .step_batch(|repo| {
+            let mut out = Vec::new();
+            for (i, k) in ks[..3].iter().enumerate() {
+                let mut work = || {
+                    runs.set(runs.get() + 1);
+                    Ok(vec![i as u8; 8])
+                };
+                let c = repo.step_cached(k, None, Some(&mut work))?;
+                assert!(!c.hit);
+                out.push(c.record);
+            }
+            assert_eq!(cache_refs(repo), 0, "the refs wait for the batch");
+            let mut never = || -> Result<Vec<u8>, Error> { panic!("a hit runs nothing") };
+            let again = repo.step_cached(&ks[0], None, Some(&mut never))?;
+            assert!(again.hit && again.record == out[0]);
+            // A batch inside a batch joins it.
+            repo.step_batch(|repo| {
+                assert!(repo.step_cache_get(&ks[1])?.is_some());
+                Ok::<_, Error>(())
+            })?;
+            assert_eq!(cache_refs(repo), 0);
+            Ok::<_, Error>(out)
+        })
+        .unwrap();
+    assert_eq!(runs.get(), 3);
+    assert_eq!(cache_refs(&repo), 3);
+    for (k, r) in ks.iter().zip(&records) {
+        assert_eq!(repo.step_cache_get(k).unwrap().unwrap().0, *r);
+    }
+    // The same records as one ref at a time.
+    let mut plain = Repo::new(MemStore::default());
+    let pk = keys(&mut plain, 3);
+    for (i, k) in pk.iter().enumerate() {
+        let c = plain
+            .step_cached(k, None, Some(&mut || Ok(vec![i as u8; 8])))
+            .unwrap();
+        assert_eq!(c.record, records[i]);
+    }
+    // gc inside a batch writes its refs first, and a failure keeps what
+    // was filed before it.
+    let failed = repo.step_batch(|repo| {
+        repo.step_cached(&ks[3], None, Some(&mut || Ok(b"kept".to_vec())))?;
+        let dropped = repo.gc()?;
+        assert_eq!(cache_refs(repo), 4, "gc wrote the batch's ref ({dropped} dropped)");
+        Err::<(), _>(Error::Exec("stopped".into()))
+    });
+    assert!(matches!(failed, Err(Error::Exec(_))));
+    assert_eq!(cache_refs(&repo), 4);
+    assert!(repo.step_cache_get(&ks[3]).unwrap().is_some());
+    assert!(repo.fsck().unwrap().is_empty());
+}
+
+/// E671: a batch on stores that sync each ref move (files, packs with ref
+/// files or the ref log) leaves every ref in place for the next process.
+#[test]
+fn a_step_batch_survives_a_reopen_on_disk_stores() {
+    use ikam_kernel::FsStore;
+    use ikam_kernel::backends::{PackOptions, PackStore};
+    fn run<S: Store>(open: &dyn Fn(&std::path::Path) -> S) {
+        let dir = tempfile::tempdir().unwrap();
+        let (ks, records) = {
+            let mut repo = Repo::new(open(dir.path()));
+            let func = repo.put_content(b"one recorded step").unwrap().id;
+            let ks: Vec<StepKey> = (0..20u8)
+                .map(|i| {
+                    let d = repo.put_content(&[i; 16]).unwrap().id;
+                    key(func, &[Arg::Whole(d)], StepKind::Recorded, "pinned")
+                })
+                .collect();
+            let records = repo
+                .step_batch(|repo| {
+                    (ks.iter().enumerate())
+                        .map(|(i, k)| Ok(repo.step_cached(k, None, Some(&mut || Ok(vec![i as u8; 8])))?.record))
+                        .collect::<Result<Vec<Id>, Error>>()
+                })
+                .unwrap();
+            (ks, records)
+        };
+        let repo = Repo::new(open(dir.path()));
+        for (k, r) in ks.iter().zip(&records) {
+            assert_eq!(repo.step_cache_get(k).unwrap().unwrap().0, *r);
+        }
+        assert!(repo.fsck().unwrap().is_empty());
+    }
+    run(&|p| FsStore::open(p).unwrap());
+    run(&|p| FsStore::open_deferred(p).unwrap());
+    run(&|p| PackStore::open(p).unwrap());
+    let live = PackOptions {
+        lazy_checkpoint: true,
+        filters: true,
+        ..PackOptions::default()
+    };
+    run(&|p| PackStore::open_with(p, live).unwrap());
+    let log = PackOptions {
+        ref_log: true,
+        ..live
+    };
+    run(&|p| PackStore::open_with(p, log).unwrap());
+}
+
+#[test]
+fn step_put_files_a_miss_without_a_second_lookup() {
+    let mut repo = Repo::new(MemStore::default());
+    let func = repo.put_content(b"a step put").unwrap().id;
+    let d = repo.put_content(b"its argument").unwrap().id;
+    let k = key(func, &[Arg::Whole(d)], StepKind::Recorded, "pinned");
+    assert!(repo.step_cache_get(&k).unwrap().is_none());
+    let put = repo.step_put(&k, None, b"the output").unwrap();
+    assert!(!put.hit);
+    assert_eq!(put.output, Id::of_content(b"the output"));
+    // The same record step_cached would have written, found by lookup.
+    let mut never = || -> Result<Vec<u8>, Error> { panic!("a hit runs nothing") };
+    let again = repo.step_cached(&k, None, Some(&mut never)).unwrap();
+    assert!(again.hit && again.record == put.record);
+    let mut other = Repo::new(MemStore::default());
+    other.put_content(b"a step put").unwrap();
+    other.put_content(b"its argument").unwrap();
+    let mut work = || Ok(b"the output".to_vec());
+    assert_eq!(other.step_cached(&k, None, Some(&mut work)).unwrap().record, put.record);
+    // Filed twice outside a batch: refused, as set_ref refuses it.
+    assert!(matches!(repo.step_put(&k, None, b"the output"), Err(Error::RefConflict(_))));
+    // Inside a batch too, and the first result stays.
+    let k2 = key(func, &[Arg::Whole(func)], StepKind::Recorded, "pinned");
+    let first = repo
+        .step_batch(|repo| {
+            let a = repo.step_put(&k2, None, b"one")?;
+            assert!(matches!(repo.step_put(&k2, None, b"two"), Err(Error::RefConflict(_))));
+            Ok::<_, Error>(a)
+        })
+        .unwrap();
+    assert_eq!(repo.step_cache_get(&k2).unwrap().unwrap().1.output, first.output);
+    // A float step is the kernel's to run.
+    let f = key(func, &[Arg::Whole(d)], StepKind::Float, "pinned");
+    assert!(repo.step_put(&f, None, b"x").is_err());
+}
+
+/// E673: a handle keeps the lookups it made and the steps it filed, so a
+/// repeated lookup reads no ref; a record that is gone is looked up again,
+/// gc drops what was kept, and 0 keeps nothing.
+#[test]
+fn a_handle_keeps_its_step_lookups() {
+    use ikam_kernel::FsStore;
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = Repo::new(FsStore::open(dir.path()).unwrap());
+    let func = repo.put_content(b"a kept step").unwrap().id;
+    let d = repo.put_content(b"its argument").unwrap().id;
+    let k = key(func, &[Arg::Whole(d)], StepKind::Recorded, "pinned");
+    let filed = repo.step_put(&k, None, b"kept output").unwrap();
+    let name = k.ref_name().unwrap();
+    let path = dir.path().join("refs").join(&name);
+    assert!(path.exists());
+    // Without its ref file, this handle still finds the step it filed; a
+    // new handle, which kept nothing, does not.
+    let moved = path.with_extension("away");
+    std::fs::rename(&path, &moved).unwrap();
+    assert_eq!(repo.step_cache_get(&k).unwrap().unwrap().0, filed.record);
+    let fresh = Repo::new(FsStore::open(dir.path()).unwrap());
+    assert!(fresh.step_cache_get(&k).unwrap().is_none());
+    std::fs::rename(&moved, &path).unwrap();
+    // A new handle keeps what it looked up.
+    assert_eq!(fresh.step_cache_get(&k).unwrap().unwrap().0, filed.record);
+    std::fs::rename(&path, &moved).unwrap();
+    assert_eq!(fresh.step_cache_get(&k).unwrap().unwrap().0, filed.record);
+    // Off, every lookup reads the ref.
+    let mut off = Repo::new(FsStore::open(dir.path()).unwrap());
+    off.step_keep = 0;
+    assert!(off.step_cache_get(&k).unwrap().is_none());
+    std::fs::rename(&moved, &path).unwrap();
+    assert!(off.step_cache_get(&k).unwrap().is_some());
+    // gc drops what was kept: with the ref gone, gc drops the record, and
+    // the lookup misses.
+    std::fs::remove_file(&path).unwrap();
+    repo.gc().unwrap();
+    assert!(repo.step_cache_get(&k).unwrap().is_none());
+    // A kept lookup whose record another handle's gc dropped is looked up again.
+    let mut a = Repo::new(FsStore::open(dir.path()).unwrap());
+    let filed = a.step_put(&k, None, b"kept output").unwrap();
+    let mut b = Repo::new(FsStore::open(dir.path()).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    b.gc().unwrap();
+    assert!(!a.store().has(&filed.record));
+    assert!(a.step_cache_get(&k).unwrap().is_none());
+    // At the limit, every kept lookup is dropped at once.
+    let mut m = Repo::new(MemStore::default());
+    m.step_keep = 2;
+    let ks: Vec<StepKey> = (0..3u8)
+        .map(|i| {
+            let d = m.put_content(&[i; 4]).unwrap().id;
+            key(func, &[Arg::Whole(d)], StepKind::Recorded, "pinned")
+        })
+        .collect();
+    for (i, k) in ks.iter().enumerate() {
+        m.step_put(k, None, &[i as u8]).unwrap();
+    }
+    for k in &ks {
+        assert!(m.step_cache_get(k).unwrap().is_some());
+    }
+}
+
+#[test]
+fn written_content_has_the_ids_of_put_content() {
+    let mut repo = Repo::new(MemStore::default());
+    for bytes in [&b""[..], b"x", &[7u8; 5000], &vec![3u8; 300 << 10]] {
+        let id = Id::of_content(bytes);
+        assert_eq!(Id::of_content_written(|b| b.extend_from_slice(bytes)), id);
+        let put = repo.put_content_written(|b| b.extend_from_slice(bytes)).unwrap();
+        assert_eq!(put.id, id);
+        assert_eq!(repo.read_content(&id).unwrap(), bytes);
+        // Again: here already, nothing written.
+        assert!(matches!(repo.put_content_written(|b| b.extend_from_slice(bytes)).unwrap().form, ikam_kernel::Form::Existing));
+    }
+}
+
+#[test]
+fn step_put_stored_files_stored_content_only() {
+    let mut repo = Repo::new(MemStore::default());
+    let func = repo.put_content(b"stored outputs").unwrap().id;
+    let d = repo.put_content(b"an argument").unwrap().id;
+    let k = key(func, &[Arg::Whole(d)], StepKind::Recorded, "pinned");
+    let missing = Id::of_content(b"never stored");
+    assert!(matches!(repo.step_put_stored(&k, None, missing), Err(Error::NotFound(_))));
+    assert!(repo.step_cache_get(&k).unwrap().is_none());
+    let out = repo.put_content(b"the output").unwrap().id;
+    let filed = repo.step_put_stored(&k, None, out).unwrap();
+    assert_eq!(filed.output, out);
+    assert_eq!(repo.step_cache_get(&k).unwrap().unwrap().1.output, out);
+    let other = key(func, &[Arg::Whole(d)], StepKind::Float, "pinned");
+    assert!(repo.step_put_stored(&other, None, out).is_err());
+}
+
+#[test]
+fn a_step_batch_holds_object_writes_on_a_store_that_syncs_each() {
+    use ikam_kernel::FsStore;
+    let dir = tempfile::tempdir().unwrap();
+    let placed = |id: &Id| {
+        let hex = id.to_hex();
+        dir.path().join("objects").join(&hex[..2]).join(&hex[2..]).exists()
+    };
+    let mut repo = Repo::new(FsStore::open(dir.path()).unwrap());
+    let func = repo.put_content(b"held writes").unwrap().id;
+    assert!(placed(&func));
+    let mut inside = Id::of_content(b"");
+    let k = key(func, &[Arg::Whole(func)], StepKind::Recorded, "pinned");
+    repo.step_batch(|repo| {
+        inside = repo.put_content(b"written in a batch").unwrap().id;
+        // Readable at once, durable (in place) when the batch closes.
+        assert!(repo.has_content(&inside)?);
+        assert!(!placed(&inside));
+        repo.step_put_stored(&k, None, inside)?;
+        Ok::<_, Error>(())
+    })
+    .unwrap();
+    assert!(placed(&inside));
+    // A batch that files nothing releases what it wrote too.
+    let mut alone = inside;
+    repo.step_batch(|repo| {
+        alone = repo.put_content(b"no step filed").unwrap().id;
+        Ok::<_, Error>(())
+    })
+    .unwrap();
+    assert!(placed(&alone));
+    // Each write is durable at once again after the batch.
+    let after = repo.put_content(b"after the batch").unwrap().id;
+    assert!(placed(&after));
+    let repo = Repo::new(FsStore::open(dir.path()).unwrap());
+    assert_eq!(repo.step_cache_get(&k).unwrap().unwrap().1.output, inside);
+    assert!(repo.fsck().unwrap().is_empty());
+    // A deferred store stays deferred.
+    let mut store = FsStore::open_deferred(dir.path()).unwrap();
+    assert!(store.hold_writes(true).unwrap());
+}

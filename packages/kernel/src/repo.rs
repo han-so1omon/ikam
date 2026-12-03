@@ -272,6 +272,19 @@ pub struct Repo<S: Store> {
     pub graph_update: crate::graph::compute::UpdateOptions,
     /// E454 `pagerank_kept`: the last graph's adjacency and PageRank results.
     pub(crate) graph_kept: std::sync::Mutex<Option<crate::graph::compute::Kept>>,
+    /// E671: while a step batch is open (`Repo::step_batch`), the step
+    /// refs filed since it opened, written together when it closes.
+    pub(crate) step_batch: Option<crate::stepcache::StepBatch>,
+    /// Keep up to this many step lookups (a step ref's name with its
+    /// record, decoded) for the life of the handle, so a lookup made or a
+    /// step filed before reads no ref and decodes no record again (E673).
+    /// The step cache writes each ref once and never moves it, so a kept
+    /// lookup stays right while its record is stored; one whose record is
+    /// gone is looked up again, and gc drops them all. Every lookup the
+    /// handle keeps is dropped at once when the limit is reached; 0 keeps
+    /// none. Default 65,536 (a few hundred bytes each).
+    pub step_keep: usize,
+    pub(crate) step_kept: std::sync::Mutex<HashMap<String, (Id, crate::object::Run)>>,
     /// Keep up to this many bytes of contents read, rebuilt ones included,
     /// across reads (E294). 0, the default, keeps none. A content's bytes
     /// never change for its id and are checked against it before they are
@@ -517,6 +530,9 @@ impl<S: Store> Repo<S> {
             graph_result_layout: Default::default(),
             graph_update: Default::default(),
             graph_kept: Default::default(),
+            step_batch: None,
+            step_keep: 65_536,
+            step_kept: Default::default(),
             read_cache: 0,
             refresh_ledger: false,
             cache: Default::default(),
@@ -935,6 +951,7 @@ impl<S: Store> Repo<S> {
         }
         r.read_weight = self.read_weight;
         r.read_cache = self.read_cache;
+        r.step_keep = self.step_keep;
         r.refresh_ledger = self.refresh_ledger;
         r.lean_ledger = self.lean_ledger;
         r.cache = self.cache.clone();

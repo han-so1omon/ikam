@@ -38,18 +38,24 @@ values for the rest. `Keep::Cut` keeps only the outputs and the values on
 a cut between input dependence sets. With `check`, everything is computed
 again and compared with the exact trace.
 
-Optional records on kernel steps (E670): `steps::eval_steps` keeps a
-stored evaluation's provenance as the kernel's recorded steps (E428, E441)
-instead of the memo's database: one step an op, its function the op's
+Records on kernel steps (E670; the default since E671): `steps::eval_steps`
+keeps a stored evaluation's provenance as the kernel's recorded steps
+(E428, E441) instead of the memo's database: one step an op, its function the op's
 encoding and its arguments the inputs' ids, under the step cache's ref
 for the key (platform and salt included); a `Within` node's step names a
 `within-f64` check step, so `Repo::rerun` gives the kernel's own verdict
 and `Repo::lineage` walks a value back to the inputs.
 `steps::eval_graph_steps` records a whole graph as one step, and
 `steps::check_steps_bounded` is `memo::check_bounded` on steps.
-`steps::Records` picks the memo (the default) or steps, from code or from
-a build spec's `compute.records`, `compute.steps.platform` and
-`compute.steps.salt` keys.
+`steps::Records` picks steps (the default) or the memo, from code or from
+a build spec's `compute.records` (`steps` or `memo`),
+`compute.steps.platform`, `compute.steps.salt`, `compute.steps.batch` and
+`compute.steps.plain_writes` keys. A run's step refs and objects are
+written with one round of syncs (E671, E674), step values skip the
+content planner's search (E672), a repo handle keeps its step lookups
+(E673), each value is hashed where it is encoded (E674), and a whole
+graph's output list is kept by its id, so an exact rerun reads no content
+(E675); E671 to E675 measure each against the memo.
 
 ```
 cargo test

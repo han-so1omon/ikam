@@ -2336,6 +2336,69 @@ impl Store for PackStore {
         Ok(())
     }
 
+    /// E671: every expected value checked first; with the ref log, every
+    /// ref record after the objects and one sync for all; with ref files,
+    /// one sync for the objects, every ref's file written, one round of
+    /// syncs for all of them (`sync_files`), then each renamed into place.
+    fn set_refs(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
+        for (name, expected, _) in refs {
+            check_ref_name(name)?;
+            if self.get_ref(name)? != *expected {
+                return Err(Error::RefConflict(name.clone()));
+            }
+        }
+        if refs.len() < 2 {
+            return (refs.iter()).try_for_each(|(n, e, new)| self.set_ref(n, *e, *new));
+        }
+        if self.opts.ref_log {
+            let marker = ref_marker();
+            for (name, _, new) in refs {
+                let body = ref_body(name, new);
+                let len = body.len() as u32;
+                self.buf.extend_from_slice(marker.as_bytes());
+                self.buf.extend_from_slice(&len.to_le_bytes());
+                self.buf.extend_from_slice(&body);
+                self.buf
+                    .extend_from_slice(&crc(&marker, len, &body).to_le_bytes());
+            }
+            self.flush()?;
+            self.active.sync_data()?;
+            for (name, _, new) in refs {
+                self.log_refs.insert(name.clone(), *new);
+            }
+            return self.maintain();
+        }
+        self.sync()?; // objects first, then the refs that reach them
+        let mut written: Vec<(File, PathBuf, PathBuf)> = Vec::with_capacity(refs.len());
+        let mut moved = 0;
+        let result = (|| {
+            for (name, _, new) in refs {
+                let path = self.root.join("refs").join(name);
+                fs::create_dir_all(path.parent().unwrap())?;
+                let tmp = path.with_file_name(format!(
+                    "{}.lock",
+                    path.file_name().unwrap().to_string_lossy()
+                ));
+                let mut f = File::create(&tmp)?;
+                f.write_all(format!("{new}\n").as_bytes())?;
+                written.push((f, tmp, path));
+            }
+            let files: Vec<&File> = written.iter().map(|(f, _, _)| f).collect();
+            crate::store::sync_files(&self.root, &files)?;
+            for (_, tmp, path) in &written {
+                fs::rename(tmp, path)?;
+                moved += 1;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            for (_, tmp, _) in &written[moved..] {
+                let _ = fs::remove_file(tmp);
+            }
+        }
+        result
+    }
+
     fn refs(&self) -> Result<Vec<(String, Id)>, Error> {
         if self.opts.ref_log {
             return Ok(self.log_refs.iter().map(|(k, v)| (k.clone(), *v)).collect());

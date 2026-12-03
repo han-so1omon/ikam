@@ -443,3 +443,15 @@ is the guide.
 | `backup.keep`, `--keep N` | 0 (all) | forgets all but the newest N snapshots and collects what only the forgotten ones reached; restore then reaches back only N | tests only (E579) |
 | `backup.repack`, `--repack` | off | re-plans the backup's storage after the run, so it can keep an edit against content the source no longer holds; the next run copies back the source plan's pieces the repack dropped (a few hundred bytes in the tests) | repacked once after 40 rounds: 1,513,432 to 804,826 B (kernel src), 838,824 to 641,456 (docs), 12 and 32 s (E579) |
 | `backup.passes`, `--passes N` | 3 | the most copy passes a run makes when its check finds an object missing (the source moved it mid-run) before it fails and records nothing | about 1,200 runs in the concurrent test never needed a third pass; a store hiding an object twice needs 3 (E579) |
+
+## Compute's stored records (E670 to E675)
+
+`ikam_compute::steps::Records`, from code or a YAML build spec (`steps::Records::from_spec`). Steps keep a stored evaluation as the kernel's recorded steps; the memo keeps its own database (E431, E452).
+
+| Setting | Default | Trade | Measured |
+|---|---|---|---|
+| `compute.records` | `steps` (E671; `memo` before) | `memo`: compute's own database, no platform key, no check steps or lineage | steps beat the memo in every phase on `MemStore`, `FsStore` and the `PackStore` ref log, ties aside; on a `PackStore` with ref files, per-node first runs 0.16 to 0.89x (a ref file and directory a step) and every other phase wins (E674, E675) |
+| `compute.steps.platform`, `compute.steps.salt` | `pinned`, empty | part of every step's key: another platform or salt records apart and finds none of the old steps | (E670) |
+| `compute.steps.batch` | on | a run's step refs (and on `FsStore` its objects) are made durable together at its end, so a crash mid-run keeps none of that run's refs; off, each ref is synced as it is filed | per-node first runs on disk 1.1 to 8.7x faster; nothing gained on `MemStore` (E671, E674) |
+| `compute.steps.plain_writes` | on | step values are stored without the planner's search during a run, so more bytes until the cold pass or a repack plans them | per-node first runs on `MemStore` 1.4 to 3.3x faster (E672, E674) |
+| `Repo::step_keep` | 65,536 | memory: each kept lookup holds its ref name and decoded record; 0 keeps none | exact reruns per node 12 to 25x faster than the memo on `MemStore` (E673, E674) |
