@@ -51,6 +51,11 @@
 //! - E569 (off): `render-tools NAME` serves the render tools on NAME's
 //!   `/api/tool/` (as `ikam live --render-tools`): writers draw and edit
 //!   Render chains in the project; readers list a chain's nodes.
+//! - E615 (off): `studio NAME` serves the studio at NAME's `/studio`
+//!   (as `ikam live --studio`): one editor for its pages, fragments and
+//!   graphs. Its edits go through WebDAV, the render tools and
+//!   `POST /api/studio/graph`, so roles apply as they do there; readers
+//!   see it without controls that change anything.
 //! - E584: a Render spec drawn by `render` in a host may name `share:`
 //!   sources (`file:share:SOURCE/SHARE/PATH`): before the call takes the
 //!   project's lock, the host reads each through the project's shares,
@@ -246,6 +251,8 @@ pub struct ProjectConfig {
     /// E583 (`render-hand-edits NAME MODE`): what a draw does with hand
     /// edits to its artifacts (default replace).
     pub hand_edits: crate::render::HandEdits,
+    /// E615 (`studio NAME`, off): the studio is served at `/studio`.
+    pub studio: bool,
     /// E585 (`conns NAME N`, off): connections the project's requests hold
     /// at once.
     pub conns: Option<usize>,
@@ -403,6 +410,7 @@ impl Config {
                         view_specs: false,
                         render_tools: false,
                         hand_edits: crate::render::HandEdits::Replace,
+                        studio: false,
                         conns: None,
                         attribute: false,
                         edit_journal: false,
@@ -495,6 +503,10 @@ impl Config {
                 ["render-tools", name] => {
                     let i = project(&mut projects, name)?;
                     projects[i].render_tools = true;
+                }
+                ["studio", name] => {
+                    let i = project(&mut projects, name)?;
+                    projects[i].studio = true;
                 }
                 ["render-hand-edits", name, mode] => {
                     let i = project(&mut projects, name)?;
@@ -1039,6 +1051,7 @@ impl Host {
             l.view_specs = p.view_specs;
             l.render_tools = p.render_tools;
             l.render_hand_edits = p.hand_edits;
+            l.studio = p.studio;
             l.attribute = p.attribute;
             if p.edit_journal {
                 // E591: commit what a killed host answered and left here.
@@ -4831,7 +4844,11 @@ mod tests {
         ))
         .unwrap();
         assert!(c.projects[0].render_tools && !c.projects[0].view_specs);
+        assert!(!c.projects[0].studio);
         assert_eq!(c.projects[0].hand_edits, crate::render::HandEdits::Replace);
+        let c = Config::parse(&format!("project a st\nuser a owner {owner}\nstudio a\n")).unwrap();
+        assert!(c.projects[0].studio && !c.projects[0].render_tools);
+        assert!(Config::parse(&format!("project a st\nuser a owner {owner}\nstudio b\n")).is_err());
         let c = Config::parse(&format!(
             "project a st\nuser a owner {owner}\nrender-hand-edits a absorb\n"
         ))
@@ -6845,6 +6862,83 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        done(dirs);
+    }
+
+    #[test]
+    fn studio_follows_roles_and_is_off_unless_configured() {
+        let (h, dirs) = host_with("studio", "studio a\n");
+        for p in ["a", "b"] {
+            let mut l = h.projects[p].live.lock().unwrap();
+            let id = l.repo.put_content(b"alpha").unwrap().id;
+            let node = ikam_kernel::Node {
+                label: "a".into(),
+                target: ikam_kernel::Target::Content(ikam_kernel::Arg::Whole(id)),
+                edges: vec![],
+            };
+            let g = l.repo.put_graph(vec![node]).unwrap();
+            l.apply_edits(
+                vec![ikam_kernel::Edit::PutGraph {
+                    path: "notes/g.graph".into(),
+                    id: g,
+                }],
+                "a graph",
+            )
+            .unwrap();
+        }
+        let r = |m: &str, p: &str, who: &str, path: &str, body: &str| {
+            h.handle(req(
+                m,
+                &format!("{p}.example-host"),
+                Some((who, "pw")),
+                path,
+                body.as_bytes(),
+            ))
+        };
+        let text = |r: &Response| String::from_utf8_lossy(&r.body).into_owned();
+        // A reader gets the editor, told it may not write, and its views.
+        let page = r("GET", "a", "a-reader", "/studio", "");
+        assert_eq!(page.status, 200);
+        assert!(text(&page).contains("\"write\":false"), "{}", text(&page));
+        assert!(text(&r("GET", "a", "a-writer", "/studio", "")).contains("\"write\":true"));
+        let g = r(
+            "GET",
+            "a",
+            "a-reader",
+            "/api/studio/graph?path=notes/g.graph",
+            "",
+        );
+        assert_eq!(g.status, 200);
+        assert!(text(&g).contains("alpha"));
+        // A graph edit is a write.
+        let add = r#"{"path":"notes/g.graph","node":"b","text":"beta"}"#;
+        assert_eq!(
+            r("POST", "a", "a-reader", "/api/studio/graph", add).status,
+            403
+        );
+        let w = r("POST", "a", "a-writer", "/api/studio/graph", add);
+        assert_eq!(
+            (w.status, text(&w).as_str()),
+            (200, "added b in notes/g.graph")
+        );
+        // Project b has it off: the page and its calls answer nothing.
+        assert_eq!(r("GET", "b", "b-owner", "/studio", "").status, 404);
+        assert_eq!(
+            r("GET", "b", "b-owner", "/api/studio/project", "").status,
+            404
+        );
+        assert_eq!(
+            r("POST", "b", "b-owner", "/api/studio/graph", add).status,
+            404
+        );
+        let gb = r(
+            "GET",
+            "b",
+            "b-owner",
+            "/api/tool/read?path=notes/g.graph",
+            "",
+        );
+        assert!(!text(&gb).contains("beta"));
         done(dirs);
     }
 

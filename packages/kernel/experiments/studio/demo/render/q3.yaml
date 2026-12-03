@@ -1,0 +1,30 @@
+apiVersion: ikam/v1
+kind: Render
+metadata:
+  name: q3-review
+spec:
+  node:
+    sales: {from: file:data/sales.csv}
+    header: {from: file:data/sales.csv, select: header}
+    north_row: {from: file:data/sales.csv, select: "row:North trail"}
+    intro_md: {from: file:notes/summary.md, select: "lines:1-3"}
+    next_md: {from: file:notes/summary.md, select: "lines:5-9"}
+    why_md: {from: file:notes/summary.md, select: "lines:11-13"}
+    theme: {from: file:design/theme.css}
+    report_design: {from: file:design/report.html}
+    card_design: {from: file:design/card.html}
+    plan_design: {from: file:design/plan.html}
+    intro: {op: md-html, in: [intro_md]}
+    next: {op: md-html, in: [next_md]}
+    why: {op: md-html, in: [why_md]}
+    table: {op: table-html, in: [sales]}
+    chart: {op: svg-bars, with: {label: Site, value: Q3, width: 560, bar: 26, gap: 12}, in: [sales]}
+    total: {op: sum, with: {col: Q3}, in: [sales]}
+    north: {op: field, with: {name: Q3}, in: [header, north_row]}
+    report_page: {op: slots, in: [template=report_design, theme, intro, total, north, chart, table, next]}
+    card_page: {op: slots, in: [template=card_design, theme, north]}
+    plan_page: {op: slots, in: [template=plan_design, theme, next, why]}
+  artifact:
+    review: {node: report_page, to: out/q3-review.html}
+    north_card: {node: card_page, to: out/north-trail-card.html}
+    spring_plan: {node: plan_page, to: out/spring-plan.html}

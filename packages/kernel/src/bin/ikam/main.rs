@@ -27,15 +27,16 @@ mod json;
 mod live;
 mod mcp;
 mod mcpspec;
-mod render;
 mod netcmd;
+mod render;
 mod searchspec;
 mod serve;
 mod servespec;
-mod viewspec;
+mod studio;
 mod text;
 mod tokens;
 mod ui;
+mod viewspec;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -129,7 +130,8 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
        [--max-body BYTES] [--max-store BYTES] [--max-conns N] [--gc-every N]
        [--deferred-sync] [--no-object-templates] [--passage-index] [--keep-on-hangup]
        [--rank-files] [--file-vectors PREFIX] [--edit-journal] [--view-specs]
-       [--render-tools] [--render-hand-edits MODE] [--auth-fails N/m] [--spec FILE]
+       [--render-tools] [--render-hand-edits MODE] [--studio] [--auth-fails N/m]
+       [--spec FILE]
                                    run REF (default main) as a live filesystem:
                                    WebDAV at http://127.0.0.1:PORT/dav/ (mount it
                                    in Finder: Go > Connect to Server), a web page
@@ -182,6 +184,12 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    --render-tools serves the render tools at
                                    /api/tool/ (as `mcp --render-tools`; E569,
                                    off); --render-hand-edits as for mcp.
+                                   --studio serves an editor for the project's
+                                   pages, fragments and graphs at /studio: pages
+                                   drawn live at device widths, words edited in
+                                   place and traced to their source, colours and
+                                   sizes as knobs, any graph as a diagram (E615,
+                                   off; chain edits need --render-tools).
                                    --auth-fails N/m (needs IKAM_AUTH) lets each
                                    user name fail its password N times, then once
                                    each minute/N; past that it waits (429), the
@@ -1328,6 +1336,9 @@ fn live_cmd(
     args.retain(|a| a != "--render-tools");
     let render_tools = args.len() != before;
     let hand_edits = render::HandEdits::take(&mut args)?.unwrap_or_default();
+    let before = args.len();
+    args.retain(|a| a != "--studio");
+    let studio = args.len() != before;
     let rank = mcp::RankFlags::take(&mut args)?;
     let before = args.len();
     args.retain(|a| a != "--public");
@@ -1383,6 +1394,7 @@ fn live_cmd(
     l.view_specs = view_specs;
     l.render_tools = render_tools;
     l.render_hand_edits = hand_edits;
+    l.studio = studio;
     if llm && !ask::key_available() {
         say!("--llm: ANTHROPIC_API_KEY is not set; questions will show sources only");
     }
