@@ -1,0 +1,252 @@
+//! Stored evaluation on kernel steps (E670): the same output ids as the
+//! memo, reruns that hit, checks the kernel judges, bounds as check
+//! steps, platforms and salts in the key, lineage back to the inputs,
+//! records kept through gc, and the choice read from a build spec.
+
+use std::collections::BTreeMap;
+
+use ikam_compute::Tensor;
+use ikam_compute::bounds::Verdict;
+use ikam_compute::eval::{Arith, Env, eval};
+use ikam_compute::grad::grad;
+use ikam_compute::ir::{Graph, Op};
+use ikam_compute::memo::{check_bounded, eval_graph_stored, eval_stored};
+use ikam_compute::steps::{
+    Records, StepOptions, check_steps_bounded, eval_graph_recorded, eval_graph_steps, eval_recorded, eval_steps,
+};
+use ikam_compute::Error;
+use ikam_kernel::stepcache::{StepKey, StepKind};
+use ikam_kernel::step::Found;
+use ikam_kernel::{Arg, Id, MemStore, Repo, Store, func};
+
+fn rod(n: usize) -> (Graph, Env) {
+    let mut g = Graph::new();
+    let phi = g.input("phi");
+    let load = g.input("load");
+    let zero = g.konst(Tensor::vector(vec![0.0]));
+    let prev = g.slice(phi, 0, n - 1);
+    let sh = g.concat(&[zero, prev]);
+    let d = g.sub(phi, sh);
+    let dd = g.mul(d, d);
+    let bend = g.sum(dd);
+    let s = g.unary(Op::Sin, phi);
+    let ys = g.sum(s);
+    let wp = g.mul(load, ys);
+    let e = g.sub(bend, wp);
+    let shapes = BTreeMap::from([("phi".into(), vec![n]), ("load".into(), vec![])]);
+    let gg = grad(&g, &shapes, e, &["phi"]).unwrap();
+    let env = Env::from([
+        ("phi".into(), Tensor::vector((0..n).map(|i| 0.01 * i as f64).collect())),
+        ("load".into(), Tensor::scalar(0.7)),
+    ]);
+    (gg, env)
+}
+
+fn ids_of(ts: &[Tensor]) -> Vec<Id> {
+    ts.iter().map(|t| Id::of_content(&t.encode())).collect()
+}
+
+/// A sum whose order decides its bits (as tests/bounds.rs's).
+fn cancelling(n: usize) -> Tensor {
+    let mut s = 409u64;
+    let mut unit = || {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((s >> 11) as f64) / ((1u64 << 52) as f64) - 1.0
+    };
+    Tensor::vector(
+        (0..n)
+            .map(|i| {
+                let x = 10.0 * unit();
+                match i % 4 {
+                    0 => 1e10 * (1.0 + x * 1e-4),
+                    2 => -1e10 * (1.0 + x * 1e-4),
+                    _ => x,
+                }
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn steps_give_the_memos_ids_and_reruns_hit() {
+    let (g, env) = rod(40);
+    let want = ids_of(&eval(&g, &env).unwrap());
+    let ops = g.nodes.iter().filter(|n| !matches!(n.op, Op::Input(_))).count();
+    let mut repo = Repo::new(MemStore::default());
+    let db = repo.db_empty().unwrap();
+    let (memo_ids, _, ms) = eval_stored(&mut repo, &db, &g, &env, false).unwrap();
+    let o = StepOptions::default();
+    let (ids, s1) = eval_steps(&mut repo, &g, &env, false, &o).unwrap();
+    assert_eq!((&ids, &memo_ids), (&want, &want));
+    // The memo writes its records after the graph, so an op repeated
+    // inside it misses twice; a step is filed at once and the repeat hits.
+    assert_eq!((ms.misses, s1.misses + s1.hits), (ops, ops));
+    assert!(s1.misses < ops);
+    let (ids2, s2) = eval_steps(&mut repo, &g, &env, false, &o).unwrap();
+    assert_eq!((ids2, s2.misses, s2.hits), (want.clone(), 0, ops));
+    // A check reruns every op and the kernel finds the same bits.
+    let (ids3, s3) = eval_steps(&mut repo, &g, &env, true, &o).unwrap();
+    assert_eq!((ids3, s3.misses, s3.hits), (want.clone(), 0, ops));
+    // The whole graph as one step.
+    let gid = g.put(&mut repo).unwrap();
+    let (gids, hit) = eval_graph_steps(&mut repo, &g, &gid, &env, false, &o).unwrap();
+    assert_eq!((gids, hit), (want.clone(), false));
+    let (gids, hit) = eval_graph_steps(&mut repo, &g, &gid, &env, false, &o).unwrap();
+    assert_eq!((gids, hit), (want.clone(), true));
+    let (gids, hit) = eval_graph_steps(&mut repo, &g, &gid, &env, true, &o).unwrap();
+    assert_eq!((gids, hit), (want.clone(), true));
+    let db = repo.db_empty().unwrap();
+    let (mids, _, _) = eval_graph_stored(&mut repo, &db, &g, &gid, &env, false).unwrap();
+    assert_eq!(mids, want);
+    assert!(repo.fsck().unwrap().is_empty());
+}
+
+#[test]
+fn a_check_refuses_a_record_with_other_bits() {
+    let mut g = Graph::new();
+    let x = g.input("x");
+    let e = g.unary(Op::Exp, x);
+    let s = g.sum(e);
+    g.outputs = vec![s];
+    let env = Env::from([("x".into(), Tensor::vector(vec![0.5, 1.5]))]);
+    let mut repo = Repo::new(MemStore::default());
+    // File a wrong value for `exp` before the first run: the function of
+    // an op's step is its encoding, behind a fixed header.
+    let xid = repo.put_content(&env["x"].encode()).unwrap().id;
+    let fbytes = [b"ikam-compute op 1\n".as_slice(), &Op::Exp.encode()].concat();
+    let fid = repo.put_content(&fbytes).unwrap().id;
+    let key = StepKey::new(fid, vec![Arg::Whole(xid)], StepKind::Recorded, "pinned");
+    let wrong = Tensor::vector(vec![1.0, 2.0]).encode();
+    repo.step_cached(&key, None, Some(&mut || Ok(wrong.clone()))).unwrap();
+    let o = StepOptions::default();
+    // A plain run trusts the record; a check reruns it and refuses.
+    let (ids, s) = eval_steps(&mut repo, &g, &env, false, &o).unwrap();
+    assert_eq!(s.hits, 1);
+    assert_ne!(ids, ids_of(&eval(&g, &env).unwrap()));
+    match eval_steps(&mut repo, &g, &env, true, &o) {
+        Err(Error::Nondeterministic { recorded, .. }) => assert_eq!(recorded, Id::of_content(&wrong)),
+        other => panic!("expected nondeterminism, got {other:?}"),
+    }
+}
+
+#[test]
+fn platform_and_salt_are_part_of_the_key() {
+    let (g, env) = rod(10);
+    let ops = g.nodes.iter().filter(|n| !matches!(n.op, Op::Input(_))).count();
+    let mut repo = Repo::new(MemStore::default());
+    let a = StepOptions::default();
+    let b = StepOptions { platform: "other".into(), ..StepOptions::default() };
+    let c = StepOptions { salt: "v2".into(), ..StepOptions::default() };
+    let first = eval_steps(&mut repo, &g, &env, false, &a).unwrap().1.misses;
+    assert!(first > 0);
+    assert_eq!(eval_steps(&mut repo, &g, &env, false, &b).unwrap().1.misses, first);
+    assert_eq!(eval_steps(&mut repo, &g, &env, false, &c).unwrap().1.misses, first);
+    for o in [&a, &b, &c] {
+        assert_eq!(eval_steps(&mut repo, &g, &env, false, o).unwrap().1.hits, ops);
+    }
+}
+
+#[test]
+fn bounds_are_check_steps_and_agree_with_the_memo() {
+    let env = Env::from([("x".into(), cancelling(1000))]);
+    for (ulp, want) in [(u64::MAX, Verdict::Within), (0, Verdict::Outside)] {
+        let mut g = Graph::new();
+        let xi = g.input("x");
+        let s = g.sum(xi);
+        let b = g.within(s, ulp, 0.0, 0.0, false);
+        let e = g.unary(Op::Exp, b);
+        let b2 = g.within(e, 0, f64::INFINITY, 0.0, false);
+        g.outputs = vec![b2];
+        let mut repo = Repo::new(MemStore::default());
+        let db = repo.db_empty().unwrap();
+        let (_, db, _) = eval_stored(&mut repo, &db, &g, &env, false).unwrap();
+        let memo = check_bounded(&repo, &db, &g, &env, Arith::Host).unwrap();
+        let o = StepOptions::default();
+        let (ids, _) = eval_steps(&mut repo, &g, &env, false, &o).unwrap();
+        // The bound's step names a within-f64 check step.
+        let runs = repo.step_records(&ids[0]).unwrap();
+        let check = runs[0].1.check.as_ref().expect("a check step");
+        assert_eq!(check.func, func::within_f64());
+        let spec = String::from_utf8(repo.read_content(&check.args[0].id()).unwrap()).unwrap();
+        assert_eq!(spec, "skip=6 ulp=0 abs=inf rel=0e0");
+        let r = check_steps_bounded(&mut repo, &g, &env, Arith::Host, &o).unwrap();
+        assert_eq!(r.report, memo);
+        assert_eq!(r.report.bounds[0].verdict, want);
+        // The kernel's verdict on the moved sum agrees with compute's.
+        let (node, rerun) = &r.reruns[0];
+        assert_eq!(*node, 2);
+        assert_eq!(rerun.within, Some(want == Verdict::Within));
+        let text = String::from_utf8(repo.read_content(&rerun.verdict.unwrap()).unwrap()).unwrap();
+        assert!(text.starts_with(if want == Verdict::Within { "within" } else { "outside" }), "{text}");
+        // Pinned, nothing moved: no rerun, nothing judged against.
+        let r = check_steps_bounded(&mut repo, &g, &env, Arith::Pinned, &o).unwrap();
+        assert!(r.report.same() && r.reruns.is_empty());
+    }
+    // Without a bound, a moved value is refused as by the memo.
+    let mut g = Graph::new();
+    let xi = g.input("x");
+    let s = g.sum(xi);
+    g.outputs = vec![s];
+    let mut repo = Repo::new(MemStore::default());
+    let o = StepOptions::default();
+    assert!(matches!(check_steps_bounded(&mut repo, &g, &env, Arith::Pinned, &o), Err(Error::NotRecorded(_))));
+    eval_steps(&mut repo, &g, &env, false, &o).unwrap();
+    assert!(matches!(
+        check_steps_bounded(&mut repo, &g, &env, Arith::Host, &o),
+        Err(Error::Nondeterministic { .. })
+    ));
+}
+
+#[test]
+fn lineage_walks_back_to_the_inputs_and_gc_keeps_the_records() {
+    let (g, env) = rod(8);
+    let mut repo = Repo::new(MemStore::default());
+    let o = StepOptions::default();
+    let (ids, _) = eval_steps(&mut repo, &g, &env, false, &o).unwrap();
+    let lin = repo.lineage(&ids[0]).unwrap();
+    assert!(lin.missing.is_empty());
+    assert!(lin.recorded().count() > 5);
+    let inputs = [Id::of_content(&env["phi"].encode()), Id::of_content(&env["load"].encode())];
+    let leaves: Vec<Id> = lin.nodes.iter().filter(|(_, f)| f.is_empty()).map(|(id, _)| *id).collect();
+    assert!(inputs.iter().all(|i| leaves.contains(i)), "inputs are leaves of the walk");
+    assert!(lin.recorded().all(|(_, f)| matches!(f, Found::Recorded { .. })));
+    // No commit names anything, yet the step refs keep every record.
+    repo.gc().unwrap();
+    assert!(repo.fsck().unwrap().is_empty());
+    let (again, s) = eval_steps(&mut repo, &g, &env, false, &o).unwrap();
+    assert_eq!((again, s.misses), (ids, 0));
+}
+
+#[test]
+fn records_come_from_a_build_spec() {
+    let head = "apiVersion: ikam/v1\nkind: Build\n";
+    assert_eq!(Records::from_spec(&format!("{head}spec: {{}}\n")).unwrap(), Records::Memo);
+    assert_eq!(Records::from_spec(&format!("{head}spec:\n  compute.records: memo\n")).unwrap(), Records::Memo);
+    let steps = Records::from_spec(&format!(
+        "{head}spec:\n  compute:\n    records: steps\n    steps:\n      platform: m3-pro\n      salt: \"2\"\n"
+    ))
+    .unwrap();
+    assert_eq!(steps, Records::Steps(StepOptions { platform: "m3-pro".into(), salt: "2".into() }));
+    assert_eq!(
+        Records::from_spec(&format!("{head}spec:\n  compute.records: steps\n")).unwrap(),
+        Records::Steps(StepOptions::default())
+    );
+    assert!(Records::from_spec(&format!("{head}spec:\n  compute.records: wal\n")).is_err());
+    assert!(Records::from_spec(&format!("{head}spec:\n  compute.memo: 1\n")).is_err());
+    // Either choice evaluates to the same ids through one call.
+    let (g, env) = rod(6);
+    let want = ids_of(&eval(&g, &env).unwrap());
+    for records in [Records::Memo, steps] {
+        let mut repo = Repo::new(MemStore::default());
+        let db = repo.db_empty().unwrap();
+        let (ids, db2, s) = eval_recorded(&mut repo, &db, &g, &env, false, &records).unwrap();
+        assert_eq!(ids, want);
+        assert!(s.misses > 0);
+        // Steps keep no database.
+        assert_eq!(db2 == db, records != Records::Memo);
+        let gid = g.put(&mut repo).unwrap();
+        let (gids, _, hit) = eval_graph_recorded(&mut repo, &db, &g, &gid, &env, false, &records).unwrap();
+        assert_eq!((gids, hit), (want.clone(), false));
+        assert!(repo.store().refs().unwrap().iter().any(|(n, _)| n.starts_with("steps/")) == (records != Records::Memo));
+    }
+}

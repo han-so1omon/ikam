@@ -12148,3 +12148,171 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Costs and limits: as E592, anyone who knows a user name can keep it paused by failing on purpose, and the owner then gets 429 too; on `live --public` guests still read meanwhile. Names are counted per server process, in memory, so a restart forgets them. Counting is by name, not by client address, so guesses at many names from one client are each allowed N per unit.
 - Not done: a pause by client address (behind a proxy such as Tailscale Serve or Funnel every client has the proxy's address); a growing pause after repeated pauses; a slower password hash.
 - Run: `cargo test --bin ikam -- failed_sign_ins fails_keep live_counts db_serve_counts a_spec_sets`; with release builds of main and this branch, from `packages/kernel`: `python3 -I experiments/auth-fails/guess_probe.py IKAM_BIN WORK 3`, then the same with `--auth-fails 10/m`, then with `spec`.
+
+### E670 compute-steps (compute's stored records as kernel steps instead of its own memo log)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / main 8bee982
+- Question: compute's stored evaluation (E431's `memo::eval_stored`, a record per node, and E452's `memo::eval_graph_stored`, a record per graph) logs `value = op(argument ids)` in a database of its own and checks reruns with its own code (E442's `check_bounded`). The kernel already has a platform-keyed step cache whose recorded steps are rerun and judged by check steps, with lineage back to the inputs (E428, E441, E443). Can compute file its records as kernel steps, as an option, and what does that cost in time, bytes and upkeep on each store, against today's memo?
+- Hypothesis: steps give the same ids and verdicts at no loss on `MemStore`, and bring a platform key, check steps and lineage the memo lacks; a ref per result may cost on disk stores, where each ref is synced.
+- Change (an option, off by default: `memo` is unchanged and stays the default):
+  1. `packages/compute/src/steps.rs`. `eval_steps`: one recorded step an op, whose function is the op's encoding stored as content (a constant's value and a slice's bounds are part of it), whose arguments are the argument values' ids, and whose platform and salt come from `StepOptions` (default `pinned`, since compute's arithmetic gives the same bits everywhere, and an empty salt; a new salt disowns every earlier result). `eval_graph_steps`: one step for a whole graph, function the graph's id, arguments its inputs in name order, output the list of output ids. `check_steps_bounded`: a rerun against the steps in which nodes no bound covers must give the same bits (else `Nondeterministic`, as E442) and an `Op::Within` node that moved is rerun through `Repo::rerun` with a `within-f64` check step, so its verdict is a stored derivation; the report is E442's `Report`. `Records` (`Memo`, the default, or `Steps(StepOptions)`) with `eval_recorded` and `eval_graph_recorded` chooses between the two from code, and `Records::from_spec` from a YAML build spec (E510): `compute.records` (`memo` or `steps`), `compute.steps.platform`, `compute.steps.salt`; unknown keys are refused.
+  2. Kernel: `within-f64` takes `skip=N`: the first N bytes (a tensor's shape header) must be equal and the rest is read as f64 values. Without it nothing changes.
+  3. `tests/steps.rs`, the kernel's `within_skips_an_equal_header`, `examples/e670_steps.rs`; E458's workloads moved to `examples/common/workloads.rs` for both examples (E458's output is unchanged); README.
+- Method (`examples/e670_steps.rs`; Linux cloud, 4 CPUs; median of 3 repetitions, and a second full pass gave the same pattern). E458's workloads (a loaded rod's gradient at n = 100 and 1,000, its Hessian-vector graph, the damped chain unrolled 1,000 steps into 25,011 nodes, a matrix stage, a mixed gradient), each a first run, an exact rerun, a checked rerun (`check` true) and a sweep in which one input changes a run, by four methods: memo per node (`eval_stored`), memo whole graph (`eval_graph_stored`), steps per node (`eval_steps`), steps whole graph (`eval_graph_steps`). Every method's output ids equal plain `eval`'s, and an exact rerun computes nothing (both asserted). The memo's database is committed (`db_commit`) after each run that adds records, so both keep their results across a restart. Stores: `MemStore` with default and with plain hot writes (E458); `FsStore`; `PackStore` with `db serve --packs`'s options (lazy checkpoint, filters, no ref log), the live configuration; and `PackStore` with the ref log as well (E172). Bytes on `MemStore` are the stored objects' lengths plus each ref's name and 32; on disk, the directory's growth. On disk the chain ran its last window only, without memo per node (hours there, as in E458). Bounded checks: E442's chain (`examples/float_bounds.rs`) with its sine forcing, unrolled 1,000 steps, three layouts of bounds, each recorded, checked exactly, and checked with bounds under pinned and under host arithmetic.
+
+- Results, a sweep run after one input changes, `MemStore`, default writes (us):
+
+| workload (nodes) | ops computed | memo per node | memo whole graph | steps per node | steps whole graph | steps vs memo, per node | steps vs memo, whole graph |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 9 | 14563 | 746 | 310 | 45 | 47x | 17x |
+| rod gradient n=100, phi sweep (37) | 24 | 32938 | 1238 | 917 | 64 | 36x | 19x |
+| rod HVP n=100, v sweep (75) | 31 | 40549 | 1175 | 995 | 54 | 41x | 22x |
+| rod gradient n=1000, load sweep (37) | 9 | 10741 | 956 | 666 | 159 | 16x | 6.0x |
+| rod gradient n=1000, phi sweep (37) | 24 | 38427 | 1610 | 3036 | 327 | 13x | 4.9x |
+| rod HVP n=1000, v sweep (75) | 31 | 55473 | 1392 | 3271 | 271 | 17x | 5.1x |
+| chain 1,000 steps, last window sweep (25011) | 1,889 | 3592061 | 3827 | 125851 | 3224 | 29x | 1.2x |
+| chain 1,000 steps, middle window sweep (25011) | 8,689 | 5443246 | 3945 | 314079 | 3511 | 17x | 1.1x |
+| chain 1,000 steps, first window sweep (25011) | 17,189 | 15745097 | 3988 | 533838 | 4205 | 29x | 0.9x |
+| matrix stage n=128, scale sweep (9) | 3 | 6962 | 7098 | 4582 | 6265 | 1.5x | 1.1x |
+| matrix stage n=128, matrix sweep (9) | 7 | 22933 | 8496 | 17620 | 7378 | 1.3x | 1.2x |
+| mixed gradient, k sweep (101) | 30 | 52027 | 1170 | 845 | 42 | 62x | 28x |
+
+- The same with plain hot writes:
+
+| workload (nodes) | ops computed | memo per node | memo whole graph | steps per node | steps whole graph | steps vs memo, per node | steps vs memo, whole graph |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 9 | 1981 | 283 | 267 | 34 | 7.4x | 8.3x |
+| rod gradient n=100, phi sweep (37) | 24 | 3580 | 299 | 565 | 44 | 6.3x | 6.8x |
+| rod HVP n=100, v sweep (75) | 31 | 5608 | 296 | 752 | 40 | 7.5x | 7.4x |
+| rod gradient n=1000, load sweep (37) | 9 | 2135 | 347 | 412 | 95 | 5.2x | 3.7x |
+| rod gradient n=1000, phi sweep (37) | 24 | 4167 | 396 | 973 | 144 | 4.3x | 2.8x |
+| rod HVP n=1000, v sweep (75) | 31 | 6010 | 350 | 1146 | 117 | 5.2x | 3.0x |
+| chain 1,000 steps, last window sweep (25011) | 1,889 | 1165424 | 3623 | 109352 | 3500 | 11x | 1.0x |
+| chain 1,000 steps, middle window sweep (25011) | 8,689 | 1575505 | 3221 | 271782 | 3272 | 5.8x | 1.0x |
+| chain 1,000 steps, first window sweep (25011) | 17,189 | 1844995 | 3285 | 481323 | 3024 | 3.8x | 1.1x |
+| matrix stage n=128, scale sweep (9) | 3 | 2085 | 6550 | 1598 | 6277 | 1.3x | 1.0x |
+| matrix stage n=128, matrix sweep (9) | 7 | 9671 | 6024 | 8618 | 6395 | 1.1x | 0.9x |
+| mixed gradient, k sweep (101) | 30 | 6222 | 291 | 802 | 37 | 7.8x | 7.9x |
+
+- `FsStore` (us; the chain is below):
+
+| workload (nodes) | ops computed | memo per node | memo whole graph | steps per node | steps whole graph | steps vs memo, per node | steps vs memo, whole graph |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 9 | 62465 | 21677 | 29758 | 5948 | 2.1x | 3.6x |
+| rod gradient n=100, phi sweep (37) | 24 | 158361 | 23837 | 67526 | 7170 | 2.3x | 3.3x |
+| rod HVP n=100, v sweep (75) | 31 | 191611 | 12864 | 81685 | 5227 | 2.3x | 2.5x |
+| rod gradient n=1000, load sweep (37) | 9 | 77715 | 23794 | 31184 | 6581 | 2.5x | 3.6x |
+| rod gradient n=1000, phi sweep (37) | 24 | 170645 | 22977 | 75951 | 7156 | 2.2x | 3.2x |
+| rod HVP n=1000, v sweep (75) | 31 | 210682 | 20014 | 96898 | 5570 | 2.2x | 3.6x |
+| matrix stage n=128, scale sweep (9) | 3 | 40239 | 29853 | 19636 | 13508 | 2.0x | 2.2x |
+| matrix stage n=128, matrix sweep (9) | 7 | 74975 | 30279 | 51830 | 13278 | 1.4x | 2.3x |
+| mixed gradient, k sweep (101) | 30 | 205934 | 21082 | 98635 | 3730 | 2.1x | 5.7x |
+
+- `PackStore` with `db serve --packs`'s options (lazy checkpoint, filters, no ref log): the live configuration (us):
+
+| workload (nodes) | ops computed | memo per node | memo whole graph | steps per node | steps whole graph | steps vs memo, per node | steps vs memo, whole graph |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 9 | 16884 | 1944 | 14286 | 694 | 1.2x | 2.8x |
+| rod gradient n=100, phi sweep (37) | 24 | 37466 | 3262 | 40883 | 874 | 0.9x | 3.7x |
+| rod HVP n=100, v sweep (75) | 31 | 48013 | 2057 | 50195 | 785 | 1.0x | 2.6x |
+| rod gradient n=1000, load sweep (37) | 9 | 13833 | 2707 | 15847 | 1627 | 0.9x | 1.7x |
+| rod gradient n=1000, phi sweep (37) | 24 | 40289 | 2995 | 43931 | 1531 | 0.9x | 2.0x |
+| rod HVP n=1000, v sweep (75) | 31 | 54653 | 2980 | 51781 | 1217 | 1.1x | 2.4x |
+| matrix stage n=128, scale sweep (9) | 3 | 8892 | 8664 | 10361 | 8314 | 0.9x | 1.0x |
+| matrix stage n=128, matrix sweep (9) | 7 | 24969 | 10194 | 29924 | 9467 | 0.8x | 1.1x |
+| mixed gradient, k sweep (101) | 30 | 57247 | 2253 | 48454 | 780 | 1.2x | 2.9x |
+
+- `PackStore` with the ref log on as well (E172) (us):
+
+| workload (nodes) | ops computed | memo per node | memo whole graph | steps per node | steps whole graph | steps vs memo, per node | steps vs memo, whole graph |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 9 | 14643 | 1204 | 1985 | 229 | 7.4x | 5.3x |
+| rod gradient n=100, phi sweep (37) | 24 | 34276 | 1906 | 5548 | 292 | 6.2x | 6.5x |
+| rod HVP n=100, v sweep (75) | 31 | 45876 | 1837 | 6063 | 216 | 7.6x | 8.5x |
+| rod gradient n=1000, load sweep (37) | 9 | 13704 | 1530 | 2626 | 508 | 5.2x | 3.0x |
+| rod gradient n=1000, phi sweep (37) | 24 | 36716 | 2381 | 8610 | 643 | 4.3x | 3.7x |
+| rod HVP n=1000, v sweep (75) | 31 | 53587 | 2059 | 10995 | 648 | 4.9x | 3.2x |
+| matrix stage n=128, scale sweep (9) | 3 | 7942 | 7366 | 6570 | 6867 | 1.2x | 1.1x |
+| matrix stage n=128, matrix sweep (9) | 7 | 26616 | 9400 | 22222 | 8028 | 1.2x | 1.2x |
+| mixed gradient, k sweep (101) | 30 | 55605 | 1739 | 6416 | 206 | 8.7x | 8.4x |
+
+- First run, exact rerun and checked rerun (`check`), `MemStore`, default writes (us):
+
+| workload | first run: memo node / memo whole / steps node / steps whole | exact rerun: same order | checked rerun: same order |
+| --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 1,616 / 227 / 1,164 / 70 | 559 / 8 / 110 / 9 | 588 / 12 / 190 / 13 |
+| rod gradient n=100, phi sweep (37) | 1,522 / 189 / 1,210 / 87 | 558 / 8 / 109 / 10 | 634 / 12 / 170 / 13 |
+| rod HVP n=100, v sweep (75) | 3,310 / 191 / 2,360 / 101 | 1,454 / 9 / 229 / 11 | 1,566 / 16 / 325 / 19 |
+| rod gradient n=1000, load sweep (37) | 2,658 / 325 / 2,718 / 218 | 540 / 11 / 109 / 13 | 642 / 30 / 288 / 32 |
+| rod gradient n=1000, phi sweep (37) | 4,486 / 514 / 3,319 / 340 | 571 / 14 / 124 / 16 | 737 / 34 / 320 / 38 |
+| rod HVP n=1000, v sweep (75) | 8,916 / 886 / 8,199 / 426 | 1,328 / 28 / 256 / 21 | 1,604 / 87 / 639 / 56 |
+| chain 1,000 steps, last window sweep (25011) | 1,268,370 / 3,681 / 491,334 / 3,203 | 1,173,236 / 85 / 93,640 / 98 | 1,112,451 / 3,106 / 141,090 / 3,030 |
+| chain 1,000 steps, middle window sweep (25011) | 1,063,192 / 3,939 / 505,856 / 3,755 | 1,110,195 / 93 / 92,721 / 105 | 1,120,212 / 3,479 / 142,492 / 3,230 |
+| chain 1,000 steps, first window sweep (25011) | 1,140,993 / 3,716 / 486,560 / 4,000 | 1,093,853 / 87 / 95,375 / 113 | 1,144,924 / 3,329 / 146,857 / 3,952 |
+| matrix stage n=128, scale sweep (9) | 17,534 / 7,810 / 17,001 / 7,691 | 117 / 68 / 115 / 75 | 6,913 / 6,225 / 6,919 / 6,620 |
+| matrix stage n=128, matrix sweep (9) | 16,772 / 7,684 / 17,314 / 7,685 | 109 / 77 / 112 / 80 | 6,286 / 6,136 / 6,905 / 6,448 |
+| mixed gradient, k sweep (101) | 3,096 / 168 / 1,844 / 74 | 1,961 / 9 / 306 / 12 | 2,043 / 22 / 420 / 22 |
+
+- The same on `PackStore` (live options):
+
+| workload | first run: memo node / memo whole / steps node / steps whole | exact rerun: same order | checked rerun: same order |
+| --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 2,690 / 1,107 / 50,426 / 2,058 | 616 / 22 / 286 / 47 | 640 / 18 / 373 / 39 |
+| rod gradient n=100, phi sweep (37) | 3,025 / 2,751 / 58,441 / 1,797 | 624 / 30 / 285 / 56 | 654 / 24 / 310 / 34 |
+| rod HVP n=100, v sweep (75) | 4,669 / 1,350 / 56,762 / 1,165 | 1,599 / 19 / 550 / 33 | 1,579 / 23 / 544 / 33 |
+| rod gradient n=1000, load sweep (37) | 4,902 / 1,572 / 59,345 / 2,195 | 641 / 34 / 315 / 41 | 802 / 63 / 418 / 57 |
+| rod gradient n=1000, phi sweep (37) | 5,757 / 2,383 / 54,933 / 2,032 | 681 / 47 / 288 / 41 | 840 / 76 / 370 / 62 |
+| rod HVP n=1000, v sweep (75) | 9,920 / 2,246 / 81,508 / 1,812 | 1,383 / 42 / 591 / 69 | 1,644 / 106 / 907 / 125 |
+| matrix stage n=128, scale sweep (9) | 19,002 / 9,338 / 32,083 / 10,192 | 153 / 95 / 158 / 138 | 6,035 / 6,064 / 6,751 / 6,237 |
+| matrix stage n=128, matrix sweep (9) | 21,271 / 8,905 / 26,808 / 11,846 | 168 / 117 / 159 / 152 | 6,485 / 6,240 / 6,241 / 6,916 |
+| mixed gradient, k sweep (101) | 4,362 / 1,578 / 92,956 / 1,367 | 2,011 / 33 / 799 / 40 | 1,999 / 34 / 924 / 45 |
+
+- Store growth and upkeep (bytes on `MemStore`; on `FsStore` the memo's bytes are the same and the steps' 0 to 13% fewer):
+
+| workload | store bytes a sweep run: memo node / memo whole / steps node / steps whole | refs a sweep run adds, steps per node | gc ms after the sweep, `MemStore`: memo node / steps node | gc ms, `FsStore`: memo node / steps node | list refs ms, `FsStore`, steps per node |
+| --- | --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 18,363 / 3,610 / 5,040 / 1,159 | 9 | 38 / 2 | 169 / 27 | 2.9 |
+| rod gradient n=100, phi sweep (37) | 44,042 / 4,324 / 12,605 / 1,706 | 24 | 92 / 4 | 343 / 57 | 8.7 |
+| rod HVP n=100, v sweep (75) | 56,315 / 3,705 / 14,294 / 1,162 | 31 | 109 / 5 | 340 / 75 | 12.2 |
+| rod gradient n=1000, load sweep (37) | 35,557 / 8,816 / 21,448 / 6,275 | 9 | 34 / 2 | 151 / 26 | 3.1 |
+| rod gradient n=1000, phi sweep (37) | 80,724 / 13,670 / 47,720 / 11,133 | 24 | 103 / 5 | 336 / 62 | 9.0 |
+| rod HVP n=1000, v sweep (75) | 90,254 / 7,883 / 47,294 / 5,426 | 31 | 124 / 6 | 417 / 74 | 11.8 |
+| chain 1,000 steps, last window sweep (25011) | 1,718,552 / 1,676 / 661,085 / 527 | 1,889 | 545 / 188 | (below) | (below) |
+| chain 1,000 steps, middle window sweep (25011) | 5,863,958 / 1,680 / 3,066,685 / 530 | 8,689 | 1369 / 538 | (below) | (below) |
+| chain 1,000 steps, first window sweep (25011) | 10,796,879 / 1,745 / 6,072,980 / 527 | 17,189 | 2424 / 1008 | (below) | (below) |
+| matrix stage n=128, scale sweep (9) | 244,601 / 2,198 / 240,732 / 354 | 3 | 4 / 1 | 32 / 8 | 0.5 |
+| matrix stage n=128, matrix sweep (9) | 501,202 / 6,754 / 494,732 / 4,833 | 7 | 7 / 2 | 51 / 14 | 1.1 |
+| mixed gradient, k sweep (101) | 52,172 / 3,163 / 10,099 / 618 | 30 | 128 / 6 | 449 / 73 | 11.6 |
+
+- The chain's last window on disk, memo whole graph / steps per node / steps whole graph (ms; one repetition):
+
+| store | first run | a sweep run | bytes a sweep run | list refs after the sweep | gc after the sweep |
+| --- | --- | --- | --- | --- | --- |
+| `FsStore` | 18.2 / 23,977 / 10.0 | 20.0 / 2,436 / 8.7 | 1,676 / 577,969 / 483 | 0.0 / 361 / 0.1 | 166 / 1,777 / 158 |
+| `PackStore`, live options | 9.0 / 15,995 / 23.6 | 5.1 / 1,459 / 4.8 | 2,396 / 721,209 / 643 | 0.0 / 240 / 0.0 | 7 / 672 / 6 |
+| `PackStore`, ref log | 4.6 / 4,343 / 4.5 | 3.4 / 503 / 3.4 | 2,483 / 883,663 / 729 | 0.0 / 3.6 / 0.0 | 6 / 412 / 6 |
+
+- Bounded checks, the chain unrolled 1,000 steps (`MemStore`, ms):
+
+| bounds | records | nodes | record | exact check | bounded, pinned | bounded, host | verdicts (same / within / outside) | kernel reruns (agree) | bytes the host check adds |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| per step, predicted x 1 | memo per node | 25001 | 1174.3 | 1073.3 | 913.8 | 974.4 | 217 / 783 / 0 | - | 0 |
+| per step, predicted x 1 | steps per node | 25001 | 523.2 | 158.8 | 116.4 | 160.7 | 217 / 783 / 0 | 783 (783) | 296153 |
+| final only, predicted x 1 | memo per node | 24002 | 1181.6 | 986.5 | 1005.5 | 1044.9 | 0 / 1 / 0 | - | 0 |
+| final only, predicted x 1 | steps per node | 24002 | 475.8 | 150.9 | 104.8 | 99.8 | 0 / 1 / 0 | 1 (1) | 379 |
+| final only, abs 1e-12 | memo per node | 24002 | 1199.6 | 981.6 | 997.8 | 1030.6 | 0 / 1 / 0 | - | 0 |
+| final only, abs 1e-12 | steps per node | 24002 | 503.7 | 149.9 | 106.3 | 111.0 | 0 / 1 / 0 | 1 (1) | 379 |
+
+- Findings:
+  1. Same answers. Every method gives plain `eval`'s ids; the bounded reports equal the memo's on all three layouts, and the kernel's `within-f64` verdict agrees with compute's on every bound that moved (783 of 783, 1 of 1, 1 of 1).
+  2. Per node, on `MemStore`: steps are 13 to 62x faster than the memo on the small graphs' sweeps, 17 to 29x on the chain's and 1.3 to 1.5x on the matrix stage's (whose ops dominate); exact reruns are 4.6 to 6.4x faster on the small graphs and 11 to 13x on the chain (1.17 s to 94 ms), and equal on the matrix stage; first runs are 0.97 to 2.6x. Most of the memo's cost is its database write through the content planner: with plain hot writes the memo is 5 to 9x faster on the small graphs and 3 to 9x on the chain, and steps are still 4 to 8x faster on the small graphs and 4 to 11x on the chain. A step is filed as soon as it is computed, so an op repeated inside a graph hits the second time; the memo writes its records after the graph, so it misses twice.
+  3. Whole graph: steps are faster on most sweeps on every store and within 6% on the rest (on `MemStore` 4.9 to 28x on the small graphs and 0.95 to 1.2x on the chain and the matrix stage, whose ops dominate; `FsStore` 2.2 to 5.7x; live `PackStore` 1.0 to 3.7x; with the ref log 1.1 to 8.5x), and store 1.2 to 6x fewer bytes a run. First runs are 0.93 to 3.2x on `MemStore`, 1.2 to 3.0x on `FsStore`, 0.9 to 1.8x with the ref log, and mixed on the live `PackStore` (0.5 to 1.5x; the chain's 9.0 ms against 23.6 ms).
+  4. Per node on disk, each step is a ref, and each ref is synced: on `FsStore` a file and an fsync, on `PackStore` without the ref log a sync, a temporary file, an fsync and a rename. On the live `PackStore` steps per node tie the memo on sweeps (0.8 to 1.2x) and are 8 to 21x slower on first runs of the rod and mixed graphs (the rod's 2.7 ms to 50 ms) and 1.3 to 1.7x on the matrix stage's; the chain's last window took 16 s on its first run, against 9 ms for the memo's whole-graph record. With the ref log a ref is a record in the pack and one sync: 4 to 9x faster than the memo on the rod and mixed sweeps and 1.2x on the matrix stage's, first runs 1.1 to 4.8x slower. `FsStore`: sweeps 1.4 to 2.5x faster, first runs 0.4 to 1.5x.
+  5. Refs grow: one a result computed, and the step cache has no pruning. A sweep run on the chain's first window adds 17,189 refs; listing refs after the last window's sweep took 361 ms on `FsStore` and 240 ms on the live `PackStore`. gc after the small graphs' sweeps is still 3.5 to 23x faster than after the memo's, and 1.8 s against 166 ms for a whole-graph record on the chain on `FsStore`.
+  6. Bounded checks are 6 to 10x faster with steps on the chain (an exact check 1.07 s to 159 ms; a bounded host check 974 ms to 161 ms), and recording 2.2 to 2.5x. The cost: a host check that moves values stores each moved bound's rerun and verdict (296,153 bytes for 783 bounds, 379 for one), where the memo's check writes nothing.
+  7. Differences to know: `Stats.dedup` is not counted for steps; the kernel counts -0 and +0 as 0 ULPs apart where compute counts 1, so compute's report decides and the kernel's verdict is kept beside it; a whole-graph step's output is the list of output ids, and if a value in it is ever missing the graph is computed again, as with the memo's whole-graph record.
+- Verdict: **kept as an option**, off by default (`Records::Steps`, or `compute.records: steps` in a build spec). Hypothesis confirmed on `MemStore` and for whole-graph records on every store; per-node steps on the live `PackStore` tie on sweeps and are up to 21x slower on first runs, so they are not a default there.
+- Owner's choices: (1) make steps the default for whole-graph records (`eval_graph_recorded`): faster on most sweeps on every store and within 6% on the rest, fewer bytes, a platform key and lineage, with first runs on the live `PackStore` mixed; (2) build a batched step write (a run's refs in one sync, as the ref log does) before per-node steps could be the default on the live store; (3) decide how step refs are pruned (none are today).
+- Checks: compute `cargo test --release` 52 pass (6 of them new); kernel `cargo test --release --features embed` 824 pass, 7 ignored, 0 failed (1 new); `cargo clippy --release --all-targets -- -D warnings` clean on compute and on the kernel (with `--features embed`); privacy scan clean. The fixed benchmark drives the library, whose default is unchanged, so it was not rerun.
+- Not done: batched step writes; pruning step refs; a dedup count for steps; E458's trace on steps (its traces stay in the memo database, and E458 was not rerun here); an Apple silicon run.
+- Run: from `packages/compute`: `cargo run --release --example e670_steps -- 3 checks`, `-- 3 hot`, `E670_SKIP=chain cargo run --release --example e670_steps -- 3 fs DIR` (and `packs DIR`, `packs-log DIR`), `E670_ONLY="last window" E670_METHODS=1,2,3 cargo run --release --example e670_steps -- 1 fs DIR` (and `packs`, `packs-log`); `cargo test --release --test steps`; from `packages/kernel`: `cargo test --release --test steps`.

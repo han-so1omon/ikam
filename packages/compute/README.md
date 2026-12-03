@@ -38,6 +38,19 @@ values for the rest. `Keep::Cut` keeps only the outputs and the values on
 a cut between input dependence sets. With `check`, everything is computed
 again and compared with the exact trace.
 
+Optional records on kernel steps (E670): `steps::eval_steps` keeps a
+stored evaluation's provenance as the kernel's recorded steps (E428, E441)
+instead of the memo's database: one step an op, its function the op's
+encoding and its arguments the inputs' ids, under the step cache's ref
+for the key (platform and salt included); a `Within` node's step names a
+`within-f64` check step, so `Repo::rerun` gives the kernel's own verdict
+and `Repo::lineage` walks a value back to the inputs.
+`steps::eval_graph_steps` records a whole graph as one step, and
+`steps::check_steps_bounded` is `memo::check_bounded` on steps.
+`steps::Records` picks the memo (the default) or steps, from code or from
+a build spec's `compute.records`, `compute.steps.platform` and
+`compute.steps.salt` keys.
+
 ```
 cargo test
 cargo run --release --example engine_numbers
@@ -45,4 +58,5 @@ cargo run --release --example e439_paths
 cargo run --release --example float_bounds
 cargo run --release --example e457_incremental
 cargo run --release --example e458_traced
+cargo run --release --example e670_steps
 ```
