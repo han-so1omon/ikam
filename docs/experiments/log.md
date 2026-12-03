@@ -12148,3 +12148,34 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Costs and limits: as E592, anyone who knows a user name can keep it paused by failing on purpose, and the owner then gets 429 too; on `live --public` guests still read meanwhile. Names are counted per server process, in memory, so a restart forgets them. Counting is by name, not by client address, so guesses at many names from one client are each allowed N per unit.
 - Not done: a pause by client address (behind a proxy such as Tailscale Serve or Funnel every client has the proxy's address); a growing pause after repeated pauses; a slower password hash.
 - Run: `cargo test --bin ikam -- failed_sign_ins fails_keep live_counts db_serve_counts a_spec_sets`; with release builds of main and this branch, from `packages/kernel`: `python3 -I experiments/auth-fails/guess_probe.py IKAM_BIN WORK 3`, then the same with `--auth-fails 10/m`, then with `spec`.
+
+### E660 harbor-smoke (can an outside eval harness run ikam's behaviors, and at what cost a trial?)
+
+- Branch / parent: claude/project-thread-qp254b / main 8bee982
+- Question: the owner asked whether ikam should use an eval engine such as Harbor or RELAI, or build one, to improve its behaviors continuously (`docs/research/2026-12-03-eval-engines.md`). Only the storage bench has a fixed command, scores, gates and a keep rule; search, the MCP tools and an agent's goals each have a one-off harness. Harbor (the Terminal-Bench harness, Apache-2.0) runs tasks that are plain directories with a verifier that writes named metrics. Can it run an ikam behavior with no model and no change to ikam, and what does a trial cost next to the same work on the host?
+- Hypothesis: a Harbor task directory can install ikam, run a search, and score it against a scan of the original bytes (ikam's own gate for search), with the oracle agent at 1.0 and `nop` at 0.0; a trial costs seconds of container work around milliseconds of ikam's. (Source: Harbor's task and verifier docs; E359's MCP timings.)
+- Change: `experiments/eval-engine/` (new): `ikam-search/`, a task in Harbor's format (`instruction.md`, `task.toml` with no network, `environment/Dockerfile` on ubuntu:24.04 with the ikam binary and a corpus, `solution/solve.sh`: `ikam commit` then `ikam search Petri`, `tests/test.sh`: recall, precision and F1 against `grep -rli` into `reward.json`); `prepare.sh` fills the build context with a release binary and this repository's notes (`docs/research`, `docs/plans`: 36 files, 588 KB, 10 mention the word); `harbor_times.py` reads each trial's phase times; `host_run.py` runs the same solution and check on the host. No kernel change.
+- Result (Harbor 0.27.0 from PyPI, `HARBOR_TELEMETRY=0`, local Docker 29.9, 4-core cloud machine; release binary of main 8bee982):
+
+  | | trials | reward (recall, precision, F1) | environment setup | agent | verifier | after the verifier | trial total |
+  |---|---|---|---|---|---|---|---|
+  | `oracle`, image built in the run | 3 | 1.0, 1.0, 1.0 each | 5.6, 12.2, 5.6 s | 0.4 to 0.5 s | 0.45 to 0.55 s | | 17.7, 24.6, 17.7 s (job 62 s) |
+  | `oracle`, image cached | 3 | 1.0, 1.0, 1.0 each | 5.4 to 5.6 s | 0.42 to 0.46 s | 0.47 to 0.53 s | 10.8 s each | 17.5 to 17.8 s (job 55 s) |
+  | `nop` | 1 | 0.0, 0.0, 0.0 | 5.5 s | 0 | 0.55 s | 10.9 s | 17.2 s |
+  | the same commit and search on the host (`host_run.py`, 5 runs) | 5 | 1.0, 1.0 each | | | | | 47.5 ms median |
+
+  The 10.8 s after the verifier is collecting artifacts and stopping the container [inf: about 10 s of it is Docker's stop timeout for a process that ignores SIGTERM; not checked]. A job's results are 67 files, 484 KB for the three jobs (trial configs, logs, `result.json`, the verifier's output).
+- Verdict: **measured**; H1 of the research note confirmed. Harbor ran ikam's search behavior with no model and no change to ikam, and its reward file carried several named metrics. A trial costs about 17.5 s, of which ikam's work and the check are under 1 s: about 370 times the 47.5 ms the same work takes on the host. Harbor fits behaviors where an agent works for minutes (an agent using ikam's tools), not checks of milliseconds, which ikam should run itself from the same task directories.
+- Planned (from the research note; numbers from E660 up are left free for this work, E615 and E640 are taken):
+
+  | id | what | needs |
+  |---|---|---|
+  | E661 eval-spec | a YAML eval spec (suites: tasks, runner, metrics, gates, tolerances) and a `cli` runner that runs Harbor-format task directories on the host; the same rewards as Harbor on E660's task, at a small fraction of the time | nothing |
+  | E662 eval-facts | each trial's `reward.json`, spec lock and trajectory committed as facts to the findings graph (E401); stored bytes over 30 repeated runs against the raw files and zstd; replay exact | E661 |
+  | E663 retrieval-suites | OfficeQA Pro V2 and FinanceBench as eval specs (runner `retrieval`); the same recall@k and MRR as E501 and E640 | E661; the data on the Mac |
+  | E664 regression-watch | an `eval.net` run on each merge to main: replay the merges of PRs 161 to 213 and count regressions flagged against the ones found by hand, and false alarms under the two-run rule | E661, E662 |
+  | E665 agent-suite | Claude Code or Codex in Harbor with ikam's MCP tools against plain file tools, 10 to 20 search-and-edit tasks from business cases: correct answers, tokens, time | a model API key and spend: the owner's yes |
+  | E666 reflective-proposer | a GEPA-style proposer that reads the findings' hints and metric deltas and proposes spec edits, against the catalog proposer and random, scored by E400's kept per test-hour | build specs read by the bench (E510); an LLM: the owner's yes |
+  | E667 pareto-keep | a Pareto archive over the suites' metrics as an option beside the keep rule: how many E400, E401 and later candidates are non-dominated | E661 to E663 |
+
+- Run: from `packages/kernel`, `cargo build --release --bin ikam`; `experiments/eval-engine/prepare.sh target/release/ikam`; with Harbor installed (`uv tool install harbor==0.27.0`) and Docker running, `HARBOR_TELEMETRY=0 harbor run -p experiments/eval-engine/ikam-search -a oracle -k 3 -n 1 -o JOBS --job-name oracle -y` (and `-a nop -k 1`); `python3 -I experiments/eval-engine/harbor_times.py JOBS/oracle`; `python3 -I experiments/eval-engine/host_run.py target/release/ikam experiments/eval-engine/ikam-search/environment/corpus WORK 5`.
