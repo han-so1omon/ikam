@@ -40,6 +40,13 @@
 //! them, and move together when the batch closes, with one round of syncs
 //! for all (`Store::set_refs`). A crash before then loses those refs, not
 //! anything a ref names: the results are computed again.
+//!
+//! Later syncs (E677): with [`Repo::step_sync_later`], step refs move with
+//! `Store::set_refs_later`. On the pack store's ref log a ref is a record
+//! after the objects it names in one file, so it needs no sync of its own:
+//! it is made durable with the store's next sync, ref move or close, and a
+//! crash before then loses it (its result is computed again), never a ref
+//! ahead of its output. Other stores move step refs durably as before.
 
 use std::collections::HashMap;
 
@@ -453,6 +460,9 @@ impl<S: Store> Repo<S> {
                     batch.names.insert(name.clone(), record);
                     batch.order.push(name.clone());
                 }
+                None if self.step_sync_later => {
+                    self.store.set_refs_later(&[(name.clone(), None, record)])?
+                }
                 None => self.store.set_ref(&name, None, record)?,
             }
         }
@@ -511,6 +521,9 @@ impl<S: Store> Repo<S> {
                 let record = batch.names.remove(&name).expect("filed");
                 refs.push((name, None, record));
             }
+        }
+        if self.step_sync_later {
+            return self.store.set_refs_later(&refs);
         }
         self.store.set_refs(&refs)
     }

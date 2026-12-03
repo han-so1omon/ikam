@@ -2397,6 +2397,36 @@ impl Store for PackStore {
         Ok(())
     }
 
+    /// E677: with the ref log, each ref's record follows what is buffered
+    /// (the objects it names among it) and waits for the next sync, durable
+    /// ref move or close, as [`PackStore::stage_ref`] (E177); a pack due to
+    /// be sealed or checkpointed is synced at once. Records are read back
+    /// in order up to the first bad one, so whatever of them reaches the
+    /// disk never names more than reached it before. With ref files,
+    /// `set_refs`.
+    fn set_refs_later(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
+        if !self.opts.ref_log {
+            return self.set_refs(refs);
+        }
+        for (name, expected, _) in refs {
+            check_ref_name(name)?;
+            if self.get_ref(name)? != *expected {
+                return Err(Error::RefConflict(name.clone()));
+            }
+        }
+        for (name, _, new) in refs {
+            self.append_ref_record(name, new);
+            self.log_refs.insert(name.clone(), *new);
+        }
+        // A seal or checkpoint names what precedes it, so it syncs first
+        // (as after a group flush, E177).
+        self.maintain_after_group()?;
+        if self.buf.len() >= 1 << 20 {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
     /// E671: every expected value checked first; with the ref log, every
     /// ref record after the objects and one sync for all; with ref files,
     /// one sync for the objects, every ref's file written, one round of

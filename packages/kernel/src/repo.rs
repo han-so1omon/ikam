@@ -284,6 +284,13 @@ pub struct Repo<S: Store> {
     /// handle keeps is dropped at once when the limit is reached; 0 keeps
     /// none. Default 65,536 (a few hundred bytes each).
     pub step_keep: usize,
+    /// Move step refs with [`Store::set_refs_later`] (E677): on a store
+    /// that keeps them in order without a sync (the pack store's ref log)
+    /// they are made durable by its next sync, ref move or close, and a
+    /// crash before then loses them (their results are computed again);
+    /// every other store moves them durably at once, as when off. Off by
+    /// default.
+    pub step_sync_later: bool,
     pub(crate) step_kept: std::sync::Mutex<HashMap<String, (Id, crate::object::Run)>>,
     /// Keep up to this many bytes of contents read, rebuilt ones included,
     /// across reads (E294). 0, the default, keeps none. A content's bytes
@@ -532,6 +539,7 @@ impl<S: Store> Repo<S> {
             graph_kept: Default::default(),
             step_batch: None,
             step_keep: 65_536,
+            step_sync_later: false,
             step_kept: Default::default(),
             read_cache: 0,
             refresh_ledger: false,
@@ -755,6 +763,14 @@ impl<S: Store> Repo<S> {
     /// such as `PackStore::compact`, outside the trait).
     pub fn into_store(self) -> S {
         self.store
+    }
+
+    /// Make everything written so far durable ([`Store::sync`]): an open
+    /// step batch's refs are written first, and step refs moved later
+    /// ([`Repo::step_sync_later`], E677) are made durable with the rest.
+    pub fn sync(&mut self) -> Result<(), Error> {
+        self.flush_step_batch()?;
+        self.store.sync()
     }
 
     pub(crate) fn ledger(&self) -> Result<LedgerRef<'_>, Error> {

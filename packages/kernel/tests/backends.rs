@@ -624,6 +624,95 @@ fn pack_store_moves_its_refs_to_the_log_once() {
     assert!(s.ref_log());
 }
 
+/// A copy of a store's folder as a kill would leave it now: what its
+/// handles wrote out, not what they hold in memory.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dest = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &dest);
+        } else {
+            std::fs::copy(e.path(), dest).unwrap();
+        }
+    }
+}
+
+/// E677: `set_refs_later` on the ref log moves refs at once and makes them
+/// durable at the store's next sync, durable ref move or close: a kill
+/// before then loses them with the objects they name, never a ref ahead
+/// of its objects. With ref files it is `set_refs`, durable at once.
+#[test]
+fn pack_store_set_refs_later() {
+    use ikam_kernel::backends::PackOptions;
+    let log = PackOptions {
+        ref_log: true,
+        lazy_checkpoint: true,
+        filters: true,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = PackStore::open_with(dir.path(), log).unwrap();
+    s.write(id(1), b"one").unwrap();
+    s.set_ref("heads/main", None, id(1)).unwrap();
+    s.write(id(2), b"two").unwrap();
+    s.set_refs_later(&[("steps/a/pinned".into(), None, id(2))])
+        .unwrap();
+    assert_eq!(s.get_ref("steps/a/pinned").unwrap(), Some(id(2)));
+    assert!(matches!(
+        s.set_refs_later(&[("steps/a/pinned".into(), None, id(1))]),
+        Err(Error::RefConflict(_))
+    ));
+    // As after a kill now: only what was written out.
+    let killed = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), killed.path());
+    {
+        let k = PackStore::open_with(killed.path(), log).unwrap();
+        assert_eq!(k.get_ref("heads/main").unwrap(), Some(id(1)));
+        assert_eq!(k.get_ref("steps/a/pinned").unwrap(), None);
+        assert!(!k.has(&id(2)));
+    }
+    // The next sync makes it durable.
+    s.sync().unwrap();
+    let killed = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), killed.path());
+    {
+        let k = PackStore::open_with(killed.path(), log).unwrap();
+        assert_eq!(k.get_ref("steps/a/pinned").unwrap(), Some(id(2)));
+        assert_eq!(k.read(&id(2)).unwrap(), b"two");
+    }
+    // So does a durable ref move after it, and a close.
+    s.write(id(3), b"three").unwrap();
+    s.set_refs_later(&[("steps/b/pinned".into(), None, id(3))])
+        .unwrap();
+    s.set_ref("heads/main", Some(id(1)), id(2)).unwrap();
+    let killed = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), killed.path());
+    {
+        let k = PackStore::open_with(killed.path(), log).unwrap();
+        assert_eq!(k.get_ref("steps/b/pinned").unwrap(), Some(id(3)));
+        assert_eq!(k.read(&id(3)).unwrap(), b"three");
+    }
+    s.set_refs_later(&[("steps/c/pinned".into(), None, id(1))])
+        .unwrap();
+    drop(s);
+    let s = PackStore::open_with(dir.path(), log).unwrap();
+    assert_eq!(s.get_ref("steps/c/pinned").unwrap(), Some(id(1)));
+    drop(s);
+
+    // With ref files, durable at once.
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = PackStore::open(dir.path()).unwrap();
+    s.write(id(4), b"four").unwrap();
+    s.set_refs_later(&[("steps/d/pinned".into(), None, id(4))])
+        .unwrap();
+    let killed = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), killed.path());
+    let k = PackStore::open(killed.path()).unwrap();
+    assert_eq!(k.get_ref("steps/d/pinned").unwrap(), Some(id(4)));
+    assert_eq!(k.read(&id(4)).unwrap(), b"four");
+}
+
 /// E175: with filters, every stored id is found and no other, through a
 /// lazy checkpoint's filter; a damaged filter is rebuilt, never trusted.
 /// (Sealed packs' filters are tested in the crate, at a smaller scale.)

@@ -3,7 +3,9 @@
 //! steps, platforms and salts in the key, lineage back to the inputs,
 //! records kept through gc, and the choice read from a build spec; the
 //! batch (E671) and plain writes (E672) change speed, not records; a
-//! whole graph's kept output list (E675) still needs its outputs here.
+//! whole graph's kept output list (E675) still needs its outputs here; on
+//! the pack store's ref log a run's step refs wait for its next sync
+//! (E677), and a kill before it costs only work done again.
 
 use std::collections::BTreeMap;
 
@@ -325,4 +327,81 @@ fn batch_and_plain_writes_change_speed_not_records() {
     let dir = tempfile::tempdir().unwrap();
     let live = PackOptions { lazy_checkpoint: true, filters: true, ref_log: false };
     reopened(|| Repo::new(PackStore::open_with(dir.path(), live).unwrap()), &g, &env, &want);
+    let dir = tempfile::tempdir().unwrap();
+    let log = PackOptions { ref_log: true, ..live };
+    reopened(|| Repo::new(PackStore::open_with(dir.path(), log).unwrap()), &g, &env, &want);
+}
+
+/// A copy of a store's folder as a kill would leave it now: what its
+/// handle wrote out, not what it holds in memory.
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dest = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &dest);
+        } else {
+            std::fs::copy(e.path(), dest).unwrap();
+        }
+    }
+}
+
+#[test]
+fn later_syncs_cost_a_kill_only_work_done_again() {
+    use ikam_kernel::backends::{PackOptions, PackStore};
+    let (g, env) = rod(12);
+    let want = ids_of(&eval(&g, &env).unwrap());
+    let log = PackOptions { lazy_checkpoint: true, filters: true, ref_log: true };
+    let steps = |r: &Repo<PackStore>| r.store().refs().unwrap().iter().filter(|(n, _)| n.starts_with("steps/")).count();
+    let fresh = || -> (tempfile::TempDir, Repo<PackStore>) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::new(PackStore::open_with(dir.path(), log).unwrap());
+        (dir, repo)
+    };
+    // A kill right after a run: the store syncs nothing for it, so its
+    // step refs are gone, the store is whole, and a rerun computes again.
+    for per_node in [true, false] {
+        let (dir, mut repo) = fresh();
+        let gid = g.put(&mut repo).unwrap();
+        let run = |repo: &mut Repo<PackStore>, o: &StepOptions| -> (Vec<Id>, bool) {
+            if per_node {
+                let (ids, s) = eval_steps(repo, &g, &env, false, o).unwrap();
+                (ids, s.misses > 0)
+            } else {
+                let (ids, hit) = eval_graph_steps(repo, &g, &gid, &env, false, o).unwrap();
+                (ids, !hit)
+            }
+        };
+        repo.sync().unwrap();
+        assert_eq!(run(&mut repo, &StepOptions::default()), (want.clone(), true));
+        assert!(!repo.step_sync_later, "the repo's setting is put back");
+        let n = steps(&repo);
+        assert!(n > 0);
+        let killed = tempfile::tempdir().unwrap();
+        copy_dir(dir.path(), killed.path());
+        {
+            let mut k = Repo::new(PackStore::open_with(killed.path(), log).unwrap());
+            assert_eq!(steps(&k), 0, "the run's step refs wait for the next sync");
+            assert!(k.fsck().unwrap().is_empty());
+            assert_eq!(run(&mut k, &StepOptions::default()), (want.clone(), true), "computed again");
+        }
+        // After the store's next sync they are there for the next process.
+        repo.sync().unwrap();
+        let killed = tempfile::tempdir().unwrap();
+        copy_dir(dir.path(), killed.path());
+        let mut k = Repo::new(PackStore::open_with(killed.path(), log).unwrap());
+        assert_eq!(steps(&k), n);
+        assert_eq!(run(&mut k, &StepOptions::default()), (want.clone(), false));
+        assert!(k.fsck().unwrap().is_empty());
+        // Off, a run makes its step refs durable itself.
+        let (dir, mut repo) = fresh();
+        g.put(&mut repo).unwrap();
+        let off = StepOptions { sync_later: false, ..StepOptions::default() };
+        assert_eq!(run(&mut repo, &off), (want.clone(), true));
+        let killed = tempfile::tempdir().unwrap();
+        copy_dir(dir.path(), killed.path());
+        let k = Repo::new(PackStore::open_with(killed.path(), log).unwrap());
+        assert_eq!(steps(&k), steps(&repo));
+    }
 }

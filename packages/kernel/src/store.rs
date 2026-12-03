@@ -63,7 +63,8 @@ pub trait Store {
         Err(Error::Exec("this store cannot delete refs".into()))
     }
     /// Make every object written so far durable without moving a ref
-    /// (E268). A store that writes at once has nothing to do.
+    /// (E268), and every ref moved with [`Store::set_refs_later`] (E677).
+    /// A store that writes at once has nothing to do.
     fn sync(&mut self) -> Result<(), Error> {
         Ok(())
     }
@@ -83,6 +84,17 @@ pub trait Store {
             self.set_ref(name, *expected, *new)?;
         }
         Ok(())
+    }
+    /// Move refs as [`Store::set_refs`] does, for refs whose loss in a
+    /// crash costs only work done again, as the step cache's (E677). A
+    /// store that keeps a ref after the objects it reaches, in order,
+    /// without a sync (the pack store's ref log: records in one file, read
+    /// back up to the first bad one) moves them at once and makes them
+    /// durable at its next sync, ref move or close: a crash before then
+    /// loses them, never a ref ahead of what it names. Every other store
+    /// keeps the default, which is `set_refs`, durable at once.
+    fn set_refs_later(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
+        self.set_refs(refs)
     }
     /// Hold object writes until the next ref move, as
     /// `FsStore::open_deferred` does (E674), so a step batch's objects
@@ -172,6 +184,9 @@ impl<S: Store> Store for SharedStore<S> {
     }
     fn set_refs(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
         self.w().set_refs(refs)
+    }
+    fn set_refs_later(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
+        self.w().set_refs_later(refs)
     }
     fn hold_writes(&mut self, hold: bool) -> Result<bool, Error> {
         self.w().hold_writes(hold)

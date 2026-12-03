@@ -13,7 +13,10 @@
 //!
 //! Methods 2 and 3 have every option off (no batch, planned writes, no
 //! kept lookups), as E670 ran; 4 turns on E671's batch; 5 and 6 E672's
-//! plain writes; 7 and 8 are the defaults, which add E673's kept lookups.
+//! plain writes; 7 and 8 are the defaults, which add E673's kept lookups
+//! and (E677) step refs that wait for the store's next sync where it keeps
+//! them in order without one (the ref log); 9 and 10 are the defaults with
+//! that off (E676's defaults), each run making its step refs durable.
 //! What is not an option applies to every steps method: the miss path
 //! without a second lookup and the checked rerun that writes nothing
 //! (E672), values hashed where they are encoded, a graph's input names
@@ -51,7 +54,7 @@ use ikam_kernel::{Db, FsStore, Id, MemStore, Repo, Store};
 mod workloads;
 use workloads::{Work, chain_step, median, works};
 
-const METHODS: [&str; 9] = [
+const METHODS: [&str; 11] = [
     "memo per node (eval_stored)",
     "memo whole graph (eval_graph_stored)",
     "steps per node, options off (eval_steps)",
@@ -59,8 +62,10 @@ const METHODS: [&str; 9] = [
     "steps per node, batch (E671)",
     "steps per node, batch, plain writes (E672)",
     "steps whole graph, plain writes (E672)",
-    "steps per node, defaults (E671 to E674)",
-    "steps whole graph, defaults (E671 to E674)",
+    "steps per node, defaults (E671 to E677)",
+    "steps whole graph, defaults (E671 to E677)",
+    "steps per node, defaults, durable step refs (E676)",
+    "steps whole graph, defaults, durable step refs (E676)",
 ];
 
 /// The fewest exact or checked reruns timed in a row (E674).
@@ -68,7 +73,7 @@ const RERUNS: usize = 3;
 
 /// Whether method `m` is per node.
 fn per_node(m: usize) -> bool {
-    matches!(m, 0 | 2 | 4 | 5 | 7)
+    matches!(m, 0 | 2 | 4 | 5 | 7 | 9)
 }
 
 /// The step options of method `m`, and the lookups its repo keeps.
@@ -76,9 +81,10 @@ fn options(m: usize) -> (StepOptions, usize) {
     let d = StepOptions::default();
     let keep = Repo::new(MemStore::default()).step_keep;
     match m {
-        2 | 3 => (StepOptions { batch: false, plain_writes: false, ..d }, 0),
-        4 => (StepOptions { plain_writes: false, ..d }, 0),
-        5 | 6 => (d, 0),
+        2 | 3 => (StepOptions { batch: false, plain_writes: false, sync_later: false, ..d }, 0),
+        4 => (StepOptions { plain_writes: false, sync_later: false, ..d }, 0),
+        5 | 6 => (StepOptions { sync_later: false, ..d }, 0),
+        9 | 10 => (StepOptions { sync_later: false, ..d }, keep),
         _ => (d, keep),
     }
 }
@@ -324,7 +330,8 @@ fn sweeps(kind: &Kind, reps: usize, hot: bool) {
         // time swings 2 to 5x over minutes with the machine's disk, so the
         // pair is timed under the same conditions and neither always goes
         // first.
-        const ORDER: [[usize; 9]; 2] = [[0, 7, 1, 8, 2, 3, 4, 5, 6], [7, 0, 8, 1, 6, 5, 4, 3, 2]];
+        const ORDER: [[usize; 11]; 2] =
+            [[0, 7, 1, 8, 2, 3, 4, 5, 6, 9, 10], [7, 0, 8, 1, 10, 9, 6, 5, 4, 3, 2]];
         for r in 0..reps {
             for m in ORDER[r % 2].into_iter().filter(|m| methods.contains(m)) {
                 rows[m].push(one(kind, &w, m, r, hot));
@@ -335,7 +342,7 @@ fn sweeps(kind: &Kind, reps: usize, hot: bool) {
         // memo time over steps time (above 1, steps are faster), the
         // median of each repetition's own ratio (E674; E670 divided the
         // medians).
-        for (s, m) in [(7, 0), (8, 1), (5, 0), (6, 1)] {
+        for (s, m) in [(7, 0), (8, 1), (9, 0), (10, 1), (5, 0), (6, 1)] {
             if rows[s].is_empty() || rows[m].is_empty() {
                 continue;
             }

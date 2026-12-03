@@ -49,13 +49,15 @@ and `Repo::lineage` walks a value back to the inputs.
 `steps::check_steps_bounded` is `memo::check_bounded` on steps.
 `steps::Records` picks steps (the default) or the memo, from code or from
 a build spec's `compute.records` (`steps` or `memo`),
-`compute.steps.platform`, `compute.steps.salt`, `compute.steps.batch` and
-`compute.steps.plain_writes` keys. A run's step refs and objects are
+`compute.steps.platform`, `compute.steps.salt`, `compute.steps.batch`,
+`compute.steps.plain_writes` and `compute.steps.sync_later` keys. A run's step refs and objects are
 written with one round of syncs (E671, E674), step values skip the
 content planner's search (E672), a repo handle keeps its step lookups
 (E673), each value is hashed where it is encoded (E674), and a whole
 graph's output list is kept by its id, so an exact rerun reads no content
-(E675); E671 to E675 measure each against the memo.
+(E675), and on the pack store's ref log a run's step refs wait for the
+store's next sync, so a crash costs only work done again (E677); E671 to
+E677 measure each against the memo.
 
 ```
 cargo test

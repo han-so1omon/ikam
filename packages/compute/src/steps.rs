@@ -68,11 +68,18 @@ pub struct StepOptions {
     /// kernel's `plain_hot_writes` while a run writes, E261; default on,
     /// E672). Off, each value is planned as any content is.
     pub plain_writes: bool,
+    /// Let a run's step refs wait for the store's next sync, ref move or
+    /// close where the store keeps them in order without one (the kernel's
+    /// `step_sync_later`, E677; default on). On the pack store's ref log a
+    /// run then makes nothing durable itself: a crash before the store's
+    /// next sync loses its step refs, and their results are computed
+    /// again. Every other store syncs as when off.
+    pub sync_later: bool,
 }
 
 impl Default for StepOptions {
     fn default() -> StepOptions {
-        StepOptions { platform: "pinned".into(), salt: String::new(), batch: true, plain_writes: true }
+        StepOptions { platform: "pinned".into(), salt: String::new(), batch: true, plain_writes: true, sync_later: true }
     }
 }
 
@@ -84,10 +91,11 @@ impl StepOptions {
     /// Run `f` with these options' batch and writes, putting the repo's
     /// writes back as they were after.
     fn run<S: Store, T>(&self, repo: &mut Repo<S>, f: impl FnOnce(&mut Repo<S>) -> Result<T, Error>) -> Result<T, Error> {
-        let kept = repo.plain_hot_writes;
+        let kept = (repo.plain_hot_writes, repo.step_sync_later);
         repo.plain_hot_writes |= self.plain_writes;
+        repo.step_sync_later |= self.sync_later;
         let out = if self.batch { repo.step_batch(f) } else { f(repo) };
-        repo.plain_hot_writes = kept;
+        (repo.plain_hot_writes, repo.step_sync_later) = kept;
         out
     }
 }
@@ -145,6 +153,13 @@ pub const KEYS: &[Key] = &[
         doc: "store step values without the content planner's search; repack still finds sharing (steps only)",
         since: "E672",
     },
+    Key {
+        name: "compute.steps.sync_later",
+        ty: Ty::Bool,
+        default: "true",
+        doc: "on a store that keeps refs in order without a sync (the pack store's ref log), a run's step refs wait for its next sync; a crash before then loses them and their results are computed again (steps only)",
+        since: "E677",
+    },
 ];
 
 impl Records {
@@ -166,6 +181,7 @@ impl Records {
                 salt: text_of("compute.steps.salt", ""),
                 batch: on("compute.steps.batch"),
                 plain_writes: on("compute.steps.plain_writes"),
+                sync_later: on("compute.steps.sync_later"),
             }),
         })
     }
