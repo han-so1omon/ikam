@@ -11,6 +11,7 @@ pub mod backends;
 pub mod backup;
 pub mod bm25;
 pub mod clusters;
+pub mod config;
 pub mod rabitq;
 mod chunk_delta;
 mod chunk_refs;

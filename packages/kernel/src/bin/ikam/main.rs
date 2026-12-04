@@ -14,6 +14,7 @@ macro_rules! say {
 mod ask;
 mod auth;
 mod backupcmd;
+mod configcmd;
 mod corpus;
 mod dav;
 mod dbsearch;
@@ -55,9 +56,14 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    refs, adding only objects DEST lacks (E579,
                                    backupcmd.rs); backup list --from DEST; backup
                                    restore --from DEST [--snapshot N] --to NEWDIR [--prune]
+  config ls|get|put|off|rm|check|branch|merge|diff
+                                   settings kept as nodes of the store's own config
+                                   graph, on a branch (E711, configcmd.rs); readers
+                                   take --config NAME[@BRANCH] where they take
+                                   --spec FILE
   grep TEXT [REV]                  files of REV containing TEXT, with lines
   stats [REV]                      objects and bytes the store holds
-  db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]... [--keep-on-hangup] [--auth-fails N/m] [--spec FILE] [PORT]
+  db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]... [--search-config NAME[@BRANCH]]... [--keep-on-hangup] [--auth-fails N/m] [--spec FILE | --config NAME] [PORT]
                                    the store's databases over HTTP, for programs
                                    (default port 8740, 127.0.0.1 only; dbserve.rs);
                                    --live turns on the options a live database
@@ -77,7 +83,9 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    record ids in memory, not derivations (E391, off);
                                    --search-spec NAME=FILE locks a search build spec
                                    (YAML, and the files it names) for search?spec=NAME
-                                   (E501, searchspec.rs; none: search as before)
+                                   (E501, searchspec.rs; none: search as before);
+                                   --search-config NAME reads it from the store's
+                                   config graph instead (E711, configcmd.rs)
                                    --auth-fails N/m lets each user name fail its
                                    password N times, then once each minute/N; past
                                    that it waits (429), the right password included
@@ -288,6 +296,15 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args.first().map(String::as_str) == Some("config") {
+        return match configcmd::config_cmd(&store_dir, &args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                say!("{msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.first().map(String::as_str) == Some("backup") {
         return match backupcmd::backup_cmd(&store_dir, &args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
@@ -473,7 +490,7 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
         return db_squash(store_dir, &args[1..]);
     }
     if args.first().map(String::as_str) != Some("serve") {
-        return Err("usage: ikam [--store DIR] db squash [--cold [--group]] | db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]... [--allow-host NAME]... [--log-requests] [--keep-on-hangup] [--auth-fails N/m] [--spec FILE] [PORT]".into());
+        return Err("usage: ikam [--store DIR] db squash [--cold [--group]] | db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]... [--search-config NAME[@BRANCH]]... [--allow-host NAME]... [--log-requests] [--keep-on-hangup] [--auth-fails N/m] [--spec FILE | --config NAME] [PORT]".into());
     }
     args.remove(0);
     let keep_on_hangup = take_switch(&mut args, "--keep-on-hangup");
@@ -509,6 +526,12 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
     let mut specs = Vec::new();
     while let Some(arg) = take_flag(&mut args, "--search-spec") {
         specs.push(searchspec::read(&arg)?);
+    }
+    // E711: a search spec kept in the store's own config graph.
+    while let Some(arg) = take_flag(&mut args, "--search-config") {
+        let lock = configcmd::read(store_dir, "search", &arg)?;
+        let name = arg.split_once('@').map_or(arg.as_str(), |(n, _)| n);
+        specs.push(searchspec::from_config(name, &lock)?);
     }
     let views = match take_flag(&mut args, "--views") {
         Some(path) => {
@@ -546,7 +569,7 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
     };
     let (packs, log_requests, mut serve_opts) =
         db_flags(&mut args, keep_counts, defer_kv, seed_index_max);
-    serve_opts.auth_fails = servespec::take(&mut args)?.auth_fails;
+    serve_opts.auth_fails = servespec::take(&mut args, store_dir)?.auth_fails;
     if let Some(n) = fold_flush {
         if serve_opts.defer_kv == 0 {
             return Err("--fold-flush needs --defer-kv N (or --live)".into());
@@ -1135,7 +1158,7 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
             let stdin = std::io::stdin();
             let mut rest = args.to_vec();
             // E555: settings from a spec; a flag turns its setting on too.
-            let spec = mcpspec::take(&mut rest)?.unwrap_or_default();
+            let spec = mcpspec::take(&mut rest, store_dir)?.unwrap_or_default();
             let passage_index = spec.passages || rest.iter().any(|a| a == "--passage-index");
             let mut rank = mcp::RankFlags::take(&mut rest)?;
             rank.rank_files |= spec.rank_files;
@@ -1333,7 +1356,7 @@ fn live_cmd(
     args.retain(|a| a != "--public");
     let public = args.len() != before;
     let auth = auth::Auth::from_env()?;
-    let fails_rate = servespec::take(&mut args)?.auth_fails;
+    let fails_rate = servespec::take(&mut args, store_dir)?.auth_fails;
     if fails_rate.is_some() && auth.is_none() {
         return Err(servespec::NEEDS_AUTH.into());
     }

@@ -21,7 +21,9 @@
 //! the server served before. An unknown key is refused. A flag given on the
 //! command line as well wins over the spec. The spec is checked and locked
 //! in memory (nothing is written to the store); its lock id is logged, so a
-//! run names the settings it ran with.
+//! run names the settings it ran with. The same settings can be kept in
+//! the store's own config graph instead (`ikam config put serve NAME
+//! FILE`, then `--config NAME`; E711).
 
 use std::path::Path;
 use std::time::Duration;
@@ -94,6 +96,13 @@ pub fn parse(path: &str, text: &str) -> Result<Settings, String> {
     )
     .map_err(|x| e(x.to_string()))?;
     say!("serve spec {path} locked as {}", lock.id.to_hex());
+    settings(&lock).map_err(e)
+}
+
+/// A server's settings from its lock, read from a file or from the
+/// store's config graph (`--config NAME`, E711).
+pub fn settings(lock: &spec::Lock) -> Result<Settings, String> {
+    let e = |m: String| m;
     let entries = Spec::parse(&lock.text)
         .map_err(|x| e(x.to_string()))?
         .entries;
@@ -121,15 +130,23 @@ fn unit(word: &str) -> Duration {
     }
 }
 
-/// Take `--spec FILE` and `--auth-fails N/UNIT` out of `args`; the flag
+/// Take `--spec FILE` (or `--config NAME`, an object of the store's own
+/// config graph, E711) and `--auth-fails N/UNIT` out of `args`; the flag
 /// wins over the spec.
-pub fn take(args: &mut Vec<String>) -> Result<Settings, String> {
-    let mut set = match take_flag(args, "--spec") {
-        Some(path) => {
+pub fn take(args: &mut Vec<String>, store_dir: &str) -> Result<Settings, String> {
+    let spec_file = take_flag(args, "--spec");
+    let from_graph = crate::configcmd::take(args, spec_file.is_some())?;
+    let mut set = match (spec_file, from_graph) {
+        (Some(path), _) => {
             let text = std::fs::read_to_string(&path).map_err(|x| format!("{path}: {x}"))?;
             parse(&path, &text)?
         }
-        None => Settings::default(),
+        (None, Some(name)) => {
+            let lock = crate::configcmd::read(store_dir, "serve", &name)?;
+            say!("serve config {name} locked as {}", lock.id.to_hex());
+            settings(&lock)?
+        }
+        (None, None) => Settings::default(),
     };
     if let Some(i) = args.iter().position(|a| a == "--auth-fails") {
         let rate = args
@@ -203,15 +220,21 @@ mod tests {
         .unwrap();
         let p = path.to_str().unwrap();
         let mut a = args(&format!("--spec {p} 8740"));
-        assert_eq!(take(&mut a).unwrap().auth_fails, Rate::parse("5/m").ok());
+        assert_eq!(
+            take(&mut a, "/nonexistent").unwrap().auth_fails,
+            Rate::parse("5/m").ok()
+        );
         assert_eq!(a, args("8740"));
         let mut a = args(&format!("--auth-fails 2/s --spec {p} --public"));
-        assert_eq!(take(&mut a).unwrap().auth_fails, Rate::parse("2/s").ok());
+        assert_eq!(
+            take(&mut a, "/nonexistent").unwrap().auth_fails,
+            Rate::parse("2/s").ok()
+        );
         assert_eq!(a, args("--public"));
         let mut a = args("--live");
-        assert_eq!(take(&mut a).unwrap(), Settings::default());
+        assert_eq!(take(&mut a, "/nonexistent").unwrap(), Settings::default());
         for bad in ["--auth-fails", "--auth-fails often", "--auth-fails 0/m"] {
-            assert!(take(&mut args(bad)).is_err(), "{bad}");
+            assert!(take(&mut args(bad), "/nonexistent").is_err(), "{bad}");
         }
         assert!(
             fails_line(Rate::parse("10/m").unwrap()).contains("10 times, then once every 6.0 s")

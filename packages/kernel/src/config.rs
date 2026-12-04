@@ -1,0 +1,603 @@
+//! Config kept in the graph it configures (E711, opt-in, library only).
+//!
+//! Settings that ikam reads (a search build, a backup, a server's limits)
+//! can live as nodes of a graph instead of as files beside it, the way a
+//! Kubernetes object lives in the cluster's own store and `/etc` lives in
+//! the file system it configures. Each object is a node labelled
+//! `config/<kind>/<name>` whose payload is the object's text, a build spec
+//! (`spec.rs`), so a change to the config is a change to the graph: it is
+//! versioned, branched, diffed and merged like any other change.
+//!
+//! - **Kinds.** A [`Kind`] names the spec kind its objects are and the
+//!   keys they may set. [`check`] parses an object and locks it against
+//!   those keys, reading from the store. [`put`] checks before it writes,
+//!   and [`get`] checks again when it reads, so a node written some other
+//!   way configures nothing until it passes.
+//! - **Layers.** A reader reads through a list of graph roots, the shipped
+//!   defaults first and the project's own last. The last layer that holds
+//!   a label decides: an object there replaces the one below (as a file in
+//!   `/etc` replaces one in `/usr/lib`), a node there with no payload
+//!   ([`off`]) turns it off, and a layer without the label lets the layer
+//!   below show through.
+//! - **Uses.** An object may start from a Template object read through the
+//!   same layers: `use: template:config/template/<name>`. Its node keeps a
+//!   `use` edge to the template's label, and its lock names the template's
+//!   content as any `use` does.
+//! - **Identity.** An object's lock is the lock of its text read from the
+//!   store. It has the same id as the same settings locked from a file
+//!   once the file's `local:` references name stored content, which
+//!   [`import`] does when it reads a file into a node.
+//! - **History.** [`commit`] keeps a config graph on a branch (`config` by
+//!   default) as a commit whose tree holds it. [`diff`] lists the objects
+//!   two graphs differ in, and [`merge`] merges one branch into another by
+//!   object, refusing an object changed differently on both sides.
+//!
+//! Nothing here runs unless a caller asks: a graph with no `config/` part
+//! reads as before, and a reader that is given no config reads its files
+//! and flags as before.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use crate::spec::{self, Key, Loc, Lock, Origin, Ref, RefKind, Resolve, Spec, SpecKind, Value};
+use crate::{
+    Arg, Commit, Edge, Error, Id, Kind as Stored, Node, Object, Repo, Store, Target, TreeEntry,
+    node_key,
+};
+
+/// Every config label starts with this.
+pub const PREFIX: &str = "config/";
+/// The branch a store keeps its own config graph on.
+pub const BRANCH: &str = "config";
+/// The entry of a config commit's tree that holds the graph.
+pub const ENTRY: &str = "graph";
+/// Objects up to this many bytes are kept in their node, compressed with
+/// their neighbours; longer ones are contents of their own.
+pub const INLINE_MAX: usize = 4096;
+/// The edge from an object to a template it uses.
+pub const USE_EDGE: &str = "use";
+
+/// What a kind of config object is: the label part that names it, the
+/// spec kind its objects are and the keys they may set.
+#[derive(Clone, Copy, Debug)]
+pub struct Kind {
+    pub name: &'static str,
+    pub spec: SpecKind,
+    pub keys: &'static [Key],
+}
+
+/// Templates other objects start from (`use:`). A template is checked as
+/// a template only; the object that uses it is locked with its own keys.
+pub const TEMPLATE: Kind = Kind {
+    name: "template",
+    spec: SpecKind::Template,
+    keys: &[],
+};
+
+/// One object as read through the layers.
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub label: String,
+    /// The object's text as kept in its node.
+    pub text: String,
+    /// Its lock; none for a template, which is only used.
+    pub lock: Option<Lock>,
+    /// The labels of the templates it uses.
+    pub uses: Vec<String>,
+    /// The layer it was read from (an index into the layers given).
+    pub layer: usize,
+}
+
+/// `config/<kind>/<name>`. Kind and name are letters, digits, `.`, `_`
+/// and `-`, and start with neither `.` nor `-`.
+pub fn label(kind: &str, name: &str) -> Result<String, Error> {
+    for part in [kind, name] {
+        let ok = !part.is_empty()
+            && !part.starts_with(['.', '-'])
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        if !ok {
+            return Err(Error::InvalidName(format!(
+                "config name {part:?}: letters, digits, '.', '_' and '-' only"
+            )));
+        }
+    }
+    Ok(format!("{PREFIX}{kind}/{name}"))
+}
+
+/// A label's kind and name, if it is a config label.
+pub fn parts(label: &str) -> Option<(&str, &str)> {
+    label.strip_prefix(PREFIX)?.split_once('/')
+}
+
+/// An empty graph, to start a layer from.
+pub fn empty<S: Store>(repo: &mut Repo<S>) -> Result<Id, Error> {
+    repo.put_graph(Vec::new())
+}
+
+/// Resolves `template:config/...` uses through the layers, and every
+/// other reference as [`spec::Local`] does.
+struct Layered<'a> {
+    layers: &'a [Id],
+    uses: Vec<String>,
+}
+
+impl<S: Store> Resolve<S> for Layered<'_> {
+    fn resolve(
+        &mut self,
+        repo: &mut Repo<S>,
+        r: &Ref,
+        from: &Origin,
+    ) -> Result<(Stored, Id), Error> {
+        if let (RefKind::Template, Loc::Path { path, rev: None }) = (&r.kind, &r.loc)
+            && path.starts_with(PREFIX)
+        {
+            return match text_at(repo, self.layers, path)? {
+                Some((_, Some(text))) => {
+                    self.uses.push(path.clone());
+                    Ok((Stored::File, repo.put_content(text.as_bytes())?.id))
+                }
+                _ => Err(Error::Spec(format!("use {r}: no such config object"))),
+            };
+        }
+        spec::Local.resolve(repo, r, from)
+    }
+}
+
+/// The text kept at `label` in the last layer that holds it, with that
+/// layer's index; `Some((i, None))` when that layer turned it off.
+fn text_at<S: Store>(
+    repo: &Repo<S>,
+    layers: &[Id],
+    label: &str,
+) -> Result<Option<(usize, Option<String>)>, Error> {
+    for (i, root) in layers.iter().enumerate().rev() {
+        if let Some(node) = repo.graph_node(root, label)? {
+            return Ok(Some((i, payload(repo, &node)?)));
+        }
+    }
+    Ok(None)
+}
+
+fn payload<S: Store>(repo: &Repo<S>, node: &Node) -> Result<Option<String>, Error> {
+    let bytes = match &node.target {
+        Target::None => return Ok(None),
+        Target::Inline(b) => b.clone(),
+        Target::Content(Arg::Whole(id)) => repo.read_content(id)?,
+        _ => {
+            return Err(Error::Spec(format!(
+                "{}: a config node holds its text",
+                node.label
+            )));
+        }
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| Error::Spec(format!("{}: not text", node.label)))
+}
+
+/// Check `text` as an object of `kind` read through `layers`: its spec
+/// kind, and for any kind but a template its lock against the kind's keys
+/// (unknown keys and values of the wrong type are refused). Returns the
+/// lock and the labels of the templates it uses.
+pub fn check<S: Store>(
+    repo: &mut Repo<S>,
+    layers: &[Id],
+    kind: &Kind,
+    text: &str,
+) -> Result<(Option<Lock>, Vec<String>), Error> {
+    let parsed = Spec::parse(text)?;
+    if parsed.kind != kind.spec {
+        return Err(Error::Spec(format!(
+            "a {} object is kind: {}, not {}",
+            kind.name,
+            kind.spec.name(),
+            parsed.kind.name()
+        )));
+    }
+    if kind.spec == SpecKind::Template {
+        let uses = parsed
+            .uses
+            .iter()
+            .filter_map(|u| match &u.loc {
+                Loc::Path { path, rev: None } if path.starts_with(PREFIX) => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        return Ok((None, uses));
+    }
+    let mut r = Layered {
+        layers,
+        uses: Vec::new(),
+    };
+    let lock = spec::lock(repo, text, Origin::Store, kind.keys, &mut r)?;
+    Ok((Some(lock), r.uses))
+}
+
+/// The object `config/<kind>/<name>` read through `layers` and checked;
+/// none when no layer holds it or the last that does turned it off.
+pub fn get<S: Store>(
+    repo: &mut Repo<S>,
+    layers: &[Id],
+    kind: &Kind,
+    name: &str,
+) -> Result<Option<Config>, Error> {
+    let label = label(kind.name, name)?;
+    let Some((layer, Some(text))) = text_at(repo, layers, &label)? else {
+        return Ok(None);
+    };
+    let (lock, uses) =
+        check(repo, layers, kind, &text).map_err(|e| Error::Spec(format!("{label}: {e}")))?;
+    Ok(Some(Config {
+        label,
+        text,
+        lock,
+        uses,
+        layer,
+    }))
+}
+
+/// Check `text` as `config/<kind>/<name>` read through `layers`, then
+/// write it into the last layer; returns that layer's new root. The node
+/// keeps a `use` edge to each template it uses.
+pub fn put<S: Store>(
+    repo: &mut Repo<S>,
+    layers: &[Id],
+    kind: &Kind,
+    name: &str,
+    text: &str,
+) -> Result<Id, Error> {
+    let label = label(kind.name, name)?;
+    let top = *layers
+        .last()
+        .ok_or_else(|| Error::Spec("put: no layer to write".into()))?;
+    let (_, uses) =
+        check(repo, layers, kind, text).map_err(|e| Error::Spec(format!("{label}: {e}")))?;
+    let target = repo.put_payload(text.as_bytes(), INLINE_MAX)?;
+    let edges = uses
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|u| Edge {
+            to: node_key(u),
+            label: USE_EDGE.into(),
+        })
+        .collect();
+    let node = Node {
+        label: label.clone(),
+        target,
+        edges,
+    };
+    repo.graph_edit(&top, BTreeMap::from([(label, Some(node))]))
+}
+
+/// Turn `config/<kind>/<name>` off in the graph at `root`: a node with no
+/// payload, so the layers under it are not read for it.
+pub fn off<S: Store>(repo: &mut Repo<S>, root: &Id, kind: &str, name: &str) -> Result<Id, Error> {
+    let label = label(kind, name)?;
+    let node = Node {
+        label: label.clone(),
+        target: Target::None,
+        edges: Vec::new(),
+    };
+    repo.graph_edit(root, BTreeMap::from([(label, Some(node))]))
+}
+
+/// Remove `config/<kind>/<name>` from the graph at `root`, so the layers
+/// under it show through again.
+pub fn remove<S: Store>(
+    repo: &mut Repo<S>,
+    root: &Id,
+    kind: &str,
+    name: &str,
+) -> Result<Id, Error> {
+    let label = label(kind, name)?;
+    repo.graph_edit(root, BTreeMap::from([(label, None)]))
+}
+
+/// The names of `kind`'s objects read through `layers`, each with the
+/// layer that decides it; objects turned off are left out.
+pub fn names<S: Store>(
+    repo: &Repo<S>,
+    layers: &[Id],
+    kind: &str,
+) -> Result<BTreeMap<String, usize>, Error> {
+    let prefix = format!("{PREFIX}{kind}/");
+    let mut seen: BTreeMap<String, (usize, bool)> = BTreeMap::new();
+    for (i, root) in layers.iter().enumerate() {
+        for n in repo.graph_prefix(root, &prefix)? {
+            let name = n.label[prefix.len()..].to_string();
+            seen.insert(name, (i, n.target != Target::None));
+        }
+    }
+    Ok(seen
+        .into_iter()
+        .filter(|(_, (_, on))| *on)
+        .map(|(name, (i, _))| (name, i))
+        .collect())
+}
+
+/// Every config label read through `layers` that fails its check, with
+/// why: a kind not in `kinds`, a node that holds no text, or an object
+/// its kind refuses.
+pub fn verify<S: Store>(
+    repo: &mut Repo<S>,
+    layers: &[Id],
+    kinds: &[Kind],
+) -> Result<Vec<(String, String)>, Error> {
+    let mut labels = BTreeSet::new();
+    for root in layers {
+        for n in repo.graph_prefix(root, PREFIX)? {
+            labels.insert(n.label);
+        }
+    }
+    let mut bad = Vec::new();
+    for label in labels {
+        let Some((kind, name)) = parts(&label) else {
+            bad.push((label, "not config/<kind>/<name>".into()));
+            continue;
+        };
+        let Some(k) = kinds.iter().find(|k| k.name == kind) else {
+            bad.push((label.clone(), format!("no config kind {kind}")));
+            continue;
+        };
+        let name = name.to_string();
+        if let Err(e) = get(repo, layers, k, &name) {
+            bad.push((label, e.to_string()));
+        }
+    }
+    Ok(bad)
+}
+
+/// Read the spec file at `path` into `config/<kind>/<name>` of the last
+/// layer, its `local:` references first stored and named by content id
+/// (`id:<hex>`), so the node needs no file beside it. The file is left as
+/// it is. Returns the layer's new root.
+pub fn import<S: Store>(
+    repo: &mut Repo<S>,
+    layers: &[Id],
+    kind: &Kind,
+    name: &str,
+    path: &Path,
+) -> Result<Id, Error> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| Error::Spec(format!("{}: {e}", path.display())))?;
+    let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let text = store_locals(repo, &text, &Origin::Disk(dir))?;
+    put(repo, layers, kind, name, &text)
+}
+
+/// `text` with each `local:<path>` reference stored from `from` and named
+/// `id:<hex>` instead.
+pub fn store_locals<S: Store>(
+    repo: &mut Repo<S>,
+    text: &str,
+    from: &Origin,
+) -> Result<String, Error> {
+    let parsed = Spec::parse(text)?;
+    let mut refs: Vec<&Ref> = parsed.uses.iter().collect();
+    for v in parsed.entries.values() {
+        match v {
+            Value::Ref(r) => refs.push(r),
+            Value::List(vs) => refs.extend(vs.iter().filter_map(|v| match v {
+                Value::Ref(r) => Some(r),
+                _ => None,
+            })),
+            _ => {}
+        }
+    }
+    let mut ids: BTreeMap<String, Id> = BTreeMap::new();
+    for r in refs {
+        if let Loc::Local(p) = &r.loc
+            && !ids.contains_key(p)
+        {
+            let (_, id) = spec::Local.resolve(repo, r, from)?;
+            ids.insert(p.clone(), id);
+        }
+    }
+    // Longest paths first, and only whole references: `local:a` never
+    // rewrites part of `local:a.txt`.
+    let mut ids: Vec<(String, Id)> = ids.into_iter().collect();
+    ids.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+    let mut out = text.to_string();
+    for (p, id) in ids {
+        let from = format!("local:{p}");
+        let to = format!("id:{id}");
+        let mut next = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(i) = rest.find(&from) {
+            let after = &rest[i + from.len()..];
+            let whole = after
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || ",]}\"'#".contains(c));
+            next.push_str(&rest[..i]);
+            next.push_str(if whole { &to } else { &from });
+            rest = after;
+        }
+        next.push_str(rest);
+        out = next;
+    }
+    Ok(out)
+}
+
+/// A layer of shipped objects, each checked through the layers below it
+/// (`below`) and the layer as built so far.
+pub fn layer<S: Store>(
+    repo: &mut Repo<S>,
+    below: &[Id],
+    objects: &[(Kind, &str, &str)],
+) -> Result<Id, Error> {
+    let mut layers = below.to_vec();
+    layers.push(empty(repo)?);
+    for (kind, name, text) in objects {
+        let root = put(repo, &layers, kind, name, text)?;
+        *layers.last_mut().unwrap() = root;
+    }
+    Ok(*layers.last().unwrap())
+}
+
+/// The config graph at the head of `branch`; none without the branch.
+pub fn head<S: Store>(repo: &Repo<S>, branch: &str) -> Result<Option<Id>, Error> {
+    let Some(commit) = repo.store.get_ref(branch)? else {
+        return Ok(None);
+    };
+    graph_of(repo, &commit).map(Some)
+}
+
+fn graph_of<S: Store>(repo: &Repo<S>, commit: &Id) -> Result<Id, Error> {
+    let Object::Commit(c) = repo.get(commit)? else {
+        return Err(Error::WrongKind(*commit));
+    };
+    let Object::Tree(entries) = repo.get(&c.tree)? else {
+        return Err(Error::WrongKind(c.tree));
+    };
+    entries
+        .into_iter()
+        .find(|e| e.name == ENTRY && e.kind == Stored::Graph)
+        .map(|e| e.id)
+        .ok_or_else(|| Error::Spec(format!("{commit}: no config graph in its tree")))
+}
+
+fn tree_of<S: Store>(repo: &mut Repo<S>, root: Id) -> Result<Id, Error> {
+    repo.put(&Object::tree(vec![TreeEntry {
+        name: ENTRY.into(),
+        kind: Stored::Graph,
+        id: root,
+    }])?)
+}
+
+/// Commit the config graph `root` on `branch`.
+pub fn commit<S: Store>(
+    repo: &mut Repo<S>,
+    branch: &str,
+    root: Id,
+    message: &str,
+) -> Result<Id, Error> {
+    let tree = tree_of(repo, root)?;
+    repo.commit(branch, tree, message)
+}
+
+/// Start the config branch `name` at the head of `from`; refused if
+/// `name` exists.
+pub fn branch<S: Store>(repo: &mut Repo<S>, name: &str, from: &str) -> Result<Id, Error> {
+    let head = repo.resolve(from)?;
+    if repo.store.get_ref(name)?.is_some() {
+        return Err(Error::InvalidName(format!("{name}: the branch exists")));
+    }
+    repo.store.set_ref(name, None, head)?;
+    Ok(head)
+}
+
+/// How one object differs between two config graphs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    Added,
+    Removed,
+    Changed,
+    TurnedOff,
+    TurnedOn,
+}
+
+/// The config objects that differ between the graphs `a` and `b`, by
+/// label; nodes outside `config/` are left out. Shared chunks are not
+/// read (`graph_diff`).
+pub fn diff<S: Store>(repo: &Repo<S>, a: &Id, b: &Id) -> Result<Vec<(String, Change)>, Error> {
+    Ok(repo
+        .graph_diff(a, b)?
+        .into_iter()
+        .filter(|(l, _, _)| l.starts_with(PREFIX))
+        .map(|(l, before, after)| {
+            let on = |n: &Node| n.target != Target::None;
+            let change = match (before, after) {
+                (None, _) => Change::Added,
+                (_, None) => Change::Removed,
+                (Some(x), Some(y)) if on(&x) && !on(&y) => Change::TurnedOff,
+                (Some(x), Some(y)) if !on(&x) && on(&y) => Change::TurnedOn,
+                _ => Change::Changed,
+            };
+            (l, change)
+        })
+        .collect())
+}
+
+/// What [`merge`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Merged {
+    UpToDate,
+    FastForward(Id),
+    Commit(Id),
+    /// Labels changed on both sides to different nodes; nothing written.
+    Conflicts(Vec<String>),
+}
+
+/// Merge the config graphs `ours` and `theirs`, both changed from `base`,
+/// by object: an object changed on one side takes that change, and one
+/// changed on both sides to the same node is kept once. Returns the merged
+/// graph, or the labels changed differently on both sides.
+pub fn merge3<S: Store>(
+    repo: &mut Repo<S>,
+    base: &Id,
+    ours: &Id,
+    theirs: &Id,
+) -> Result<Result<Id, Vec<String>>, Error> {
+    let mine: BTreeMap<String, Option<Node>> = repo
+        .graph_diff(base, ours)?
+        .into_iter()
+        .map(|(l, _, after)| (l, after))
+        .collect();
+    let mut edits = BTreeMap::new();
+    let mut conflicts = Vec::new();
+    for (l, _, after) in repo.graph_diff(base, theirs)? {
+        match mine.get(&l) {
+            Some(m) if *m == after => {}
+            Some(_) => conflicts.push(l),
+            None => {
+                edits.insert(l, after);
+            }
+        }
+    }
+    if !conflicts.is_empty() {
+        return Ok(Err(conflicts));
+    }
+    Ok(Ok(repo.graph_edit(ours, edits)?))
+}
+
+/// Merge the config branch `from` into the branch `into`: a fast-forward
+/// when `into` is behind, else [`merge3`] from their common commit and a
+/// commit with both heads as parents. Conflicts write nothing.
+pub fn merge<S: Store>(
+    repo: &mut Repo<S>,
+    into: &str,
+    from: &str,
+    message: &str,
+) -> Result<Merged, Error> {
+    let ours = repo.resolve(into)?;
+    let theirs = repo.resolve(from)?;
+    let base = repo.merge_base(ours, theirs)?;
+    if base == Some(theirs) {
+        return Ok(Merged::UpToDate);
+    }
+    if base == Some(ours) {
+        repo.store.set_ref(into, Some(ours), theirs)?;
+        return Ok(Merged::FastForward(theirs));
+    }
+    let base_graph = match base {
+        Some(b) => graph_of(repo, &b)?,
+        None => empty(repo)?,
+    };
+    let (og, tg) = (graph_of(repo, &ours)?, graph_of(repo, &theirs)?);
+    let root = match merge3(repo, &base_graph, &og, &tg)? {
+        Ok(root) => root,
+        Err(labels) => return Ok(Merged::Conflicts(labels)),
+    };
+    let tree = tree_of(repo, root)?;
+    let id = repo.put(&Object::Commit(Commit {
+        tree,
+        parents: vec![ours, theirs],
+        message: message.into(),
+    }))?;
+    repo.store.set_ref(into, Some(ours), id)?;
+    Ok(Merged::Commit(id))
+}

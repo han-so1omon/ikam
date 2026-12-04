@@ -125,6 +125,13 @@ pub fn parse(path: &str, text: &str) -> Result<McpSpec, String> {
         &mut Local,
     )
     .map_err(|x| e(x.to_string()))?;
+    settings(&lock).map_err(e)
+}
+
+/// The agent server's settings from its lock, read from a file or from
+/// the store's config graph (`--config NAME`, E711).
+pub fn settings(lock: &spec::Lock) -> Result<McpSpec, String> {
+    let e = |m: String| m;
     let entries: BTreeMap<String, Value> = Spec::parse(&lock.text)
         .map_err(|x| e(x.to_string()))?
         .entries;
@@ -148,8 +155,13 @@ pub fn parse(path: &str, text: &str) -> Result<McpSpec, String> {
     })
 }
 
-/// Take `--spec FILE` out of `args` and read it.
-pub fn take(args: &mut Vec<String>) -> Result<Option<McpSpec>, String> {
+/// Take `--spec FILE` (or `--config NAME`, an object of the store's own
+/// config graph, E711) out of `args` and read it.
+pub fn take(args: &mut Vec<String>, store_dir: &str) -> Result<Option<McpSpec>, String> {
+    let has_spec = args.iter().any(|a| a == "--spec");
+    if let Some(name) = crate::configcmd::take(args, has_spec)? {
+        return settings(&crate::configcmd::read(store_dir, "mcp", &name)?).map(Some);
+    }
     let Some(i) = args.iter().position(|a| a == "--spec") else {
         return Ok(None);
     };
