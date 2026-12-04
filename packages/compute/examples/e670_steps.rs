@@ -15,8 +15,10 @@
 //! kept lookups), as E670 ran; 4 turns on E671's batch; 5 and 6 E672's
 //! plain writes; 7 and 8 are the defaults, which add E673's kept lookups
 //! and (E677) step refs that wait for the store's next sync where it keeps
-//! them in order without one (the ref log); 9 and 10 are the defaults with
-//! that off (E676's defaults), each run making its step refs durable.
+//! them in order without one (the ref log, or with ref files the later log,
+//! E678); 9 and 10 are the defaults with that off (E676's defaults), each
+//! run making its step refs durable (with the later log, a record each and
+//! one sync, E678).
 //! What is not an option applies to every steps method: the miss path
 //! without a second lookup and the checked rerun that writes nothing
 //! (E672), values hashed where they are encoded, a graph's input names
@@ -32,7 +34,9 @@
 //! of each repetition's own ratio (E674): on disk a first run's time
 //! swings 2 to 5x over minutes with the machine's disk.
 //!
-//! `cargo run --release --example e670_steps -- [reps] [mem|fs DIR|packs DIR|packs-log DIR] [hot] [checks]`
+//! `cargo run --release --example e670_steps -- [reps] [mem|fs DIR|packs DIR|packs-files DIR|packs-log DIR] [hot] [checks]`
+//! (`packs`: `db serve --packs`, ref files with the later log, E678;
+//! `packs-files`: `--packs --no-later-log`; `packs-log`: `--live`'s ref log)
 //! (`hot`: `Repo::plain_hot_writes`, content stored plain with no search
 //! for plans, as in E458; `E670_ONLY` and `E670_SKIP` pick workloads by
 //! a part of their names; `E670_METHODS` picks methods by number, as
@@ -267,10 +271,19 @@ fn run<S: Store>(
     }
 }
 
+/// A pack store's ref modes: ref files, ref files with the later log
+/// (E678; `db serve --packs`), or the ref log (E172; `--live`).
+#[derive(Clone, Copy, PartialEq)]
+enum Refs {
+    Files,
+    Later,
+    Log,
+}
+
 enum Kind {
     Mem,
     Fs(String),
-    Packs(String, bool),
+    Packs(String, Refs),
 }
 
 fn one(kind: &Kind, w: &Work, m: usize, r: usize, hot: bool) -> Row {
@@ -296,8 +309,14 @@ fn one(kind: &Kind, w: &Work, m: usize, r: usize, hot: bool) -> Row {
         }
         Kind::Packs(d, log) => {
             let dir = dir(d);
-            // `db serve --packs`'s options, with or without E172's ref log.
-            let opts = PackOptions { lazy_checkpoint: true, ref_log: *log, filters: true };
+            // `db serve`'s pack options: `--packs` (the later log, E678),
+            // `--packs --no-later-log` (ref files) or `--live` (the ref log).
+            let opts = PackOptions {
+                lazy_checkpoint: true,
+                ref_log: *log == Refs::Log,
+                filters: true,
+                later_log: *log == Refs::Later,
+            };
             let row = run(
                 &|| Repo::new(PackStore::open_with(&dir, opts).unwrap()),
                 &|_| dir_bytes(std::path::Path::new(&dir)),
@@ -496,15 +515,17 @@ fn main() {
     let reps: usize = args.get(1).map(|s| s.parse().unwrap()).unwrap_or(3);
     let kind = match args.get(2).map(|s| s.as_str()) {
         Some("fs") => Kind::Fs(args[3].clone()),
-        Some("packs") => Kind::Packs(args[3].clone(), false),
-        Some("packs-log") => Kind::Packs(args[3].clone(), true),
+        Some("packs") => Kind::Packs(args[3].clone(), Refs::Later),
+        Some("packs-files") => Kind::Packs(args[3].clone(), Refs::Files),
+        Some("packs-log") => Kind::Packs(args[3].clone(), Refs::Log),
         _ => Kind::Mem,
     };
     let store = match &kind {
         Kind::Mem => "MemStore",
         Kind::Fs(_) => "FsStore",
-        Kind::Packs(_, false) => "PackStore (lazy checkpoint, filters)",
-        Kind::Packs(_, true) => "PackStore (lazy checkpoint, filters, ref log)",
+        Kind::Packs(_, Refs::Files) => "PackStore (lazy checkpoint, filters, ref files)",
+        Kind::Packs(_, Refs::Later) => "PackStore (lazy checkpoint, filters, ref files, later log)",
+        Kind::Packs(_, Refs::Log) => "PackStore (lazy checkpoint, filters, ref log)",
     };
     let hot = args.iter().any(|a| a == "hot");
     println!(

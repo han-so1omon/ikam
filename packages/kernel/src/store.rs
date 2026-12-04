@@ -96,6 +96,14 @@ pub trait Store {
     fn set_refs_later(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
         self.set_refs(refs)
     }
+    /// Whether refs moved with [`Store::set_refs_later`] wait for the next
+    /// [`Store::sync`] (true) or are durable at once (false, the default).
+    /// A caller that wants them durable now moves them later and syncs
+    /// (E678): on the pack store a record each and one sync, where
+    /// `set_refs` on its ref files writes a file each.
+    fn later_refs_wait(&self) -> bool {
+        false
+    }
     /// Hold object writes until the next ref move, as
     /// `FsStore::open_deferred` does (E674), so a step batch's objects
     /// share its refs' round of syncs; `false` makes what still waits
@@ -187,6 +195,9 @@ impl<S: Store> Store for SharedStore<S> {
     }
     fn set_refs_later(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
         self.w().set_refs_later(refs)
+    }
+    fn later_refs_wait(&self) -> bool {
+        self.r().later_refs_wait()
     }
     fn hold_writes(&mut self, hold: bool) -> Result<bool, Error> {
         self.w().hold_writes(hold)

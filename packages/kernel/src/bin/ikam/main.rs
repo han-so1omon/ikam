@@ -587,6 +587,9 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
     if !packs && serve_opts.ref_log {
         return Err("--ref-log is for a pack store: give --packs or --live".into());
     }
+    if !packs && serve_opts.later_log {
+        return Err("--later-log is for a pack store: give --packs or --live".into());
+    }
     if packs && serve_opts.shared_store {
         return Err(
             "--shared-store is for a store on disk (FsStore), not --packs or --live".into(),
@@ -610,10 +613,15 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
             lazy_checkpoint: true,
             ref_log: serve_opts.ref_log,
             filters: true,
+            later_log: serve_opts.later_log,
         };
         let store = ikam_kernel::backends::PackStore::open_with(store_dir, opts).map_err(err)?;
         if store.ref_log() != serve_opts.ref_log {
             say!("{store_dir} logs its refs (E676): --no-ref-log does not move them back to files");
+        } else if !store.ref_log() && store.later_log() != serve_opts.later_log {
+            say!(
+                "{store_dir} logs its later refs (E678): --no-later-log does not move them back to files"
+            );
         }
         serve_db(
             store,
@@ -652,7 +660,9 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
 /// preset's, so `--defer-kv 0` turns deferring off and `--seed-index-max 0`
 /// leaves the seed index unbounded, `--no-keep-search` turns kept search
 /// views off, and `--no-ref-log` keeps a store's refs as files (a store that
-/// logs its refs already keeps logging them).
+/// logs its refs already keeps logging them). A pack store keeps its later
+/// refs (the step cache's) as records in its packs (E678) unless
+/// `--no-later-log` is given; with the ref log that is so already.
 fn db_flags(
     args: &mut Vec<String>,
     keep_counts: u32,
@@ -677,6 +687,8 @@ fn db_flags(
     let keep_search = !take("--no-keep-search") && keep_search;
     let ref_log = take("--ref-log") || live;
     let ref_log = !take("--no-ref-log") && ref_log;
+    let later_log = take("--later-log") || packs;
+    let later_log = !take("--no-later-log") && later_log;
     let defer_kv = defer_kv.unwrap_or(if live { LIVE_DEFER_KV } else { 0 });
     let seed_index_max = seed_index_max.unwrap_or(if live { LIVE_SEED_INDEX_MAX } else { 0 });
     let shared_store = take("--shared-store");
@@ -704,6 +716,7 @@ fn db_flags(
         fold_idle: 0,
         auth_fails: None,
         ref_log,
+        later_log,
     };
     (packs, log_requests, opts)
 }
@@ -755,6 +768,9 @@ struct DbServeOpts {
     /// E676: a pack store's refs are records in its packs (E172), one sync
     /// a commit; on in `--live`.
     ref_log: bool,
+    /// E678: with ref files, a pack store's later refs (the step cache's)
+    /// are records in its packs; on with `--packs` and `--live`.
+    later_log: bool,
 }
 
 /// `db serve` on `store`; with `concurrent_reads` the store is shared, so
@@ -1650,6 +1666,7 @@ fn db_squash(store_dir: &str, args: &[String]) -> Result<(), String> {
         lazy_checkpoint: true,
         ref_log: false,
         filters: true,
+        later_log: false,
     };
     let store = PackStore::open_with(store_dir, opts).map_err(|e| match e {
         ikam_kernel::Error::RefConflict(_) => {
@@ -1815,6 +1832,7 @@ mod tests {
             lazy_checkpoint: true,
             ref_log: false,
             filters: true,
+            later_log: false,
         };
         let mut repo = Repo::new(PackStore::open_with(&s, opts).unwrap());
         let mut db = repo.db_empty().unwrap();
@@ -1887,6 +1905,7 @@ mod tests {
             fold_idle: 0,
             auth_fails: None,
             ref_log: true,
+            later_log: true,
         };
         let mut a = v(&["--live", "8752"]);
         assert_eq!(db_flags(&mut a, 0, None, None), (true, false, all));
@@ -1942,6 +1961,7 @@ mod tests {
             fold_idle: 0,
             auth_fails: None,
             ref_log: false,
+            later_log: false,
         };
         assert_eq!(db_flags(&mut a, 0, None, None), (false, false, off));
         // E357: `--plain-writes` is its own option, not part of `--live`.
@@ -1983,6 +2003,16 @@ mod tests {
         assert!(packs && o.ref_log && a.is_empty());
         let mut a = v(&["--packs"]);
         assert!(!db_flags(&mut a, 0, None, None).2.ref_log);
+        // E678: `--packs` keeps later refs in the packs; `--no-later-log`
+        // keeps them as files.
+        let mut a = v(&["--packs"]);
+        assert!(db_flags(&mut a, 0, None, None).2.later_log);
+        let mut a = v(&["--packs", "--no-later-log"]);
+        let (packs, _, o) = db_flags(&mut a, 0, None, None);
+        assert!(packs && !o.later_log && a.is_empty());
+        let mut a = v(&["--later-log"]);
+        let (packs, _, o) = db_flags(&mut a, 0, None, None);
+        assert!(!packs && o.later_log && a.is_empty());
         let mut a = v(&["--live"]);
         let folded = DbServeOpts { defer_kv: 0, ..all };
         assert_eq!(db_flags(&mut a, 0, Some(0), None), (true, false, folded));

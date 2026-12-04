@@ -56,8 +56,10 @@ content planner's search (E672), a repo handle keeps its step lookups
 (E673), each value is hashed where it is encoded (E674), and a whole
 graph's output list is kept by its id, so an exact rerun reads no content
 (E675), and on the pack store's ref log a run's step refs wait for the
-store's next sync, so a crash costs only work done again (E677); E671 to
-E677 measure each against the memo.
+store's next sync, so a crash costs only work done again (E677); on a pack
+store with ref files (`db serve --packs`) step refs are records in its
+packs too, in place of a ref file each (E678); E671 to E678 measure each
+against the memo.
 
 ```
 cargo test

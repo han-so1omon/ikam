@@ -32,6 +32,7 @@ fn main() {
         lazy_checkpoint: true,
         filters: true,
         ref_log: false,
+        later_log: false,
     };
     let log = PackOptions {
         ref_log: true,

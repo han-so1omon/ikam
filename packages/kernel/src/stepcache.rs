@@ -47,6 +47,11 @@
 //! it is made durable with the store's next sync, ref move or close, and a
 //! crash before then loses it (its result is computed again), never a ref
 //! ahead of its output. Other stores move step refs durably as before.
+//!
+//! Later refs on ref files (E678): a pack store that keeps its refs as
+//! files keeps step refs as records in its pack (`PackOptions::later_log`),
+//! as the ref log does, in place of a file and a folder each. Without
+//! [`Repo::step_sync_later`] they are made durable at once by one sync.
 
 use std::collections::HashMap;
 
@@ -463,6 +468,11 @@ impl<S: Store> Repo<S> {
                 None if self.step_sync_later => {
                     self.store.set_refs_later(&[(name.clone(), None, record)])?
                 }
+                None if self.store.later_refs_wait() => {
+                    // E678: durable now, as a later ref and a sync.
+                    self.store.set_refs_later(&[(name.clone(), None, record)])?;
+                    self.store.sync()?
+                }
                 None => self.store.set_ref(&name, None, record)?,
             }
         }
@@ -522,8 +532,18 @@ impl<S: Store> Repo<S> {
                 refs.push((name, None, record));
             }
         }
+        // A run that filed nothing (an exact rerun) moves no ref and makes
+        // no sync.
+        if refs.is_empty() {
+            return Ok(());
+        }
         if self.step_sync_later {
             return self.store.set_refs_later(&refs);
+        }
+        if self.store.later_refs_wait() {
+            // E678: durable now, as later refs and one sync.
+            self.store.set_refs_later(&refs)?;
+            return self.store.sync();
         }
         self.store.set_refs(&refs)
     }
