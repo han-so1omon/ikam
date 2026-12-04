@@ -1,0 +1,9 @@
+# Seeds for `web_extract.py crawl` (E691): public pages served as plain HTML.
+# Each crawl stays under its seed's path, obeys robots.txt and fetches at
+# most one page a second per host. One seed per line; # starts a comment.
+https://doc.rust-lang.org/book/ch01-00-getting-started.html
+https://docs.python.org/3/tutorial/index.html
+https://www.postgresql.org/docs/current/tutorial.html
+https://developer.mozilla.org/en-US/docs/Web/HTML
+https://en.wikipedia.org/wiki/Web_crawler
+https://blog.rust-lang.org/
