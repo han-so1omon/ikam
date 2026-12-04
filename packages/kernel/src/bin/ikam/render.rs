@@ -701,6 +701,42 @@ pub fn edit(l: &mut Live, graph: &str, e: NodeEdit) -> Result<String, String> {
     )
 }
 
+/// E616: place the chain graph `root`, edited from `old_root` (the graph
+/// at `graph` now) outside `render_edit` (the studio's batch edits): it is
+/// drawn and its artifacts placed as `render_edit` places them, and
+/// nothing changes if it does not draw.
+pub fn place_edited(
+    l: &mut Live,
+    graph: &str,
+    old_root: Id,
+    root: Id,
+    what: &str,
+) -> Result<String, String> {
+    let graph = graph_path(graph)?;
+    draw_and_place(
+        l,
+        &graph,
+        Some(old_root),
+        root,
+        Place {
+            guard: &[],
+            what: what.to_string(),
+            overwrite: false,
+            graph_edit: true,
+        },
+    )
+}
+
+/// The text a chain node `label` keeps for `text`: a decomposed page's
+/// line of words stays one line (see `one_line`), anything else as given.
+pub fn fragment_text(label: &str, text: String) -> Result<String, String> {
+    if is_run(label) {
+        one_line(label, &text)
+    } else {
+        Ok(text)
+    }
+}
+
 /// A decomposed artifact's line of words (`src/NAME_tNNNN`, E567): one
 /// line, ending in a newline, so the skeleton's runs still line up.
 fn is_run(label: &str) -> bool {

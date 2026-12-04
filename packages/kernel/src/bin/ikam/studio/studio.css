@@ -32,6 +32,9 @@ body { font: 13px/1.45 var(--ui); color: var(--ink); background: var(--bg); -web
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
 #app { display: grid; grid-template-columns: 272px minmax(0, 1fr) 328px; grid-template-rows: 52px 1fr; height: 100vh; }
+#app.wide { grid-template-columns: 272px minmax(0, 1fr) 0; }
+#app.wide .right { display: none; }
+.stage.ge-stage { overflow: hidden; background: none; }
 
 /* Top bar */
 .top { grid-column: 1 / 4; display: flex; align-items: center; gap: 12px; padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--line); min-width: 0; }

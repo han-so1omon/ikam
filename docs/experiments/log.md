@@ -12177,3 +12177,69 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Not done: comments and a conversation in the editor; moving and resizing elements by dragging; export (PDF, PNG); a colour picker of the editor's own (the browser's is used); fonts other than four system stacks.
 - Walkthrough: the real page and script were driven in jsdom against a real `ikam live --studio` on the demo project, with layout from WeasyPrint, 15 steps through the page's own events (clicks, double-clicks, typing, pointer drags), about two minutes of video. Not a screen capture: the cloud browser this run had cannot open a loopback or private address, and no browser was started from a shell. The times in its toasts include the drawing rig's own load, so they run higher than the table above.
 - Run: `cargo test --release --bin ikam studio`; the demo project and how to open it: `experiments/studio/README.md`; timings: start the demo as its README says, then `python3 -I experiments/studio/time_studio.py 8790 7` (times `/api/studio/project`, `graph` and `canvas`, and a WebDAV write followed by `render` for one line of notes, one CSV cell and one theme colour, each put back after).
+
+### E616 graph-view (a graph of any size sent to the editor in groups, and edited in batches that are checked and undone)
+- Branch / parent: exp/616-graph-editor / main 83e32ec (E615)
+- Question: E615's graph view sends a whole graph and draws it at once: 1,406 ms and 32 MB at 200,000 nodes, and a picture nobody can read past a few hundred boxes. Can the server send any graph as a view a person can work in, and take edits of every kind through one checked call, fast enough that an edit and its redraw feel immediate at 200,000 nodes?
+- Found: a survey of node editors (Houdini, Blender, Unreal, TouchDesigner, ComfyUI, Node-RED, Grasshopper), canvas tools (tldraw, Figma, Excalidraw, React Flow, yEd), knowledge-graph tools (Neo4j Bloom, Kumu, Gephi, Obsidian, Tana) and studies of layout and editing. The tools that stay usable on big graphs never draw them whole: they start from a search or an overview and open what is asked for (van Ham and Perer's degree of interest, Bloom's expand, Kumu's focus). About 200 nodes is where detailed tasks stop working (Yoghourdjian et al. 2018), and crossings are what hurts reading most (Purchase 1997). Ten mechanisms and where each stands are in `docs/plans/2026-12-04-graph-editor.md`.
+- Hypothesis: a graph's labels already form a tree (`vol003/para0412`), so grouping by label prefix, capping each group at a fan-out and the whole view at a number of boxes gives an overview that opens on request, and a cached index of the graph makes each view cheap.
+- Change (off by default: the studio's graph routes, under `ikam live --studio` or a host's `studio NAME`; with it off they answer 404):
+  - `src/bin/ikam/graphed.rs`: `GET /api/studio/view?path=&open=&shut=` (groups by the kind's `split`, each cut into at most `fan` boxes as ranges of labels, at most `items` boxes and `edges` edges, edges between groups summed with a count), `node` (one fragment with its lens, edges and up to `readers` readers), `find` (labels and text), `changes?since=` (what changed since a version), `POST batch` (`set`, `remove`, `rename`, `connect`, `disconnect`, `put`, `delete`; `create: true` makes the graph; answers the operations that undo it).
+  - A batch with the version the editor last saw is refused with 409 only if a node it touches was changed since; edits elsewhere go through. A node still read is removed only with `detach`, which drops the edges that read it. The graph's kind check runs before the commit (E619).
+  - The index (labels in order, readers, groups) is held per graph path, the last few kept.
+- Checks: `graphed::tests` (9 and an ignored bench): a wide graph sent as groups and ranges; a small graph shown open until a group is shut; one node in full and finding labels; a batch edits at once, answers its undo and patches the index; a batch against an old version refused only where it clashes; a node still read removed only with its edges; ordered inputs and kinds from the project spec; a net drawn by its arcs; a net must still read and a chain needs the render tools.
+- Result: release build, 4-core cloud container, through the server's own handler (no network), one run; a graph of N nodes in folders of 1,000, each reading the two before it:
+
+  | call | 2,000 nodes | 20,000 | 200,000 |
+  |---|---|---|---|
+  | view, first (index built) | 5.0 ms | 30 ms | 372 ms |
+  | view, index held | 0.27 ms | 1.9 ms | 36 ms |
+  | view with one folder open | 0.75 ms | 2.0 ms | 35 ms |
+  | one fragment (`node`) | 0.04 ms | 0.04 ms | 0.05 ms |
+  | `find` | 0.16 ms | 0.95 ms | 14 ms |
+  | batch of two edits, committed | 5.4 ms | 8.5 ms | 6.0 ms |
+  | view after the batch (index patched, E617) | 0.54 ms | 2.2 ms | 44 ms |
+  | `changes` since the version before the batch | 0.39 ms | 0.43 ms | 0.52 ms |
+  | answer size, view | 511 B | 3.2 KB | 8.7 KB |
+  | E615's whole graph, for comparison | 10.5 ms, 317 KB | 127 ms, 3.2 MB | 1,339 ms, 32 MB |
+
+  In the editor over loopback, on the demo's 20,000-node corpus, a view answered in about 8 to 17 ms and a fragment in 1 to 5 ms; making the corpus took two batches of 10,000 operations, each about 4 s.
+- Verdict: **kept as an option** (off with the studio).
+- Costs and limits: the first view of a graph reads all its nodes (372 ms at 200,000); later views use the held index. Groups come from labels, so a graph whose labels carry no structure (hashes) shows as ranges of labels in order, not by meaning. Held indexes are in memory, per server process.
+- Not done: groups by meaning (clusters, communities, degree of interest) where labels carry none; a renderer other than SVG (not needed while a view holds at most `items` boxes).
+- Run: `cargo test --release --bin ikam graphed`; timings: `cargo test --release --bin ikam bench_editor -- --ignored --nocapture`; the demo: `experiments/graph-editor/README.md`.
+
+### E617 graph-index-patch (the editor's index patched from a pruned diff after an edit, not rebuilt)
+- Branch / parent: exp/616-graph-editor / E616
+- Question: after an edit the graph has a new root, so E616's held index no longer fits it. Rebuilding it reads every node again (339 ms at 200,000 nodes on the E616 bench). Can the index be patched from what changed instead?
+- Change: when the held index's root differs from the graph's, `graph_diff_counted(old, new, prune)` (E249's walk, which skips the chunks two versions share unread) gives the nodes added, removed and changed, and `Index::patch` updates labels, readers and groups from them. The same diff answers `changes?since=`.
+- Result: on the E616 bench at 200,000 nodes, the first view after a batch of two edits: 44 ms patched (339 ms rebuilt, measured on the same bench before the patch was added); `changes` since the version before the batch, 0.52 ms. Smaller graphs in the E616 table.
+- Checks: `a_batch_edits_at_once_answers_its_undo_and_patches_the_index` (the patched index answers as a new one would).
+- Verdict: **kept** (part of the E616 option).
+- Run: as E616.
+
+### E618 graph-editor (the editor in the browser: groups opened on request, edits by gesture, every command in one list)
+- Branch / parent: exp/616-graph-editor / E616, E617, E619
+- Question: with views and batches on the server, can the editor itself make the common edits one gesture each, keep the picture stable across edits, and stay calm on a dense graph, for every kind of graph the store keeps (pages, data, nets, flows, knowledge links, a large corpus)?
+- Change (`src/bin/ikam/studio/graph.js`, `graph.css`, built into the binary, no outside loads; opened from the studio for any `.graph`):
+  - Layout: boxes in columns by depth, at most `rows` to a column, wrapping into bands of `wrap` columns so a long chain reads in lines; groups as stacks with a count; positions kept across edits, a box moved by hand stays where it was put; a graph of at most `open_below` nodes opens fully by itself and any group closes again from a chip.
+  - Reading: a side panel with the fragment in its lens (grid for a table with cells edited in place, markup, code, spec, JSON, net, text, the first bytes of binary), its edges, its readers, and the groups it is in; find (/); a minimap only when the graph is bigger than the screen; on a graph of more than 300 drawn edges the edges fade and only those of the chosen box, and its lineage (only one step of it where it reaches more than 40 boxes), are drawn strongly.
+  - Editing: add (N, double-click, or let go of a wire on the canvas: pick a name and it is wired), connect by dragging from a box's port, put a node on a wire, remove (Shift: and the edges that read it), remove and reconnect its readers, rename (F2), copy and paste, reorder inputs, undo and redo of every batch, every command searchable in one list (Tab, Ctrl+K). For a net, a wire drawn between a place and a transition adds an arc (or one more of its weight), and removing an arrow takes the arc away.
+- Checks: driven in jsdom against a real `ikam live --studio` on the demo (`build_demo.py`), with layout from WeasyPrint, through the page's own events: 44 checks, all passing. They cover a small graph shown open and a group closed and opened again; each lens (a table as a grid, a page in a frame, a spec, a picture); bad JSON refused and good JSON saved; text saved, undone and redone; a link drawn, an added node, a rename and a removal, with the changes since opening marked; find; a net drawn by its 8 arcs, a wire that adds an output arc, a wire between two places refused, an arc taken away, and a transition naming a missing place refused by the net check; a `flow` with its inputs reordered; the 20,000-node corpus shown as 20 volumes, one opened, and a paragraph found by its label. Stills of each kind of graph found six faults, fixed here: a hidden message still shown, box text running over, a minimap with nothing to show, a long chain 50 columns wide, a dense graph lit all over, and a net drawn by its storage order.
+- Verdict: **kept as an option** (off with the studio).
+- Not measured: a person using it; timed editing tasks scored by the keystroke-level model (insert, rewire, group, find).
+- Not done: collapsing a selection into a subgraph; editing inside a nested graph (read only now); bundled edges for dense graphs; the image lens showing the picture.
+- Run: the demo as `experiments/graph-editor/README.md` says.
+
+### E619 studio-spec (kinds of graph and lenses for fragments as YAML, with a project's own over the defaults)
+- Branch / parent: exp/616-graph-editor / E615
+- Question: E615 knew three kinds of graph (`chain`, `net`, `graph`) in code. The owner wants behaviour as config options, not code, and the editor to work for every type of artifact and fragment. Can a kind of graph (how it is recognised, grouped, ordered, checked, written and drawn) and a lens (how a fragment is shown and edited) be declared in YAML, with a project adding its own without a build?
+- Change: `src/bin/ikam/studiospec.rs` reads `studio/studio.yaml` (built into the binary, a Build spec with `studio.*` keys) and then the project's `studio.yaml` at the root of its tree, or the file `--studio-spec` names, over it: a key it sets replaces the default's, a kind or lens it names is added, `off: true` drops one.
+  - `kind.NAME`: `rank`, `head`, `roles`, `every`, `split`, `check` (`draw`, `net`, `net_graph`, `none`), `write` (`render`, `graph`), `order` (the edge label of the input at position i, as `in/{i:03}`), `links` (`stored`, or `net` / `net_graph`: arrows from the net's arcs, with weights, instead of the edges that only keep its order).
+  - `lens.NAME`: `ext`, `role`, `kind`, `sniff`, `binary`, `view`, `edit`, `language`; the lowest rank whose conditions all hold wins.
+  - `view`: `fan`, `items`, `edges`, `summaries`, `head`, `readers`, `open_below`, `rows`, `wrap`.
+  - Defaults: kinds `chain`, `net`, `net_graph`, `semantic_links`, `graph`; 16 lenses. The demo's project spec adds a `flow` kind and a lens for its steps.
+- Checks: `studiospec::tests` (3): the defaults read and tell the kinds apart; a project spec adds, changes and drops kinds and lenses; lenses follow extension, role and content. An unknown key, a bad value or `links` without two roles is refused with its name.
+- Verdict: **kept as an option** (read only when the studio is on).
+- Not done: the kinds and checks the plan names for embedders, logs, op graphs, claims and specs; a spec kind of its own (`kind: Studio`) instead of a Build spec's keys.
+- Run: `cargo test --release --bin ikam studiospec`.

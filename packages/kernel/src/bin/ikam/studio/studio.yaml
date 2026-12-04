@@ -1,0 +1,180 @@
+# E619: what the studio knows about kinds of graph and of fragment.
+#
+# The studio reads this file, then the project's own `studio.yaml` at the
+# root of its tree (or the path `--studio-spec` names) over it: a key the
+# project sets replaces the same key here, a kind or a lens it names is
+# added, and `off: true` drops one. Nothing about a kind or a lens is in
+# the code but the checks and the viewers they name.
+#
+# kind.NAME: a kind of graph.
+#   rank      kinds are tried lowest first; the first that fits is taken
+#   head      a node with this label must be there
+#   roles     label prefixes; a node's role is the longest that fits
+#   every     every label but the head has a role
+#   split     where a label is cut into groups for the diagram
+#   check     what an edit must still pass: draw (a render chain draws),
+#             net (reads as a net kept as fragments), net_graph (reads as
+#             a net stored with put_net) or none
+#   write     render (drawn again and its pages placed) or graph
+#   order     the edge label an input at position i gets, when order is
+#             carried by edge labels ({i:03} pads to three digits)
+#   links     where the diagram's arrows come from: stored (the graph's
+#             own edges, the default) or net / net_graph (the arcs of the
+#             net it holds: places under the first role, transitions
+#             under the second; a net's own edges only keep its order)
+#
+# lens.NAME: how a fragment is shown and edited. Every condition given
+# must hold; a list holds if any item does. The lowest rank that fits wins.
+#   ext       the extension of the file the fragment is, or comes from
+#   role      the node's role in its graph
+#   kind      the graph's kind
+#   sniff     the text starts with one of these (case and spaces ignored)
+#   binary    true: not UTF-8 text; false: text
+#   view      text, code, grid, markup, spec, net, json, image or hex
+#   edit      the same names, or none
+#   language  a name for code (a hint for the viewer)
+apiVersion: ikam/v1
+kind: Build
+metadata:
+  name: studio
+spec:
+  studio:
+    view:
+      fan: 48
+      items: 4000
+      edges: 6000
+      summaries: 800
+      head: 100
+      readers: 500
+      open_below: 64
+      rows: 18
+      wrap: 8
+    # view: how much one answer of the graph editor holds. fan: boxes a
+    # group splits into; items, edges: boxes and edges in one view;
+    # summaries, head: text shown per box; readers: readers listed for a
+    # node; open_below: a graph this small shows its groups open; rows:
+    # boxes in a column before it splits; wrap: columns in a band before
+    # the next band starts below, so a long chain reads in lines.
+    kind:
+      chain:
+        rank: 10
+        roles: [src/, op/, wasm/, join/, out/]
+        every: true
+        split: ["/", "_"]
+        check: draw
+        write: render
+        order: "in/{i:03}"
+      net:
+        rank: 20
+        head: net
+        roles: [p/, t/]
+        every: true
+        split: ["/"]
+        check: net
+        write: graph
+        links: net
+      net_graph:
+        rank: 30
+        head: net
+        roles: [place/, transition/]
+        every: true
+        split: ["/"]
+        check: net_graph
+        write: graph
+        links: net_graph
+      semantic_links:
+        rank: 40
+        roles: [f/, d/, c/]
+        every: true
+        split: ["/"]
+        check: none
+        write: graph
+      graph:
+        rank: 1000
+        split: ["/"]
+        check: none
+        write: graph
+    lens:
+      image:
+        rank: 10
+        ext: [png, jpg, jpeg, gif, webp]
+        view: image
+        edit: none
+      binary:
+        rank: 20
+        binary: true
+        view: hex
+        edit: none
+      wasm:
+        rank: 30
+        role: [wasm/]
+        view: hex
+        edit: none
+      op:
+        rank: 40
+        role: [op/]
+        view: code
+        edit: code
+        language: op
+      out:
+        rank: 45
+        role: [out/]
+        view: text
+        edit: text
+      table:
+        rank: 50
+        ext: [csv, tsv]
+        view: grid
+        edit: grid
+      markup:
+        rank: 60
+        ext: [html, htm, svg, xml]
+        view: markup
+        edit: markup
+      markup_sniffed:
+        rank: 65
+        sniff: ["<!doctype", "<html", "<svg", "<body", "<div", "<section", "<main"]
+        view: markup
+        edit: markup
+      spec:
+        rank: 70
+        sniff: ["apiversion:"]
+        view: spec
+        edit: spec
+        language: yaml
+      net_text:
+        rank: 80
+        ext: [net]
+        view: net
+        edit: net
+      net_node:
+        rank: 85
+        kind: [net, net_graph]
+        view: net
+        edit: text
+      json:
+        rank: 90
+        ext: [json]
+        view: json
+        edit: json
+      json_sniffed:
+        rank: 95
+        sniff: ["{", "["]
+        view: json
+        edit: json
+      yaml:
+        rank: 100
+        ext: [yaml, yml]
+        view: code
+        edit: code
+        language: yaml
+      code:
+        rank: 110
+        ext: [rs, py, js, ts, go, c, h, cpp, java, rb, sh, sql, toml, css, wat]
+        view: code
+        edit: code
+      text:
+        rank: 1000
+        binary: false
+        view: text
+        edit: text
