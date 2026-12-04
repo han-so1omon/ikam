@@ -17,5 +17,15 @@ plans: `docs/experiments/log.md`, E700 to E710.
   python3 -I e700_invent.py summary e700.json
   ```
 
+  The search space and method can come from a spec instead of the command
+  line: `run --spec e700.yaml` reads `e700.yaml`, a `kind: Improve` spec
+  (the sketch in the research note, E701) with E700's own values; it needs
+  PyYAML. The scorer is PR 218's, so a spec that asks for other objectives,
+  another keep rule or keys the harness does not know is refused.
+
+  ```sh
+  python3 -I e700_invent.py 8820 run --spec e700.yaml > e700.json
+  ```
+
 Every name and number in the generated graphs is made up; the business
 cases are the repository's own fixtures.

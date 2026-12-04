@@ -1,0 +1,27 @@
+# E700 as a spec: the search space and the method the harness reads with
+# `run --spec e700.yaml`. The values are the ones E700 ran with; edit them
+# here, not in the script. The shape is the `kind: Improve` sketch in
+# docs/research/self-improvement.md; ikam does not read this kind yet.
+apiVersion: ikam/v1
+kind: Improve
+metadata:
+  name: e700
+spec:
+  target: studio.decompose
+  space:
+    by:
+      rules: [part, type, ext, folder:1, folder:2, folder:3, component]
+      length: [1, 1, 2, 2, 3]      # drawn from this list, so 1 and 2 twice as often as 3
+    max: [none, 16384, 65536, 262144]
+    cut: [plain, ir]
+    level: [3]
+  score:                           # fixed: the harness can only read it
+    objectives: [packed, edit, read]
+    keep: front
+  method:
+    compare: [random, archive]
+    parents: front
+    novelty: spec                  # skip a candidate scored before
+    budget: 120
+    per_round: 6
+    seeds: [1, 2, 3]

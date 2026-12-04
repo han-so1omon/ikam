@@ -15,6 +15,7 @@ two public routes: `PUT /dav/studio.yaml` (the project's spec) and
 
     python3 -I e700_invent.py PORT build          # three graphs, see below
     python3 -I e700_invent.py PORT run [BUDGET] [SEEDS] [LEVELS] > e700.json
+    python3 -I e700_invent.py PORT run --spec e700.yaml > e700.json
     python3 -I e700_invent.py summary e700.json
 
 Graphs: `e700/mixed.graph` (as PR 218's mixed bench: 100 nets, 2,000 tables,
@@ -28,6 +29,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import time
 import urllib.error
@@ -71,6 +73,71 @@ MAXES = [None, 16384, 65536, 262144]
 # higher level packs smaller for many times the time, which the three
 # objectives do not count; so by default only the structure is searched.
 LEVELS = [3]
+CUTS = [None, "ir"]
+LENGTHS = [1, 1, 2, 2, 3]
+METHODS = ["random", "archive"]
+PER_CALL = 6
+
+SPEC_KEYS = {
+    "target": {"studio.decompose"},
+    "space": {"by", "max", "cut", "level"},
+    "space.by": {"rules", "length"},
+    "score": {"objectives", "keep"},
+    "method": {"compare", "parents", "novelty", "budget", "per_round", "seeds"},
+}
+
+
+def load_spec(path):
+    """Read a `kind: Improve` spec (e700.yaml) into the search's settings.
+
+    Only the search space and the method come from the spec. The scorer is
+    PR 218's and cannot be changed here, so a spec that asks for other
+    objectives or another keep rule is refused rather than ignored."""
+    import yaml
+    with open(path) as f:
+        doc = yaml.safe_load(f)
+    if doc.get("apiVersion") != "ikam/v1" or doc.get("kind") != "Improve":
+        sys.exit(f"{path}: not an ikam/v1 kind: Improve spec")
+    spec = doc.get("spec") or {}
+
+    def keys(where, d, allowed):
+        bad = set(d) - allowed
+        if bad:
+            sys.exit(f"{path}: unknown keys under {where}: {', '.join(sorted(bad))}")
+
+    keys("spec", spec, {"target", "space", "score", "method"})
+    if spec.get("target") not in SPEC_KEYS["target"]:
+        sys.exit(f"{path}: target must be studio.decompose")
+    space, score_, method = spec.get("space") or {}, spec.get("score") or {}, spec.get("method") or {}
+    keys("space", space, SPEC_KEYS["space"])
+    keys("space.by", space.get("by") or {}, SPEC_KEYS["space.by"])
+    keys("score", score_, SPEC_KEYS["score"])
+    keys("method", method, SPEC_KEYS["method"])
+    if score_.get("objectives", ["packed", "edit", "read"]) != ["packed", "edit", "read"] or \
+            score_.get("keep", "front") != "front":
+        sys.exit(f"{path}: the scorer is fixed (objectives packed, edit, read; keep front)")
+    if method.get("parents", "front") != "front" or method.get("novelty", "spec") != "spec":
+        sys.exit(f"{path}: this harness has parents: front and novelty: spec only")
+    by = space.get("by") or {}
+    rules = by.get("rules", RULES)
+    unknown = [r for r in rules if not re.fullmatch(r"part|type|ext|folder(:\d+)?|component(:\w+)?", r)]
+    if unknown:
+        sys.exit(f"{path}: unknown rules {unknown}")
+    RULES[:] = rules
+    LENGTHS[:] = [int(n) for n in by.get("length", LENGTHS)]
+    if not LENGTHS or min(LENGTHS) < 1 or max(LENGTHS) > len(RULES):
+        sys.exit(f"{path}: length must be between 1 and the number of rules")
+    MAXES[:] = [None if m in (None, "none") else int(m) for m in space.get("max", MAXES)]
+    CUTS[:] = [None if c in (None, "plain") else c for c in space.get("cut", ["plain", "ir"])]
+    if any(c not in (None, "ir") for c in CUTS):
+        sys.exit(f"{path}: cut is plain or ir")
+    LEVELS[:] = [int(l) for l in space.get("level", LEVELS)]
+    METHODS[:] = list(method.get("compare", METHODS))
+    if any(m not in ("random", "archive") for m in METHODS) or "archive" not in METHODS:
+        sys.exit(f"{path}: compare is random and archive (archive needed for the transfer)")
+    global PER_CALL
+    PER_CALL = int(method.get("per_round", PER_CALL))
+    return int(method.get("budget", 120)), [int(x) for x in method.get("seeds", [1, 2, 3])]
 
 
 def call(port, method, path, body=None, headers=None):
@@ -213,9 +280,9 @@ def score(port, graph, cands, hand_on=False):
 
 
 def random_cand(rnd):
-    n = rnd.choice([1, 1, 2, 2, 3])
+    n = rnd.choice(LENGTHS)
     by = rnd.sample(RULES, n)
-    return {"by": by, "max": rnd.choice(MAXES), "cut": rnd.choice([None, "ir"]), "level": rnd.choice(LEVELS)}
+    return {"by": by, "max": rnd.choice(MAXES), "cut": rnd.choice(CUTS), "level": rnd.choice(LEVELS)}
 
 
 def mutate(c, rnd):
@@ -223,10 +290,12 @@ def mutate(c, rnd):
     if c["by"] in (["store"], ["whole"]):
         c["by"] = [rnd.choice(RULES)]
     op = rnd.choice(["swap_rule", "add_rule", "drop_rule", "order", "max", "cut"] + (["level"] if len(LEVELS) > 1 else []))
+    if (op == "max" and len(MAXES) < 2) or (op == "cut" and len(CUTS) < 2):
+        op = "order"
     free = [r for r in RULES if r not in c["by"]]
     if op == "swap_rule" and free:
         c["by"][rnd.randrange(len(c["by"]))] = rnd.choice(free)
-    elif op == "add_rule" and free and len(c["by"]) < 3:
+    elif op == "add_rule" and free and len(c["by"]) < max(LENGTHS):
         c["by"].insert(rnd.randrange(len(c["by"]) + 1), rnd.choice(free))
     elif op == "drop_rule" and len(c["by"]) > 1:
         c["by"].pop(rnd.randrange(len(c["by"])))
@@ -235,7 +304,8 @@ def mutate(c, rnd):
     elif op == "max":
         c["max"] = rnd.choice([m for m in MAXES if m != c["max"]])
     elif op == "cut":
-        c["cut"] = None if c["cut"] else "ir"
+        others = [x for x in CUTS if x != c["cut"]]
+        c["cut"] = others[0] if len(others) == 1 else rnd.choice(others)
     elif len(LEVELS) > 1:
         c["level"] = rnd.choice([l for l in LEVELS if l != c["level"]])
     return c
@@ -278,7 +348,8 @@ def weighted(r, lows, w=(1, 1, 1)):
     return sum(wi * v / max(l, 1.0) for wi, v, l in zip(w, objs(r), lows))
 
 
-def search(port, graph, method, budget, seed, hand_rows, per_call=6):
+def search(port, graph, method, budget, seed, hand_rows, per_call=None):
+    per_call = per_call or PER_CALL
     rnd = random.Random(seed)
     seen = {key(c) for c in HAND.values()}
     evaluated = [(n, objs(r), HAND[n]) for n, r in hand_rows.items() if n in HAND]
@@ -318,7 +389,7 @@ def run(port, budget, seeds):
                     "raw": r["raw"], "ms": r["ms"]} for n, r in rows.items()}
         gout = {"nodes": a["nodes"], "hand": hand, "runs": {}}
         print(f"{g}: {a['nodes']} nodes, hand-written scored in {secs:.1f} s", file=sys.stderr)
-        for method in ("random", "archive"):
+        for method in METHODS:
             for s in seeds:
                 gout["runs"][f"{method}/{s}"] = search(port, g, method, budget, s, hand)
         out["graphs"][g] = gout
@@ -348,7 +419,7 @@ def summary(path):
         hv_hand = hv3(list(hand.values()), ref)
         best_hand = min(weighted(dict(zip(("packed", "edit", "read"), p)), lows) for p in hand.values())
         lines.append(f"{g}: {gd['nodes']} nodes; hand-written hypervolume {hv_hand:.3f}, best equal-weight score {best_hand:.3f}")
-        for method in ("random", "archive"):
+        for method in [m for m in ("random", "archive") if any(r.startswith(m + "/") for r in gd["runs"])]:
             hvs, bests, doms = [], [], []
             for run_id, fs in gd["runs"].items():
                 if not run_id.startswith(method):
@@ -379,6 +450,12 @@ if __name__ == "__main__":
         batch(port, GRAPHS[0], mixed())
         batch(port, GRAPHS[1], cases())
         batch(port, GRAPHS[2], corpus())
+    elif len(sys.argv) > 4 and sys.argv[3] == "--spec":
+        budget, seeds = load_spec(sys.argv[4])
+        out = run(sys.argv[1], budget, seeds)
+        out["spec"] = os.path.basename(sys.argv[4])
+        out["levels"] = LEVELS
+        print(json.dumps(out, indent=1))
     else:
         budget = int(sys.argv[3]) if len(sys.argv) > 3 else 120
         seeds = [int(s) for s in sys.argv[4].split(",")] if len(sys.argv) > 4 else [1, 2, 3]
