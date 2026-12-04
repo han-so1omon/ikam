@@ -156,14 +156,22 @@ pub fn settings(lock: &spec::Lock) -> Result<McpSpec, String> {
 }
 
 /// Take `--spec FILE` (or `--config NAME`, an object of the store's own
-/// config graph, E711) out of `args` and read it.
+/// config graph, E711; `mcp/default` with neither) out of `args` and read
+/// it. The shipped default reads as no spec, as before.
 pub fn take(args: &mut Vec<String>, store_dir: &str) -> Result<Option<McpSpec>, String> {
     let has_spec = args.iter().any(|a| a == "--spec");
-    if let Some(name) = crate::configcmd::take(args, has_spec)? {
-        return settings(&crate::configcmd::read(store_dir, "mcp", &name)?).map(Some);
-    }
+    let name = crate::configcmd::take(args, has_spec)?;
     let Some(i) = args.iter().position(|a| a == "--spec") else {
-        return Ok(None);
+        return match crate::configcmd::read(store_dir, "mcp", name.as_deref())? {
+            Some(r) => {
+                let mut s = settings(&r.lock)?;
+                if !r.stored {
+                    s.id.clear();
+                }
+                Ok(Some(s))
+            }
+            None => Ok(None),
+        };
     };
     if i + 1 >= args.len() {
         return Err("--spec FILE (an mcp build spec in YAML)".into());

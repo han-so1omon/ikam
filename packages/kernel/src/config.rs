@@ -1,4 +1,4 @@
-//! Config kept in the graph it configures (E711, opt-in, library only).
+//! Config kept in the graph it configures (E711).
 //!
 //! Settings that ikam reads (a search build, a backup, a server's limits)
 //! can live as nodes of a graph instead of as files beside it, the way a
@@ -32,9 +32,10 @@
 //!   two graphs differ in, and [`merge`] merges one branch into another by
 //!   object, refusing an object changed differently on both sides.
 //!
-//! Nothing here runs unless a caller asks: a graph with no `config/` part
-//! reads as before, and a reader that is given no config reads its files
-//! and flags as before.
+//! Nothing here runs unless a caller asks, and a graph with no `config/`
+//! part reads as before. The `ikam` binary asks by default: its readers
+//! read a shipped `default` object of their kind with the store's `config`
+//! branch over it (see its `configcmd`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

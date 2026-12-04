@@ -246,6 +246,103 @@ impl Store for MemStore {
     }
 }
 
+/// A store read through to `base` that keeps what it writes in memory
+/// (E711): a reader can build a layer of shipped config and lock objects
+/// against `base` without writing to it. Refs set here stay here too, and
+/// a delete removes only what was written here.
+pub struct Overlay<S> {
+    pub base: S,
+    top: MemStore,
+}
+
+impl<S> Overlay<S> {
+    pub fn new(base: S) -> Overlay<S> {
+        Overlay {
+            base,
+            top: MemStore::default(),
+        }
+    }
+}
+
+impl<S: Store> Store for Overlay<S> {
+    fn write(&mut self, id: Id, encoded: &[u8]) -> Result<bool, Error> {
+        if self.base.has(&id) {
+            return Ok(false);
+        }
+        self.top.write(id, encoded)
+    }
+
+    fn replace(&mut self, id: Id, encoded: &[u8]) -> Result<(), Error> {
+        self.top.replace(id, encoded)
+    }
+
+    fn read(&self, id: &Id) -> Result<Vec<u8>, Error> {
+        if self.top.has(id) {
+            self.top.read(id)
+        } else {
+            self.base.read(id)
+        }
+    }
+
+    fn read_head(&self, id: &Id, n: usize) -> Result<Vec<u8>, Error> {
+        if self.top.has(id) {
+            self.top.read_head(id, n)
+        } else {
+            self.base.read_head(id, n)
+        }
+    }
+
+    fn stored_len(&self, id: &Id) -> Result<usize, Error> {
+        if self.top.has(id) {
+            self.top.stored_len(id)
+        } else {
+            self.base.stored_len(id)
+        }
+    }
+
+    fn has(&self, id: &Id) -> bool {
+        self.top.has(id) || self.base.has(id)
+    }
+
+    fn ids(&self) -> Result<Vec<Id>, Error> {
+        let mut ids: std::collections::BTreeSet<Id> = self.base.ids()?.into_iter().collect();
+        ids.extend(self.top.ids()?);
+        Ok(ids.into_iter().collect())
+    }
+
+    fn ids_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Id>, Error> {
+        let mut ids: std::collections::BTreeSet<Id> =
+            self.base.ids_with_prefix(prefix)?.into_iter().collect();
+        ids.extend(self.top.ids_with_prefix(prefix)?);
+        Ok(ids.into_iter().collect())
+    }
+
+    fn delete(&mut self, id: &Id) -> Result<(), Error> {
+        self.top.delete(id)
+    }
+
+    fn get_ref(&self, name: &str) -> Result<Option<Id>, Error> {
+        match self.top.get_ref(name)? {
+            Some(id) => Ok(Some(id)),
+            None => self.base.get_ref(name),
+        }
+    }
+
+    fn set_ref(&mut self, name: &str, expected: Option<Id>, new: Id) -> Result<(), Error> {
+        if self.get_ref(name)? != expected {
+            return Err(Error::RefConflict(name.into()));
+        }
+        let here = self.top.get_ref(name)?;
+        self.top.set_ref(name, here, new)
+    }
+
+    fn refs(&self) -> Result<Vec<(String, Id)>, Error> {
+        let mut refs: BTreeMap<String, Id> = self.base.refs()?.into_iter().collect();
+        refs.extend(self.top.refs()?);
+        Ok(refs.into_iter().collect())
+    }
+}
+
 /// Git-style layout: `objects/<hex[..2]>/<hex[2..]>` and `refs/<name>`.
 pub struct FsStore {
     root: PathBuf,

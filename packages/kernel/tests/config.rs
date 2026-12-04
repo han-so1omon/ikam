@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use ikam_kernel::config::{self, Change, Merged, TEMPLATE};
 use ikam_kernel::spec::{self, Key, Local, Origin, RefKind, SpecKind, Ty};
-use ikam_kernel::{MemStore, Node, Repo, Target};
+use ikam_kernel::{MemStore, Node, Overlay, Repo, Store, Target};
 
 const KEYS: &[Key] = &[
     Key {
@@ -276,4 +276,44 @@ fn config_nodes_share_a_graph_with_other_nodes() {
     );
     assert_eq!(r.graph_diff(&g, &g2).unwrap().len(), 1);
     assert!(config::verify(&mut r, &[g2], &[SEARCH]).unwrap().is_empty());
+}
+
+#[test]
+fn a_shipped_layer_reads_over_a_store_without_writing_to_it() {
+    // The store's own config: one object on the `config` branch.
+    let mut r = repo();
+    let g = config::empty(&mut r).unwrap();
+    let mine = obj("  search.bm25.k1: 2\n");
+    let g = config::put(&mut r, &[g], &SEARCH, "mine", &mine).unwrap();
+    config::commit(&mut r, config::BRANCH, g, "mine").unwrap();
+    let store = r.into_store();
+    let ids = store.ids().unwrap();
+    let refs = store.refs().unwrap();
+
+    // A reader: the shipped layer built over it, both read, a branch moved.
+    let mut o = Repo::new(Overlay::new(store));
+    let shipped = obj("  search.bm25.k1: 1.2\n");
+    let defaults = config::layer(&mut o, &[], &[(SEARCH, "plain", &shipped)]).unwrap();
+    let head = config::head(&o, config::BRANCH).unwrap().unwrap();
+    let layers = [defaults, head];
+    let plain = config::get(&mut o, &layers, &SEARCH, "plain")
+        .unwrap()
+        .unwrap();
+    assert_eq!((plain.layer, plain.text.as_str()), (0, shipped.as_str()));
+    let got = config::get(&mut o, &layers, &SEARCH, "mine")
+        .unwrap()
+        .unwrap();
+    assert_eq!((got.layer, got.text.as_str()), (1, mine.as_str()));
+    let off = config::off(&mut o, &head, "search", "mine").unwrap();
+    config::commit(&mut o, config::BRANCH, off, "off").unwrap();
+    let now = config::head(&o, config::BRANCH).unwrap().unwrap();
+    assert!(
+        config::get(&mut o, &[defaults, now], &SEARCH, "mine")
+            .unwrap()
+            .is_none()
+    );
+
+    let store = o.into_store().base;
+    assert_eq!(store.ids().unwrap(), ids);
+    assert_eq!(store.refs().unwrap(), refs);
 }

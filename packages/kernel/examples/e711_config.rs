@@ -12,7 +12,10 @@
 //! on one already read, after an edit elsewhere in the graph, and the same
 //! settings read from their file and locked; the lock ids of both; what a
 //! config change costs as a graph (chunks written, chunks a diff reads);
-//! and a merge of two branches that change different objects.
+//! a merge of two branches that change different objects; and what a
+//! reader pays at start now that config is read by default: the shipped
+//! layer built in memory and its default object read, with no config
+//! branch (the store is not opened) and through an overlay on the store.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -20,7 +23,7 @@ use std::time::Instant;
 
 use ikam_kernel::config::{self, Kind};
 use ikam_kernel::spec::{self, Key, Local, Origin, RefKind, SpecKind, Ty};
-use ikam_kernel::{FsStore, Node, Repo, Store, Target};
+use ikam_kernel::{FsStore, MemStore, Node, Overlay, Repo, Store, Target};
 
 // The search keys E501's specs set, as the server registers them (the
 // binary's `searchspec::SEARCH_KEYS`; only the ones these specs use).
@@ -261,6 +264,37 @@ fn main() {
         median(after),
         median(file),
         edit_ms
+    );
+
+    // A reader's start, config on by default: the shipped layer (here one
+    // `default` object with every key at its default) built in memory and
+    // read alone, as with no config branch, or over the store's branch
+    // (where building it compresses with the store's own dictionary).
+    let shipped_text = spec::defaults(KEYS);
+    let shipped = [(SEARCH, "default", shipped_text.as_str())];
+    let mut alone = Vec::new();
+    for _ in 0..rounds * 10 {
+        let t = Instant::now();
+        let mut m = Repo::new(MemStore::default());
+        let l = config::layer(&mut m, &[], &shipped).unwrap();
+        config::get(&mut m, &[l], &SEARCH, "default")
+            .unwrap()
+            .unwrap();
+        alone.push(ms(t));
+    }
+    let mut over = Vec::new();
+    for i in 0..rounds {
+        let t = Instant::now();
+        let mut o = Repo::new(Overlay::new(FsStore::open(&sd).unwrap()));
+        let l = config::layer(&mut o, &[], &shipped).unwrap();
+        let head = config::head(&o, config::BRANCH).unwrap().unwrap();
+        config::get(&mut o, &[l, head], &SEARCH, names[i % names.len()]).unwrap();
+        over.push(ms(t));
+    }
+    println!(
+        "a reader's start (ms, median): shipped default alone {:.3}; over the store's branch, opened cold {:.3}",
+        median(alone),
+        median(over)
     );
 
     // A config change as a graph change.

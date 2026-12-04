@@ -58,9 +58,9 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    restore --from DEST [--snapshot N] --to NEWDIR [--prune]
   config ls|get|put|off|rm|check|branch|merge|diff
                                    settings kept as nodes of the store's own config
-                                   graph, on a branch (E711, configcmd.rs); readers
-                                   take --config NAME[@BRANCH] where they take
-                                   --spec FILE
+                                   graph, on a branch (E711, configcmd.rs), over
+                                   shipped defaults; with no --spec FILE, readers
+                                   read KIND/default, or --config NAME[@BRANCH]
   grep TEXT [REV]                  files of REV containing TEXT, with lines
   stats [REV]                      objects and bytes the store holds
   db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]... [--search-config NAME[@BRANCH]]... [--keep-on-hangup] [--auth-fails N/m] [--spec FILE | --config NAME] [PORT]
@@ -85,7 +85,8 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    (YAML, and the files it names) for search?spec=NAME
                                    (E501, searchspec.rs; none: search as before);
                                    --search-config NAME reads it from the store's
-                                   config graph instead (E711, configcmd.rs)
+                                   config graph instead, which serves every search
+                                   object on its config branch too (E711)
                                    --auth-fails N/m lets each user name fail its
                                    password N times, then once each minute/N; past
                                    that it waits (429), the right password included
@@ -527,11 +528,20 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
     while let Some(arg) = take_flag(&mut args, "--search-spec") {
         specs.push(searchspec::read(&arg)?);
     }
-    // E711: a search spec kept in the store's own config graph.
+    // E711: a search spec kept in the store's own config graph, and with
+    // no flag every search object on its `config` branch; a flag of the
+    // same name wins.
     while let Some(arg) = take_flag(&mut args, "--search-config") {
-        let lock = configcmd::read(store_dir, "search", &arg)?;
+        let lock = configcmd::read(store_dir, "search", Some(&arg))?
+            .ok_or("--search-config: no such object")?
+            .lock;
         let name = arg.split_once('@').map_or(arg.as_str(), |(n, _)| n);
         specs.push(searchspec::from_config(name, &lock)?);
+    }
+    for (name, lock) in configcmd::searches(store_dir)? {
+        if !specs.iter().any(|s| s.name == name) {
+            specs.push(searchspec::from_config(&name, &lock)?);
+        }
     }
     let views = match take_flag(&mut args, "--views") {
         Some(path) => {

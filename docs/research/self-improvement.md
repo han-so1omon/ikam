@@ -266,7 +266,11 @@ objects as `config/<kind>/<name>` nodes, checks them against their kind's
 keys on every write and read, layers them by label, and branches, diffs and
 merges them by object; `backup`, `live`, `db serve` and `mcp` take
 `--config NAME` beside `--spec FILE`, and search specs read from nodes lock
-to the same ids as from their files. The studio still reads `studio.yaml`
+to the same ids as from their files. It is on by default: each of those
+readers reads `KIND/default` with no flag, from shipped default objects
+with the store's `config` branch over them, and a store with no branch
+reads as before without being opened; opting out is `ikam config off KIND
+default`. The studio still reads `studio.yaml`
 as a file (shipped, then the project's over it, E619), because the studio
 is on PR 218 and not yet on main, and E701 is still to put the
 self-improvement objects on the reader.
@@ -312,7 +316,7 @@ Each mechanism, as config:
 
 | Mechanism | Taken from | As config | Default | In |
 | --- | --- | --- | --- | --- |
-| Where config lives | Kubernetes, Linux `/etc` | nodes `config/<kind>/<name>` in the graph, layered over a shipped defaults graph | a graph with no `config/` part reads as today | E711 |
+| Where config lives | Kubernetes, Linux `/etc` | nodes `config/<kind>/<name>` in the graph, layered over a shipped defaults graph | on by default; a graph with no `config/` part reads as today | E711 |
 | What a candidate may set | all of them | `target` (a config node and a key prefix), `space` (the grammar) | no loop | E701 |
 | How candidates are proposed | DGM, CodeEvolve, AFlow, GEPA | `method.name`: `random`, `archive`, `tree` or `reflect` (a model proposer, off unless ML is on) | `random` | E700, E701 |
 | What the proposer sees | LLM-guided ANN tuning | `method.history`: `all`, `last:N` or `none`, read from the status nodes | `all` | E703 |

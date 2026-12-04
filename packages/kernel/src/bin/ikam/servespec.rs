@@ -131,8 +131,8 @@ fn unit(word: &str) -> Duration {
 }
 
 /// Take `--spec FILE` (or `--config NAME`, an object of the store's own
-/// config graph, E711) and `--auth-fails N/UNIT` out of `args`; the flag
-/// wins over the spec.
+/// config graph, E711; `serve/default` with neither) and `--auth-fails
+/// N/UNIT` out of `args`; the flag wins over the spec.
 pub fn take(args: &mut Vec<String>, store_dir: &str) -> Result<Settings, String> {
     let spec_file = take_flag(args, "--spec");
     let from_graph = crate::configcmd::take(args, spec_file.is_some())?;
@@ -141,12 +141,17 @@ pub fn take(args: &mut Vec<String>, store_dir: &str) -> Result<Settings, String>
             let text = std::fs::read_to_string(&path).map_err(|x| format!("{path}: {x}"))?;
             parse(&path, &text)?
         }
-        (None, Some(name)) => {
-            let lock = crate::configcmd::read(store_dir, "serve", &name)?;
-            say!("serve config {name} locked as {}", lock.id.to_hex());
-            settings(&lock)?
-        }
-        (None, None) => Settings::default(),
+        // E711: the store's config, over the shipped default.
+        (None, name) => match crate::configcmd::read(store_dir, "serve", name.as_deref())? {
+            Some(r) => {
+                if r.stored {
+                    let name = name.as_deref().unwrap_or(crate::configcmd::DEFAULT);
+                    say!("serve config {name} locked as {}", r.lock.id.to_hex());
+                }
+                settings(&r.lock)?
+            }
+            None => Settings::default(),
+        },
     };
     if let Some(i) = args.iter().position(|a| a == "--auth-fails") {
         let rate = args

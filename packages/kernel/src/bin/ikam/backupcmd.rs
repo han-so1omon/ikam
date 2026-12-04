@@ -114,7 +114,7 @@ pub fn parse(path: &str, text: &str) -> Result<Settings, String> {
 }
 
 /// A backup's settings from its lock, read from a file or from the
-/// store's config graph (`--config NAME`, E711).
+/// store's config graph (E711: `backup/default` unless `--config NAME`).
 pub fn settings(lock: &spec::Lock) -> Result<Settings, String> {
     let entries = Spec::parse(&lock.text).map_err(|x| x.to_string())?.entries;
     let num = |k: &str, d: usize| match entries.get(k) {
@@ -161,8 +161,11 @@ fn run(store_dir: &str, args: &mut Vec<String>) -> Result<(), String> {
             let text = std::fs::read_to_string(&path).map_err(|x| format!("{path}: {x}"))?;
             parse(&path, &text)?
         }
-        (None, Some(name)) => settings(&crate::configcmd::read(store_dir, "backup", &name)?)?,
-        (None, None) => Settings::default(),
+        // E711: the store's config, over the shipped default.
+        (None, name) => match crate::configcmd::read(store_dir, "backup", name.as_deref())? {
+            Some(r) => settings(&r.lock)?,
+            None => Settings::default(),
+        },
     };
     if let Some(to) = take_flag(args, "--to") {
         set.to = to;
