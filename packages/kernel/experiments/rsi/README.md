@@ -1,0 +1,21 @@
+# Recursive self-improvement experiments (E700 to E710)
+
+Background and references: `docs/research/self-improvement.md`. Results and
+plans: `docs/experiments/log.md`, E700 to E710.
+
+- `e700_invent.py` (E700): a search over the decomposition rules of E622 (a
+  project's `studio.yaml`), random against an archive of the Pareto front,
+  on three graphs (a mixed graph, the documents of the business cases in
+  `tests/fixtures/cases`, a corpus of paragraphs), and the front found on
+  one graph scored on the others. It needs a running `ikam live --studio`
+  built from E622's branch and uses only its `PUT /dav/studio.yaml` and
+  `GET /api/studio/decompose` routes:
+
+  ```sh
+  python3 -I e700_invent.py 8820 build
+  python3 -I e700_invent.py 8820 run 120 1,2,3 3 > e700.json
+  python3 -I e700_invent.py summary e700.json
+  ```
+
+Every name and number in the generated graphs is made up; the business
+cases are the repository's own fixtures.

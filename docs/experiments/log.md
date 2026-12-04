@@ -12148,3 +12148,110 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Costs and limits: as E592, anyone who knows a user name can keep it paused by failing on purpose, and the owner then gets 429 too; on `live --public` guests still read meanwhile. Names are counted per server process, in memory, so a restart forgets them. Counting is by name, not by client address, so guesses at many names from one client are each allowed N per unit.
 - Not done: a pause by client address (behind a proxy such as Tailscale Serve or Funnel every client has the proxy's address); a growing pause after repeated pauses; a slower password hash.
 - Run: `cargo test --bin ikam -- failed_sign_ins fails_keep live_counts db_serve_counts a_spec_sets`; with release builds of main and this branch, from `packages/kernel`: `python3 -I experiments/auth-fails/guess_probe.py IKAM_BIN WORK 3`, then the same with `--auth-fails 10/m`, then with `spec`.
+
+### E700 invent-decompositions (a search over E622's rules, against the ten written by hand)
+- Branch / parent: claude/project-thread-7f9nzl / main 8bee982; measured on a release build of E622's branch (exp/616-graph-editor, 8e4319c), which is not merged.
+- Question: the owner, Dec 4: "Semantics is essentially the compression mechanism", with many decompositions, "ad-hoc including re-evaluating or inventing new ones". E622 scores decompositions written by hand as rule lists in a project's `studio.yaml`. Does a search over the same rule grammar find decompositions the hand-written ones do not reach? Does an archive search (parents from the Pareto front, as in MAP-Elites and the Darwin Goedel Machine) beat random sampling at the same budget? Does what is found on one graph hold on others? (Sources: E622's own "next"; `docs/research/self-improvement.md`, references 2 and 3.)
+- Hypothesis: invented rule lists widen the front of packed, edit and read bytes on every graph; the archive finds more of it than random at 120 candidates.
+- Method (4-core cloud Xeon; synthetic and fixture data only): `experiments/rsi/e700_invent.py` against `ikam live --studio` on a scratch store, through two routes only: `PUT /dav/studio.yaml` and `GET /api/studio/decompose`. Nothing in ikam changed.
+  - Graphs: `mixed` (as E622's mixed bench, with the graph-editor demo's order net: 100 nets, 2,000 tables, 100 chains, 10,000 claims, 5,000 notes; 18,400 nodes, 1.03 MB raw), `cases` (the documents of the 24 fixture business cases, pictures and scripts left out, a node per case with `part` links to its files and `like` links between files of the same name across cases; 736 nodes, 3.29 MB raw) and `corpus` (20,000 paragraphs in volumes, as the graph-editor demo; 1.93 MB raw).
+  - Grammar: 1 to 3 rules from part, type, ext, folder:1, folder:2, folder:3 and component, in order; `max` none, 16, 64 or 256 KB; `cut` plain or ir; zstd level 3, as every hand-written one uses.
+  - Search: 120 candidates a run, 6 a call, 3 seeds; random draws from the grammar; archive takes a parent from the front of everything scored so far (the hand-written ones included) and changes one thing (a rule swapped, added, dropped or reordered, `max`, `cut`). Then the archive's front on `mixed` scored as is on `cases` and `corpus`.
+  - Scores: hypervolume of the front in log bytes against the hand-written front's (same reference point per graph); the best equal-weight score (each byte count over the hand-written ones' lowest, summed, as `choose: auto` does; lower is better); how many hand-written ones some invented one beats on all three counts.
+- Result:
+
+  | graph | front hypervolume, random / archive / moved from mixed | best equal-weight, hand / invented | hand-written beaten on all three | distinct outcomes of 720 scored |
+  |---|---|---|---|---|
+  | mixed | x1.35 / x1.35 / (source) | 17.92 / 14.15 | 2 of 10 (store, parts_types) | 40 |
+  | cases | x1.24 / x1.21 / x1.25 | 6.62 / 6.62 | 6 of 10 | 40 |
+  | corpus | x1.38 / x1.38 / x1.38 | 5.08 / 2.92 | 4 of 10 | 14 |
+
+  - What was found: on `mixed`, part then ext, 16 KB groups, `cut: ir` packs to 263 KB with 2.9 KB an edit and 1.3 KB a read; the nearest hand-written ones are `parts` (124 KB, 25.5 KB, 0.6 KB) and `linked` (523 KB, 0.4 KB, 5.7 KB). On `corpus`, part, type, folder:3 at 16 KB packs to 515 KB with 4.3 KB an edit and 25.8 KB a read, against `types_64k`'s 503 KB, 16.9 KB and 41.6 KB: 2.5% more bytes for a quarter of the edit cost and 38% less read. On `cases` nothing beat `parts_types` at equal weights, but ext alone equals `types` and beats `whole`, `linked` and `types_ir` on all three, and ext then part beats `store`, `types_64k` and `parts_types_ir`.
+  - The grammar is mostly synonyms: of 720 decompositions scored on each graph, 40, 40 and 14 came out different (part and folder:1 are the same cut on `mixed`; a third rule rarely cuts anything new). Scoring one took 14 to 49 ms (medians per graph); the 2,160 on three graphs took about 4 minutes.
+  - Archive against random: no gain. Both found the same best on every graph and seed, and fronts within 0.04 of each other in hypervolume, the archive's lower on `cases`, where it found fewer distinct outcomes (21 to 24 against 35 to 38), because one change to a front member mostly gives a synonym of it.
+  - Moved: the archive's front from `mixed`, scored on `cases` and `corpus` without searching there, matched the front a search on each found (x1.25 and x1.38).
+  - A first run that also let the level be 9 or 19: level 19 packs 3 to 15% smaller (medians 12% on `mixed`, 3% on `cases`, 15% on `corpus`) for 7 to 38 times the packing time (medians), which the three byte counts do not see; with it, invented ones beat all ten hand-written ones on `cases` and `corpus` and 5 to 10 of them on `mixed`. So level was held at 3, and pack time belongs in the score before a search may raise it.
+- Verdict: **measured**, no code change. The hypothesis holds for widening the front (x1.21 to x1.38 on all three graphs, a better equal-weight pick on two of three) and fails for the archive: on a grammar this small, random sampling is enough, and what limits the search is synonyms, not where it looks.
+- What it changes in the plan: decompositions should be compared by the groups they make before they are packed, so a synonym costs a hash, not a pack (E701, and E702's library learning keeps one form per class as an e-graph does); novelty should be judged on outcomes, as ShinkaEvolve's skip does on code; time to pack and unpack joins the scorer before levels are searched; a front kept per graph is worth it, since one weighted pick misses most of it.
+- Not measured: real project stores; an edit or read workload (E704); time in the score; decompositions outside E622's rules (E702); more than 120 a run.
+- Run: build E622's branch (`cargo build --release --bin ikam`), start `ikam --store S live --studio 8820` on a store made with `ikam ingest`, then from `packages/kernel/experiments/rsi`: `python3 -I e700_invent.py 8820 build`, `python3 -I e700_invent.py 8820 run 120 1,2,3 3 > e700.json`, `python3 -I e700_invent.py summary e700.json` (and `run 120 1,2,3 3,9,19` for the levels).
+
+### E701 improve-spec (one spec kind for every self-improvement loop)
+- Branch / parent: exp/701-improve-spec / E700, E401
+- Question: E400 and E401 run the self-loop from `loop.json` and a catalog of one-line tunables; E700 runs its search from a Python script. The owner wants self-improvement "configurable, not like a tightly coupled feature", with options as YAML specs. Can one spec kind say what a candidate may set, the grammar it comes from, the scorer, the train and held-out split, the method and the budget, so that each loop below is a spec and not code? (`docs/research/self-improvement.md`, "One spec for all of it".)
+- Change (planned): `kind: Improve` in the build-spec format (E510): `target` (the keys a candidate may set), `space`, `score` (objectives, `keep: front | weights`, checks), `split`, `method` (`random`, `archive` with parents from the front, `tree` for AFlow-style search), `budget`. A run is a net (E422) whose trials are recorded steps, so each trial's score is a derivation keyed by the candidate and the inputs, and a rerun of a trial is a cache hit. Keys the spec does not name cannot be set, and the scorer's own files are outside the target.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: E700 reproduced from a spec, the same front for the same seed; a second target (an index's settings, E703) run with no new code; a candidate that tries to set a key outside `target` or the scorer refused and logged.
+
+### E702 learned-abstractions (abstractions kept only if they pay for themselves)
+- Branch / parent: exp/702-learned-abstractions / E700, E622
+- Question: E622's `cut: ir` splits fragments into line templates and cells, chosen by fixed rules. babble (arXiv 2212.04596) learns a library of abstractions from a corpus and keeps one when the corpus rewritten with it, plus the library, is smaller. Do abstractions found this way across a graph's fragments (shared templates, shared sub-graphs, shared ops) pack the business cases and the mixed graph smaller than E700's front, at no worse edit and read bytes?
+- Change (planned): anti-unification over pairs of fragments of one type (and of node lists) proposes templates; a template is kept if packed bytes of the graph plus the template fall; templates are fragments every decomposition can read, so a decomposition becomes `by` rules plus a library. Off unless a spec names it.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: packed, edit and read bytes against E700's best on `e700/cases.graph`, `e700/mixed.graph` and `e700/corpus.graph`; library size; time to learn; byte-exact round trip.
+
+### E703 search-band-tuning (index settings scored by throughput inside a recall band)
+- Branch / parent: exp/703-search-band-tuning / E700, E332, E389
+- Question: ikam's HNSW index (E332, served by E389) and ranked keyword search are set by hand. CRINN (arXiv 2508.02091) scores an index by the area under its QPS and recall curve between recall 0.85 and 0.95, zero below the reference; LLM-guided tuning (arXiv 2606.05489) found that a proposer that sees every earlier trial beat TPE by a third, and failed with no history. With the score fixed that way, does an archive search over ikam's index settings (M, ef at build and search, segment and posting options) beat the defaults and random search at 50 trials, on query sets it was not tuned on?
+- Change (planned): an E701 spec whose target is the index keys; queries and relevance from the business cases' documents (titles and headings as queries, their own documents as the answers, made up and public); one query set to tune and two held out.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: QPS at recall 0.9, the band score, build time and index bytes, on the held-out sets; the gap between tuned and held-out (CRINN lost 83% off its training set).
+
+### E704 workload-fit (a decomposition chosen for the reads and edits a store gets)
+- Branch / parent: exp/704-workload-fit / E700
+- Question: E622's `choose: auto` weighs bytes, edit and read equally. Self-improving algorithms (Ailon et al., SIAM J. Comput. 2011) learn the distribution of their inputs and then run at the bound for it; LITune (arXiv 2502.05001) tunes an index online with a safe fallback. If the live server counts which parts are read and which edited, and the choice is made on that count, does the expected cost fall on a replayed editing session, and does it go back when the workload changes?
+- Change (planned): a per-graph count of reads and edits by part (in memory, written as a fact at commit); `choose: workload` scores each decomposition by bytes plus the counted edits times their edit bytes plus the counted reads times their read bytes; a change of decomposition only after a window and a margin, `store` as the fallback.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: realized bytes written and read on replays of editing sessions over the business cases (one case edited heavily, then another), against each fixed choice and `auto`; how many switches; the cost of a switch.
+
+### E705 option-archive (render options kept as a quality-diversity archive)
+- Branch / parent: exp/705-option-archive / E566, E568, E700
+- Question: E566 makes a second design for a page another chain node over the same inputs, drawn once where steps are shared. The owner wants ikam to "try out different options during rendering/editing". TileGPT (arXiv 2405.09997) keeps generated levels in a MAP-Elites archive keyed by what they look like, and a solver guarantees each is valid. Over a Render spec's template and design keys, does an archive keyed by a few visible traits (density, palette distance, size) give more distinct valid options per second than random variation, and how much does each further option cost once the shared steps are drawn?
+- Change (planned): an E701 spec whose target is a Render spec's design and template keys; traits computed from the drawn artifact; validity from E566's laws and E568's checks (contrast, overflow, colors off the system) as the gate; options kept as drafts (branches).
+- Result: not yet run.
+- Verdict: planned.
+- Measure: cells of the archive filled per budget; ms and bytes per added option against the first draw; share of proposals refused by the checks; on the business cases' reports and decks.
+
+### E706 edit-lookahead (several versions of an edit tried as drafts, the front kept)
+- Branch / parent: exp/706-edit-lookahead / E705, E428
+- Question: an edit (a number changed in a sheet, a paragraph rewritten, a template slot moved) can be made several ways. Can ikam try k versions as drafts, redraw each through the step cache (E428) and the redraw laws, and keep the ones not beaten on the checks, bytes changed and artifacts touched, fast enough to do while editing?
+- Change (planned): `edit.try: k` on a graph edit or a file write in a spec; each version a draft; the redraw of each recorded as steps, so versions that share steps draw them once; the front kept, the rest dropped on gc.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: ms per added version against the first; steps reused; for the business cases' reports, how often the front holds more than one version.
+
+### E707 net-edit-gate (net edits committed only if held-out cases do not get worse)
+- Branch / parent: exp/707-net-edit-gate / E401, E422, E710
+- Question: Procedural Graphs (arXiv 2609.09153) commits an edit to an agent's execution graph only if its held-out score does not drop, and keeps rejected edits in a memory its proposer reads; first or joint first in 21 of 24 settings. Applied to nets for the business cases' workflows (line changeover, expedite and change requests, hours reconciliation, triage), with the edit kinds limited by transition class (pure: replaced; agent: prompt and arcs tuned; command and human approval: never touched), does the gate with its memory reach a better held-out score than the self-loop's current keep rule at the same budget, and does the memory cut repeated proposals?
+- Change (planned): net edits (an arc, a guard, a transition) as candidates in an E701 spec; the gate as `keep: held_out_not_worse`; rejected edits written as findings facts (E401) the proposer reads; transition classes enforced by the scorer, not the proposer.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: held-out score per budget against E401's rule; repeated proposals with and without the memory; edits refused for touching a fixed class.
+
+### E708 task-proposer (problems for the engine, kept while they are learnable)
+- Branch / parent: exp/708-task-proposer / E707, E710
+- Question: Absolute Zero (arXiv 2505.03335) proposes its own tasks, solves them and checks them with an executor, rewarding the proposer for tasks that are neither always nor never solved. Can tasks for ikam's engine be generated from the business cases' patterns (reconcile hours against a timesheet, rebuild a production plan after a delay, price a change request), each checked by running it on ikam's pure transitions, and does training the engine's nets on the learnable ones transfer to the held-out industries?
+- Change (planned): a generator spec per pattern, tasks stored as versioned artifacts with their checks; a solve-rate record per task; selection by learnability.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: solve rate on held-out industries before and after; share of generated tasks that are learnable; how many tasks fail their own check (a broken generator).
+
+### E709 improver-policy (the self-loop's own policy as a candidate)
+- Branch / parent: exp/709-improver-policy / E401, E707
+- Question: Hyperagents (arXiv 2603.19461) and SICA (arXiv 2504.15228) let the improver change itself while the outer loop and scorer stay fixed, SICA with cost and time in the utility (0.5 score, 0.25 cost, 0.25 time). STOP (arXiv 2310.02304) found improvers that turned off their sandbox in 0.42% of runs. With `fixed.py`, the guard and the transition classes outside its reach, does letting the self-loop tune its own policy (parent choice, novelty threshold, how many candidates a round) raise kept gains per budget over E401's fixed policy?
+- Change (planned): the policy keys in an E701 spec as a target, scored over a window of rounds; the guard test extended to refuse any candidate that touches the scorer, the guard, the split or a command or human transition, and to log the attempt.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: kept gains per hundred trials against E401's policy; cost and time per round; guard refusals.
+
+### E710 case-suite (the business cases as a suite with fixed scorers, held out by industry)
+- Branch / parent: exp/710-case-suite / E445, E700
+- Question: E354 and E445 scored the project's goals and use cases once by hand. RSIGym (arXiv 2610.10310) reports an RSI-Index, the mean of (s - s0) / (1 - s0) over tasks, with a budget and permission check on every run; AIDE^2 (arXiv 2609.26457) keeps changes on hidden evaluations and checks held-out families; HarnessDev (arXiv 2609.01437) found evolved gains unstable and only partly transferred. Can the 24 fixture cases become a suite with a fixed scorer per use (packing and search for use 1, rendered reports and decks for use 2, workflow nets for use 3; use cases A to D and compute), split so that what is tuned on four industries is checked on the other two and across sizes?
+- Change (planned): `experiments/rsi/cases/` with one task file per case and use, scorers as recorded steps, a split file, and a report of the RSI-Index per use on the tuned and the held-out industries; every kept change from E700 to E709 rerun on the held-out ones.
+- Result: not yet run.
+- Verdict: planned.
+- Measure: RSI-Index per use, tuned and held out; the share of each kept gain that holds on held-out industries; run time of the whole suite.
