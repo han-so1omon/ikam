@@ -139,6 +139,15 @@ fn shipped<S: Store>(r: &mut Repo<S>) -> Result<Id, String> {
     config::layer(r, &[], &objects).map_err(err)
 }
 
+/// The locks at the head of `branch`, read from the store's files without
+/// opening the store (E713). None if they are not there as a loose store
+/// keeps them, or on any error: the caller then opens the store.
+fn fast(dir: &str, branch: &str) -> Option<config::Locks> {
+    config::locks(&FsStore::at(dir), branch, KINDS)
+        .ok()
+        .flatten()
+}
+
 /// Whether the store at `dir` has the branch, read without opening it:
 /// both stores the binary opens keep each ref as a file under `refs/`
 /// (`ref_log` off).
@@ -171,7 +180,12 @@ pub fn read(store_dir: &str, kind_name: &str, arg: Option<&str>) -> Result<Optio
     let k = kind(kind_name)?;
     let (name, branch) = name_at(arg.unwrap_or(DEFAULT));
     let label = config::label(k.name, name).map_err(err)?;
-    let got = if has_branch(store_dir, branch) {
+    // The head's locks, read from the store's files as they are, before
+    // anything opens the store (E713); else, or on any error, the store
+    // opened to read, as before.
+    let got = if let Some(l) = fast(store_dir, branch) {
+        l.get(&label).map(|t| t.map(String::from))
+    } else if has_branch(store_dir, branch) {
         on_store!(store_dir, Overlay::new, |r| {
             match config::locks(r.store(), branch, KINDS).map_err(err)? {
                 Some(l) => l.get(&label).map(|t| t.map(String::from)),
@@ -228,17 +242,22 @@ fn from_graph<S: Store>(
 /// its lock's text: the searches `db serve` serves with no flag. None
 /// without the branch.
 pub fn searches(store_dir: &str) -> Result<Vec<(String, String)>, String> {
+    let k = kind("search")?;
+    let named = |l: config::Locks| {
+        l.of_kind(k.name)
+            .into_iter()
+            .map(|(n, t)| (n.to_string(), t.to_string()))
+            .collect()
+    };
+    if let Some(l) = fast(store_dir, config::BRANCH) {
+        return Ok(named(l));
+    }
     if !has_branch(store_dir, config::BRANCH) {
         return Ok(Vec::new());
     }
-    let k = kind("search")?;
     on_store!(store_dir, Overlay::new, |r| {
         if let Some(l) = config::locks(r.store(), config::BRANCH, KINDS).map_err(err)? {
-            return Ok(l
-                .of_kind(k.name)
-                .into_iter()
-                .map(|(n, t)| (n.to_string(), t.to_string()))
-                .collect());
+            return Ok(named(l));
         }
         let Some(head) = config::head(&r, config::BRANCH).map_err(err)? else {
             return Ok(Vec::new());

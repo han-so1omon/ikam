@@ -45,6 +45,7 @@
 //! branch over it (see its `configcmd`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::Path;
 
 use crate::spec::{self, Key, Loc, Lock, Origin, Ref, RefKind, Resolve, Spec, SpecKind, Value};
@@ -515,11 +516,48 @@ pub fn commit<S: Store>(
 /// What `kinds` lock against: their names, spec kinds and keys, and how a
 /// lock starts. Locks compiled under other kinds are not read.
 fn schema(kinds: &[Kind]) -> Id {
-    let mut s = String::from(spec::HEADER);
+    // Written piece by piece, not through `format!` and `Debug`: a reader
+    // computes it on every start, and formatting was most of a read (E713).
+    fn ty(t: &spec::Ty, s: &mut String) {
+        use spec::Ty;
+        match t {
+            Ty::Bool => s.push_str("bool"),
+            Ty::Int => s.push_str("int"),
+            Ty::Float => s.push_str("float"),
+            Ty::Str => s.push_str("str"),
+            Ty::AnyRef => s.push_str("ref"),
+            Ty::Loader => s.push_str("loader"),
+            Ty::Ref(k) => {
+                s.push_str("ref:");
+                s.push_str(k.name());
+            }
+            Ty::Word(words) => {
+                s.push_str("word");
+                for w in *words {
+                    s.push(':');
+                    s.push_str(w);
+                }
+            }
+            Ty::List(t) => {
+                s.push_str("list:");
+                ty(t, s);
+            }
+        }
+    }
+    let mut s = String::with_capacity(4096);
+    s.push_str(spec::HEADER);
     for k in kinds {
-        s.push_str(&format!("{} {}\n", k.name, k.spec.name()));
+        for part in [k.name, " ", k.spec.name(), "\n"] {
+            s.push_str(part);
+        }
         for key in k.keys {
-            s.push_str(&format!("  {} {:?} {}\n", key.name, key.ty, key.default));
+            s.push_str("  ");
+            s.push_str(key.name);
+            s.push(' ');
+            ty(&key.ty, &mut s);
+            s.push(' ');
+            s.push_str(key.default);
+            s.push('\n');
         }
     }
     Id::of_content(s.as_bytes())
@@ -563,51 +601,87 @@ pub fn compile<S: Store>(
     Ok(Some(out))
 }
 
-/// A config commit's locks, by label ([`compile`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Locks(BTreeMap<String, Option<String>>);
+/// A config commit's locks, by label ([`compile`]): their text as read,
+/// and where each object's label and lock are in it. Nothing is copied or
+/// sorted, since a reader takes one or two of them (E713). Equal when
+/// they hold the same locks in the same order, wherever their text was
+/// read from.
+#[derive(Clone, Debug)]
+pub struct Locks {
+    text: String,
+    at: Vec<(Range<usize>, Option<Range<usize>>)>,
+}
 
 impl Locks {
     /// Locks from their text ([`compile`]); none unless compiled under
     /// `kinds`.
     pub fn parse(text: &str, kinds: &[Kind]) -> Option<Locks> {
-        let (head, mut rest) = text.split_once('\n')?;
-        if head != format!("{LOCKS_HEADER} {}", schema(kinds)) {
+        Locks::from_text(text.to_string(), 0, kinds)
+    }
+
+    /// As [`Locks::parse`], of `text` from `start` on, kept as it is.
+    fn from_text(text: String, start: usize, kinds: &[Kind]) -> Option<Locks> {
+        let body = text.get(start..)?;
+        let (head, mut rest) = body.split_once('\n')?;
+        let named: Id = head
+            .strip_prefix(LOCKS_HEADER)?
+            .strip_prefix(' ')?
+            .parse()
+            .ok()?;
+        if named != schema(kinds) {
             return None;
         }
-        let mut map = BTreeMap::new();
+        let mut at = Vec::new();
         while !rest.is_empty() {
+            let from = text.len() - rest.len();
             let (line, after) = rest.split_once('\n')?;
             let (label, n) = line.rsplit_once(' ')?;
+            let label = from..from + label.len();
             if n == "off" {
-                map.insert(label.to_string(), None);
+                at.push((label, None));
                 rest = after;
                 continue;
             }
             let n: usize = n.parse().ok()?;
-            map.insert(label.to_string(), Some(after.get(..n)?.to_string()));
+            let lock = text.len() - after.len();
+            after.get(..n)?;
+            at.push((label, Some(lock..lock + n)));
             rest = after.get(n..)?.strip_prefix('\n')?;
         }
-        Some(Locks(map))
+        Some(Locks { text, at })
+    }
+
+    /// Each object's label and lock text, or none where it is off.
+    fn entries(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        self.at
+            .iter()
+            .map(|(l, t)| (&self.text[l.clone()], t.clone().map(|t| &self.text[t])))
     }
 
     /// The lock text of the object at `label`: `Some(None)` when the
     /// graph turned it off, none when the graph does not hold it.
     pub fn get(&self, label: &str) -> Option<Option<&str>> {
-        self.0.get(label).map(Option::as_deref)
+        self.entries().find(|(l, _)| *l == label).map(|(_, t)| t)
     }
 
     /// The objects of `kind` that are on, by name, with their lock texts.
     pub fn of_kind<'a>(&'a self, kind: &str) -> Vec<(&'a str, &'a str)> {
-        self.0
-            .iter()
-            .filter_map(|(label, text)| match (parts(label), text) {
-                (Some((k, name)), Some(t)) if k == kind => Some((name, t.as_str())),
+        self.entries()
+            .filter_map(|(label, t)| match (parts(label), t) {
+                (Some((k, name)), Some(t)) if k == kind => Some((name, t)),
                 _ => None,
             })
             .collect()
     }
 }
+
+impl PartialEq for Locks {
+    fn eq(&self, other: &Locks) -> bool {
+        self.entries().eq(other.entries())
+    }
+}
+
+impl Eq for Locks {}
 
 /// The locks of the commit at the head of `branch`, read from `store` as
 /// stored: the ref, the commit, its tree and their text, each checked
@@ -631,16 +705,22 @@ pub fn locks<S: Store>(store: &S, branch: &str, kinds: &[Kind]) -> Result<Option
     else {
         return Ok(None);
     };
-    let Some(Object::Blob(bytes)) = plain(store, &e.id, b'B')? else {
+    // The blob's text as read, after its tag: not decoded into a copy.
+    let Some(bytes) = checked(store, &e.id, b'B')? else {
         return Ok(None);
     };
-    Ok(std::str::from_utf8(&bytes)
+    Ok(String::from_utf8(bytes)
         .ok()
-        .and_then(|t| Locks::parse(t, kinds)))
+        .and_then(|t| Locks::from_text(t, 1, kinds)))
 }
 
 /// The object stored under `id` if it is stored as it is, with `tag`.
 fn plain<S: Store>(store: &S, id: &Id, tag: u8) -> Result<Option<Object>, Error> {
+    Ok(checked(store, id, tag)?.and_then(|b| Object::decode(&b).ok()))
+}
+
+/// The bytes stored under `id`, if they start with `tag` and hash to it.
+fn checked<S: Store>(store: &S, id: &Id, tag: u8) -> Result<Option<Vec<u8>>, Error> {
     let bytes = match store.read(id) {
         Ok(b) => b,
         Err(Error::NotFound(_)) => return Ok(None),
@@ -649,7 +729,7 @@ fn plain<S: Store>(store: &S, id: &Id, tag: u8) -> Result<Option<Object>, Error>
     if bytes.first() != Some(&tag) || Id::of(&bytes) != *id {
         return Ok(None);
     }
-    Ok(Object::decode(&bytes).ok())
+    Ok(Some(bytes))
 }
 
 /// Start the config branch `name` at the head of `from`; refused if

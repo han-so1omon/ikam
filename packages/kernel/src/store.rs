@@ -371,6 +371,17 @@ impl FsStore {
         })
     }
 
+    /// The store at `root` as it is, for a reader: unlike [`FsStore::open`]
+    /// it creates nothing, so a read of a missing store finds nothing
+    /// (E713: the two directories were most of a config read's opening).
+    pub fn at(root: impl Into<PathBuf>) -> FsStore {
+        FsStore {
+            root: root.into(),
+            pending: None,
+            dropping: Default::default(),
+        }
+    }
+
     /// The same layout, but an object is made durable only when a ref next
     /// moves, so a burst of writes costs one round of syncs instead of one
     /// sync each (E227). Until then it waits under a temporary name in its

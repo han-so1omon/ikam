@@ -1329,3 +1329,120 @@ fn a_loader_cannot_take_a_placement_key() {
         "{e}"
     );
 }
+
+/// E713: a spec in the layout `Spec::text` writes reads line by line, and
+/// what that reader takes reads the same through the YAML reader (a text
+/// that opens with a comment goes there); what it does not take, it
+/// leaves to the YAML reader, refusals included.
+#[test]
+fn the_written_layout_reads_as_yaml_reads_it() {
+    let values = [
+        "1",
+        "1.2",
+        "-1.5",
+        "+3",
+        ".5",
+        "-.5",
+        "1e3",
+        "1_000",
+        "0x10",
+        ".inf",
+        "-",
+        "+",
+        "nan",
+        "inf",
+        "yes",
+        "no",
+        "on",
+        "true",
+        "False",
+        "~",
+        "null",
+        "plain",
+        "letter-digit",
+        "a:b",
+        "a:",
+        "file:id:00",
+        "/x/y",
+        "~x",
+        "a~b",
+        "_x",
+        "x_",
+        "-x",
+        "--x",
+        "---",
+        "...",
+        "a#b",
+        "#x",
+        "a b",
+        "a ",
+        " a",
+        "'a'",
+        "\"a\"",
+        "&a",
+        "*a",
+        "!a",
+        "%a",
+        "@a",
+        "`a",
+        "?a",
+        "|",
+        ">",
+        "{}",
+        "[]",
+        "[a]",
+        "[a, b]",
+        "[a,b]",
+        "[a, ~]",
+        "[a:b]",
+        "[1, -2, x]",
+        "[ a]",
+        "[a, ]",
+        "",
+        "é",
+        "a\tb",
+    ];
+    for kind in ["Build", "Lock", "Bogus"] {
+        for v in values {
+            for key in ["search.bm25.k1", "use", "Bad", "a..b"] {
+                let text = format!("apiVersion: ikam/v1\nkind: {kind}\nspec:\n  {key}: {v}\n");
+                let general = format!("# through YAML\n{text}");
+                let (fast, yaml) = (Spec::parse(&text), Spec::parse(&general));
+                assert_eq!(fast.is_ok(), yaml.is_ok(), "{text:?}: {fast:?} {yaml:?}");
+                assert_eq!(fast.ok(), yaml.ok(), "{text:?}");
+            }
+        }
+    }
+    for text in [
+        "apiVersion: ikam/v1\nkind: Lock\nspec: {}\n",
+        "apiVersion: ikam/v1\nkind: Lock\nspec:\n",
+        "apiVersion: ikam/v1\nkind: Lock\nspec:\n  a: 1\n  a: 2\n",
+        "apiVersion: ikam/v1\nkind: Lock\nspec:\n  a: 1\n  b: 2",
+        "apiVersion: ikam/v2\nkind: Lock\nspec:\n  a: 1\n",
+        "apiVersion: ikam/v1\nkind: Lock\nspec:\n  a: 1\n    b: 2\n",
+        "apiVersion: ikam/v1\nkind: Lock\nspec:\n  a:\n    b: 2\n",
+        "apiVersion: ikam/v1\nkind: Lock\nspec:\n  a: 1\n\n",
+        "apiVersion: ikam/v1\nkind: Lock\nspec:\n  a: 1 # note\n",
+        "apiVersion: ikam/v1\r\nkind: Lock\r\nspec:\r\n  a: 1\r\n",
+    ] {
+        let (fast, yaml) = (Spec::parse(text), Spec::parse(&format!("# y\n{text}")));
+        assert_eq!(fast.is_ok(), yaml.is_ok(), "{text:?}: {fast:?} {yaml:?}");
+        assert_eq!(fast.ok(), yaml.ok(), "{text:?}");
+    }
+    // Every lock reads back as the spec it locks.
+    let mut r = repo();
+    let lock = spec::lock(
+        &mut r,
+        "apiVersion: ikam/v1\nkind: Build\nspec:\n  search:\n    bm25: {k1: 1.5}\n",
+        disk(),
+        KEYS,
+        &mut Local,
+    )
+    .unwrap();
+    let read = Spec::parse(&lock.text).unwrap();
+    assert_eq!(
+        Some(read.clone()),
+        Spec::parse(&format!("# y\n{}", lock.text)).ok()
+    );
+    assert_eq!(read.entries["search.bm25.k1"], Value::Num(1.5));
+}
