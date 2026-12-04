@@ -245,8 +245,12 @@
       const p = E.pos.get(id);
       if (!p) return;
       const s = size();
-      E.t.x = s.w / 2 - (p.x + W / 2) * E.t.k;
-      E.t.y = s.h / 2 - (p.y + H / 2) * E.t.k;
+      // On the box, but no further than leaves the board's edge empty where
+      // the graph would fill it.
+      const b = bbox(), k = E.t.k, m = 24;
+      const on = (want, lo, hi, room) => hi - lo + 2 * m <= room ? (room - (hi - lo)) / 2 - lo : Math.min(m - lo, Math.max(room - m - hi, want));
+      E.t.x = on(s.w / 2 - (p.x + W / 2) * k, b.x0 * k, b.x1 * k, s.w);
+      E.t.y = on(s.h / 2 - (p.y + H / 2) * k, b.y0 * k, b.y1 * k, s.h);
       draw();
     }
     function zoom(f, cx, cy) {
@@ -258,11 +262,12 @@
       E.t.k = k;
       draw();
     }
-    // What is lit when a box is chosen: what it reads and what reads it,
-    // all the way.
-    // What the focused box reads and what reads it, all the way, lit. Where
-    // that reaches past LIT boxes either way (a dense corpus), only the
-    // boxes one edge away are lit that way. Kept until the links change.
+    // What the focused box reads and what reads it, all the way, lit: the
+    // boxes and the edges walked to reach them. The walk stops at a group,
+    // whose edges are its members' summed, so it says nothing of this box's
+    // lineage beyond that step. Where the walk reaches past LIT boxes either
+    // way (a dense corpus), only the boxes one edge away are lit that way.
+    // Kept until the links change.
     let lineMemo = { id: '', links: null, lit: null };
     function lineage(id) {
       if (lineMemo.id === id && lineMemo.links === E.links) return lineMemo.lit;
@@ -271,12 +276,22 @@
         if (!up.has(l.from)) up.set(l.from, []); up.get(l.from).push(l.to);
         if (!down.has(l.to)) down.set(l.to, []); down.get(l.to).push(l.from);
       }
-      const lit = new Set([id]);
-      for (const m of [up, down]) {
-        const got = new Set(), q = [id];
-        while (q.length && got.size <= LIT) for (const n of m.get(q.pop()) || []) if (n !== id && !got.has(n)) { got.add(n); q.push(n); }
-        for (const n of got.size > LIT ? (m.get(id) || []) : got) lit.add(n);
+      const isNode = (n) => { const it = E.items.get(n); return !!it && it.kind === 'node'; };
+      const lit = new Set([id]), walked = new Set();
+      for (const [m, key] of [[up, (a, b) => a + '\t' + b], [down, (a, b) => b + '\t' + a]]) {
+        const got = new Set(), ways = [], q = [id];
+        while (q.length && got.size <= LIT) {
+          const x = q.pop();
+          for (const n of m.get(x) || []) {
+            if (n === id) continue;
+            ways.push(key(x, n));
+            if (!got.has(n)) { got.add(n); if (isNode(n)) q.push(n); }
+          }
+        }
+        if (got.size > LIT) for (const n of m.get(id) || []) { lit.add(n); walked.add(key(id, n)); }
+        else { for (const n of got) lit.add(n); for (const w of ways) walked.add(w); }
       }
+      lit.walked = walked;
       lineMemo = { id, links: E.links, lit };
       return lit;
     }
@@ -331,7 +346,7 @@
         : 'M' + x1 + ' ' + y1 + ' C' + (x1 + 70) + ' ' + y1 + ' ' + (x2 - 70) + ' ' + y2 + ' ' + x2 + ' ' + y2;
       // Lit: an edge of the focused box, or one inside a lineage small
       // enough to read; in a dense one, lighting more lights everything.
-      const on = lit && (l.from === E.focus || l.to === E.focus || (lit.size <= LIT && lit.has(l.from) && lit.has(l.to)));
+      const on = lit && (l.from === E.focus || l.to === E.focus || lit.walked.has(l.from + '\t' + l.to));
       const sel = E.edge && E.edge.from === l.from && E.edge.to === l.to;
       const g = h('g', { class: 'ge-edge' + (sel ? ' sel' : on ? ' lit' : lit ? ' dim' : ''), 'data-from': l.from, 'data-to': l.to },
         h('path', { class: 'hit', d, onclick: (e) => { e.stopPropagation(); pickEdge(l); } }),
@@ -356,8 +371,11 @@
       g.append(h('rect', { class: 'bar', width: 4, height: H - 16, x: 0, y: 8, rx: 2, style: { fill: node ? colour(it.role) : '#b9b7b0' } }));
       if (detail > 0) {
         const title = node ? tail(it.name) : it.kind === 'range' ? it.name : tail(it.name);
-        // Sized to the box: the lens or count takes the right of the first line.
-        g.append(h('text', { class: 'name', x: 14, y: detail > 1 ? 23 : 34 }, short(title, detail > 1 ? ((E.badge && it.lens) || !node ? 20 : 26) : 20)));
+        // Sized to the box: the lens or count takes the right of the first
+        // line, and the name the room it leaves (measured: about 8.4 px a
+        // letter of a name, 8 of a lens).
+        const room = detail < 2 || !node ? 20 : E.badge && it.lens ? Math.max(6, Math.floor((W - 36 - 8 * it.lens.length) / 8.4)) : 22;
+        g.append(h('text', { class: 'name', x: 14, y: detail > 1 ? 23 : 34 }, short(title, room)));
       }
       if (detail > 1) g.append(h('text', { class: 'sub', x: 14, y: 42 }, short(subOf(it), 26)));
       if (detail > 1 && node && E.badge && it.lens) g.append(h('text', { class: 'lens', x: W - 10, y: 23, 'text-anchor': 'end' }, it.lens));
