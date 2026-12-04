@@ -21,9 +21,12 @@
 //! - `parse`: the same file read and parsed only, unchecked.
 //! - `compiled`: the object's lock, every key spelled out, read from a
 //!   file of its own and parsed only, unchecked.
-//! - `store`: the binary's read since E713: the locks the branch's head
-//!   keeps, read from the store's files without opening the store, each
-//!   object checked against its id, then the object's lock and its id.
+//! - `store`: E713's read: the locks the branch's head keeps, read from
+//!   the store's files without opening the store, each object checked
+//!   against its id, then the object's lock and its id.
+//! - `kept`: the binary's read since E714: the ref and the head kept
+//!   beside it, two files, the commit, tree and locks in it each checked
+//!   against its id; each lock kept with its id and only its set keys.
 //! - `none`: a store with no config branch: the binary's look before it
 //!   takes every key at its default.
 //!
@@ -101,11 +104,7 @@ fn padded(prefix: &str, base: &[Key], n: usize) -> &'static [Key] {
 
 /// The kinds, the binary's sizes: search, backup, serve, mcp, template.
 fn kinds() -> Vec<Kind> {
-    let kind = |name, keys| Kind {
-        name,
-        spec: SpecKind::Build,
-        keys,
-    };
+    let kind = |name, keys| Kind::new(name, SpecKind::Build, keys);
     vec![
         kind("search", padded("search", KEYS, 40 - KEYS.len())),
         kind("backup", padded("backup", &[], 5)),
@@ -155,17 +154,21 @@ fn read(mode: &str, dir: &Path, name: &str, kinds: &[Kind], steps: &mut Vec<(&'s
                 Some(text)
             }
         }
-        "store" => {
+        "store" | "kept" => {
             let s = Instant::now();
-            let store = FsStore::at(dir.join("store"));
-            let locks = config::locks(&store, config::BRANCH, kinds)
-                .unwrap()
-                .expect("the head keeps its locks");
+            let at = dir.join("store");
+            let locks = if mode == "kept" {
+                config::kept_locks(&at, config::BRANCH, kinds)
+            } else {
+                config::locks(&FsStore::at(at), config::BRANCH, kinds)
+            };
+            let locks = locks.unwrap().expect("the head keeps its locks");
             steps.push(("locks", us(s)));
             let s = Instant::now();
             let label = config::label("search", name).unwrap();
-            let text = locks.get(&label).unwrap().unwrap().to_string();
-            std::hint::black_box(Id::of_content(text.as_bytes()));
+            let kept = locks.get(&label).unwrap().unwrap();
+            std::hint::black_box(kept.id);
+            let text = kept.text.to_string();
             steps.push(("get", us(s)));
             Some(text)
         }
@@ -247,18 +250,25 @@ fn main() {
         g = config::import(&mut r, &[g], &kinds[0], name, &file).unwrap();
     }
     config::commit(&mut r, config::BRANCH, g, &kinds, "E501 specs").unwrap();
+    assert!(config::keep_head(r.store(), &base.join("store"), config::BRANCH).unwrap());
     let head = config::head(&r, config::BRANCH).unwrap().unwrap();
     let locks = config::compile(&mut r, &head, &kinds).unwrap().unwrap();
     println!(
-        "store: {} objects ({n} document nodes), a config branch with {} objects; locks {} bytes",
+        "store: {} objects ({n} document nodes), a config branch with {} objects; locks {} bytes, head kept {} bytes",
         r.store().ids().unwrap().len(),
         NAMES.len(),
-        locks.len()
+        locks.len(),
+        std::fs::metadata(base.join("store/heads").join(config::BRANCH))
+            .unwrap()
+            .len()
     );
-    let compiled = config::Locks::parse(&locks, &kinds).unwrap();
+    let graph = config::head(&r, config::BRANCH).unwrap().unwrap();
     for name in NAMES {
-        let label = config::label("search", name).unwrap();
-        let text = compiled.get(&label).unwrap().unwrap();
+        // The whole lock, every key spelled out, as the graph gives it.
+        let c = config::get(&mut r, &[graph], &kinds[0], name)
+            .unwrap()
+            .unwrap();
+        let text = c.lock.unwrap().text;
         std::fs::write(specs.join(format!("{name}.lock")), text).unwrap();
     }
     drop(r);
@@ -268,7 +278,7 @@ fn main() {
     let mut out: std::collections::BTreeMap<(String, String), Vec<f64>> = Default::default();
     for i in 0..runs {
         let name = NAMES[i % NAMES.len()];
-        for mode in ["file", "parse", "compiled", "store", "none"] {
+        for mode in ["file", "parse", "compiled", "store", "kept", "none"] {
             let t = Instant::now();
             let o = Command::new(&exe)
                 .args(["--child", mode, base.to_str().unwrap(), name])

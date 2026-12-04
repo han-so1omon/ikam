@@ -72,11 +72,7 @@ const KEYS: &[Key] = &[
     },
 ];
 
-const SEARCH: Kind = Kind {
-    name: "search",
-    spec: SpecKind::Build,
-    keys: KEYS,
-};
+const SEARCH: Kind = Kind::new("search", SpecKind::Build, KEYS);
 
 const KINDS: &[Kind] = &[SEARCH, config::TEMPLATE];
 

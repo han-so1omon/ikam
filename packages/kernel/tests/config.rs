@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use ikam_kernel::config::{self, Change, Merged, TEMPLATE};
 use ikam_kernel::spec::{self, Key, Local, Origin, RefKind, SpecKind, Ty};
-use ikam_kernel::{MemStore, Node, Overlay, Repo, Store, Target};
+use ikam_kernel::{FsStore, Id, MemStore, Node, Overlay, Repo, Store, Target};
 
 const KEYS: &[Key] = &[
     Key {
@@ -31,11 +31,7 @@ const KEYS: &[Key] = &[
     },
 ];
 
-const SEARCH: config::Kind = config::Kind {
-    name: "search",
-    spec: SpecKind::Build,
-    keys: KEYS,
-};
+const SEARCH: config::Kind = config::Kind::new("search", SpecKind::Build, KEYS);
 
 const KINDS: &[config::Kind] = &[SEARCH, TEMPLATE];
 
@@ -328,8 +324,10 @@ fn from_locks<S: Store>(r: &Repo<S>, branch: &str) -> config::Locks {
     config::locks(r.store(), branch, KINDS).unwrap().unwrap()
 }
 
-/// What the graph says at the head of `branch`, read through it alone.
-fn from_graph<S: Store>(r: &mut Repo<S>, branch: &str, name: &str) -> Option<Option<String>> {
+/// What the graph says at the head of `branch`, read through it alone:
+/// the object's lock id and its text with keys at their default left out,
+/// as its locks keep it (E714).
+fn from_graph<S: Store>(r: &mut Repo<S>, branch: &str, name: &str) -> Option<Option<(Id, String)>> {
     let head = config::head(r, branch).unwrap().unwrap();
     let label = config::label("search", name).unwrap();
     match config::find(r, &[head], &label).unwrap() {
@@ -337,7 +335,8 @@ fn from_graph<S: Store>(r: &mut Repo<S>, branch: &str, name: &str) -> Option<Opt
         Some((_, None)) => Some(None),
         Some(_) => {
             let c = config::get(r, &[head], &SEARCH, name).unwrap().unwrap();
-            Some(Some(c.lock.unwrap().text))
+            let lock = c.lock.unwrap();
+            Some(Some((lock.id, spec::sparse(&lock.text, KEYS).unwrap())))
         }
     }
 }
@@ -350,11 +349,17 @@ fn each_commit_keeps_its_objects_locks_and_they_read_as_the_graph() {
         for name in ["a", "b", "c", "gone"] {
             let label = config::label("search", name).unwrap();
             let want = from_graph(r, branch, name);
+            let got = locks.get(&label);
             assert_eq!(
-                locks.get(&label).map(|t| t.map(String::from)),
+                got.map(|t| t.map(|k| (k.id, k.text.to_string()))),
                 want,
                 "{name}"
             );
+            // A kept text locks again to the lock it was kept from.
+            if let Some(Some(k)) = got {
+                let again = spec::lock(r, k.text, Origin::Store, KEYS, &mut Local).unwrap();
+                assert_eq!(again.id, k.id, "{name}");
+            }
         }
     };
     let base = "apiVersion: ikam/v1\nkind: Template\nspec:\n  search.bm25.b: 0.75\n";
@@ -367,7 +372,9 @@ fn each_commit_keeps_its_objects_locks_and_they_read_as_the_graph() {
     check(&mut r, "config");
     let locks = from_locks(&r, "config");
     let b = locks.get("config/search/b").unwrap().unwrap();
-    assert!(b.contains("search.bm25.b: 0.75"), "{b}");
+    assert!(b.text.contains("search.bm25.b: 0.75"), "{}", b.text);
+    // Keys at their default are left out of what the locks keep.
+    assert!(!b.text.contains("search.query.drop"), "{}", b.text);
     // Templates are used, not read.
     assert_eq!(locks.get("config/template/lucene"), None);
     assert_eq!(
@@ -456,4 +463,82 @@ fn a_head_without_locks_is_read_from_the_graph() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn a_kept_head_reads_as_the_store_until_its_branch_moves() {
+    let dir = std::env::temp_dir().join(format!("ikam-e714-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut r = Repo::new(FsStore::open(dir.to_str().unwrap()).unwrap());
+    let kept = |kinds: &[config::Kind]| config::kept_locks(&dir, config::BRANCH, kinds).unwrap();
+    assert!(!config::keep_head(r.store(), &dir, config::BRANCH).unwrap());
+    assert!(kept(KINDS).is_none());
+
+    let g = config::empty(&mut r).unwrap();
+    let g = config::put(&mut r, &[g], &SEARCH, "a", &obj("  search.bm25.k1: 1\n")).unwrap();
+    config::commit(&mut r, config::BRANCH, g, KINDS, "a").unwrap();
+    // Not kept yet.
+    assert!(kept(KINDS).is_none());
+    assert!(config::keep_head(r.store(), &dir, config::BRANCH).unwrap());
+    assert_eq!(kept(KINDS), Some(from_locks(&r, config::BRANCH)));
+    // Locked under other kinds, or under a key whose default has moved
+    // since, which a kept text leaves out: not read.
+    assert!(kept(&[SEARCH]).is_none());
+    const MOVED: &[Key] = &[
+        Key {
+            default: "1.2",
+            ..KEYS[0]
+        },
+        KEYS[1],
+        KEYS[2],
+    ];
+    let moved = [
+        config::Kind::new("search", SpecKind::Build, MOVED),
+        TEMPLATE,
+    ];
+    assert!(kept(&moved).is_none());
+    assert!(
+        config::locks(r.store(), config::BRANCH, &moved)
+            .unwrap()
+            .is_none()
+    );
+
+    // The branch moved without keeping its head: the head kept before is
+    // not the ref's, so it is not read.
+    let g = config::put(&mut r, &[g], &SEARCH, "b", &obj("  search.bm25.k1: 2\n")).unwrap();
+    config::commit(&mut r, config::BRANCH, g, KINDS, "b").unwrap();
+    assert!(kept(KINDS).is_none());
+    assert!(config::keep_head(r.store(), &dir, config::BRANCH).unwrap());
+    let now = kept(KINDS).unwrap();
+    assert_eq!(now, from_locks(&r, config::BRANCH));
+    assert!(now.get("config/search/b").unwrap().is_some());
+
+    // A torn or changed file is not read.
+    let path = dir.join("heads").join(config::BRANCH);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    assert!(kept(KINDS).is_none());
+    let mut changed = bytes.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &changed).unwrap();
+    assert!(kept(KINDS).is_none());
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(kept(KINDS).is_some());
+
+    // A head with no locks keeps none, and the file kept before goes.
+    let tree = r
+        .put(
+            &ikam_kernel::Object::tree(vec![ikam_kernel::TreeEntry {
+                name: config::ENTRY.into(),
+                kind: ikam_kernel::Kind::Graph,
+                id: g,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+    r.commit(config::BRANCH, tree, "before E712").unwrap();
+    assert!(!config::keep_head(r.store(), &dir, config::BRANCH).unwrap());
+    assert!(!path.exists());
+    assert!(kept(KINDS).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }

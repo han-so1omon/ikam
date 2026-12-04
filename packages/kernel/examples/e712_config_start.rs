@@ -30,7 +30,7 @@ use std::time::Instant;
 
 use ikam_kernel::config::{self, Kind};
 use ikam_kernel::spec::{self, Key, Local, Origin, RefKind, Spec, SpecKind, Ty};
-use ikam_kernel::{FsStore, Id, MemStore, Node, Overlay, Repo, Store, Target};
+use ikam_kernel::{FsStore, MemStore, Node, Overlay, Repo, Store, Target};
 
 const KEYS: &[Key] = &[
     Key {
@@ -77,11 +77,7 @@ const KEYS: &[Key] = &[
     },
 ];
 
-const SEARCH: Kind = Kind {
-    name: "search",
-    spec: SpecKind::Build,
-    keys: KEYS,
-};
+const SEARCH: Kind = Kind::new("search", SpecKind::Build, KEYS);
 
 const KINDS: &[Kind] = &[SEARCH, config::TEMPLATE];
 
@@ -148,8 +144,7 @@ fn child(mode: &str, dir: &Path, name: &str) {
             steps.push(("locks", us(s)));
             let s = Instant::now();
             let label = config::label("search", name).unwrap();
-            let text = locks.get(&label).unwrap().unwrap();
-            std::hint::black_box(Id::of_content(text.as_bytes()));
+            std::hint::black_box(locks.get(&label).unwrap().unwrap());
             steps.push(("get", us(s)));
         }
         "graph" => {

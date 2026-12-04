@@ -38,6 +38,13 @@
 //!   so it does not scan the store as a first read of a graph does. The
 //!   text names the kinds and keys it was locked under; a commit written
 //!   under others, or without it, is read from the graph as before.
+//! - **Kept heads (E714).** The text keeps each lock's id and only the
+//!   keys it sets, each other key read at its default. A store on disk
+//!   also keeps its branch's head beside the ref ([`keep_head`]): the
+//!   commit, tree and text in one file, which [`kept_locks`] reads with
+//!   the ref, two files, each part checked against the id that names it.
+//!   A head kept before the branch moved is not the ref's, and is not
+//!   read.
 //!
 //! Nothing here runs unless a caller asks, and a graph with no `config/`
 //! part reads as before. The `ikam` binary asks by default: its readers
@@ -46,12 +53,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::spec::{self, Key, Loc, Lock, Origin, Ref, RefKind, Resolve, Spec, SpecKind, Value};
+use crate::store::check_ref_name;
 use crate::{
-    Arg, Commit, Edge, Error, Id, Kind as Stored, Node, Object, Repo, Store, Target, TreeEntry,
-    node_key,
+    Arg, Commit, Edge, Error, FsStore, Id, Kind as Stored, Node, Object, Repo, Store, Target,
+    TreeEntry, node_key,
 };
 
 /// Every config label starts with this.
@@ -64,7 +72,7 @@ pub const ENTRY: &str = "graph";
 pub const LOCKS: &str = "locks";
 /// How a commit's locks start; the id of the kinds they were locked
 /// under follows.
-const LOCKS_HEADER: &str = "ikam config locks v1";
+const LOCKS_HEADER: &str = "ikam config locks v2";
 /// Objects up to this many bytes are kept in their node, compressed with
 /// their neighbours; longer ones are contents of their own.
 pub const INLINE_MAX: usize = 4096;
@@ -78,15 +86,76 @@ pub struct Kind {
     pub name: &'static str,
     pub spec: SpecKind,
     pub keys: &'static [Key],
+    /// Its name, spec kind and keys hashed ([`Kind::new`]).
+    hash: u64,
+}
+
+impl Kind {
+    /// A kind, its name, spec kind and each key's name, type and default
+    /// hashed for the schema its objects' locks are read under. Hashed
+    /// when the program is built where the kind is a constant, so a
+    /// reader does not hash its keys on every start (E714).
+    pub const fn new(name: &'static str, spec: SpecKind, keys: &'static [Key]) -> Kind {
+        let mut h = fnv(FNV_BASIS, name.as_bytes());
+        h = fnv(fnv(h, b" "), spec.name().as_bytes());
+        let mut i = 0;
+        while i < keys.len() {
+            let k = &keys[i];
+            h = fnv(fnv(h, b"\n  "), k.name.as_bytes());
+            h = ty_hash(fnv(h, b" "), &k.ty);
+            h = fnv(fnv(h, b" "), k.default.as_bytes());
+            i += 1;
+        }
+        Kind {
+            name,
+            spec,
+            keys,
+            hash: fnv(h, b"\n"),
+        }
+    }
+}
+
+const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a over `bytes`, from `h`: a schema's hash, which tells locks
+/// compiled under other keys from these, not a content id.
+const fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    h
+}
+
+/// A key's type hashed, from `h`.
+const fn ty_hash(h: u64, t: &spec::Ty) -> u64 {
+    use spec::Ty;
+    match *t {
+        Ty::Bool => fnv(h, b"bool"),
+        Ty::Int => fnv(h, b"int"),
+        Ty::Float => fnv(h, b"float"),
+        Ty::Str => fnv(h, b"str"),
+        Ty::AnyRef => fnv(h, b"ref"),
+        Ty::Loader => fnv(h, b"loader"),
+        Ty::Ref(k) => fnv(fnv(h, b"ref:"), k.name().as_bytes()),
+        Ty::Word(words) => {
+            let mut h = fnv(h, b"word");
+            let mut i = 0;
+            while i < words.len() {
+                h = fnv(fnv(h, b":"), words[i].as_bytes());
+                i += 1;
+            }
+            h
+        }
+        Ty::List(t) => ty_hash(fnv(h, b"list:"), t),
+    }
 }
 
 /// Templates other objects start from (`use:`). A template is checked as
 /// a template only; the object that uses it is locked with its own keys.
-pub const TEMPLATE: Kind = Kind {
-    name: "template",
-    spec: SpecKind::Template,
-    keys: &[],
-};
+pub const TEMPLATE: Kind = Kind::new("template", SpecKind::Template, &[]);
 
 /// One object as read through the layers.
 #[derive(Clone, Debug)]
@@ -513,69 +582,32 @@ pub fn commit<S: Store>(
     Ok(id)
 }
 
-/// What `kinds` lock against: their names, spec kinds and keys, and how a
-/// lock starts. Locks compiled under other kinds are not read.
-fn schema(kinds: &[Kind]) -> Id {
-    // Written piece by piece, not through `format!` and `Debug`: a reader
-    // computes it on every start, and formatting was most of a read (E713).
-    fn ty(t: &spec::Ty, s: &mut String) {
-        use spec::Ty;
-        match t {
-            Ty::Bool => s.push_str("bool"),
-            Ty::Int => s.push_str("int"),
-            Ty::Float => s.push_str("float"),
-            Ty::Str => s.push_str("str"),
-            Ty::AnyRef => s.push_str("ref"),
-            Ty::Loader => s.push_str("loader"),
-            Ty::Ref(k) => {
-                s.push_str("ref:");
-                s.push_str(k.name());
-            }
-            Ty::Word(words) => {
-                s.push_str("word");
-                for w in *words {
-                    s.push(':');
-                    s.push_str(w);
-                }
-            }
-            Ty::List(t) => {
-                s.push_str("list:");
-                ty(t, s);
-            }
-        }
-    }
-    let mut s = String::with_capacity(4096);
-    s.push_str(spec::HEADER);
+/// What `kinds` lock against: their names, spec kinds and keys
+/// ([`Kind::new`]), and how a lock starts. Locks compiled under other
+/// kinds are not read.
+fn schema(kinds: &[Kind]) -> u64 {
+    let mut h = fnv(FNV_BASIS, spec::HEADER.as_bytes());
     for k in kinds {
-        for part in [k.name, " ", k.spec.name(), "\n"] {
-            s.push_str(part);
-        }
-        for key in k.keys {
-            s.push_str("  ");
-            s.push_str(key.name);
-            s.push(' ');
-            ty(&key.ty, &mut s);
-            s.push(' ');
-            s.push_str(key.default);
-            s.push('\n');
-        }
+        h = fnv(h, &k.hash.to_le_bytes());
     }
-    Id::of_content(s.as_bytes())
+    h
 }
 
 /// Every object of the config graph at `root` checked through it alone
 /// and locked under `kinds`, as the text a commit keeps beside it: a
-/// header naming `kinds`, then `<label> <length>`, a line, and the lock's
-/// text for each object, or `<label> off`. Templates are used, not read,
-/// so they are left out. None if any label is refused (not
-/// `config/<kind>/<name>`, a kind not in `kinds`, or an object its kind
-/// refuses): readers then read the graph, and see why.
+/// header naming `kinds`, then for each object `<label> <length>`, a
+/// line, and that many bytes: the lock's id, a line, and the lock's text
+/// with every key at its default left out ([`spec::sparse`], E714); or
+/// `<label> off`. Templates are used, not read, so they are left out.
+/// None if any label is refused (not `config/<kind>/<name>`, a kind not
+/// in `kinds`, or an object its kind refuses): readers then read the
+/// graph, and see why.
 pub fn compile<S: Store>(
     repo: &mut Repo<S>,
     root: &Id,
     kinds: &[Kind],
 ) -> Result<Option<String>, Error> {
-    let mut out = format!("{LOCKS_HEADER} {}\n", schema(kinds));
+    let mut out = format!("{LOCKS_HEADER} {:016x}\n", schema(kinds));
     for n in repo.graph_prefix(root, PREFIX)? {
         let Some((kind, name)) = parts(&n.label) else {
             return Ok(None);
@@ -596,7 +628,8 @@ pub fn compile<S: Store>(
         else {
             return Ok(None);
         };
-        out.push_str(&format!("{} {}\n{}\n", n.label, lock.text.len(), lock.text));
+        let kept = format!("{}\n{}", lock.id, spec::sparse(&lock.text, k.keys)?);
+        out.push_str(&format!("{} {}\n{kept}\n", n.label, kept.len()));
     }
     Ok(Some(out))
 }
@@ -609,7 +642,22 @@ pub fn compile<S: Store>(
 #[derive(Clone, Debug)]
 pub struct Locks {
     text: String,
-    at: Vec<(Range<usize>, Option<Range<usize>>)>,
+    at: Vec<(Range<usize>, Option<At>)>,
+}
+
+/// Where in a [`Locks`] text one object's lock is: its id, and the range
+/// of its kept text.
+type At = (Id, Range<usize>);
+
+/// One object's lock as a config commit keeps it (E714).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kept<'a> {
+    /// The lock's id: the id of the lock read from the graph or a file.
+    pub id: Id,
+    /// The lock's text with every key at its default left out
+    /// ([`spec::sparse`]): read each key it leaves out at its default,
+    /// as from a spec that does not set it.
+    pub text: &'a str,
 }
 
 impl Locks {
@@ -623,12 +671,8 @@ impl Locks {
     fn from_text(text: String, start: usize, kinds: &[Kind]) -> Option<Locks> {
         let body = text.get(start..)?;
         let (head, mut rest) = body.split_once('\n')?;
-        let named: Id = head
-            .strip_prefix(LOCKS_HEADER)?
-            .strip_prefix(' ')?
-            .parse()
-            .ok()?;
-        if named != schema(kinds) {
+        let named = head.strip_prefix(LOCKS_HEADER)?.strip_prefix(' ')?;
+        if named.len() != 16 || u64::from_str_radix(named, 16).ok()? != schema(kinds) {
             return None;
         }
         let mut at = Vec::new();
@@ -643,29 +687,36 @@ impl Locks {
                 continue;
             }
             let n: usize = n.parse().ok()?;
+            let (id, _) = after.get(..n)?.split_once('\n')?;
             let lock = text.len() - after.len();
-            after.get(..n)?;
-            at.push((label, Some(lock..lock + n)));
+            at.push((
+                label,
+                Some((id.parse().ok()?, lock + id.len() + 1..lock + n)),
+            ));
             rest = after.get(n..)?.strip_prefix('\n')?;
         }
         Some(Locks { text, at })
     }
 
-    /// Each object's label and lock text, or none where it is off.
-    fn entries(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
-        self.at
-            .iter()
-            .map(|(l, t)| (&self.text[l.clone()], t.clone().map(|t| &self.text[t])))
+    /// Each object's label and kept lock, or none where it is off.
+    fn entries(&self) -> impl Iterator<Item = (&str, Option<Kept<'_>>)> {
+        self.at.iter().map(|(l, t)| {
+            let kept = t.as_ref().map(|(id, t)| Kept {
+                id: *id,
+                text: &self.text[t.clone()],
+            });
+            (&self.text[l.clone()], kept)
+        })
     }
 
-    /// The lock text of the object at `label`: `Some(None)` when the
-    /// graph turned it off, none when the graph does not hold it.
-    pub fn get(&self, label: &str) -> Option<Option<&str>> {
+    /// The lock of the object at `label`: `Some(None)` when the graph
+    /// turned it off, none when the graph does not hold it.
+    pub fn get(&self, label: &str) -> Option<Option<Kept<'_>>> {
         self.entries().find(|(l, _)| *l == label).map(|(_, t)| t)
     }
 
-    /// The objects of `kind` that are on, by name, with their lock texts.
-    pub fn of_kind<'a>(&'a self, kind: &str) -> Vec<(&'a str, &'a str)> {
+    /// The objects of `kind` that are on, by name, with their locks.
+    pub fn of_kind<'a>(&'a self, kind: &str) -> Vec<(&'a str, Kept<'a>)> {
         self.entries()
             .filter_map(|(label, t)| match (parts(label), t) {
                 (Some((k, name)), Some(t)) if k == kind => Some((name, t)),
@@ -693,10 +744,28 @@ pub fn locks<S: Store>(store: &S, branch: &str, kinds: &[Kind]) -> Result<Option
     let Some(commit) = store.get_ref(branch)? else {
         return Ok(None);
     };
-    let Some(Object::Commit(c)) = plain(store, &commit, b'C')? else {
+    let got = walk(&commit, |id, tag| checked(store, id, tag))?;
+    Ok(got.and_then(|[_, _, l]| from_blob(l, kinds)))
+}
+
+/// The commit `commit`, its tree and the locks blob the tree names, each
+/// as `fetch` gives it with its tag and checked against its id: what
+/// [`locks`], [`keep_head`] and [`kept_locks`] read. None if any is
+/// missing, refused or not what the one before names.
+fn walk(
+    commit: &Id,
+    mut fetch: impl FnMut(&Id, u8) -> Result<Option<Vec<u8>>, Error>,
+) -> Result<Option<[Vec<u8>; 3]>, Error> {
+    let Some(c) = fetch(commit, b'C')? else {
         return Ok(None);
     };
-    let Some(Object::Tree(entries)) = plain(store, &c.tree, b'T')? else {
+    let Ok(Object::Commit(at)) = Object::decode(&c) else {
+        return Ok(None);
+    };
+    let Some(t) = fetch(&at.tree, b'T')? else {
+        return Ok(None);
+    };
+    let Ok(Object::Tree(entries)) = Object::decode(&t) else {
         return Ok(None);
     };
     let Some(e) = entries
@@ -705,18 +774,18 @@ pub fn locks<S: Store>(store: &S, branch: &str, kinds: &[Kind]) -> Result<Option
     else {
         return Ok(None);
     };
-    // The blob's text as read, after its tag: not decoded into a copy.
-    let Some(bytes) = checked(store, &e.id, b'B')? else {
+    let Some(l) = fetch(&e.id, b'B')? else {
         return Ok(None);
     };
-    Ok(String::from_utf8(bytes)
-        .ok()
-        .and_then(|t| Locks::from_text(t, 1, kinds)))
+    Ok(Some([c, t, l]))
 }
 
-/// The object stored under `id` if it is stored as it is, with `tag`.
-fn plain<S: Store>(store: &S, id: &Id, tag: u8) -> Result<Option<Object>, Error> {
-    Ok(checked(store, id, tag)?.and_then(|b| Object::decode(&b).ok()))
+/// Locks from their blob's encoding: its text as read, after its tag,
+/// not decoded into a copy.
+fn from_blob(blob: Vec<u8>, kinds: &[Kind]) -> Option<Locks> {
+    String::from_utf8(blob)
+        .ok()
+        .and_then(|t| Locks::from_text(t, 1, kinds))
 }
 
 /// The bytes stored under `id`, if they start with `tag` and hash to it.
@@ -726,10 +795,98 @@ fn checked<S: Store>(store: &S, id: &Id, tag: u8) -> Result<Option<Vec<u8>>, Err
         Err(Error::NotFound(_)) => return Ok(None),
         Err(e) => return Err(e),
     };
-    if bytes.first() != Some(&tag) || Id::of(&bytes) != *id {
-        return Ok(None);
+    Ok(is(&bytes, id, tag).then_some(bytes))
+}
+
+/// Whether `bytes` start with `tag` and hash to `id`.
+fn is(bytes: &[u8], id: &Id, tag: u8) -> bool {
+    bytes.first() == Some(&tag) && Id::of(bytes) == *id
+}
+
+/// How a kept head starts ([`keep_head`]).
+const HEAD_HEADER: &str = "ikam config head v1";
+
+/// Where the head of `branch` is kept beside a store on disk at `dir`.
+fn head_path(dir: &Path, branch: &str) -> Result<PathBuf, Error> {
+    check_ref_name(branch)?;
+    Ok(dir.join("heads").join(branch))
+}
+
+/// Keep the head of `branch` beside the store on disk at `dir` (E714): its
+/// commit, its tree and its locks, as stored, in one file, so that
+/// [`kept_locks`] reads the ref and that file, and checks each against its
+/// id, where [`locks`] reads four files. A head with no locks keeps none,
+/// and a file kept before is removed. A kept head the ref no longer names
+/// is not read, so a branch moved some other way reads as before. True
+/// when a head was kept.
+pub fn keep_head<S: Store>(store: &S, dir: &Path, branch: &str) -> Result<bool, Error> {
+    let path = head_path(dir, branch)?;
+    let got = match store.get_ref(branch)? {
+        Some(commit) => walk(&commit, |id, tag| checked(store, id, tag))?,
+        None => None,
+    };
+    let Some(parts) = got else {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(false),
+        };
+    };
+    let [c, t, l] = parts.each_ref().map(Vec::len);
+    let mut out = format!("{HEAD_HEADER} {c} {t} {l}\n").into_bytes();
+    for p in parts {
+        out.extend(p);
     }
-    Ok(Some(bytes))
+    // Written aside and renamed into place: a reader sees the old file or
+    // the new one. Not synced: a torn file fails its checks and is not read.
+    let parent = path.parent().unwrap_or(dir);
+    std::fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(".head.{}", std::process::id()));
+    std::fs::write(&tmp, &out)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(true)
+}
+
+/// The locks of the head of `branch`, read through the head kept beside
+/// the store on disk at `dir` ([`keep_head`], E714): the ref and one
+/// file, the commit, tree and locks in it each checked against its id.
+/// The store is not opened. None without a kept head, when it is not the
+/// ref's, or as [`locks`].
+pub fn kept_locks(dir: &Path, branch: &str, kinds: &[Kind]) -> Result<Option<Locks>, Error> {
+    let Some(commit) = FsStore::at(dir).get_ref(branch)? else {
+        return Ok(None);
+    };
+    let bytes = match std::fs::read(head_path(dir, branch)?) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let Some(parts) = split_head(bytes) else {
+        return Ok(None);
+    };
+    let mut parts = parts.into_iter();
+    let got = walk(&commit, |id, tag| {
+        Ok(parts.next().filter(|b| is(b, id, tag)))
+    })?;
+    Ok(got.and_then(|[_, _, l]| from_blob(l, kinds)))
+}
+
+/// A kept head's three parts, by the lengths its first line gives.
+fn split_head(mut bytes: Vec<u8>) -> Option<[Vec<u8>; 3]> {
+    let nl = bytes.iter().position(|&b| b == b'\n')?;
+    let head = std::str::from_utf8(&bytes[..nl]).ok()?;
+    let mut n = head
+        .strip_prefix(HEAD_HEADER)?
+        .strip_prefix(' ')?
+        .split(' ');
+    let mut next = || n.next()?.parse::<usize>().ok();
+    let (c, t, l) = (next()?, next()?, next()?);
+    if n.next().is_some() || bytes.len() != nl + 1 + c + t + l {
+        return None;
+    }
+    let l = bytes.split_off(nl + 1 + c + t);
+    let t = bytes.split_off(nl + 1 + c);
+    let c = bytes.split_off(nl + 1);
+    Some([c, t, l])
 }
 
 /// Start the config branch `name` at the head of `from`; refused if

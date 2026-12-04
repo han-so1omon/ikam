@@ -53,26 +53,10 @@ use crate::{err, is_pack_store, take_flag};
 /// The kinds of object a store's config may hold, each with the keys of
 /// the reader it configures.
 pub const KINDS: &[Kind] = &[
-    Kind {
-        name: "search",
-        spec: SpecKind::Build,
-        keys: crate::searchspec::SEARCH_KEYS,
-    },
-    Kind {
-        name: "backup",
-        spec: SpecKind::Build,
-        keys: crate::backupcmd::BACKUP_KEYS,
-    },
-    Kind {
-        name: "serve",
-        spec: SpecKind::Build,
-        keys: crate::servespec::SERVE_KEYS,
-    },
-    Kind {
-        name: "mcp",
-        spec: SpecKind::Build,
-        keys: crate::mcpspec::MCP_KEYS,
-    },
+    Kind::new("search", SpecKind::Build, crate::searchspec::SEARCH_KEYS),
+    Kind::new("backup", SpecKind::Build, crate::backupcmd::BACKUP_KEYS),
+    Kind::new("serve", SpecKind::Build, crate::servespec::SERVE_KEYS),
+    Kind::new("mcp", SpecKind::Build, crate::mcpspec::MCP_KEYS),
     TEMPLATE,
 ];
 
@@ -139,13 +123,17 @@ fn shipped<S: Store>(r: &mut Repo<S>) -> Result<Id, String> {
     config::layer(r, &[], &objects).map_err(err)
 }
 
-/// The locks at the head of `branch`, read from the store's files without
-/// opening the store (E713). None if they are not there as a loose store
-/// keeps them, or on any error: the caller then opens the store.
+/// The locks at the head of `branch`, read without opening the store:
+/// through the head kept beside it (E714), else from its files as a loose
+/// store keeps them (E713). None if neither has them, or on any error:
+/// the caller then opens the store.
 fn fast(dir: &str, branch: &str) -> Option<config::Locks> {
-    config::locks(&FsStore::at(dir), branch, KINDS)
-        .ok()
-        .flatten()
+    let kept = config::kept_locks(Path::new(dir), branch, KINDS);
+    kept.ok().flatten().or_else(|| {
+        config::locks(&FsStore::at(dir), branch, KINDS)
+            .ok()
+            .flatten()
+    })
 }
 
 /// Whether the store at `dir` has the branch, read without opening it:
@@ -160,11 +148,30 @@ fn name_at(arg: &str) -> (&str, &str) {
     arg.split_once('@').unwrap_or((arg, config::BRANCH))
 }
 
-/// What a reader read: the text of the object's lock, and its id.
+/// What a reader read: the text of the object's lock, and its id. Read
+/// from the locks a commit keeps (E714), the text leaves out every key at
+/// its default; a reader takes those at their defaults, as from a spec
+/// that does not set them, and locking it again gives the lock.
 #[derive(Debug)]
 pub struct Read {
     pub text: String,
     pub id: Id,
+}
+
+impl Read {
+    fn kept(k: config::Kept) -> Read {
+        Read {
+            text: k.text.to_string(),
+            id: k.id,
+        }
+    }
+
+    fn whole(text: String) -> Read {
+        Read {
+            id: Id::of_content(text.as_bytes()),
+            text,
+        }
+    }
 }
 
 /// What a reader given no `--spec FILE` reads: `config/<kind>/<NAME>`
@@ -184,12 +191,12 @@ pub fn read(store_dir: &str, kind_name: &str, arg: Option<&str>) -> Result<Optio
     // anything opens the store (E713); else, or on any error, the store
     // opened to read, as before.
     let got = if let Some(l) = fast(store_dir, branch) {
-        l.get(&label).map(|t| t.map(String::from))
+        l.get(&label).map(|t| t.map(Read::kept))
     } else if has_branch(store_dir, branch) {
         on_store!(store_dir, Overlay::new, |r| {
             match config::locks(r.store(), branch, KINDS).map_err(err)? {
-                Some(l) => l.get(&label).map(|t| t.map(String::from)),
-                None => from_graph(&mut r, k, name, branch)?,
+                Some(l) => l.get(&label).map(|t| t.map(Read::kept)),
+                None => from_graph(&mut r, k, name, branch)?.map(|t| t.map(Read::whole)),
             }
         })
     } else if branch == config::BRANCH {
@@ -198,10 +205,7 @@ pub fn read(store_dir: &str, kind_name: &str, arg: Option<&str>) -> Result<Optio
         return Err(format!("no config branch {branch} in this store"));
     };
     match got {
-        Some(Some(text)) => Ok(Some(Read {
-            id: Id::of_content(text.as_bytes()),
-            text,
-        })),
+        Some(Some(read)) => Ok(Some(read)),
         None if name == DEFAULT && SHIPPED.contains(&k.name) => Ok(None),
         _ if arg.is_some() => Err(format!(
             "no {label} on {branch}: `ikam config put {} {name} FILE` keeps one",
@@ -246,7 +250,7 @@ pub fn searches(store_dir: &str) -> Result<Vec<(String, String)>, String> {
     let named = |l: config::Locks| {
         l.of_kind(k.name)
             .into_iter()
-            .map(|(n, t)| (n.to_string(), t.to_string()))
+            .map(|(n, t)| (n.to_string(), t.text.to_string()))
             .collect()
     };
     if let Some(l) = fast(store_dir, config::BRANCH) {
@@ -284,11 +288,19 @@ pub fn config_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
     let cmd = args.remove(0);
     // Reads see the shipped layer under the branch, built in memory.
     if matches!(cmd.as_str(), "ls" | "get" | "check") {
-        on_store!(store_dir, Overlay::new, |r| run(&mut r, &cmd, &mut args))
+        on_store!(store_dir, Overlay::new, |r| run(&mut r, &cmd, &mut args)
+            .map(|_| ()))
     } else {
-        on_store!(store_dir, std::convert::identity, |r| run(
-            &mut r, &cmd, &mut args
-        ))
+        on_store!(store_dir, std::convert::identity, |r| {
+            if let Some(moved) = run(&mut r, &cmd, &mut args)? {
+                // E714: the head readers read first; they read the store
+                // when it is not kept.
+                if let Err(e) = config::keep_head(r.store(), Path::new(store_dir), &moved) {
+                    eprintln!("warning: {moved}: its head was not kept beside the store: {e}");
+                }
+            }
+            Ok(())
+        })
     }
 }
 
@@ -308,7 +320,12 @@ fn read_layers<S: Store>(r: &mut Repo<S>, branch: &str) -> Result<Vec<Id>, Strin
     Ok(l)
 }
 
-fn run<S: Store>(r: &mut Repo<S>, cmd: &str, args: &mut Vec<String>) -> Result<(), String> {
+/// Run `cmd`; the branch it moved, if any.
+fn run<S: Store>(
+    r: &mut Repo<S>,
+    cmd: &str,
+    args: &mut Vec<String>,
+) -> Result<Option<String>, String> {
     let branch = take_flag(args, "--branch").unwrap_or_else(|| config::BRANCH.into());
     let into = take_flag(args, "--into");
     let lock_too = {
@@ -345,7 +362,7 @@ fn run<S: Store>(r: &mut Repo<S>, cmd: &str, args: &mut Vec<String>) -> Result<(
             let l = layers(r, &branch)?;
             let root = config::import(r, &l, k, name, Path::new(file)).map_err(err)?;
             let label = config::label(k.name, name).map_err(err)?;
-            commit(r, &branch, l[0], root, &format!("put {label} from {file}"))?;
+            return commit(r, &branch, l[0], root, &format!("put {label} from {file}"));
         }
         ("off" | "rm", [k, name]) => {
             kind(k)?;
@@ -357,7 +374,7 @@ fn run<S: Store>(r: &mut Repo<S>, cmd: &str, args: &mut Vec<String>) -> Result<(
             }
             .map_err(err)?;
             let label = config::label(k, name).map_err(err)?;
-            commit(r, &branch, l[0], root, &format!("{cmd} {label}"))?;
+            return commit(r, &branch, l[0], root, &format!("{cmd} {label}"));
         }
         ("check", []) => {
             let l = read_layers(r, &branch)?;
@@ -388,6 +405,7 @@ fn run<S: Store>(r: &mut Repo<S>, cmd: &str, args: &mut Vec<String>) -> Result<(
             let from = a.get(1).copied().unwrap_or(&branch);
             let id = config::branch(r, new, from).map_err(err)?;
             println!("{new} at {}", id.to_hex());
+            return Ok(Some(new.to_string()));
         }
         ("merge", [from]) => {
             let into = into.unwrap_or(branch);
@@ -395,8 +413,14 @@ fn run<S: Store>(r: &mut Repo<S>, cmd: &str, args: &mut Vec<String>) -> Result<(
                 .map_err(err)?
             {
                 Merged::UpToDate => println!("up to date"),
-                Merged::FastForward(id) => println!("fast-forward to {}", id.to_hex()),
-                Merged::Commit(id) => println!("merged as {}", id.to_hex()),
+                Merged::FastForward(id) => {
+                    println!("fast-forward to {}", id.to_hex());
+                    return Ok(Some(into));
+                }
+                Merged::Commit(id) => {
+                    println!("merged as {}", id.to_hex());
+                    return Ok(Some(into));
+                }
                 Merged::Conflicts(labels) => {
                     for l in &labels {
                         println!("conflict: {l}");
@@ -423,7 +447,7 @@ fn run<S: Store>(r: &mut Repo<S>, cmd: &str, args: &mut Vec<String>) -> Result<(
         }
         _ => return Err(USAGE.into()),
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The config graph at a branch or commit.
@@ -451,14 +475,14 @@ fn commit<S: Store>(
     before: ikam_kernel::Id,
     root: ikam_kernel::Id,
     message: &str,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     if root == before && config::head(r, branch).map_err(err)?.is_some() {
         println!("unchanged");
-        return Ok(());
+        return Ok(None);
     }
     let id = config::commit(r, branch, root, KINDS, message).map_err(err)?;
     println!("{branch} {} {message}", id.to_hex());
-    Ok(())
+    Ok(Some(branch.to_string()))
 }
 
 /// `--config NAME[@BRANCH]` taken out of `args`, if given, refused with
@@ -594,20 +618,25 @@ mod tests {
             .unwrap();
             let got = got.lock.unwrap();
             assert_eq!(got.id, none.id, "{name}");
-            // So a reader reads it as no spec: its defaults.
-            match name {
-                "backup" => assert_eq!(
-                    format!("{:?}", crate::backupcmd::settings(&got.text).unwrap()),
-                    format!("{:?}", crate::backupcmd::Settings::default())
-                ),
-                "serve" => assert_eq!(
-                    crate::servespec::settings(&got.text).unwrap(),
-                    crate::servespec::Settings::default()
-                ),
-                _ => {
-                    let mut m = crate::mcpspec::settings(&got.text, &got.id).unwrap();
-                    m.id.clear();
-                    assert_eq!(m, crate::mcpspec::McpSpec::default());
+            // So a reader reads it as no spec: its defaults, from the whole
+            // lock or from the locks' text with every key left out (E714).
+            let sparse = spec::sparse(&got.text, k.keys).unwrap();
+            assert!(sparse.ends_with("spec: {}\n"), "{name}: {sparse}");
+            for text in [&got.text, &sparse] {
+                match name {
+                    "backup" => assert_eq!(
+                        format!("{:?}", crate::backupcmd::settings(text).unwrap()),
+                        format!("{:?}", crate::backupcmd::Settings::default())
+                    ),
+                    "serve" => assert_eq!(
+                        crate::servespec::settings(text).unwrap(),
+                        crate::servespec::Settings::default()
+                    ),
+                    _ => {
+                        let mut m = crate::mcpspec::settings(text, &got.id).unwrap();
+                        m.id.clear();
+                        assert_eq!(m, crate::mcpspec::McpSpec::default());
+                    }
                 }
             }
         }
@@ -635,9 +664,14 @@ mod tests {
             "  backup.to: \"../b\"\n  backup.keep: 30\n",
         );
         put("serve", "default", "  auth.fails.per: 5\n");
-        // E712: the head keeps its objects' locks, which readers read.
+        // E712: the head keeps its objects' locks, which readers read; E714:
+        // kept beside its ref, read from it.
         let fs = FsStore::open(&s).unwrap();
-        assert!(config::locks(&fs, config::BRANCH, KINDS).unwrap().is_some());
+        let locks = config::locks(&fs, config::BRANCH, KINDS).unwrap();
+        assert!(locks.is_some());
+        let kept = config::kept_locks(Path::new(&s), config::BRANCH, KINDS).unwrap();
+        assert_eq!(kept, locks);
+        assert_eq!(fast(&s, config::BRANCH), locks);
         let before = files(&dir);
         let got = read(&s, "backup", None).unwrap().unwrap();
         let set = crate::backupcmd::settings(&got.text).unwrap();
@@ -770,9 +804,46 @@ mod tests {
         );
         drop(r);
         let slow = read(&s, "backup", None).unwrap().unwrap();
-        assert_eq!((slow.id, slow.text), (fast.id, fast.text));
+        // The graph gives the whole lock and the locks only its set keys
+        // (E714): the same lock, read as the same settings.
+        assert_eq!(slow.id, fast.id);
+        assert_eq!(
+            format!("{:?}", crate::backupcmd::settings(&slow.text).unwrap()),
+            format!("{:?}", crate::backupcmd::settings(&fast.text).unwrap())
+        );
         assert!(read(&s, "mcp", None).unwrap().is_none());
         assert!(read(&s, "backup", Some("nightly")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pack_store_keeps_its_head_beside_its_ref_too() {
+        let (dir, s) = store();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut packed = Repo::new(PackStore::open_with(&s, pack_opts()).unwrap());
+        let page = packed.put_content(b"a page").unwrap().id;
+        let tree = packed
+            .put(
+                &ikam_kernel::Object::tree(vec![ikam_kernel::TreeEntry {
+                    name: "page".into(),
+                    kind: ikam_kernel::Kind::File,
+                    id: page,
+                }])
+                .unwrap(),
+            )
+            .unwrap();
+        packed.commit("main", tree, "a page").unwrap();
+        drop(packed);
+        assert!(is_pack_store(&s));
+        let file = dir.join("b.yaml");
+        let text = "apiVersion: ikam/v1\nkind: Build\nspec:\n  backup.keep: 30\n";
+        std::fs::write(&file, text).unwrap();
+        config_cmd(&s, &args(&format!("put backup default {}", file.display()))).unwrap();
+        let kept = config::kept_locks(Path::new(&s), config::BRANCH, KINDS).unwrap();
+        assert!(kept.is_some());
+        assert_eq!(fast(&s, config::BRANCH), kept);
+        let got = read(&s, "backup", None).unwrap().unwrap();
+        assert_eq!(crate::backupcmd::settings(&got.text).unwrap().opts.keep, 30);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

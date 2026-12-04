@@ -134,8 +134,14 @@ impl RefKind {
         (RefKind::Graph, "graph"),
     ];
 
-    pub fn name(self) -> &'static str {
-        Self::ALL.iter().find(|(k, _)| *k == self).unwrap().1
+    pub const fn name(self) -> &'static str {
+        // A loop, not `find`, so that a schema is hashed when the program
+        // is built ([`crate::config::Kind::new`], E714).
+        let mut i = 0;
+        while Self::ALL[i].0 as u8 != self as u8 {
+            i += 1;
+        }
+        Self::ALL[i].1
     }
 
     fn parse(s: &str) -> Option<RefKind> {
@@ -362,8 +368,14 @@ impl SpecKind {
         (SpecKind::Render, "Render"),
     ];
 
-    pub fn name(self) -> &'static str {
-        Self::ALL.iter().find(|(k, _)| *k == self).unwrap().1
+    pub const fn name(self) -> &'static str {
+        // A loop, not `find`, so that a schema is hashed when the program
+        // is built ([`crate::config::Kind::new`], E714).
+        let mut i = 0;
+        while Self::ALL[i].0 as u8 != self as u8 {
+            i += 1;
+        }
+        Self::ALL[i].1
     }
 
     fn parse(s: &str) -> Option<SpecKind> {
@@ -1950,6 +1962,30 @@ pub fn built_with<S: Store>(repo: &Repo<S>, commit: &Id) -> Result<Option<Id>, E
         .next_back()
         .and_then(|l| l.strip_prefix(SPEC_TRAILER))
         .and_then(|h| h.trim().parse().ok()))
+}
+
+/// `lock`'s text with every key of `keys` at its default left out, laid
+/// out as [`Spec::text`] lays it out (E714). Locking it again under the
+/// same keys gives `lock` back, since a lock takes each key it is not
+/// given at its default; a reader that takes a missing key at its default
+/// reads the same settings from either. Keys not in `keys` stay.
+pub fn sparse(lock: &str, keys: &[Key]) -> Result<String, Error> {
+    let mut spec = Spec::parse(lock)?;
+    spec.entries.retain(|name, v| {
+        let Some(key) = keys.iter().find(|k| k.name == name) else {
+            return true;
+        };
+        // Both fitted to the key's type, as a lock fits them: a lock
+        // writes `off` quoted, which reads back as text.
+        match (
+            parse_value(key.default).and_then(|d| fit(key.ty, d)),
+            fit(key.ty, v.clone()),
+        ) {
+            (Ok(d), Ok(v)) => d != v,
+            _ => true,
+        }
+    });
+    Ok(spec.text())
 }
 
 /// Every key with its type, default and doc, as a `Build` spec with no

@@ -323,6 +323,30 @@ fn nested_and_dotted_keys_name_the_same_key() {
 }
 
 #[test]
+fn a_lock_with_its_defaults_left_out_locks_to_itself() {
+    // E714: a config commit keeps each lock with keys at their default
+    // left out; a reader reads them at their default, and locking it
+    // again gives the lock back.
+    let mut r = repo();
+    let stop = r.put_content(b"the\n").unwrap().id;
+    let l = lock(
+        &mut r,
+        &format!("search.bm25.k1: 1.2\nsearch.bm25.b: 0.4\nsearch.query.drop: file:id:{stop}\n"),
+    )
+    .unwrap();
+    let sparse = spec::sparse(&l.text, KEYS).unwrap();
+    let set: Vec<String> = Spec::parse(&sparse).unwrap().entries.into_keys().collect();
+    assert_eq!(set, ["search.bm25.k1", "search.query.drop"], "{sparse}");
+    let again = lock(&mut r, &sparse).unwrap();
+    assert_eq!((again.id, again.text), (l.id, l.text));
+    // Every key at its default: nothing is set.
+    let d = lock(&mut r, "").unwrap();
+    let sparse = spec::sparse(&d.text, KEYS).unwrap();
+    assert!(Spec::parse(&sparse).unwrap().entries.is_empty(), "{sparse}");
+    assert_eq!(lock(&mut r, &sparse).unwrap().id, d.id);
+}
+
+#[test]
 fn a_lock_is_a_spec_that_locks_to_itself() {
     let mut r = repo();
     let stop = r.put_content(b"the\n").unwrap().id;
