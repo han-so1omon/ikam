@@ -74,6 +74,9 @@ pub struct Limits {
     /// columns in a band before the next band starts below.
     pub rows: usize,
     pub wrap: usize,
+    /// The smallest zoom, in percent, at which a box's text still reads:
+    /// a band never holds more columns than fit the screen at this zoom.
+    pub readable: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -263,7 +266,7 @@ fn is_off(f: &BTreeMap<String, (String, &Value)>) -> bool {
 }
 
 /// Names under `studio.view`.
-const LIMITS: [&str; 9] = [
+const LIMITS: [&str; 10] = [
     "fan",
     "items",
     "edges",
@@ -273,6 +276,7 @@ const LIMITS: [&str; 9] = [
     "open_below",
     "rows",
     "wrap",
+    "readable",
 ];
 
 fn limits(all: &BTreeMap<String, Value>) -> Result<Limits, String> {
@@ -303,6 +307,7 @@ fn limits(all: &BTreeMap<String, Value>) -> Result<Limits, String> {
         open_below: get("open_below")?,
         rows: get("rows")?,
         wrap: get("wrap")?,
+        readable: get("readable")?,
     })
 }
 
@@ -446,6 +451,7 @@ mod tests {
         assert_eq!(chain.order_index("in/012"), Some(12));
         assert_eq!(chain.order_index("reads"), None);
         assert_eq!(r.limits.fan, 48);
+        assert_eq!((r.limits.wrap, r.limits.readable), (8, 70));
     }
 
     #[test]

@@ -621,7 +621,11 @@ fn view(l: &mut Live, reg: &Registry, req: &Request) -> Answer {
         ("auto", Json::Bool(ix.len() <= lim.open_below)),
         (
             "layout",
-            obj(vec![("rows", num(lim.rows)), ("wrap", num(lim.wrap))]),
+            obj(vec![
+                ("rows", num(lim.rows)),
+                ("wrap", num(lim.wrap)),
+                ("readable", num(lim.readable)),
+            ]),
         ),
         (
             "arcs",

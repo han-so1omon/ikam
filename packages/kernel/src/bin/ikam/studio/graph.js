@@ -9,8 +9,8 @@
 (function () {
   const SVGNS = 'http://www.w3.org/2000/svg';
   const SVG = new Set(['svg', 'g', 'rect', 'path', 'text', 'circle', 'title', 'line', 'tspan']);
-  // Box size and gaps; ROWS and WRAP are used only when the server sends no layout.
-  const W = 212, H = 58, GX = 96, GY = 16, ROWS = 18, WRAP = 8, BAND = 72, LIT = 40;
+  // Box size and gaps; ROWS, WRAP and READ are used only when the server sends no layout.
+  const W = 212, H = 58, GX = 96, GY = 16, ROWS = 18, WRAP = 8, READ = 70, BAND = 72, LIT = 40;
   const ROLE_COLOURS = ['#2f6fde', '#7c4ddb', '#c2620c', '#6b7280', '#148a5b', '#b4235a', '#0f766e', '#a16207'];
 
   function h(tag, a, ...kids) {
@@ -154,7 +154,9 @@
       E.pos = new Map();
       // Columns left to right; past `wrap` columns a new band starts below,
       // so a long chain reads in lines rather than one long strip.
-      const lay = (E.view && E.view.layout) || {}, rows = lay.rows || ROWS, wrap = lay.wrap || WRAP;
+      // A band holds no more columns than fit the board at the `readable` zoom.
+      const lay = (E.view && E.view.layout) || {}, rows = lay.rows || ROWS, k = (lay.readable || READ) / 100, sw = size().w;
+      const wrap = Math.min(lay.wrap || WRAP, sw > 0 ? Math.max(2, Math.floor((sw - 60) / (k * (W + GX)))) : Infinity);
       let x = 0, y0 = 0, deep = 0, n = 0;
       for (const d of [...cols.keys()].sort((a, b) => a - b)) {
         const col = cols.get(d).map((id, i) => [id, rank(id, i, old, ins)]);
@@ -306,6 +308,10 @@
         if (!a || !b || (!seen(a) && !seen(b))) continue;
         edges.push(edgeEl(l, a, b, lit, detail));
       }
+      // A lens is named on its box only where the boxes' lenses differ.
+      const lenses = new Set();
+      for (const it of E.items.values()) if (it.kind === 'node' && it.lens) lenses.add(it.lens);
+      E.badge = lenses.size > 1;
       let shown = 0;
       for (const [id, it] of E.items) {
         const p = E.pos.get(id);
@@ -351,10 +357,10 @@
       if (detail > 0) {
         const title = node ? tail(it.name) : it.kind === 'range' ? it.name : tail(it.name);
         // Sized to the box: the lens or count takes the right of the first line.
-        g.append(h('text', { class: 'name', x: 14, y: detail > 1 ? 23 : 34 }, short(title, detail > 1 ? (it.lens || !node ? 20 : 26) : 20)));
+        g.append(h('text', { class: 'name', x: 14, y: detail > 1 ? 23 : 34 }, short(title, detail > 1 ? ((E.badge && it.lens) || !node ? 20 : 26) : 20)));
       }
       if (detail > 1) g.append(h('text', { class: 'sub', x: 14, y: 42 }, short(subOf(it), 26)));
-      if (detail > 1 && node && it.lens) g.append(h('text', { class: 'lens', x: W - 10, y: 23, 'text-anchor': 'end' }, it.lens));
+      if (detail > 1 && node && E.badge && it.lens) g.append(h('text', { class: 'lens', x: W - 10, y: 23, 'text-anchor': 'end' }, it.lens));
       if (detail > 0 && !node) g.append(h('text', { class: 'count', x: W - 10, y: 23, 'text-anchor': 'end' }, String(it.n)));
       if (it.dangling) g.append(h('circle', { class: 'dangle', cx: 2, cy: H / 2, r: 4 }, h('title', null, count(it.dangling, 'edge') + ' to no node')));
       if (ch) g.append(h('circle', { class: 'chdot', cx: W - 6, cy: 6, r: 5 }));

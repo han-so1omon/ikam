@@ -49,12 +49,15 @@ spec:
       open_below: 64
       rows: 18
       wrap: 8
+      readable: 70
     # view: how much one answer of the graph editor holds. fan: boxes a
     # group splits into; items, edges: boxes and edges in one view;
     # summaries, head: text shown per box; readers: readers listed for a
     # node; open_below: a graph this small shows its groups open; rows:
     # boxes in a column before it splits; wrap: columns in a band before
-    # the next band starts below, so a long chain reads in lines.
+    # the next band starts below, so a long chain reads in lines; readable:
+    # the smallest zoom (percent) at which a box's text reads, so a band
+    # never holds more columns than fit the screen at that zoom.
     kind:
       chain:
         rank: 10
