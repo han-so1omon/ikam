@@ -474,13 +474,13 @@ pub fn read(arg: &str) -> Result<Source, String> {
 }
 
 /// A search spec read from the store's config graph (`--search-config
-/// NAME`, E711): the object's lock, which `put` locks again to the same
-/// id, since it names every input by content id.
-pub fn from_config(name: &str, lock: &spec::Lock) -> Result<Source, String> {
+/// NAME`, E711): the text of the object's lock, which `put` locks again to
+/// the same id, since it names every input by content id.
+pub fn from_config(name: &str, lock: &str) -> Result<Source, String> {
     check_name(name)?;
     Ok(Source {
         name: name.to_string(),
-        text: lock.text.clone(),
+        text: lock.to_string(),
         dir: PathBuf::from("."),
     })
 }

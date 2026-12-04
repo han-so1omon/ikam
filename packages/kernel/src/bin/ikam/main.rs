@@ -534,7 +534,7 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
     while let Some(arg) = take_flag(&mut args, "--search-config") {
         let lock = configcmd::read(store_dir, "search", Some(&arg))?
             .ok_or("--search-config: no such object")?
-            .lock;
+            .text;
         let name = arg.split_once('@').map_or(arg.as_str(), |(n, _)| n);
         specs.push(searchspec::from_config(name, &lock)?);
     }

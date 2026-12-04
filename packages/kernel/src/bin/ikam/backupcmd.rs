@@ -110,13 +110,14 @@ pub fn parse(path: &str, text: &str) -> Result<Settings, String> {
         &mut Local,
     )
     .map_err(|x| e(x.to_string()))?;
-    settings(&lock).map_err(e)
+    settings(&lock.text).map_err(e)
 }
 
-/// A backup's settings from its lock, read from a file or from the
-/// store's config graph (E711: `backup/default` unless `--config NAME`).
-pub fn settings(lock: &spec::Lock) -> Result<Settings, String> {
-    let entries = Spec::parse(&lock.text).map_err(|x| x.to_string())?.entries;
+/// A backup's settings from its lock's text, read from a file or from
+/// the store's config graph (E711: `backup/default` unless `--config
+/// NAME`).
+pub fn settings(lock: &str) -> Result<Settings, String> {
+    let entries = Spec::parse(lock).map_err(|x| x.to_string())?.entries;
     let num = |k: &str, d: usize| match entries.get(k) {
         Some(Value::Num(n)) => *n as usize,
         _ => d,
@@ -163,7 +164,7 @@ fn run(store_dir: &str, args: &mut Vec<String>) -> Result<(), String> {
         }
         // E711: the store's config, over the shipped default.
         (None, name) => match crate::configcmd::read(store_dir, "backup", name.as_deref())? {
-            Some(r) => settings(&r.lock)?,
+            Some(r) => settings(&r.text)?,
             None => Settings::default(),
         },
     };

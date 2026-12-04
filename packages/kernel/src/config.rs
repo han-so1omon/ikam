@@ -31,6 +31,13 @@
 //!   default) as a commit whose tree holds it. [`diff`] lists the objects
 //!   two graphs differ in, and [`merge`] merges one branch into another by
 //!   object, refusing an object changed differently on both sides.
+//! - **Locks (E712).** A commit also keeps every object of its graph
+//!   checked and locked, as one text ([`compile`]), so a reader reads its
+//!   settings with [`locks`]: the ref, the commit, its tree and that text,
+//!   each stored as it is and checked against its id. It reads no graph,
+//!   so it does not scan the store as a first read of a graph does. The
+//!   text names the kinds and keys it was locked under; a commit written
+//!   under others, or without it, is read from the graph as before.
 //!
 //! Nothing here runs unless a caller asks, and a graph with no `config/`
 //! part reads as before. The `ikam` binary asks by default: its readers
@@ -52,6 +59,11 @@ pub const PREFIX: &str = "config/";
 pub const BRANCH: &str = "config";
 /// The entry of a config commit's tree that holds the graph.
 pub const ENTRY: &str = "graph";
+/// The entry of a config commit's tree that holds its objects' locks.
+pub const LOCKS: &str = "locks";
+/// How a commit's locks start; the id of the kinds they were locked
+/// under follows.
+const LOCKS_HEADER: &str = "ikam config locks v1";
 /// Objects up to this many bytes are kept in their node, compressed with
 /// their neighbours; longer ones are contents of their own.
 pub const INLINE_MAX: usize = 4096;
@@ -134,7 +146,7 @@ impl<S: Store> Resolve<S> for Layered<'_> {
         if let (RefKind::Template, Loc::Path { path, rev: None }) = (&r.kind, &r.loc)
             && path.starts_with(PREFIX)
         {
-            return match text_at(repo, self.layers, path)? {
+            return match find(repo, self.layers, path)? {
                 Some((_, Some(text))) => {
                     self.uses.push(path.clone());
                     Ok((Stored::File, repo.put_content(text.as_bytes())?.id))
@@ -148,7 +160,7 @@ impl<S: Store> Resolve<S> for Layered<'_> {
 
 /// The text kept at `label` in the last layer that holds it, with that
 /// layer's index; `Some((i, None))` when that layer turned it off.
-fn text_at<S: Store>(
+pub fn find<S: Store>(
     repo: &Repo<S>,
     layers: &[Id],
     label: &str,
@@ -225,7 +237,7 @@ pub fn get<S: Store>(
     name: &str,
 ) -> Result<Option<Config>, Error> {
     let label = label(kind.name, name)?;
-    let Some((layer, Some(text))) = text_at(repo, layers, &label)? else {
+    let Some((layer, Some(text))) = find(repo, layers, &label)? else {
         return Ok(None);
     };
     let (lock, uses) =
@@ -461,23 +473,183 @@ fn graph_of<S: Store>(repo: &Repo<S>, commit: &Id) -> Result<Id, Error> {
         .ok_or_else(|| Error::Spec(format!("{commit}: no config graph in its tree")))
 }
 
-fn tree_of<S: Store>(repo: &mut Repo<S>, root: Id) -> Result<Id, Error> {
-    repo.put(&Object::tree(vec![TreeEntry {
+/// The tree of a config commit: the graph, and its objects' locks when
+/// every one passes. Written as it is (`put_plain`), as is the commit,
+/// so [`locks`] reads them from the store alone.
+fn tree_of<S: Store>(repo: &mut Repo<S>, root: Id, kinds: &[Kind]) -> Result<Id, Error> {
+    let mut entries = vec![TreeEntry {
         name: ENTRY.into(),
         kind: Stored::Graph,
         id: root,
-    }])?)
+    }];
+    if let Some(text) = compile(repo, &root, kinds)? {
+        entries.push(TreeEntry {
+            name: LOCKS.into(),
+            kind: Stored::File,
+            id: repo.put_plain(&Object::Blob(text.into_bytes()))?,
+        });
+    }
+    repo.put_plain(&Object::tree(entries)?)
 }
 
-/// Commit the config graph `root` on `branch`.
+/// Commit the config graph `root` on `branch`, with its objects locked
+/// under `kinds`.
 pub fn commit<S: Store>(
     repo: &mut Repo<S>,
     branch: &str,
     root: Id,
+    kinds: &[Kind],
     message: &str,
 ) -> Result<Id, Error> {
-    let tree = tree_of(repo, root)?;
-    repo.commit(branch, tree, message)
+    let tree = tree_of(repo, root, kinds)?;
+    let parent = repo.store.get_ref(branch)?;
+    let id = repo.put_plain(&Object::Commit(Commit {
+        tree,
+        parents: parent.into_iter().collect(),
+        message: message.into(),
+    }))?;
+    repo.store.set_ref(branch, parent, id)?;
+    Ok(id)
+}
+
+/// What `kinds` lock against: their names, spec kinds and keys, and how a
+/// lock starts. Locks compiled under other kinds are not read.
+fn schema(kinds: &[Kind]) -> Id {
+    let mut s = String::from(spec::HEADER);
+    for k in kinds {
+        s.push_str(&format!("{} {}\n", k.name, k.spec.name()));
+        for key in k.keys {
+            s.push_str(&format!("  {} {:?} {}\n", key.name, key.ty, key.default));
+        }
+    }
+    Id::of_content(s.as_bytes())
+}
+
+/// Every object of the config graph at `root` checked through it alone
+/// and locked under `kinds`, as the text a commit keeps beside it: a
+/// header naming `kinds`, then `<label> <length>`, a line, and the lock's
+/// text for each object, or `<label> off`. Templates are used, not read,
+/// so they are left out. None if any label is refused (not
+/// `config/<kind>/<name>`, a kind not in `kinds`, or an object its kind
+/// refuses): readers then read the graph, and see why.
+pub fn compile<S: Store>(
+    repo: &mut Repo<S>,
+    root: &Id,
+    kinds: &[Kind],
+) -> Result<Option<String>, Error> {
+    let mut out = format!("{LOCKS_HEADER} {}\n", schema(kinds));
+    for n in repo.graph_prefix(root, PREFIX)? {
+        let Some((kind, name)) = parts(&n.label) else {
+            return Ok(None);
+        };
+        let Some(k) = kinds.iter().find(|k| k.name == kind) else {
+            return Ok(None);
+        };
+        if k.spec == SpecKind::Template {
+            continue;
+        }
+        if n.target == Target::None {
+            out.push_str(&format!("{} off\n", n.label));
+            continue;
+        }
+        let Ok(Some(Config {
+            lock: Some(lock), ..
+        })) = get(repo, &[*root], k, name)
+        else {
+            return Ok(None);
+        };
+        out.push_str(&format!("{} {}\n{}\n", n.label, lock.text.len(), lock.text));
+    }
+    Ok(Some(out))
+}
+
+/// A config commit's locks, by label ([`compile`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Locks(BTreeMap<String, Option<String>>);
+
+impl Locks {
+    /// Locks from their text ([`compile`]); none unless compiled under
+    /// `kinds`.
+    pub fn parse(text: &str, kinds: &[Kind]) -> Option<Locks> {
+        let (head, mut rest) = text.split_once('\n')?;
+        if head != format!("{LOCKS_HEADER} {}", schema(kinds)) {
+            return None;
+        }
+        let mut map = BTreeMap::new();
+        while !rest.is_empty() {
+            let (line, after) = rest.split_once('\n')?;
+            let (label, n) = line.rsplit_once(' ')?;
+            if n == "off" {
+                map.insert(label.to_string(), None);
+                rest = after;
+                continue;
+            }
+            let n: usize = n.parse().ok()?;
+            map.insert(label.to_string(), Some(after.get(..n)?.to_string()));
+            rest = after.get(n..)?.strip_prefix('\n')?;
+        }
+        Some(Locks(map))
+    }
+
+    /// The lock text of the object at `label`: `Some(None)` when the
+    /// graph turned it off, none when the graph does not hold it.
+    pub fn get(&self, label: &str) -> Option<Option<&str>> {
+        self.0.get(label).map(Option::as_deref)
+    }
+
+    /// The objects of `kind` that are on, by name, with their lock texts.
+    pub fn of_kind<'a>(&'a self, kind: &str) -> Vec<(&'a str, &'a str)> {
+        self.0
+            .iter()
+            .filter_map(|(label, text)| match (parts(label), text) {
+                (Some((k, name)), Some(t)) if k == kind => Some((name, t.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// The locks of the commit at the head of `branch`, read from `store` as
+/// stored: the ref, the commit, its tree and their text, each checked
+/// against its id. No graph is read and no derivation looked up. None
+/// when the branch is missing, or its head is stored another way, holds
+/// no locks or was locked under kinds other than `kinds`: read the graph
+/// then ([`head`], [`get`]).
+pub fn locks<S: Store>(store: &S, branch: &str, kinds: &[Kind]) -> Result<Option<Locks>, Error> {
+    let Some(commit) = store.get_ref(branch)? else {
+        return Ok(None);
+    };
+    let Some(Object::Commit(c)) = plain(store, &commit, b'C')? else {
+        return Ok(None);
+    };
+    let Some(Object::Tree(entries)) = plain(store, &c.tree, b'T')? else {
+        return Ok(None);
+    };
+    let Some(e) = entries
+        .iter()
+        .find(|e| e.name == LOCKS && e.kind == Stored::File)
+    else {
+        return Ok(None);
+    };
+    let Some(Object::Blob(bytes)) = plain(store, &e.id, b'B')? else {
+        return Ok(None);
+    };
+    Ok(std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|t| Locks::parse(t, kinds)))
+}
+
+/// The object stored under `id` if it is stored as it is, with `tag`.
+fn plain<S: Store>(store: &S, id: &Id, tag: u8) -> Result<Option<Object>, Error> {
+    let bytes = match store.read(id) {
+        Ok(b) => b,
+        Err(Error::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if bytes.first() != Some(&tag) || Id::of(&bytes) != *id {
+        return Ok(None);
+    }
+    Ok(Object::decode(&bytes).ok())
 }
 
 /// Start the config branch `name` at the head of `from`; refused if
@@ -567,11 +739,13 @@ pub fn merge3<S: Store>(
 
 /// Merge the config branch `from` into the branch `into`: a fast-forward
 /// when `into` is behind, else [`merge3`] from their common commit and a
-/// commit with both heads as parents. Conflicts write nothing.
+/// commit with both heads as parents, locked under `kinds`. Conflicts
+/// write nothing.
 pub fn merge<S: Store>(
     repo: &mut Repo<S>,
     into: &str,
     from: &str,
+    kinds: &[Kind],
     message: &str,
 ) -> Result<Merged, Error> {
     let ours = repo.resolve(into)?;
@@ -593,8 +767,8 @@ pub fn merge<S: Store>(
         Ok(root) => root,
         Err(labels) => return Ok(Merged::Conflicts(labels)),
     };
-    let tree = tree_of(repo, root)?;
-    let id = repo.put(&Object::Commit(Commit {
+    let tree = tree_of(repo, root, kinds)?;
+    let id = repo.put_plain(&Object::Commit(Commit {
         tree,
         parents: vec![ours, theirs],
         message: message.into(),

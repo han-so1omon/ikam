@@ -1,4 +1,5 @@
-//! E711: config kept in the graph it configures, read through layers.
+//! E711: config kept in the graph it configures, read through layers;
+//! E712: each commit's objects locked beside it, read with no graph.
 
 use std::collections::BTreeMap;
 
@@ -35,6 +36,8 @@ const SEARCH: config::Kind = config::Kind {
     spec: SpecKind::Build,
     keys: KEYS,
 };
+
+const KINDS: &[config::Kind] = &[SEARCH, TEMPLATE];
 
 fn obj(body: &str) -> String {
     format!("apiVersion: ikam/v1\nkind: Build\nmetadata:\n  name: x\nspec:\n{body}")
@@ -194,7 +197,7 @@ fn config_is_branched_diffed_and_merged_by_object() {
     let g = config::empty(&mut r).unwrap();
     let g = config::put(&mut r, &[g], &SEARCH, "a", &obj("  search.bm25.k1: 1\n")).unwrap();
     let g = config::put(&mut r, &[g], &SEARCH, "b", &obj("  search.bm25.k1: 1\n")).unwrap();
-    let c0 = config::commit(&mut r, "config", g, "start").unwrap();
+    let c0 = config::commit(&mut r, "config", g, KINDS, "start").unwrap();
     assert_eq!(
         config::branch(&mut r, "config-draft", "config").unwrap(),
         c0
@@ -202,7 +205,7 @@ fn config_is_branched_diffed_and_merged_by_object() {
 
     // Each branch changes a different object.
     let ours = config::put(&mut r, &[g], &SEARCH, "a", &obj("  search.bm25.k1: 2\n")).unwrap();
-    config::commit(&mut r, "config", ours, "a to 2").unwrap();
+    config::commit(&mut r, "config", ours, KINDS, "a to 2").unwrap();
     let theirs = config::off(&mut r, &g, "search", "b").unwrap();
     let theirs = config::put(
         &mut r,
@@ -212,7 +215,7 @@ fn config_is_branched_diffed_and_merged_by_object() {
         &obj("  search.bm25.b: 1\n"),
     )
     .unwrap();
-    config::commit(&mut r, "config-draft", theirs, "b off, c added").unwrap();
+    config::commit(&mut r, "config-draft", theirs, KINDS, "b off, c added").unwrap();
     assert_eq!(
         config::diff(&r, &g, &theirs).unwrap(),
         vec![
@@ -220,7 +223,8 @@ fn config_is_branched_diffed_and_merged_by_object() {
             ("config/search/c".to_string(), Change::Added)
         ]
     );
-    let Merged::Commit(_) = config::merge(&mut r, "config", "config-draft", "merge").unwrap()
+    let Merged::Commit(_) =
+        config::merge(&mut r, "config", "config-draft", KINDS, "merge").unwrap()
     else {
         panic!("not a merge commit")
     };
@@ -237,12 +241,12 @@ fn config_is_branched_diffed_and_merged_by_object() {
     config::branch(&mut r, "config-other", "config").unwrap();
     assert!(config::branch(&mut r, "config-other", "config").is_err());
     let x = config::put(&mut r, &[head], &SEARCH, "a", &obj("  search.bm25.k1: 3\n")).unwrap();
-    config::commit(&mut r, "config", x, "a to 3").unwrap();
+    config::commit(&mut r, "config", x, KINDS, "a to 3").unwrap();
     let y = config::put(&mut r, &[head], &SEARCH, "a", &obj("  search.bm25.k1: 4\n")).unwrap();
-    config::commit(&mut r, "config-other", y, "a to 4").unwrap();
+    config::commit(&mut r, "config-other", y, KINDS, "a to 4").unwrap();
     let before = r.resolve("config").unwrap();
     assert_eq!(
-        config::merge(&mut r, "config", "config-other", "m").unwrap(),
+        config::merge(&mut r, "config", "config-other", KINDS, "m").unwrap(),
         Merged::Conflicts(vec!["config/search/a".into()])
     );
     assert_eq!(r.resolve("config").unwrap(), before);
@@ -285,7 +289,7 @@ fn a_shipped_layer_reads_over_a_store_without_writing_to_it() {
     let g = config::empty(&mut r).unwrap();
     let mine = obj("  search.bm25.k1: 2\n");
     let g = config::put(&mut r, &[g], &SEARCH, "mine", &mine).unwrap();
-    config::commit(&mut r, config::BRANCH, g, "mine").unwrap();
+    config::commit(&mut r, config::BRANCH, g, KINDS, "mine").unwrap();
     let store = r.into_store();
     let ids = store.ids().unwrap();
     let refs = store.refs().unwrap();
@@ -305,7 +309,7 @@ fn a_shipped_layer_reads_over_a_store_without_writing_to_it() {
         .unwrap();
     assert_eq!((got.layer, got.text.as_str()), (1, mine.as_str()));
     let off = config::off(&mut o, &head, "search", "mine").unwrap();
-    config::commit(&mut o, config::BRANCH, off, "off").unwrap();
+    config::commit(&mut o, config::BRANCH, off, KINDS, "off").unwrap();
     let now = config::head(&o, config::BRANCH).unwrap().unwrap();
     assert!(
         config::get(&mut o, &[defaults, now], &SEARCH, "mine")
@@ -316,4 +320,140 @@ fn a_shipped_layer_reads_over_a_store_without_writing_to_it() {
     let store = o.into_store().base;
     assert_eq!(store.ids().unwrap(), ids);
     assert_eq!(store.refs().unwrap(), refs);
+}
+
+/// What a reader reads from the locks the head keeps: each object's lock
+/// text, or off.
+fn from_locks<S: Store>(r: &Repo<S>, branch: &str) -> config::Locks {
+    config::locks(r.store(), branch, KINDS).unwrap().unwrap()
+}
+
+/// What the graph says at the head of `branch`, read through it alone.
+fn from_graph<S: Store>(r: &mut Repo<S>, branch: &str, name: &str) -> Option<Option<String>> {
+    let head = config::head(r, branch).unwrap().unwrap();
+    let label = config::label("search", name).unwrap();
+    match config::find(r, &[head], &label).unwrap() {
+        None => None,
+        Some((_, None)) => Some(None),
+        Some(_) => {
+            let c = config::get(r, &[head], &SEARCH, name).unwrap().unwrap();
+            Some(Some(c.lock.unwrap().text))
+        }
+    }
+}
+
+#[test]
+fn each_commit_keeps_its_objects_locks_and_they_read_as_the_graph() {
+    let mut r = repo();
+    let check = |r: &mut Repo<MemStore>, branch: &str| {
+        let locks = from_locks(r, branch);
+        for name in ["a", "b", "c", "gone"] {
+            let label = config::label("search", name).unwrap();
+            let want = from_graph(r, branch, name);
+            assert_eq!(
+                locks.get(&label).map(|t| t.map(String::from)),
+                want,
+                "{name}"
+            );
+        }
+    };
+    let base = "apiVersion: ikam/v1\nkind: Template\nspec:\n  search.bm25.b: 0.75\n";
+    let g = config::empty(&mut r).unwrap();
+    let g = config::put(&mut r, &[g], &TEMPLATE, "lucene", base).unwrap();
+    let g = config::put(&mut r, &[g], &SEARCH, "a", &obj("  search.bm25.k1: 1\n")).unwrap();
+    let uses = obj("  use: template:config/template/lucene\n  search.bm25.k1: 2\n");
+    let g = config::put(&mut r, &[g], &SEARCH, "b", &uses).unwrap();
+    config::commit(&mut r, "config", g, KINDS, "start").unwrap();
+    check(&mut r, "config");
+    let locks = from_locks(&r, "config");
+    let b = locks.get("config/search/b").unwrap().unwrap();
+    assert!(b.contains("search.bm25.b: 0.75"), "{b}");
+    // Templates are used, not read.
+    assert_eq!(locks.get("config/template/lucene"), None);
+    assert_eq!(
+        locks.of_kind("search"),
+        vec![
+            ("a", locks.get("config/search/a").unwrap().unwrap()),
+            ("b", b)
+        ]
+    );
+
+    // Off, removed and merged: the locks follow the graph.
+    config::branch(&mut r, "config-draft", "config").unwrap();
+    let ours = config::off(&mut r, &g, "search", "a").unwrap();
+    config::commit(&mut r, "config", ours, KINDS, "a off").unwrap();
+    check(&mut r, "config");
+    let theirs = config::remove(&mut r, &g, "search", "b").unwrap();
+    let theirs = config::put(
+        &mut r,
+        &[theirs],
+        &SEARCH,
+        "c",
+        &obj("  search.bm25.b: 1\n"),
+    )
+    .unwrap();
+    config::commit(&mut r, "config-draft", theirs, KINDS, "b gone, c added").unwrap();
+    check(&mut r, "config-draft");
+    let Merged::Commit(_) =
+        config::merge(&mut r, "config", "config-draft", KINDS, "merge").unwrap()
+    else {
+        panic!("not a merge commit")
+    };
+    check(&mut r, "config");
+    let locks = from_locks(&r, "config");
+    assert_eq!(locks.get("config/search/a"), Some(None));
+    assert_eq!(locks.get("config/search/b"), None);
+    assert!(locks.get("config/search/c").unwrap().is_some());
+
+    // Locked under other keys, the locks are not read: the graph is.
+    assert!(
+        config::locks(r.store(), "config", &[SEARCH])
+            .unwrap()
+            .is_none()
+    );
+    assert!(config::locks(r.store(), "none", KINDS).unwrap().is_none());
+}
+
+#[test]
+fn a_head_without_locks_is_read_from_the_graph() {
+    let mut r = repo();
+    let g = config::empty(&mut r).unwrap();
+    let g = config::put(&mut r, &[g], &SEARCH, "a", &obj("  search.bm25.k1: 1\n")).unwrap();
+    // A commit written as E711 wrote it: no locks in its tree.
+    let tree = r
+        .put(
+            &ikam_kernel::Object::tree(vec![ikam_kernel::TreeEntry {
+                name: config::ENTRY.into(),
+                kind: ikam_kernel::Kind::Graph,
+                id: g,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+    r.commit(config::BRANCH, tree, "before E712").unwrap();
+    assert!(
+        config::locks(r.store(), config::BRANCH, KINDS)
+            .unwrap()
+            .is_none()
+    );
+    assert!(from_graph(&mut r, config::BRANCH, "a").unwrap().is_some());
+
+    // An object refused under these kinds: no locks, so readers read the
+    // graph and see why.
+    let label = config::label("search", "sneaky").unwrap();
+    let node = Node {
+        label: label.clone(),
+        target: Target::Inline(obj("  search.bm25.k9: 1\n").into_bytes()),
+        edges: vec![],
+    };
+    let g = r
+        .graph_edit(&g, BTreeMap::from([(label, Some(node))]))
+        .unwrap();
+    assert!(config::compile(&mut r, &g, KINDS).unwrap().is_none());
+    config::commit(&mut r, config::BRANCH, g, KINDS, "sneaky").unwrap();
+    assert!(
+        config::locks(r.store(), config::BRANCH, KINDS)
+            .unwrap()
+            .is_none()
+    );
 }

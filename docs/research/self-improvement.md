@@ -270,10 +270,12 @@ to the same ids as from their files. It is on by default: each of those
 readers reads `KIND/default` with no flag, from shipped default objects
 with the store's `config` branch over them, and a store with no branch
 reads as before without being opened; opting out is `ikam config off KIND
-default`. The studio still reads `studio.yaml`
-as a file (shipped, then the project's over it, E619), because the studio
-is on PR 218 and not yet on main, and E701 is still to put the
-self-improvement objects on the reader.
+default`. Each commit keeps its objects checked and locked beside the
+graph (E712), so a reader reads its settings in about 0.1 ms whatever the
+store's size, less than from a file checked on read. The studio still
+reads `studio.yaml` as a file (shipped, then the project's over it, E619),
+because the studio is on PR 218 and not yet on main, and E701 is still to
+put the self-improvement objects on the reader.
 
 Four rules follow.
 

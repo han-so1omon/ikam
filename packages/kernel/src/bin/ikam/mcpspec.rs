@@ -27,7 +27,7 @@
 use std::collections::BTreeMap;
 
 use ikam_kernel::spec::{self, Key, Local, Spec, SpecKind, Ty, Value};
-use ikam_kernel::{MemStore, Repo};
+use ikam_kernel::{Id, MemStore, Repo};
 
 /// The keys an agent server spec may set, each with today's behaviour as
 /// its default.
@@ -125,16 +125,14 @@ pub fn parse(path: &str, text: &str) -> Result<McpSpec, String> {
         &mut Local,
     )
     .map_err(|x| e(x.to_string()))?;
-    settings(&lock).map_err(e)
+    settings(&lock.text, &lock.id).map_err(e)
 }
 
-/// The agent server's settings from its lock, read from a file or from
-/// the store's config graph (`--config NAME`, E711).
-pub fn settings(lock: &spec::Lock) -> Result<McpSpec, String> {
+/// The agent server's settings from its lock's text and id, read from a
+/// file or from the store's config graph (`--config NAME`, E711).
+pub fn settings(lock: &str, id: &Id) -> Result<McpSpec, String> {
     let e = |m: String| m;
-    let entries: BTreeMap<String, Value> = Spec::parse(&lock.text)
-        .map_err(|x| e(x.to_string()))?
-        .entries;
+    let entries: BTreeMap<String, Value> = Spec::parse(lock).map_err(|x| e(x.to_string()))?.entries;
     let on = |k: &str| matches!(entries.get(k), Some(Value::Bool(true)));
     let frames = match entries.get("mcp.write.frames") {
         Some(Value::Word(w)) if w == "sketch" => Some(true),
@@ -151,7 +149,7 @@ pub fn settings(lock: &spec::Lock) -> Result<McpSpec, String> {
             Some(Value::Word(w)) => crate::render::HandEdits::parse(w).map_err(e)?,
             _ => crate::render::HandEdits::Replace,
         },
-        id: lock.id.to_hex(),
+        id: id.to_hex(),
     })
 }
 
@@ -163,13 +161,7 @@ pub fn take(args: &mut Vec<String>, store_dir: &str) -> Result<Option<McpSpec>, 
     let name = crate::configcmd::take(args, has_spec)?;
     let Some(i) = args.iter().position(|a| a == "--spec") else {
         return match crate::configcmd::read(store_dir, "mcp", name.as_deref())? {
-            Some(r) => {
-                let mut s = settings(&r.lock)?;
-                if !r.stored {
-                    s.id.clear();
-                }
-                Ok(Some(s))
-            }
+            Some(r) => settings(&r.text, &r.id).map(Some),
             None => Ok(None),
         };
     };

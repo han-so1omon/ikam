@@ -96,16 +96,14 @@ pub fn parse(path: &str, text: &str) -> Result<Settings, String> {
     )
     .map_err(|x| e(x.to_string()))?;
     say!("serve spec {path} locked as {}", lock.id.to_hex());
-    settings(&lock).map_err(e)
+    settings(&lock.text).map_err(e)
 }
 
-/// A server's settings from its lock, read from a file or from the
-/// store's config graph (`--config NAME`, E711).
-pub fn settings(lock: &spec::Lock) -> Result<Settings, String> {
+/// A server's settings from its lock's text, read from a file or from
+/// the store's config graph (`--config NAME`, E711).
+pub fn settings(lock: &str) -> Result<Settings, String> {
     let e = |m: String| m;
-    let entries = Spec::parse(&lock.text)
-        .map_err(|x| e(x.to_string()))?
-        .entries;
+    let entries = Spec::parse(lock).map_err(|x| e(x.to_string()))?.entries;
     let per = match entries.get("auth.fails.per") {
         Some(Value::Num(n)) if *n < 0.0 || *n > u32::MAX as f64 => {
             return Err(e(format!("auth.fails.per: {n} is not 0 to {}", u32::MAX)));
@@ -144,11 +142,9 @@ pub fn take(args: &mut Vec<String>, store_dir: &str) -> Result<Settings, String>
         // E711: the store's config, over the shipped default.
         (None, name) => match crate::configcmd::read(store_dir, "serve", name.as_deref())? {
             Some(r) => {
-                if r.stored {
-                    let name = name.as_deref().unwrap_or(crate::configcmd::DEFAULT);
-                    say!("serve config {name} locked as {}", r.lock.id.to_hex());
-                }
-                settings(&r.lock)?
+                let name = name.as_deref().unwrap_or(crate::configcmd::DEFAULT);
+                say!("serve config {name} locked as {}", r.id.to_hex());
+                settings(&r.text)?
             }
             None => Settings::default(),
         },

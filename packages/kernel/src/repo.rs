@@ -1175,6 +1175,19 @@ impl<S: Store> Repo<S> {
         Ok(id)
     }
 
+    /// Store an object in its canonical encoding as it is, so a reader can
+    /// decode it from the store alone (E712): no dictionary, no derivation
+    /// and so no ledger. A blob is stored as content (`Id::of_content`).
+    pub(crate) fn put_plain(&mut self, obj: &Object) -> Result<Id, Error> {
+        let encoded = obj.encode();
+        let id = Id::of(&encoded);
+        if self.store.write(id, &encoded)? {
+            self.note_needs(&encoded);
+            self.bytes_written += encoded.len();
+        }
+        Ok(id)
+    }
+
     /// Read a tree, commit or derivation record, verifying its hash.
     pub fn get(&self, id: &Id) -> Result<Object, Error> {
         let encoded = self.read_object(id)?;

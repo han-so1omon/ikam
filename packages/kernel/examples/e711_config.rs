@@ -78,6 +78,8 @@ const SEARCH: Kind = Kind {
     keys: KEYS,
 };
 
+const KINDS: &[Kind] = &[SEARCH, config::TEMPLATE];
+
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
@@ -130,7 +132,7 @@ fn main() {
         .unwrap();
     }
     let objects_after = r.store().ids().unwrap().len();
-    config::commit(&mut r, config::BRANCH, g, "E501 specs").unwrap();
+    config::commit(&mut r, config::BRANCH, g, KINDS, "E501 specs").unwrap();
     println!(
         "six objects put: {} new objects (chunks and the context table)",
         objects_after - objects_before
@@ -269,7 +271,8 @@ fn main() {
     // A reader's start, config on by default: the shipped layer (here one
     // `default` object with every key at its default) built in memory and
     // read alone, as with no config branch, or over the store's branch
-    // (where building it compresses with the store's own dictionary).
+    // (where its first write looks up the store's derivations, which reads
+    // the head of every stored object: E712).
     let shipped_text = spec::defaults(KEYS);
     let shipped = [(SEARCH, "default", shipped_text.as_str())];
     let mut alone = Vec::new();
@@ -318,11 +321,11 @@ fn main() {
 
     // Branch and merge: two branches change different objects.
     config::branch(&mut r, "config-draft", config::BRANCH).unwrap();
-    config::commit(&mut r, config::BRANCH, changed, "lucene k1 1.5").unwrap();
+    config::commit(&mut r, config::BRANCH, changed, KINDS, "lucene k1 1.5").unwrap();
     let off = config::off(&mut r, &head, "search", "all").unwrap();
-    config::commit(&mut r, "config-draft", off, "all off").unwrap();
+    config::commit(&mut r, "config-draft", off, KINDS, "all off").unwrap();
     let t = Instant::now();
-    let m = config::merge(&mut r, config::BRANCH, "config-draft", "merge draft").unwrap();
+    let m = config::merge(&mut r, config::BRANCH, "config-draft", KINDS, "merge draft").unwrap();
     let merge_ms = ms(t);
     let merged = config::head(&r, config::BRANCH).unwrap().unwrap();
     let left: Vec<String> = config::names(&r, &[merged], "search")
