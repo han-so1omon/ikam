@@ -40,14 +40,87 @@ pub fn eval_all(g: &Graph, env: &Env) -> Result<Vec<Tensor>, Error> {
 pub fn eval_all_with(g: &Graph, env: &Env, arith: Arith) -> Result<Vec<Tensor>, Error> {
     let mut vals: Vec<Tensor> = Vec::with_capacity(g.nodes.len());
     for (i, n) in g.nodes.iter().enumerate() {
-        let args: Vec<&Tensor> = n.args.iter().map(|a| &vals[*a]).collect();
-        let v = apply_with(&n.op, &args, env, arith).map_err(|e| match e {
-            Error::Shape(m) => Error::Shape(format!("node {i}: {m}")),
-            e => e,
-        })?;
+        let v = with_args(&n.args, |a| Some(&vals[a]), |args| apply_with(&n.op, args, env, arith))
+            .expect("every argument is computed before its node")
+            .map_err(|e| shape_at(i, e))?;
         vals.push(v);
     }
     Ok(vals)
+}
+
+fn shape_at(i: usize, e: Error) -> Error {
+    match e {
+        Error::Shape(m) => Error::Shape(format!("node {i}: {m}")),
+        e => e,
+    }
+}
+
+/// Each node's last reader: the last node that reads its value, the node
+/// itself when none does, or `usize::MAX` for the graph's outputs and the
+/// nodes in `keep` (E680; the `last` of [`eval_kept`]).
+pub fn last_readers(g: &Graph, keep: &[usize]) -> Vec<usize> {
+    let mut last: Vec<usize> = (0..g.nodes.len()).collect();
+    for (i, n) in g.nodes.iter().enumerate() {
+        for a in &n.args {
+            last[*a] = i;
+        }
+    }
+    for k in g.outputs.iter().chain(keep) {
+        last[*k] = usize::MAX;
+    }
+    last
+}
+
+/// The values of the nodes whose last reader (`last`, from
+/// [`last_readers`]) is `usize::MAX`, the graph's outputs among them;
+/// every other value is dropped once the last node that reads it has run
+/// (E680), so a long graph's working set stays small and its memory is
+/// used again while it is hot, with the same bits as `eval_all`.
+pub fn eval_kept(g: &Graph, env: &Env, arith: Arith, last: &[usize]) -> Result<Vec<Option<Tensor>>, Error> {
+    let mut vals: Vec<Option<Tensor>> = (0..g.nodes.len()).map(|_| None).collect();
+    let konst = |a: usize| match &g.nodes[a].op {
+        Op::Const(t) => Some(t),
+        _ => None,
+    };
+    for (i, n) in g.nodes.iter().enumerate() {
+        // A constant is read from the graph where it is used, not copied,
+        // unless it is kept.
+        if let Op::Const(t) = &n.op {
+            if last[i] == usize::MAX {
+                vals[i] = Some(t.clone());
+            }
+            continue;
+        }
+        let v = with_args(&n.args, |a| vals[a].as_ref().or_else(|| konst(a)), |args| apply_with(&n.op, args, env, arith))
+            .expect("every argument is computed before its node and kept until its last reader")
+            .map_err(|e| shape_at(i, e))?;
+        for a in &n.args {
+            if last[*a] == i {
+                vals[*a] = None;
+            }
+        }
+        if last[i] != i {
+            vals[i] = Some(v);
+        }
+    }
+    Ok(vals)
+}
+
+/// `f` over the tensors `get` gives for `args`, on the stack for up to
+/// three arguments (E680: no allocation a node); `None` when `get` has
+/// no tensor for one of them.
+pub fn with_args<'a, R>(
+    args: &[usize],
+    get: impl Fn(usize) -> Option<&'a Tensor>,
+    f: impl FnOnce(&[&'a Tensor]) -> R,
+) -> Option<R> {
+    Some(match *args {
+        [] => f(&[]),
+        [a] => f(&[get(a)?]),
+        [a, b] => f(&[get(a)?, get(b)?]),
+        [a, b, c] => f(&[get(a)?, get(b)?, get(c)?]),
+        _ => f(&args.iter().map(|a| get(*a)).collect::<Option<Vec<_>>>()?),
+    })
 }
 
 /// The graph's outputs.
@@ -205,14 +278,30 @@ pub fn apply_with(op: &Op, a: &[&Tensor], env: &Env, arith: Arith) -> Result<Ten
         Op::Transpose => {
             let (r, c) = dims2(a[0])?;
             let mut data = vec![0.0; r * c];
-            for i in 0..r {
-                for j in 0..c {
-                    data[j * r + i] = a[0].data[i * c + j];
-                }
-            }
+            transpose_into(&a[0].data, r, c, &mut data);
             Tensor { shape: vec![c, r], data }
         }
     })
+}
+
+/// `x`, `r` rows of `c`, as `c` rows of `r` into `out`, in tiles of 16 by
+/// 16 so each tile's rows stay in cache (E683; it moves bits, so any
+/// order gives the same).
+pub(crate) fn transpose_into(x: &[f64], r: usize, c: usize, out: &mut [f64]) {
+    const T: usize = 16;
+    let (x, out) = (&x[..r * c], &mut out[..r * c]);
+    for i0 in (0..r).step_by(T) {
+        let i1 = (i0 + T).min(r);
+        for j0 in (0..c).step_by(T) {
+            let j1 = (j0 + T).min(c);
+            for i in i0..i1 {
+                let row = &x[i * c + j0..i * c + j1];
+                for (j, v) in (j0..j1).zip(row) {
+                    out[j * r + i] = *v;
+                }
+            }
+        }
+    }
 }
 
 fn dims2(t: &Tensor) -> Result<(usize, usize), Error> {
@@ -243,14 +332,66 @@ fn matmul_with(a: &Tensor, b: &Tensor, arith: Arith) -> Result<Tensor, Error> {
         }
         return Ok(Tensor { shape: vec![n, m], data });
     }
-    for i in 0..n {
-        for j in 0..m {
-            let mut s = 0.0;
-            for t in 0..k {
-                s += a.data[i * k + t] * b.data[t * m + j];
-            }
-            data[i * m + j] = canon(s);
+    matmul_pinned(&a.data, &b.data, k, m, &mut data);
+    Ok(Tensor { shape: vec![n, m], data })
+}
+
+/// `x` (rows of `k`) by `y` (`k` rows of `m`) into `out` (rows of `m`),
+/// each dot product summed in index order with a rounding for each product
+/// and each sum, as one at a time. Up to sixteen along a row of `y`, or
+/// four rows for a last column or two, are summed at once (E682), so no sum
+/// waits on the one before it and `y` is read in order, with the same bits.
+pub(crate) fn matmul_pinned(x: &[f64], y: &[f64], k: usize, m: usize, out: &mut [f64]) {
+    if m == 0 {
+        return;
+    }
+    if k == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let wide = m - m % 4;
+    for (row, out) in x.chunks_exact(k).zip(out.chunks_exact_mut(m)) {
+        let mut j = 0;
+        while j + 16 <= m {
+            cols::<16>(row, y, m, j, out);
+            j += 16;
+        }
+        if j + 8 <= m {
+            cols::<8>(row, y, m, j, out);
+            j += 8;
+        }
+        if j + 4 <= m {
+            cols::<4>(row, y, m, j, out);
         }
     }
-    Ok(Tensor { shape: vec![n, m], data })
+    let n = x.len() / k;
+    for c in wide..m {
+        for r0 in (0..n).step_by(4) {
+            let rows = 4.min(n - r0);
+            let mut s = [0.0; 4];
+            for t in 0..k {
+                let b = y[t * m + c];
+                for (r, sq) in s.iter_mut().enumerate().take(rows) {
+                    *sq += x[(r0 + r) * k + t] * b;
+                }
+            }
+            for (r, sq) in s.into_iter().enumerate().take(rows) {
+                out[(r0 + r) * m + c] = canon(sq);
+            }
+        }
+    }
+}
+
+/// One row of `x` by columns `j..j + W` of `y`, each summed in index order.
+#[inline(always)]
+fn cols<const W: usize>(row: &[f64], y: &[f64], m: usize, j: usize, out: &mut [f64]) {
+    let mut s = [0.0; W];
+    for (t, a) in row.iter().enumerate() {
+        for (sq, b) in s.iter_mut().zip(&y[t * m + j..t * m + j + W]) {
+            *sq += a * b;
+        }
+    }
+    for (o, sq) in out[j..j + W].iter_mut().zip(s) {
+        *o = canon(sq);
+    }
 }

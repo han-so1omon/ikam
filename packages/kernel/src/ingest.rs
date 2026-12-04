@@ -106,6 +106,15 @@ impl<S: Store> Repo<S> {
                 form: Form::Existing,
             });
         }
+        // E680: as it is, and kept out of the write-time indexes (the
+        // slice index and sketches), which cost more than the copy.
+        if self.raw_hot_writes {
+            self.write(id, &[&b"B"[..], bytes].concat())?;
+            return Ok(Put {
+                id,
+                form: Form::Blob,
+            });
+        }
         let plain = self.encode_plain(bytes);
         let mut candidates = Vec::new();
         let mut unpacked = false;

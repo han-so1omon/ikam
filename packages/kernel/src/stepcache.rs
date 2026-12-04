@@ -414,9 +414,34 @@ impl<S: Store> Repo<S> {
         check: Option<Check>,
         bytes: &[u8],
     ) -> Result<Cached, Error> {
+        self.step_put_noted(key, check, bytes, &[])
+    }
+
+    /// [`Repo::step_put`] with notes on the record (E680): name and value
+    /// pairs the caller reads back with [`Run::note`], stored as props
+    /// named `note.` and the name. A note is not part of the key, is not
+    /// matched on a lookup and names nothing gc keeps: an id in a note is
+    /// a hint the caller checks is still here. Names are letters, digits,
+    /// `.`, `_` and `-`; values are text on one line; a name given twice is
+    /// refused.
+    pub fn step_put_noted(
+        &mut self,
+        key: &StepKey,
+        check: Option<Check>,
+        bytes: &[u8],
+        notes: &[(String, String)],
+    ) -> Result<Cached, Error> {
         recorded_only(key)?;
+        let (name, mut props) = (key.ref_name()?, key.props(None)?);
+        for (k, v) in notes {
+            let ok = !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+            if !ok || v.contains('\n') || notes.iter().filter(|(o, _)| o == k).count() > 1 {
+                return Err(Error::InvalidName(format!("{k}={v}")));
+            }
+            props.push((format!("note.{k}"), v.clone()));
+        }
+        props.sort();
         let output = self.put_content(bytes)?.id;
-        let (name, props) = (key.ref_name()?, key.props(None)?);
         self.file_step(key, name, props, check, output)
     }
 

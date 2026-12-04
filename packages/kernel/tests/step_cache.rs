@@ -339,6 +339,45 @@ fn step_put_files_a_miss_without_a_second_lookup() {
     assert!(repo.step_put(&f, None, b"x").is_err());
 }
 
+/// E680: notes filed with a step's record read back from it, are not part
+/// of the key, and name nothing gc keeps.
+#[test]
+fn step_notes_read_back_and_keep_nothing() {
+    let mut repo = Repo::new(MemStore::default());
+    let func = repo.put_content(b"a noted step").unwrap().id;
+    let hint = repo.put_content(b"named only by a note").unwrap().id;
+    let k = key(func, &[Arg::Whole(func)], StepKind::Recorded, "pinned");
+    let notes = [("a.hint".to_string(), hint.to_hex()), ("b".to_string(), "two words".to_string())];
+    let put = repo.step_put_noted(&k, None, b"noted output", &notes).unwrap();
+    let (record, run) = repo.step_cache_get(&k).unwrap().unwrap();
+    assert_eq!(record, put.record);
+    assert_eq!(run.note("a.hint"), Some(hint.to_hex().as_str()));
+    assert_eq!(run.note("b"), Some("two words"));
+    assert_eq!((run.note("kind"), run.note("c")), (None, None));
+    assert!(run.props.iter().any(|(k, v)| k == "note.b" && v == "two words"));
+    // Another handle's record of the same key, with no notes, is the same
+    // step to a lookup.
+    let mut plain = Repo::new(MemStore::default());
+    plain.put_content(b"a noted step").unwrap();
+    plain.step_put(&k, None, b"noted output").unwrap();
+    assert_eq!(plain.step_cache_get(&k).unwrap().unwrap().1.output, put.output);
+    // A bad name, a value of two lines or a name twice: refused.
+    let k2 = key(func, &[Arg::Whole(hint)], StepKind::Recorded, "pinned");
+    for bad in [
+        vec![("a/b".to_string(), "x".to_string())],
+        vec![("".to_string(), "x".to_string())],
+        vec![("a".to_string(), "x\ny".to_string())],
+        vec![("a".to_string(), "x".to_string()), ("a".to_string(), "y".to_string())],
+    ] {
+        assert!(matches!(repo.step_put_noted(&k2, None, b"x", &bad), Err(Error::InvalidName(_))));
+    }
+    // gc keeps the record and its output, not what a note names.
+    repo.gc().unwrap();
+    assert_eq!(repo.read_content(&put.output).unwrap(), b"noted output");
+    assert!(repo.step_cache_get(&k).unwrap().is_some());
+    assert!(!repo.has_content(&hint).unwrap());
+}
+
 /// E673: a handle keeps the lookups it made and the steps it filed, so a
 /// repeated lookup reads no ref; a record that is gone is looked up again,
 /// gc drops what was kept, and 0 keeps nothing.

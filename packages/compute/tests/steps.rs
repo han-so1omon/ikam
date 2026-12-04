@@ -7,7 +7,9 @@
 //! the pack store's ref log a run's step refs wait for its next sync
 //! (E677), and a kill before it costs only work done again; a per-node
 //! check runs its heavy nodes apart on threads (E679) and judges the same
-//! nodes as one at a time.
+//! nodes as one at a time, also from values stored as they are and read
+//! without their hash (E683); a whole graph's check runs in parts from the
+//! values filed at its cuts (E680) and judges the graph as in order.
 
 use std::collections::BTreeMap;
 
@@ -182,6 +184,29 @@ fn checks_apart_judge_the_nodes_one_at_a_time_would() {
         let (ids, s) = eval_steps(&mut repo, &g, &env, true, o).unwrap();
         assert_eq!((ids, s.misses, s.hits), (want.clone(), 0, ops));
     }
+    // E683: values are stored as they are, and a check apart reads the
+    // ones it runs nodes from without their hash. A stored value whose
+    // bytes changed under its id (here the first product's) is caught
+    // where the check computes it, before the nodes it fed are judged, and
+    // the check runs one at a time, as in order: from the values it
+    // computes, so it passes.
+    let pid = want_of(&g, &env, p);
+    let mut store = repo.into_store();
+    let mut stored = store.read(&pid).unwrap();
+    assert_eq!(stored[0], b'B', "a value is stored as it is");
+    *stored.last_mut().unwrap() ^= 1;
+    store.replace(pid, &stored).unwrap();
+    let mut repo = Repo::new(store);
+    assert!(repo.read_content(&pid).is_err(), "its hash no longer matches");
+    let (ids, s) = eval_steps(&mut repo, &g, &env, true, &apart).unwrap();
+    assert_eq!((ids, s.misses, s.hits), (want.clone(), 0, ops));
+    // Compressed as written (`raw_values` off), values are read and hashed.
+    let packed = StepOptions { raw_values: false, ..apart.clone() };
+    let mut repo = Repo::new(MemStore::default());
+    eval_steps(&mut repo, &g, &env, false, &packed).unwrap();
+    assert_ne!(repo.store().read(&pid).unwrap()[0], b'B');
+    let (ids, s) = eval_steps(&mut repo, &g, &env, true, &packed).unwrap();
+    assert_eq!((ids, s.misses, s.hits), (want.clone(), 0, ops));
     // A check with nothing recorded runs one at a time and records.
     let mut fresh = Repo::new(MemStore::default());
     let (ids, s) = eval_steps(&mut fresh, &g, &env, true, &apart).unwrap();
@@ -214,6 +239,174 @@ fn checks_apart_judge_the_nodes_one_at_a_time_would() {
             other => panic!("expected nondeterminism, got {other:?}"),
         }
     }
+}
+
+/// The id of node `i`'s value in `g` over `env`.
+fn want_of(g: &Graph, env: &Env, i: usize) -> Id {
+    let mut h = g.clone();
+    h.outputs = vec![i];
+    Id::of_content(&eval(&h, env).unwrap()[0].encode())
+}
+
+/// Three products and a transpose: the matrix stage, small.
+fn products(n: usize) -> (Graph, Env) {
+    let mut g = Graph::new();
+    let m = g.input("m");
+    let s = g.input("s");
+    let p = g.push(Op::MatMul, &[m, m]);
+    let q = g.push(Op::MatMul, &[p, m]);
+    let mt = g.push(Op::Transpose, &[m]);
+    let r = g.push(Op::MatMul, &[q, mt]);
+    let y = g.mul(r, s);
+    let out = g.sum(y);
+    g.outputs = vec![out, r];
+    let data: Vec<f64> = (0..n * n).map(|i| (i * 37 % 11) as f64 / 7.0 - 0.6).collect();
+    let env = Env::from([("m".into(), Tensor::new(vec![n, n], data).unwrap()), ("s".into(), Tensor::scalar(0.5))]);
+    (g, env)
+}
+
+/// Known values (E681): a whole graph's input or output that matches a
+/// kept value bit for bit takes the id a hash gives, in any repo, and is
+/// stored where it is not here; a value one bit apart, or a NaN of another
+/// payload, is hashed, and its step is found as before.
+#[test]
+fn known_values_take_the_ids_a_hash_gives() {
+    let (g, env) = rod(9);
+    let want = ids_of(&eval(&g, &env).unwrap());
+    let on = StepOptions::default();
+    assert!(on.known_bytes > 0);
+    let off = StepOptions { known_bytes: 0, ..on.clone() };
+    let small = StepOptions { known_bytes: 64, ..on.clone() };
+    let mut a = Repo::new(MemStore::default());
+    let ga = g.put(&mut a).unwrap();
+    assert_eq!(eval_graph_steps(&mut a, &g, &ga, &env, false, &on).unwrap(), (want.clone(), false));
+    for check in [false, true] {
+        for o in [&on, &off, &small] {
+            assert_eq!(eval_graph_steps(&mut a, &g, &ga, &env, check, o).unwrap(), (want.clone(), true));
+        }
+    }
+    // Another repo matches only the values its own store hashed, so it
+    // hashes and stores these.
+    let mut b = Repo::new(MemStore::default());
+    let gb = g.put(&mut b).unwrap();
+    assert_eq!(eval_graph_steps(&mut b, &g, &gb, &env, false, &on).unwrap(), (want.clone(), false));
+    let inputs: Vec<Tensor> = g.input_names().iter().map(|n| env[n].clone()).collect();
+    for id in want.iter().chain(&ids_of(&inputs)) {
+        assert!(b.has_content(id).unwrap());
+    }
+    assert_eq!(eval_graph_steps(&mut b, &g, &gb, &env, true, &on).unwrap(), (want.clone(), true));
+    // One bit apart: another step, and the outputs a hash gives.
+    let mut env2 = env.clone();
+    let mut phi = env["phi"].clone();
+    phi.data[4] = f64::from_bits(phi.data[4].to_bits() ^ 1 << 52);
+    env2.insert("phi".into(), phi);
+    let want2 = ids_of(&eval(&g, &env2).unwrap());
+    assert_ne!(want2, want);
+    assert_eq!(eval_graph_steps(&mut a, &g, &ga, &env2, false, &on).unwrap(), (want2.clone(), false));
+    assert_eq!(eval_graph_steps(&mut a, &g, &ga, &env2, true, &on).unwrap(), (want2, true));
+    // A NaN of another payload is encoded as the canonical one, so it is
+    // the same input: not known by its bits, it is hashed and finds the
+    // canonical one's step.
+    let mut env3 = env.clone();
+    env3.insert("load".into(), Tensor::scalar(f64::NAN));
+    let want3 = ids_of(&eval(&g, &env3).unwrap());
+    assert_eq!(eval_graph_steps(&mut a, &g, &ga, &env3, false, &on).unwrap(), (want3.clone(), false));
+    env3.insert("load".into(), Tensor::scalar(f64::from_bits(f64::NAN.to_bits() | 1)));
+    assert_eq!(eval_graph_steps(&mut a, &g, &ga, &env3, false, &on).unwrap(), (want3.clone(), true));
+    assert_eq!(eval_graph_steps(&mut a, &g, &ga, &env3, true, &on).unwrap(), (want3, true));
+}
+
+#[test]
+fn whole_graph_checks_in_parts_judge_the_graph_as_in_order() {
+    let (g, env) = products(6);
+    let want = ids_of(&eval(&g, &env).unwrap());
+    let parts = StepOptions { check_threads: 4, check_min_work: 1, check_parts_percent: 1000, ..StepOptions::default() };
+    let whole = StepOptions { check_parts: false, ..parts.clone() };
+    let steps = |repo: &Repo<MemStore>| repo.store().refs().unwrap().iter().filter(|(n, _)| n.starts_with("steps/")).count();
+    let args: Vec<Arg> = g.input_names().iter().map(|n| Arg::Whole(Id::of_content(&env[n].encode()))).collect();
+    let record = |repo: &Repo<MemStore>, gid: Id| {
+        repo.step_cache_get(&StepKey::new(gid, args.clone(), StepKind::Recorded, "pinned")).unwrap().unwrap().1
+    };
+    // A first run that splits files no more steps: its parts are named by
+    // a note on the graph's own record. Its checks agree with a check in
+    // order and with one thread.
+    let mut a = Repo::new(MemStore::default());
+    let mut b = Repo::new(MemStore::default());
+    let (ga, gb) = (g.put(&mut a).unwrap(), g.put(&mut b).unwrap());
+    assert_eq!(eval_graph_steps(&mut a, &g, &ga, &env, false, &parts).unwrap(), (want.clone(), false));
+    assert_eq!(eval_graph_steps(&mut b, &g, &gb, &env, false, &whole).unwrap(), (want.clone(), false));
+    assert_eq!(steps(&a), steps(&b));
+    assert!(record(&a, ga).note("compute.parts").is_some());
+    assert_eq!(record(&b, gb).note("compute.parts"), None);
+    for o in [&parts, &whole, &StepOptions { check_threads: 1, ..parts.clone() }] {
+        assert_eq!(eval_graph_steps(&mut a, &g, &ga, &env, true, o).unwrap(), (want.clone(), true));
+    }
+    assert_eq!(eval_graph_steps(&mut b, &g, &gb, &env, true, &parts).unwrap(), (want.clone(), true));
+    // In three parts, one product each, the second computes the first
+    // product again (of inputs only, cheaper than filing it) and the third
+    // the transpose of an input: only the second product is filed, raw,
+    // and the check agrees.
+    let two = StepOptions { check_threads: 3, ..parts.clone() };
+    let mut t2 = Repo::new(MemStore::default());
+    let g2 = g.put(&mut t2).unwrap();
+    assert_eq!(eval_graph_steps(&mut t2, &g, &g2, &env, false, &two).unwrap(), (want.clone(), false));
+    let note: Id = record(&t2, g2).note("compute.parts").unwrap().parse().unwrap();
+    let rec = t2.read_content(&note).unwrap();
+    let rec = rec.strip_prefix(b"ikam-compute parts 1\n".as_slice()).unwrap();
+    let words: Vec<u32> = rec[..20].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(words, [4, 0, 3, 5, 8]);
+    assert_eq!(u32::from_le_bytes(rec[20..24].try_into().unwrap()), 3);
+    let len = u32::from_le_bytes(rec[24..28].try_into().unwrap()) as usize;
+    assert_eq!(rec.len(), 28 + len);
+    assert_eq!(rec[28..], ikam_compute::eval::eval_all(&g, &env).unwrap()[3].encode());
+    assert_eq!(eval_graph_steps(&mut t2, &g, &g2, &env, true, &two).unwrap(), (want.clone(), true));
+    // At the default price the cuts, matrices about as costly to file as
+    // to multiply, are not worth filing: no parts.
+    let mut e = Repo::new(MemStore::default());
+    let ge = g.put(&mut e).unwrap();
+    let priced = StepOptions { check_parts_percent: 10, ..parts.clone() };
+    assert_eq!(eval_graph_steps(&mut e, &g, &ge, &env, false, &priced).unwrap(), (want.clone(), false));
+    assert_eq!(steps(&e), steps(&b));
+    // Records filed by hand: the graph's step, noting its parts, the
+    // bounds [0, 3, 4, 6, 8] cutting at the three products (or, with no
+    // parts given, a parts record that is not here).
+    let file = |repo: &mut Repo<MemStore>, list: Vec<u8>, cut: Option<Tensor>, here: bool| {
+        let gid = g.put(repo).unwrap();
+        for n in g.input_names() {
+            repo.put_content(&env[&n].encode()).unwrap();
+        }
+        let vals = ikam_compute::eval::eval_all(&g, &env).unwrap();
+        let mut bytes = b"ikam-compute parts 1\n".to_vec();
+        bytes.extend([5u32, 0, 3, 4, 6, 8].iter().flat_map(|b| b.to_le_bytes()));
+        for (i, c) in [2u32, 3, 5].into_iter().enumerate() {
+            let v = if i == 1 { cut.clone().unwrap_or(vals[3].clone()) } else { vals[c as usize].clone() };
+            bytes.extend(c.to_le_bytes());
+            bytes.extend((v.encode().len() as u32).to_le_bytes());
+            bytes.extend(v.encode());
+        }
+        let rec = if here { repo.put_content(&bytes).unwrap().id } else { Id::of_content(&bytes) };
+        let key = StepKey::new(gid, args.clone(), StepKind::Recorded, "pinned");
+        repo.step_put_noted(&key, None, &list, &[("compute.parts".into(), rec.to_hex())]).unwrap();
+        gid
+    };
+    let list: Vec<u8> = want.iter().flat_map(|i| i.as_bytes().to_vec()).collect();
+    // A wrong value at a cut: the part that computes it differs, and the
+    // check in order, which reads no cut, finds the graph's step right.
+    let mut c = Repo::new(MemStore::default());
+    let mut wrong = eval(&g, &env).unwrap().remove(1);
+    wrong.data[0] += 1.0;
+    let gid = file(&mut c, list.clone(), Some(wrong), true);
+    assert_eq!(eval_graph_steps(&mut c, &g, &gid, &env, true, &parts).unwrap(), (want.clone(), true));
+    // A note naming parts that are not here (as after a gc, which does not
+    // follow notes): the check runs in order.
+    let mut h = Repo::new(MemStore::default());
+    let gid = file(&mut h, list.clone(), None, false);
+    assert_eq!(eval_graph_steps(&mut h, &g, &gid, &env, true, &parts).unwrap(), (want.clone(), true));
+    // A wrong output list with right parts: refused, as in order.
+    let mut d = Repo::new(MemStore::default());
+    let bad = vec![7u8; list.len()];
+    let gid = file(&mut d, bad, None, true);
+    assert!(matches!(eval_graph_steps(&mut d, &g, &gid, &env, true, &parts), Err(Error::Nondeterministic { .. })));
 }
 
 #[test]
@@ -329,10 +522,21 @@ fn records_come_from_a_build_spec() {
     );
     assert_eq!(
         Records::from_spec(&format!(
-            "{head}spec:\n  compute.steps.check_threads: 1\n  compute.steps.check_min_work: 4096\n"
+            "{head}spec:\n  compute.steps.check_threads: 1\n  compute.steps.check_min_work: 4096\n  compute.steps.check_parts: false\n  compute.steps.check_parts_percent: 25\n  compute.steps.check_parts_price: 40\n  compute.steps.check_parts_raw: false\n  compute.steps.raw_values: false\n  compute.steps.op_prices: tanh=10 exp=5\n  compute.steps.known_bytes: 0\n"
         ))
         .unwrap(),
-        Records::Steps(StepOptions { check_threads: 1, check_min_work: 4096, ..StepOptions::default() })
+        Records::Steps(StepOptions {
+            check_threads: 1,
+            check_min_work: 4096,
+            check_parts: false,
+            check_parts_percent: 25,
+            check_parts_price: 40,
+            check_parts_raw: false,
+            raw_values: false,
+            op_prices: "tanh=10 exp=5".into(),
+            known_bytes: 0,
+            ..StepOptions::default()
+        })
     );
     assert!(Records::from_spec(&format!("{head}spec:\n  compute.records: wal\n")).is_err());
     assert!(Records::from_spec(&format!("{head}spec:\n  compute.memo: 1\n")).is_err());

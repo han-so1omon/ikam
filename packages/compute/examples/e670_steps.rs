@@ -12,13 +12,17 @@
 //! damped chain, on the memo and on steps.
 //!
 //! Methods 2 and 3 have every option off (no batch, planned writes, no
-//! kept lookups), as E670 ran; 4 turns on E671's batch; 5 and 6 E672's
+//! kept lookups, no parts, no known values), as E670 ran; 4 turns on E671's batch; 5 and 6 E672's
 //! plain writes; 7 and 8 are the defaults, which add E673's kept lookups
 //! and (E677) step refs that wait for the store's next sync where it keeps
 //! them in order without one (the ref log, or with ref files the later log,
 //! E678); 9 and 10 are the defaults with that off (E676's defaults), each
 //! run making its step refs durable (with the later log, a record each and
-//! one sync, E678).
+//! one sync, E678); 11 checks per node one node at a time (before E679);
+//! 12 is the whole graph without parts filed (E680 off) and 13 without
+//! known values (E681 off); 14 and 15 are per node and the whole graph
+//! with their values compressed as they are written (E683's raw values
+//! off).
 //! What is not an option applies to every steps method: the miss path
 //! without a second lookup and the checked rerun that writes nothing
 //! (E672), values hashed where they are encoded, a graph's input names
@@ -58,7 +62,7 @@ use ikam_kernel::{Db, FsStore, Id, MemStore, Repo, Store};
 mod workloads;
 use workloads::{Work, chain_step, median, works};
 
-const METHODS: [&str; 12] = [
+const METHODS: [&str; 16] = [
     "memo per node (eval_stored)",
     "memo whole graph (eval_graph_stored)",
     "steps per node, options off (eval_steps)",
@@ -67,10 +71,14 @@ const METHODS: [&str; 12] = [
     "steps per node, batch, plain writes (E672)",
     "steps whole graph, plain writes (E672)",
     "steps per node, defaults (E671 to E679)",
-    "steps whole graph, defaults (E671 to E678)",
+    "steps whole graph, defaults (E671 to E681)",
     "steps per node, defaults, durable step refs (E676)",
     "steps whole graph, defaults, durable step refs (E676)",
     "steps per node, defaults, checks one node at a time (before E679)",
+    "steps whole graph, defaults, no parts filed (E680 off)",
+    "steps whole graph, defaults, no known values (E681 off)",
+    "steps per node, defaults, values compressed (E683 raw values off)",
+    "steps whole graph, defaults, values compressed (E683 raw values off)",
 ];
 
 /// The fewest exact or checked reruns timed in a row (E674).
@@ -78,7 +86,7 @@ const RERUNS: usize = 3;
 
 /// Whether method `m` is per node.
 fn per_node(m: usize) -> bool {
-    matches!(m, 0 | 2 | 4 | 5 | 7 | 9 | 11)
+    matches!(m, 0 | 2 | 4 | 5 | 7 | 9 | 11 | 14)
 }
 
 /// The step options of method `m`, and the lookups its repo keeps.
@@ -86,11 +94,25 @@ fn options(m: usize) -> (StepOptions, usize) {
     let d = StepOptions::default();
     let keep = Repo::new(MemStore::default()).step_keep;
     match m {
-        2 | 3 => (StepOptions { batch: false, plain_writes: false, sync_later: false, ..d }, 0),
+        2 | 3 => (
+            StepOptions {
+                batch: false,
+                plain_writes: false,
+                sync_later: false,
+                check_parts: false,
+                known_bytes: 0,
+                raw_values: false,
+                ..d
+            },
+            0,
+        ),
         4 => (StepOptions { plain_writes: false, sync_later: false, ..d }, 0),
         5 | 6 => (StepOptions { sync_later: false, ..d }, 0),
         9 | 10 => (StepOptions { sync_later: false, ..d }, keep),
         11 => (StepOptions { check_threads: 1, ..d }, keep),
+        12 => (StepOptions { check_parts: false, ..d }, keep),
+        13 => (StepOptions { known_bytes: 0, ..d }, keep),
+        14 | 15 => (StepOptions { raw_values: false, ..d }, keep),
         _ => (d, keep),
     }
 }
@@ -350,9 +372,16 @@ fn sweeps(kind: &Kind, reps: usize, hot: bool) {
         // repetitions and second on odd ones (E674): on disk a first run's
         // time swings 2 to 5x over minutes with the machine's disk, so the
         // pair is timed under the same conditions and neither always goes
-        // first.
-        const ORDER: [[usize; 12]; 2] =
-            [[0, 7, 1, 8, 2, 3, 4, 5, 6, 9, 10, 11], [7, 0, 8, 1, 11, 10, 9, 6, 5, 4, 3, 2]];
+        // first. The whole graph without parts (12) and without known
+        // values (13) run next to the defaults (8), after them on even
+        // repetitions and before them on odd ones (E681: in E680, 12
+        // always ran after 8, on what 8 had warmed); so do the defaults
+        // with values compressed, per node (14) after 7 and the whole graph
+        // (15) after 8 (E683).
+        const ORDER: [[usize; 16]; 2] = [
+            [0, 7, 14, 1, 8, 12, 13, 15, 2, 3, 4, 5, 6, 9, 10, 11],
+            [14, 7, 0, 15, 13, 12, 8, 1, 11, 10, 9, 6, 5, 4, 3, 2],
+        ];
         for r in 0..reps {
             for m in ORDER[r % 2].into_iter().filter(|m| methods.contains(m)) {
                 rows[m].push(one(kind, &w, m, r, hot));
@@ -363,7 +392,7 @@ fn sweeps(kind: &Kind, reps: usize, hot: bool) {
         // memo time over steps time (above 1, steps are faster), the
         // median of each repetition's own ratio (E674; E670 divided the
         // medians).
-        for (s, m) in [(7, 0), (8, 1), (9, 0), (10, 1), (5, 0), (6, 1), (11, 0)] {
+        for (s, m) in [(7, 0), (8, 1), (9, 0), (10, 1), (5, 0), (6, 1), (11, 0), (12, 1), (13, 1), (14, 0), (15, 1)] {
             if rows[s].is_empty() || rows[m].is_empty() {
                 continue;
             }

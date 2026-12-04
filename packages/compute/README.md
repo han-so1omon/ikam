@@ -50,8 +50,11 @@ and `Repo::lineage` walks a value back to the inputs.
 `steps::Records` picks steps (the default) or the memo, from code or from
 a build spec's `compute.records` (`steps` or `memo`),
 `compute.steps.platform`, `compute.steps.salt`, `compute.steps.batch`,
-`compute.steps.plain_writes`, `compute.steps.sync_later`, `compute.steps.check_threads` and
-`compute.steps.check_min_work` keys. A run's step refs and objects are
+`compute.steps.plain_writes`, `compute.steps.sync_later`, `compute.steps.check_threads`,
+`compute.steps.check_min_work`, `compute.steps.check_parts`,
+`compute.steps.check_parts_percent`, `compute.steps.check_parts_price`,
+`compute.steps.check_parts_raw`, `compute.steps.raw_values`,
+`compute.steps.op_prices` and `compute.steps.known_bytes` keys. A run's step refs and objects are
 written with one round of syncs (E671, E674), step values skip the
 content planner's search (E672), a repo handle keeps its step lookups
 (E673), each value is hashed where it is encoded (E674), and a whole
@@ -59,9 +62,20 @@ graph's output list is kept by its id, so an exact rerun reads no content
 (E675), and on the pack store's ref log a run's step refs wait for the
 store's next sync, so a crash costs only work done again (E677); on a pack
 store with ref files (`db serve --packs`) step refs are records in its
-packs too, in place of a ref file each (E678); and a per-node check runs
+packs too, in place of a ref file each (E678); a per-node check runs
 its heavy nodes on more cores, each from the inputs its step recorded
-(E679); E671 to E679 measure each against the memo.
+(E679); a whole graph's first run also files the values at a few cuts,
+stored as they are, so its check runs the graph in parts on more cores
+(E680); and a whole graph's inputs and outputs, once hashed, are kept with
+their ids for the store handle that hashed them, so a value that matches
+one bit for bit is compared, not hashed again (E681). The pinned product
+runs 16, 8 or 4 columns at once, each dot product still summed in index
+order, and the same bits come out about five times faster (E682); step
+values are stored as they are and a per-node check reads the ones it runs
+nodes from without their hash, comparing each with the value it computes;
+a check prices `tanh`, `exp` and the like by what they cost, and a whole
+graph's parts are cut so the costliest is as cheap as it can be (E683).
+E671 to E683 measure each against the memo.
 
 ```
 cargo test

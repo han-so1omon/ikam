@@ -121,3 +121,54 @@ fn plain_db_writes_keep_the_same_roots() {
     );
     assert!(repo.fsck().unwrap().is_empty());
 }
+
+/// `Repo::raw_hot_writes` (E680): off by default; with it on, a content is
+/// stored as it is, uncompressed, reads back the same, and still reads the
+/// same, now compressed, after a cold pass and a full repack.
+/// `Repo::read_unhashed` (E683) reads it back while it is stored as it is,
+/// and gives `None` for a compressed or missing one.
+#[test]
+fn raw_writes_store_as_is_and_read_back() {
+    assert!(!Repo::new(MemStore::default()).raw_hot_writes);
+    let mut repo = Repo::new(MemStore::default());
+    repo.raw_hot_writes = true;
+    let ids: Vec<_> = (0..20)
+        .map(|i| repo.put_content(&text(i)).unwrap().id)
+        .collect();
+    let raw = stored(&repo);
+    assert!(
+        raw >= (0..20).map(|i| text(i).len()).sum::<usize>(),
+        "raw writes are not compressed"
+    );
+    assert_eq!(repo.put_content(&text(0)).unwrap().id, ids[0]);
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(repo.read_content(id).unwrap(), text(i));
+        assert_eq!(repo.read_unhashed(id).unwrap(), Some(text(i)));
+    }
+    assert_eq!(repo.read_unhashed(&ikam_kernel::Id::of_content(b"not here")).unwrap(), None);
+    repo.raw_hot_writes = false;
+    let tree = repo
+        .edit_tree(
+            None,
+            &ids.iter()
+                .enumerate()
+                .map(|(i, id)| ikam_kernel::Edit::Put {
+                    path: format!("f{i:02}.txt"),
+                    id: *id,
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    repo.commit("main", tree, "files").unwrap();
+    repo.repack_incremental().unwrap();
+    repo.gc().unwrap();
+    assert!(repo.fsck().unwrap().is_empty());
+    repo.repack().unwrap();
+    repo.gc().unwrap();
+    assert!(repo.fsck().unwrap().is_empty());
+    assert!(stored(&repo) < raw, "the cold pass compresses them");
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(repo.read_content(id).unwrap(), text(i));
+        assert_eq!(repo.read_unhashed(id).unwrap(), None);
+    }
+}

@@ -377,6 +377,16 @@ pub struct Repo<S: Store> {
     /// a full repack, the only pass that finds slices and templates.
     /// Plans a caller proposes (hints) are still tried.
     pub plain_hot_writes: bool,
+    /// Store every new content as it is, uncompressed, with no search and
+    /// no plan a caller proposes, and leave it out of the write-time slice
+    /// index and sketches, so a later write's search does not find it
+    /// (E680). Off by default. On, a write costs its copy into the store
+    /// (a 128 KB value: about 15 us in memory, where compressing it cost
+    /// about 750 us and indexing it about 400 us); compressing it is left
+    /// to the cold pass (`repack_incremental`, E268) and a full repack, as
+    /// with `plain_hot_writes`. For values written to be read back soon or
+    /// never, such as compute's cut values for a check in parts.
+    pub raw_hot_writes: bool,
     /// With a `seed_scope`, the most seed entries the index may hold
     /// before it is dropped (E383); 0, the default, keeps every content
     /// written for the life of the handle. With a scope the index holds
@@ -553,6 +563,7 @@ impl<S: Store> Repo<S> {
             object_templates: true,
             plain_db_events: false,
             plain_hot_writes: false,
+            raw_hot_writes: false,
             seed_index_max: 0,
             lean_ledger: false,
             object_contexts: false,
@@ -984,6 +995,7 @@ impl<S: Store> Repo<S> {
         r.object_templates = self.object_templates;
         r.plain_db_events = self.plain_db_events;
         r.plain_hot_writes = self.plain_hot_writes;
+        r.raw_hot_writes = self.raw_hot_writes;
         r.graph_result_layout = self.graph_result_layout;
         r.graph_update = self.graph_update;
         r.exact_short_search = self.exact_short_search;
@@ -1217,6 +1229,23 @@ impl<S: Store> Repo<S> {
         match Object::decode(&encoded)? {
             Object::Blob(_) => Err(Error::WrongKind(*id)),
             obj => Ok(obj),
+        }
+    }
+
+    /// Content stored as it is ("B", as `raw_hot_writes` stores it) read
+    /// without hashing it (E683), for a caller that compares every byte it
+    /// relies on with values it computes itself, so that bytes of another
+    /// content can only make it fall back to a verified path. `None` when
+    /// the content is not stored as it is (compressed by a cold pass or a
+    /// repack, derived, or not here): read it with `read_content`.
+    pub fn read_unhashed(&self, id: &Id) -> Result<Option<Vec<u8>>, Error> {
+        match self.store.read(id) {
+            Ok(mut encoded) if encoded.first() == Some(&b'B') => {
+                encoded.remove(0);
+                Ok(Some(encoded))
+            }
+            Ok(_) | Err(Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
