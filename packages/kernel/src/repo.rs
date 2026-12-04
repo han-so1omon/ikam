@@ -285,11 +285,12 @@ pub struct Repo<S: Store> {
     /// none. Default 65,536 (a few hundred bytes each).
     pub step_keep: usize,
     /// Move step refs with [`Store::set_refs_later`] (E677): on a store
-    /// that keeps them in order without a sync (the pack store's ref log)
-    /// they are made durable by its next sync, ref move or close, and a
-    /// crash before then loses them (their results are computed again);
-    /// every other store moves them durably at once, as when off. Off by
-    /// default.
+    /// that keeps them in order without a sync (the pack store's ref log
+    /// or later log) or in memory until then (the pack store with ref
+    /// files, E684) they are made durable by its next sync, ref move or
+    /// close, and a crash before then loses them (their results are
+    /// computed again); every other store moves them durably at once, as
+    /// when off. Off by default.
     pub step_sync_later: bool,
     pub(crate) step_kept: std::sync::Mutex<HashMap<String, (Id, crate::object::Run)>>,
     /// Keep up to this many bytes of contents read, rebuilt ones included,

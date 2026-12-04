@@ -46,12 +46,17 @@
 //! after the objects it names in one file, so it needs no sync of its own:
 //! it is made durable with the store's next sync, ref move or close, and a
 //! crash before then loses it (its result is computed again), never a ref
-//! ahead of its output. Other stores move step refs durably as before.
+//! ahead of its output. Other stores move step refs durably as before
+//! (but the pack store with ref files, E684, below).
 //!
 //! Later refs on ref files (E678): a pack store that keeps its refs as
 //! files keeps step refs as records in its pack (`PackOptions::later_log`),
 //! as the ref log does, in place of a file and a folder each. Without
 //! [`Repo::step_sync_later`] they are made durable at once by one sync.
+//! Without the later log (E684), step refs moved later wait in the store's
+//! memory and are written as files at its next sync or close, all of them
+//! with one round of syncs, so a run that files them pays no file or sync
+//! of its own; without [`Repo::step_sync_later`] that sync is at once.
 
 use std::collections::HashMap;
 

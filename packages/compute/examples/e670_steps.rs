@@ -16,7 +16,8 @@
 //! plain writes; 7 and 8 are the defaults, which add E673's kept lookups
 //! and (E677) step refs that wait for the store's next sync where it keeps
 //! them in order without one (the ref log, or with ref files the later log,
-//! E678); 9 and 10 are the defaults with that off (E676's defaults), each
+//! E678, or with ref files alone in memory, E684); 9 and 10 are the
+//! defaults with that off (E676's defaults), each
 //! run making its step refs durable (with the later log, a record each and
 //! one sync, E678); 11 checks per node one node at a time (before E679);
 //! 12 is the whole graph without parts filed (E680 off) and 13 without
@@ -36,7 +37,12 @@
 //! default runs next to the memo of its kind in every repetition, first in
 //! even ones and second in odd ones, and is set against it by the median
 //! of each repetition's own ratio (E674): on disk a first run's time
-//! swings 2 to 5x over minutes with the machine's disk.
+//! swings 2 to 5x over minutes with the machine's disk. Each phase that
+//! writes is also timed with a sync of the store after it (E684): the
+//! first run, the sweep (a run's mean with its share of one sync) and the
+//! first run on a store in use, so steps whose refs wait for a sync pay
+//! for it there; the memo's commits are durable already, and gc and the
+//! cold rerun find nothing waiting.
 //!
 //! `cargo run --release --example e670_steps -- [reps] [mem|fs DIR|packs DIR|packs-files DIR|packs-log DIR] [hot] [checks]`
 //! (`packs`: `db serve --packs`, ref files with the later log, E678;
@@ -121,6 +127,9 @@ fn options(m: usize) -> (StepOptions, usize) {
 struct Row {
     cold: f64,
     first: f64,
+    durable: f64,
+    sweep_synced: f64,
+    used_synced: f64,
     used: f64,
     exact: f64,
     check: f64,
@@ -217,6 +226,13 @@ fn run<S: Store>(
     };
     let once = |repo: &mut Repo<S>, db: &mut Db, i: usize, check: bool| run_env(repo, db, &w.sweep[i], &want[i], check);
     let (first, _) = once(&mut repo, &mut db, 0, false);
+    // The first run and then a sync of the store (E684): what it takes for
+    // everything the first run wrote to be durable. The memo's commit is
+    // durable already; steps that wait for the next sync (E677, E678,
+    // E684) pay for that sync here.
+    let t0 = Instant::now();
+    repo.sync().unwrap();
+    let durable = first + t0.elapsed().as_secs_f64() * 1e6;
     // Exact and checked reruns write nothing, so each is the mean of a
     // run of them in a row (E674): at least RERUNS, and more until they
     // took 5 ms. A single one of a few microseconds is mostly the noise
@@ -242,6 +258,12 @@ fn run<S: Store>(
         ts.push(us);
         comp += c;
     }
+    // The sweep's runs and then a sync (E684), a run's share of it: what
+    // its refs that wait cost to write, as the memo's commits are durable
+    // already. After it, the ref files count in the store's bytes.
+    let t0 = Instant::now();
+    repo.sync().unwrap();
+    let sweep_synced = (ts.iter().sum::<f64>() + t0.elapsed().as_secs_f64() * 1e6) / ts.len() as f64;
     let (o1, r1) = counts(repo.store());
     let b1 = size(&repo);
     // A first run on a store in use (E674): every input changed from the
@@ -258,6 +280,9 @@ fn run<S: Store>(
         }
         Err(_) => f64::NAN,
     };
+    let t0 = Instant::now();
+    repo.sync().unwrap();
+    let used_synced = used + t0.elapsed().as_secs_f64() * 1e6;
     // What a store's upkeep pays for the records: listing every ref (gc,
     // backup and fsck start there), then a gc.
     let t0 = Instant::now();
@@ -281,6 +306,9 @@ fn run<S: Store>(
     Row {
         cold,
         first,
+        durable,
+        sweep_synced,
+        used_synced,
         used,
         exact,
         check,
@@ -357,9 +385,9 @@ fn one(kind: &Kind, w: &Work, m: usize, r: usize, hot: bool) -> Row {
 
 fn sweeps(kind: &Kind, reps: usize, hot: bool) {
     println!(
-        "| workload (nodes) | method | first run | exact rerun | checked rerun | after one input changes | cold exact rerun | ops computed | objects | refs | store bytes | store after | list refs ms | gc ms | first run, store in use | vs memo per node |"
+        "| workload (nodes) | method | first run | exact rerun | checked rerun | after one input changes | cold exact rerun | ops computed | objects | refs | store bytes | store after | list refs ms | gc ms | first run, store in use | first run, then sync | sweep run, then sync | in use, then sync | vs memo per node |"
     );
-    println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     // `E670_METHODS`: the methods to run, by number (as METHODS), comma separated.
     let methods: Vec<usize> = std::env::var("E670_METHODS")
         .map(|s| s.split(',').map(|m| m.trim().parse().unwrap()).collect())
@@ -399,8 +427,14 @@ fn sweeps(kind: &Kind, reps: usize, hot: bool) {
             let x = |f: fn(&Row) -> f64| median(rows[m].iter().zip(&rows[s]).map(|(a, b)| f(a) / f(b)).collect());
             let v = [x(|r| r.first), x(|r| r.exact), x(|r| r.check), x(|r| r.sweep), x(|r| r.cold), x(|r| r.used)];
             let lost = v.iter().any(|v| *v < 1.0);
+            // E684: the phases that write, each then a sync, both sides
+            // (first run, a sweep run's mean with its share of a sync, the
+            // first run on a store in use); reported apart, as refs that
+            // wait for a sync were a choice of E677.
+            let synced = [x(|r| r.durable), x(|r| r.sweep_synced), x(|r| r.used_synced)];
+            let lost_synced = synced.iter().any(|v| *v < 1.0);
             eprintln!(
-                "VS\t{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}{}",
+                "VS\t{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\tsynced\t{:.2}\t{:.2}\t{:.2}{}{}",
                 w.name,
                 METHODS[s],
                 v[0],
@@ -409,14 +443,18 @@ fn sweeps(kind: &Kind, reps: usize, hot: bool) {
                 v[3],
                 v[4],
                 v[5],
-                if lost { "\tLOSES" } else { "" }
+                synced[0],
+                synced[1],
+                synced[2],
+                if lost { "\tLOSES" } else { "" },
+                if lost_synced { "\tLOSES-SYNCED" } else { "" }
             );
         }
         let base = if rows[0].is_empty() { f64::NAN } else { med(&rows[0], |r| r.sweep) };
         for (m, rs) in rows.iter().enumerate().filter(|(_, rs)| !rs.is_empty()) {
             let sweep = med(rs, |r| r.sweep);
             println!(
-                "| {} ({}) | {} | {:.0} | {:.0} | {:.0} | {:.0} | {:.0} | {:.1} | {:.1} | {:.1} | {:.0} | {:.0} | {:.2} | {:.1} | {:.0} | {} |",
+                "| {} ({}) | {} | {:.0} | {:.0} | {:.0} | {:.0} | {:.0} | {:.1} | {:.1} | {:.1} | {:.0} | {:.0} | {:.2} | {:.1} | {:.0} | {:.0} | {:.0} | {:.0} | {} |",
                 w.name,
                 w.g.nodes.len(),
                 METHODS[m],
@@ -433,6 +471,9 @@ fn sweeps(kind: &Kind, reps: usize, hot: bool) {
                 med(rs, |r| r.list),
                 med(rs, |r| r.gc),
                 med(rs, |r| r.used),
+                med(rs, |r| r.durable),
+                med(rs, |r| r.sweep_synced),
+                med(rs, |r| r.used_synced),
                 if base.is_nan() { "-".to_string() } else { format!("{:.2}x", base / sweep) }
             );
         }

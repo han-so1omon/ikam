@@ -75,7 +75,9 @@ values are stored as they are and a per-node check reads the ones it runs
 nodes from without their hash, comparing each with the value it computes;
 a check prices `tanh`, `exp` and the like by what they cost, and a whole
 graph's parts are cut so the costliest is as cheap as it can be (E683).
-E671 to E683 measure each against the memo.
+On a pack store with ref files alone, step refs wait in memory and are
+written as files at the store's next sync (E684). E671 to E684 measure
+each against the memo.
 
 ```
 cargo test

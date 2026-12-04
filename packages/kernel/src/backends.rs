@@ -1236,6 +1236,12 @@ fn sync_dir(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// E684: how many refs moved with [`Store::set_refs_later`] a pack store
+/// with ref files keeps waiting in memory, by default, before it writes
+/// them as files without waiting for a sync ([`PackStore::set_waiting_refs`]
+/// sets another number).
+pub const WAITING_REFS: usize = 4096;
+
 pub struct PackStore {
     root: PathBuf,
     opts: PackOptions,
@@ -1244,6 +1250,12 @@ pub struct PackStore {
     base: Option<Box<Sealed>>, // boxed: a fanout is 1 KiB
     /// E172: refs, when they live in the packs.
     log_refs: BTreeMap<String, Id>,
+    /// E684: with ref files and no later log, refs moved with
+    /// [`Store::set_refs_later`] (the step cache's), waiting in memory to
+    /// be written as files at the next sync or close.
+    waiting: BTreeMap<String, Id>,
+    /// E684: how many may wait ([`WAITING_REFS`] unless set).
+    waiting_limit: usize,
     sealed: Vec<Sealed>, // oldest first; lookups go newest first
     active: File,
     active_no: u32,
@@ -1450,6 +1462,8 @@ impl PackStore {
             opts,
             base,
             log_refs,
+            waiting: BTreeMap::new(),
+            waiting_limit: WAITING_REFS,
             sealed,
             active,
             active_no,
@@ -1591,9 +1605,71 @@ impl PackStore {
     }
 
     /// Make everything appended so far durable, and seal the pack if it is full.
+    /// Refs waiting to be written as files (E684) are written with it.
     pub fn sync(&mut self) -> Result<(), Error> {
+        if !self.waiting.is_empty() {
+            return self.write_ref_files(Vec::new());
+        }
         self.flush()?;
         self.active.sync_data()?;
+        self.maintain()
+    }
+
+    /// E684: how many refs moved with [`Store::set_refs_later`] may wait in
+    /// memory on a store with ref files before they are written without a
+    /// sync ([`WAITING_REFS`] by default). 0 writes them at once, durable
+    /// as they move, in one round of syncs a call.
+    pub fn set_waiting_refs(&mut self, limit: usize) {
+        self.waiting_limit = limit;
+    }
+
+    /// E684: write `refs` and every waiting ref as files, after the
+    /// objects they reach: what is buffered is written out, each ref's file
+    /// is written beside its name, one round of syncs makes the pack and
+    /// every file durable (`sync_files`: one `syncfs` on Linux), and then
+    /// each is renamed into place, so a ref is never on disk ahead of what
+    /// it names. A waiting ref that is not moved stays waiting.
+    fn write_ref_files(&mut self, refs: Vec<(String, Id)>) -> Result<(), Error> {
+        let (overridden, mut all): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.waiting)
+                .into_iter()
+                .partition(|(n, _)| refs.iter().any(|(m, _)| m == n));
+        let waited = all.len();
+        all.extend(refs);
+        let mut written: Vec<(File, PathBuf, PathBuf)> = Vec::with_capacity(all.len());
+        let mut moved = 0;
+        let result = (|| {
+            self.flush()?;
+            for (name, new) in &all {
+                let path = self.root.join("refs").join(name);
+                fs::create_dir_all(path.parent().unwrap())?;
+                let tmp = path.with_file_name(format!(
+                    "{}.lock",
+                    path.file_name().unwrap().to_string_lossy()
+                ));
+                let mut f = File::create(&tmp)?;
+                f.write_all(format!("{new}\n").as_bytes())?;
+                written.push((f, tmp, path));
+            }
+            let mut files: Vec<&File> = vec![&self.active];
+            files.extend(written.iter().map(|(f, _, _)| f));
+            crate::store::sync_files(&self.root, &files)?;
+            for (_, tmp, path) in &written {
+                fs::rename(tmp, path)?;
+                moved += 1;
+            }
+            Ok::<(), Error>(())
+        })();
+        if result.is_err() {
+            for (_, tmp, _) in &written[moved.min(written.len())..] {
+                let _ = fs::remove_file(tmp);
+            }
+            // What did not move keeps waiting, as before the call.
+            let unmoved = |n: &str| all.iter().position(|(m, _)| m == n).is_none_or(|i| i >= moved);
+            let back: Vec<_> = overridden.into_iter().filter(|(n, _)| unmoved(n)).collect();
+            self.waiting.extend(all.into_iter().take(waited).skip(moved).chain(back));
+            return result;
+        }
         self.maintain()
     }
 
@@ -2284,6 +2360,9 @@ impl PackStore {
 
 impl Drop for PackStore {
     fn drop(&mut self) {
+        if !self.waiting.is_empty() {
+            let _ = self.write_ref_files(Vec::new());
+        }
         let _ = self
             .flush()
             .and_then(|_| self.active.sync_data().map_err(Error::Io));
@@ -2487,8 +2566,9 @@ impl Store for PackStore {
         if self.opts.ref_log {
             return Ok(self.log_refs.get(name).copied());
         }
-        // E678: a later ref outranks a file of its name.
-        if let Some(id) = self.log_refs.get(name) {
+        // E678: a later ref outranks a file of its name; E684: so does a
+        // ref waiting to be written as one.
+        if let Some(id) = self.log_refs.get(name).or_else(|| self.waiting.get(name)) {
             return Ok(Some(*id));
         }
         match fs::read_to_string(self.root.join("refs").join(name)) {
@@ -2525,6 +2605,10 @@ impl Store for PackStore {
             self.log_refs.insert(name.to_string(), new);
             return self.sync();
         }
+        if !self.waiting.is_empty() {
+            // E684: with the refs waiting, in one round of syncs.
+            return self.write_ref_files(vec![(name.to_string(), new)]);
+        }
         self.sync()?; // objects first, then the ref that reaches them
         let path = self.root.join("refs").join(name);
         fs::create_dir_all(path.parent().unwrap())?;
@@ -2545,18 +2629,28 @@ impl Store for PackStore {
     /// be sealed or checkpointed is synced at once. Records are read back
     /// in order up to the first bad one, so whatever of them reaches the
     /// disk never names more than reached it before. With ref files and
-    /// the later log (E678) the same, as later records; with ref files
-    /// alone, `set_refs`.
+    /// the later log (E678) the same, as later records. With ref files
+    /// alone (E684) the refs wait in memory, where lookups and listings
+    /// find them, and are written as files with the next sync, durable ref
+    /// move or close, after the objects they name, in one round of syncs
+    /// for all; once [`PackStore::set_waiting_refs`]'s number of them wait
+    /// ([`WAITING_REFS`] by default), at once.
     fn set_refs_later(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
         let later = self.later_log();
-        if !self.opts.ref_log && !later {
-            return self.set_refs(refs);
-        }
         for (name, expected, _) in refs {
             check_ref_name(name)?;
             if self.get_ref(name)? != *expected {
                 return Err(Error::RefConflict(name.clone()));
             }
+        }
+        if !self.opts.ref_log && !later {
+            for (name, _, new) in refs {
+                self.waiting.insert(name.clone(), *new);
+            }
+            if self.waiting.len() >= self.waiting_limit {
+                return self.write_ref_files(Vec::new());
+            }
+            return Ok(());
         }
         for (name, _, new) in refs {
             if later {
@@ -2577,8 +2671,9 @@ impl Store for PackStore {
 
     /// E671: every expected value checked first; with the ref log, every
     /// ref record after the objects and one sync for all; with ref files,
-    /// one sync for the objects, every ref's file written, one round of
-    /// syncs for all of them (`sync_files`), then each renamed into place.
+    /// every ref's file written, one round of syncs for the objects and all
+    /// of them (`sync_files`, E684: the pack among them, where E671 synced
+    /// it first), then each renamed into place.
     fn set_refs(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
         for (name, expected, _) in refs {
             check_ref_name(name)?;
@@ -2621,52 +2716,29 @@ impl Store for PackStore {
             }
             return self.maintain();
         }
-        self.sync()?; // objects first, then the refs that reach them
-        let mut written: Vec<(File, PathBuf, PathBuf)> = Vec::with_capacity(refs.len());
-        let mut moved = 0;
-        let result = (|| {
-            for (name, _, new) in refs {
-                let path = self.root.join("refs").join(name);
-                fs::create_dir_all(path.parent().unwrap())?;
-                let tmp = path.with_file_name(format!(
-                    "{}.lock",
-                    path.file_name().unwrap().to_string_lossy()
-                ));
-                let mut f = File::create(&tmp)?;
-                f.write_all(format!("{new}\n").as_bytes())?;
-                written.push((f, tmp, path));
-            }
-            let files: Vec<&File> = written.iter().map(|(f, _, _)| f).collect();
-            crate::store::sync_files(&self.root, &files)?;
-            for (_, tmp, path) in &written {
-                fs::rename(tmp, path)?;
-                moved += 1;
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            for (_, tmp, _) in &written[moved..] {
-                let _ = fs::remove_file(tmp);
-            }
-        }
-        result
+        // E684: objects first, then the refs that reach them, with any
+        // waiting, in one round of syncs.
+        self.write_ref_files(refs.iter().map(|(n, _, new)| (n.clone(), *new)).collect())
     }
 
     fn refs(&self) -> Result<Vec<(String, Id)>, Error> {
         if self.opts.ref_log {
             return Ok(self.log_refs.iter().map(|(k, v)| (k.clone(), *v)).collect());
         }
-        if self.log_refs.is_empty() {
+        if self.log_refs.is_empty() && self.waiting.is_empty() {
             return file_refs(&self.root);
         }
-        // E678: files, each later ref in place of a file of its name.
+        // E678: files, each later ref in place of a file of its name; E684:
+        // and each waiting ref.
         let mut all: BTreeMap<String, Id> = file_refs(&self.root)?.into_iter().collect();
         all.extend(self.log_refs.iter().map(|(k, v)| (k.clone(), *v)));
+        all.extend(self.waiting.iter().map(|(k, v)| (k.clone(), *v)));
         Ok(all.into_iter().collect())
     }
 
+    /// Every mode's later refs wait (E684: with ref files alone, in memory).
     fn later_refs_wait(&self) -> bool {
-        self.opts.ref_log || self.later_log()
+        true
     }
 }
 

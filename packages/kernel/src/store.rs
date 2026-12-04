@@ -91,16 +91,18 @@ pub trait Store {
     /// without a sync (the pack store's ref log: records in one file, read
     /// back up to the first bad one) moves them at once and makes them
     /// durable at its next sync, ref move or close: a crash before then
-    /// loses them, never a ref ahead of what it names. Every other store
-    /// keeps the default, which is `set_refs`, durable at once.
+    /// loses them, never a ref ahead of what it names. The pack store with
+    /// ref files keeps them in memory until then and writes them as files
+    /// after the objects (E684). Every other store keeps the default, which
+    /// is `set_refs`, durable at once.
     fn set_refs_later(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
         self.set_refs(refs)
     }
     /// Whether refs moved with [`Store::set_refs_later`] wait for the next
     /// [`Store::sync`] (true) or are durable at once (false, the default).
     /// A caller that wants them durable now moves them later and syncs
-    /// (E678): on the pack store a record each and one sync, where
-    /// `set_refs` on its ref files writes a file each.
+    /// (E678): on the pack store a record each and one sync, or with ref
+    /// files alone (E684) a file each and one round of syncs.
     fn later_refs_wait(&self) -> bool {
         false
     }
