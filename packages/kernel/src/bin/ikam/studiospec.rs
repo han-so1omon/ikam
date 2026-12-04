@@ -86,6 +86,16 @@ pub struct Registry {
     pub limits: Limits,
 }
 
+/// E620: a part of a graph: the labels under the folder `prefix` (""
+/// for the whole graph) read as one kind, its labels taken from the
+/// folder. `n` is how many labels it holds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    pub prefix: String,
+    pub kind: usize,
+    pub n: usize,
+}
+
 /// What a fragment is, for choosing its lens.
 pub struct Fragment<'a> {
     pub ext: Option<&'a str>,
@@ -352,6 +362,52 @@ impl GraphKind {
             .map(String::as_str)
     }
 
+    /// E620: whether the kind can hold a part: one with neither a head nor
+    /// roles for every label fits anything, so it only reads what no
+    /// part holds.
+    fn takes_parts(&self) -> bool {
+        self.head.is_some() || self.every
+    }
+
+    /// E620: whether the labels under `prefix` (sorted, each starting
+    /// with it) fit the kind, read from the folder.
+    pub fn fits_at(&self, prefix: &str, labels: &[&str]) -> bool {
+        if labels.is_empty() || !self.takes_parts() {
+            return false;
+        }
+        let head = self.head.as_ref().map(|h| format!("{prefix}{h}"));
+        if let Some(h) = &head
+            && labels.binary_search(&h.as_str()).is_err()
+        {
+            return false;
+        }
+        !self.every
+            || labels
+                .iter()
+                .all(|l| head.as_deref() == Some(*l) || self.role(&l[prefix.len()..]).is_some())
+    }
+
+    /// E620: why the labels under `prefix` no longer fit the kind.
+    pub fn misfit(&self, prefix: &str, labels: &[&str]) -> String {
+        if let Some(h) = &self.head
+            && labels
+                .binary_search(&format!("{prefix}{h}").as_str())
+                .is_err()
+        {
+            return format!("it has no {prefix}{h}");
+        }
+        match labels.iter().find(|l| {
+            self.role(&l[prefix.len()..]).is_none()
+                && self.head.as_deref() != Some(&l[prefix.len()..])
+        }) {
+            Some(l) => format!(
+                "{l} does not start with {prefix} and one of {}",
+                self.roles.join(", ")
+            ),
+            None => "it does not fit".into(),
+        }
+    }
+
     fn fits<'a>(&self, labels: impl Iterator<Item = &'a str> + Clone) -> bool {
         if self.head.is_none() && !self.every {
             return true;
@@ -404,6 +460,52 @@ impl Registry {
             .iter()
             .find(|k| k.fits(labels.clone()))
             .unwrap_or_else(|| self.kinds.last().expect("a studio spec names a kind"))
+    }
+
+    /// E620: the kind for what no part holds: the first (by rank) with
+    /// neither a head nor roles for every label, or the last.
+    pub fn fallback(&self) -> &GraphKind {
+        self.kinds
+            .iter()
+            .find(|k| !k.takes_parts())
+            .unwrap_or_else(|| self.kinds.last().expect("a studio spec names a kind"))
+    }
+
+    /// E620: the parts of a graph whose labels are `labels`, sorted. The
+    /// whole graph, then each folder in it, is taken by the first kind (by
+    /// rank) its labels fit, read from the folder; a folder taken is not
+    /// looked into, so no label is in two parts. Kinds that fit anything
+    /// take no part: they read what no part holds.
+    pub fn parts(&self, labels: &[&str]) -> Vec<Part> {
+        let mut out = Vec::new();
+        self.scan("", labels, &mut out);
+        out
+    }
+
+    fn scan(&self, prefix: &str, labels: &[&str], out: &mut Vec<Part>) {
+        if labels.is_empty() {
+            return;
+        }
+        let taking = self.kinds.iter().take_while(|k| k.takes_parts());
+        if let Some(k) = taking.into_iter().position(|k| k.fits_at(prefix, labels)) {
+            out.push(Part {
+                prefix: prefix.to_string(),
+                kind: k,
+                n: labels.len(),
+            });
+            return;
+        }
+        let mut i = 0;
+        while i < labels.len() {
+            let Some(cut) = labels[i][prefix.len()..].find('/') else {
+                i += 1;
+                continue;
+            };
+            let folder = &labels[i][..prefix.len() + cut + 1];
+            let j = i + labels[i..].partition_point(|l| l.starts_with(folder));
+            self.scan(folder, &labels[i..j], out);
+            i = j;
+        }
     }
 
     #[cfg(test)]
@@ -481,6 +583,58 @@ mod tests {
         );
         let bad = project.replace("order: \"a{i}\"", "check: fly");
         assert!(parse(Some(&bad)).unwrap_err().contains("not one of"));
+    }
+
+    #[test]
+    fn one_graph_holds_parts_of_many_kinds() {
+        let r = parse(None).unwrap();
+        let parts = |ls: &[&str]| -> Vec<(String, String, usize)> {
+            let mut v = ls.to_vec();
+            v.sort();
+            r.parts(&v)
+                .into_iter()
+                .map(|p| (p.prefix, r.kinds[p.kind].name.clone(), p.n))
+                .collect()
+        };
+        let p = |a: &str, k: &str, n: usize| (a.to_string(), k.to_string(), n);
+        // A whole chain is one part, as it was one kind.
+        assert_eq!(parts(&["src/a", "out/b"]), [p("", "chain", 2)]);
+        // A net, a chain and knowledge in folders, with plain data beside
+        // them that no part holds.
+        let mixed = [
+            "orders/net",
+            "orders/p/new",
+            "orders/t/pay",
+            "report/src/page",
+            "report/op/table",
+            "report/out/page",
+            "claims/c/growth",
+            "claims/f/notes.md",
+            "data/sales.csv",
+            "specs/report.yaml",
+            "readme",
+        ];
+        assert_eq!(
+            parts(&mixed),
+            [
+                p("claims/", "semantic_links", 2),
+                p("orders/", "net", 3),
+                p("report/", "chain", 3)
+            ]
+        );
+        // Folders inside folders; a folder that no longer fits is plain.
+        assert_eq!(
+            parts(&["a/b/net", "a/b/p/x", "a/notes", "a/c/net", "a/c/x"]),
+            [p("a/b/", "net", 2)]
+        );
+        let net = r.kind("net").unwrap();
+        assert!(net.fits_at("a/c/", &["a/c/net", "a/c/p/x"]));
+        assert_eq!(
+            net.misfit("a/c/", &["a/c/net", "a/c/x"]),
+            "a/c/x does not start with a/c/ and one of p/, t/"
+        );
+        assert_eq!(net.misfit("o/", &["o/p/x"]), "it has no o/net");
+        assert_eq!(r.fallback().name, "graph");
     }
 
     #[test]

@@ -781,10 +781,27 @@ fn edit_graph(l: &mut Live, body: &[u8]) -> Result<String, String> {
     };
     let nodes = l.repo.graph_nodes(&root).map_err(|e| e.to_string())?;
     let reg = crate::graphed::registry(l)?;
-    let k = reg.kind_of(nodes.iter().map(|n| n.label.as_str())).clone();
+    // E620: a node in a chain, the whole graph or a part of it, is edited
+    // where it is drawn again.
+    let mut labels: Vec<&str> = nodes.iter().map(|n| n.label.as_str()).collect();
+    labels.sort_unstable();
+    let part = reg
+        .parts(&labels)
+        .into_iter()
+        .find(|p| label.starts_with(p.prefix.as_str()));
+    let k = part
+        .as_ref()
+        .map_or_else(|| reg.fallback(), |p| &reg.kinds[p.kind])
+        .clone();
     if k.write == "render" {
         return Err(format!(
             "{path} is a render chain: edit it with render_edit, which draws it again"
+        ));
+    }
+    if let Some(p) = part.filter(|p| !p.prefix.is_empty() && k.check != "none") {
+        return Err(format!(
+            "{label} is in {}, a {}: edit it in the graph editor, which checks the part",
+            p.prefix, k.name
         ));
     }
     let current = nodes.iter().find(|n| n.label == label);

@@ -24,7 +24,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ikam_kernel::{Arg, Edge, Edit, Id, Kind, Node, Object, Target, node_key};
 
@@ -32,7 +32,7 @@ use crate::http::{Request, Response};
 use crate::json::{self as jsonfmt, Json};
 use crate::live::{Live, norm};
 use crate::studio::{obj, s};
-use crate::studiospec::{Fragment, GraphKind, Registry};
+use crate::studiospec::{Fragment, GraphKind, Part, Registry};
 
 /// Most bytes of a fragment `node` sends.
 const MAX_TEXT: usize = 256 * 1024;
@@ -59,6 +59,21 @@ pub struct Index {
     keys: HashMap<[u8; 8], u32>,
     readers: HashMap<[u8; 8], Vec<u32>>,
     edges: usize,
+    parts: Held,
+}
+
+/// The kinds the parts were found with, and the parts.
+type Found = (Vec<GraphKind>, Arc<Vec<Part>>);
+
+/// E620: an index's parts, with the kinds they were found by; worked out
+/// when first asked for, and again after the graph changes.
+#[derive(Default)]
+struct Held(Mutex<Option<Found>>);
+
+impl Clone for Held {
+    fn clone(&self) -> Held {
+        Held::default()
+    }
 }
 
 impl Index {
@@ -71,6 +86,7 @@ impl Index {
             keys: HashMap::with_capacity(nodes.len()),
             readers: HashMap::new(),
             edges: 0,
+            parts: Held::default(),
         };
         for n in nodes {
             ix.insert(n);
@@ -120,6 +136,7 @@ impl Index {
             }
         }
         self.root = root;
+        self.parts = Held::default();
     }
 
     pub fn len(&self) -> usize {
@@ -160,6 +177,152 @@ impl Index {
     fn labels(&self) -> impl Iterator<Item = &str> + Clone {
         self.order.keys().map(String::as_str)
     }
+
+    /// E620: the graph's parts, by the kinds `reg` names.
+    pub fn parts(&self, reg: &Registry) -> Arc<Vec<Part>> {
+        let mut held = self.parts.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((kinds, p)) = held.as_ref()
+            && *kinds == reg.kinds
+        {
+            return p.clone();
+        }
+        let labels: Vec<&str> = self.labels().collect();
+        let p = Arc::new(reg.parts(&labels));
+        *held = Some((reg.kinds.clone(), p.clone()));
+        p
+    }
+}
+
+/// E620: the part `label` is in, if any (parts are folders, sorted, and
+/// none is inside another).
+fn part_of<'p>(parts: &'p [Part], label: &str) -> Option<&'p Part> {
+    let i = parts.partition_point(|p| p.prefix.as_str() <= label);
+    parts[..i]
+        .last()
+        .filter(|p| label.starts_with(p.prefix.as_str()))
+}
+
+/// E620: what `label` is read as: its part's kind and the length of the
+/// part's folder, or the kind for what no part holds.
+fn read_as<'r>(reg: &'r Registry, parts: &[Part], label: &str) -> (&'r GraphKind, usize) {
+    match part_of(parts, label) {
+        Some(p) => (&reg.kinds[p.kind], p.prefix.len()),
+        None => (reg.fallback(), 0),
+    }
+}
+
+/// E620: the graph as a batch leaves it: the index with its edits over it.
+struct Over<'a> {
+    ix: &'a Index,
+    edits: &'a BTreeMap<String, Option<Node>>,
+    keys: HashMap<[u8; 8], &'a str>,
+}
+
+impl<'a> Over<'a> {
+    fn new(ix: &'a Index, edits: &'a BTreeMap<String, Option<Node>>) -> Over<'a> {
+        let keys = edits
+            .iter()
+            .filter(|(_, n)| n.is_some())
+            .map(|(k, _)| (node_key(k), k.as_str()))
+            .collect();
+        Over { ix, edits, keys }
+    }
+
+    fn get(&self, label: &str) -> Option<&'a Node> {
+        match self.edits.get(label) {
+            Some(n) => n.as_ref(),
+            None => self.ix.get(label),
+        }
+    }
+
+    fn label_of(&self, key: &[u8; 8]) -> Option<&'a str> {
+        if let Some(l) = self.keys.get(key) {
+            return Some(l);
+        }
+        let l = self.ix.label_of(key)?;
+        (!self.edits.contains_key(l)).then_some(l)
+    }
+
+    /// The nodes under `prefix`, in label order.
+    fn under(&self, prefix: &str) -> Vec<&'a Node> {
+        let ix = self.ix;
+        let mut out: Vec<&Node> = ix
+            .order
+            .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+            .take_while(|(l, _)| l.starts_with(prefix))
+            .filter(|(l, _)| !self.edits.contains_key(l.as_str()))
+            .map(|(_, slot)| ix.at(*slot))
+            .collect();
+        out.extend(
+            self.edits
+                .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+                .take_while(|(l, _)| l.starts_with(prefix))
+                .filter_map(|(_, n)| n.as_ref()),
+        );
+        out.sort_by(|a, b| a.label.cmp(&b.label));
+        out
+    }
+
+    /// Every label, in order.
+    fn labels(&self) -> Vec<&'a str> {
+        let mut out: Vec<&str> = self
+            .ix
+            .labels()
+            .filter(|l| !self.edits.contains_key(*l))
+            .collect();
+        out.extend(
+            self.edits
+                .iter()
+                .filter(|(_, n)| n.is_some())
+                .map(|(k, _)| k.as_str()),
+        );
+        out.sort_unstable();
+        out
+    }
+}
+
+/// E620: the nodes of the part at `prefix` as a graph of their own: the
+/// folder taken off each label and off what each edge names. With `draw`,
+/// an input from outside the part is a source of its own (`src/^LABEL`)
+/// holding that node's whole fragment, so the part draws by itself.
+fn part_nodes(g: &Over, prefix: &str, draw: bool) -> Result<Vec<Node>, String> {
+    let mut out: BTreeMap<String, Node> = BTreeMap::new();
+    let mut outside: BTreeMap<String, Node> = BTreeMap::new();
+    for n in g.under(prefix) {
+        let mut m = n.clone();
+        m.label = n.label[prefix.len()..].to_string();
+        for e in &mut m.edges {
+            let Some(t) = g.label_of(&e.to) else { continue };
+            if let Some(rel) = t.strip_prefix(prefix) {
+                e.to = node_key(rel);
+            } else if draw {
+                let src = format!("{}^{t}", ikam_kernel::artifacts::SRC);
+                if !outside.contains_key(&src) {
+                    let x = g.get(t).ok_or_else(|| format!("{t}: no such node"))?;
+                    if !matches!(x.target, Target::Content(Arg::Whole(_))) {
+                        return Err(format!(
+                            "{} reads {t}, which is not one whole fragment",
+                            n.label
+                        ));
+                    }
+                    outside.insert(
+                        src.clone(),
+                        Node {
+                            label: src.clone(),
+                            target: x.target.clone(),
+                            edges: Vec::new(),
+                        },
+                    );
+                }
+                e.to = node_key(&src);
+            }
+        }
+        out.insert(m.label.clone(), m);
+    }
+    for (label, n) in outside {
+        out.entry(label).or_insert(n);
+    }
+    Ok(out.into_values().collect())
 }
 
 /// The index of the graph `root` held at `path`: the one held, patched by
@@ -346,7 +509,8 @@ fn common(a: &str, b: &str) -> String {
 /// The walk that cuts the graph into the boxes of a diagram.
 struct Walk<'a> {
     ix: &'a Index,
-    split: &'a [String],
+    reg: &'a Registry,
+    parts: &'a [Part],
     open: &'a HashSet<String>,
     shut: &'a HashSet<String>,
     auto: bool,
@@ -433,7 +597,9 @@ impl Walk<'_> {
 
     fn group(&mut self, prefix: &str, first: &str, last: &str) {
         let ix = self.ix;
-        let kids = kids(ix, prefix, first, last, self.split);
+        // E620: a group is cut as the part it is in says.
+        let split = &read_as(self.reg, self.parts, prefix).0.split;
+        let kids = kids(ix, prefix, first, last, split);
         if kids.len() > self.fan {
             for chunk in kids.chunks(kids.len().div_ceil(self.fan)) {
                 let (f, la) = (chunk[0].first, chunk[chunk.len() - 1].last);
@@ -526,10 +692,12 @@ fn ext_of(label: &str) -> Option<&str> {
 }
 
 /// The box a node is drawn as: role, target, size and a line of its text.
-fn summary(l: &mut Live, reg: &Registry, kind: &GraphKind, n: &Node) -> Vec<(&'static str, Json)> {
+fn summary(l: &mut Live, reg: &Registry, parts: &[Part], n: &Node) -> Vec<(&'static str, Json)> {
     let mut f = Vec::new();
-    if let Some(r) = kind.role(&n.label) {
-        f.push(("role", s(r)));
+    let (kind, cut) = read_as(reg, parts, &n.label);
+    let role = kind.role(&n.label[cut..]);
+    if let Some(r) = role {
+        f.push(("role", s(&format!("{}{r}", &n.label[..cut]))));
     }
     f.push(("target", target_json(&n.target)));
     let lim = &reg.limits;
@@ -541,7 +709,7 @@ fn summary(l: &mut Live, reg: &Registry, kind: &GraphKind, n: &Node) -> Vec<(&'s
         }
         let frag = Fragment {
             ext: ext_of(&n.label),
-            role: kind.role(&n.label),
+            role,
             kind: Some(&kind.name),
             bytes: Some(&b),
         };
@@ -562,11 +730,12 @@ fn view(l: &mut Live, reg: &Registry, req: &Request) -> Answer {
     let open = list_param(req, "open")?;
     let shut = list_param(req, "shut")?;
     let pin = list_param(req, "pin")?;
-    let kind = reg.kind_of(ix.labels()).clone();
+    let parts = ix.parts(reg);
     let lim = &reg.limits;
     let mut walk = Walk {
         ix: &ix,
-        split: &kind.split,
+        reg,
+        parts: &parts,
         open: &open,
         shut: &shut,
         auto: ix.len() <= lim.open_below,
@@ -581,8 +750,8 @@ fn view(l: &mut Live, reg: &Registry, req: &Request) -> Answer {
         walk.group("", &first.clone(), &last.clone());
     }
     let (mut items, item_of, cut) = (walk.items, walk.item_of, walk.cut);
-    let arcs = arcs(l, &kind, &ix);
-    let (edges, dangling, edges_cut) = links(&ix, arcs.as_deref(), &mut items, &item_of, lim.edges);
+    let (arrows, drawn) = arcs(l, reg, &parts, &ix);
+    let (edges, dangling, edges_cut) = links(&ix, &arrows, &drawn, &mut items, &item_of, lim.edges);
     let mut out = Vec::with_capacity(items.len());
     for (i, it) in items.iter().enumerate() {
         let mut f = vec![
@@ -596,23 +765,74 @@ fn view(l: &mut Live, reg: &Registry, req: &Request) -> Answer {
             f.push(("last", s(&it.last)));
             f.push(("inner", num(it.inner)));
         }
+        if it.kind == "group"
+            && let Some(p) = parts.iter().find(|p| p.prefix == it.name)
+        {
+            f.push(("part", s(&reg.kinds[p.kind].name)));
+        }
         if let Some(d) = dangling.get(&(i as u32)) {
             f.push(("dangling", num(*d)));
         }
         if let Some(slot) = it.slot.filter(|_| i < lim.summaries) {
-            f.extend(summary(l, reg, &kind, ix.at(slot)));
+            f.extend(summary(l, reg, &parts, ix.at(slot)));
         }
         out.push(obj(f));
     }
+    // E620: a graph that is one part answers as before; one of several
+    // parts is `mixed`, and each part says its kind, roles and order.
+    let whole = match parts.as_slice() {
+        [p] if p.prefix.is_empty() => Some(&reg.kinds[p.kind]),
+        _ => None,
+    };
+    let name = match (whole, parts.is_empty()) {
+        (Some(k), _) => k.name.as_str(),
+        (None, true) => reg.fallback().name.as_str(),
+        (None, false) => "mixed",
+    };
+    let mut roles: Vec<Json> = Vec::new();
+    let mut part_list = Vec::new();
+    for p in parts.iter() {
+        let k = &reg.kinds[p.kind];
+        let rs: Vec<Json> = k
+            .roles
+            .iter()
+            .map(|r| s(&format!("{}{r}", p.prefix)))
+            .collect();
+        for r in &rs {
+            if !roles.contains(r) {
+                roles.push(r.clone());
+            }
+        }
+        part_list.push(obj(vec![
+            ("prefix", s(&p.prefix)),
+            ("kind", s(&k.name)),
+            ("n", num(p.n)),
+            ("roles", Json::Arr(rs)),
+            ("order", k.order.as_deref().map_or(Json::Null, s)),
+            (
+                "arcs",
+                s(if drawn.contains(&p.prefix) {
+                    &k.links
+                } else {
+                    "stored"
+                }),
+            ),
+        ]));
+    }
+    let whole_arcs = match whole {
+        Some(k) if drawn.iter().any(String::is_empty) => k.links.as_str(),
+        _ => "stored",
+    };
     Ok(obj(vec![
         ("path", s(&path)),
         ("version", s(&root.to_hex())),
-        ("kind", s(&kind.name)),
+        ("kind", s(name)),
+        ("roles", Json::Arr(roles)),
         (
-            "roles",
-            Json::Arr(kind.roles.iter().map(|r| s(r)).collect()),
+            "order",
+            whole.and_then(|k| k.order.as_deref()).map_or(Json::Null, s),
         ),
-        ("order", kind.order.as_deref().map_or(Json::Null, s)),
+        ("parts", Json::Arr(part_list)),
         ("nodes", num(ix.len())),
         ("edges", num(ix.edges)),
         ("items", Json::Arr(out)),
@@ -627,14 +847,7 @@ fn view(l: &mut Live, reg: &Registry, req: &Request) -> Answer {
                 ("readable", num(lim.readable)),
             ]),
         ),
-        (
-            "arcs",
-            s(if arcs.is_some() {
-                &kind.links
-            } else {
-                "stored"
-            }),
-        ),
+        ("arcs", s(whole_arcs)),
     ]))
 }
 
@@ -642,23 +855,31 @@ type Links = (Vec<Json>, HashMap<u32, usize>, bool);
 /// An arrow drawn in place of stored edges: reader slot, input slot, label.
 type Arrow = (u32, u32, String);
 
-/// A net's arcs as arrows, when the kind says its arrows are its net's: a
-/// transition reads the places it takes from, a place reads the
-/// transitions that put into it. None if the net does not read; the
-/// stored edges are drawn then.
-fn arcs(l: &Live, kind: &GraphKind, ix: &Index) -> Option<Vec<Arrow>> {
-    let net = match kind.links.as_str() {
-        "net" => l.repo.net_fragments(&ix.root).ok()?,
-        "net_graph" => l.repo.net_at(&ix.root).ok()?,
-        _ => return None,
-    };
-    let (place, tr) = (&kind.roles[0], &kind.roles[1]);
-    let slot = |pre: &str, name: &str| ix.order.get(&format!("{pre}{name}")).copied();
+/// Each net part's arcs as arrows, where its kind says its arrows are its
+/// net's: a transition reads the places it takes from, a place reads the
+/// transitions that put into it. Also the parts drawn so; a part whose net
+/// does not read has its stored edges drawn.
+fn arcs(l: &Live, reg: &Registry, parts: &[Part], ix: &Index) -> (Vec<Arrow>, Vec<String>) {
     let mut out = Vec::new();
-    for t in &net.transitions {
-        let Some(ts) = slot(tr, &t.name) else {
+    let mut drawn = Vec::new();
+    let none = BTreeMap::new();
+    for p in parts {
+        let kind = &reg.kinds[p.kind];
+        let whole = p.prefix.is_empty();
+        let nodes = || part_nodes(&Over::new(ix, &none), &p.prefix, false).ok();
+        let net = match kind.links.as_str() {
+            "net" if whole => l.repo.net_fragments(&ix.root).ok(),
+            "net_graph" if whole => l.repo.net_at(&ix.root).ok(),
+            "net" => nodes().and_then(|n| l.repo.net_fragments_of(n).ok()),
+            "net_graph" => nodes().and_then(|n| l.repo.net_at_nodes(n).ok()),
+            _ => None,
+        };
+        let (Some(net), [place, tr, ..]) = (net, kind.roles.as_slice()) else {
             continue;
         };
+        drawn.push(p.prefix.clone());
+        let pre = &p.prefix;
+        let slot = |role: &str, name: &str| ix.order.get(&format!("{pre}{role}{name}")).copied();
         let w = |n: u32| {
             if n == 1 {
                 String::new()
@@ -666,40 +887,49 @@ fn arcs(l: &Live, kind: &GraphKind, ix: &Index) -> Option<Vec<Arrow>> {
                 format!(" ×{n}")
             }
         };
-        for a in &t.inputs {
-            out.extend(slot(place, &a.place).map(|p| (ts, p, format!("in{}", w(a.weight)))));
-        }
-        for a in &t.outputs {
-            out.extend(slot(place, &a.place).map(|p| (p, ts, format!("out{}", w(a.weight)))));
+        for t in &net.transitions {
+            let Some(ts) = slot(tr, &t.name) else {
+                continue;
+            };
+            for a in &t.inputs {
+                out.extend(slot(place, &a.place).map(|x| (ts, x, format!("in{}", w(a.weight)))));
+            }
+            for a in &t.outputs {
+                out.extend(slot(place, &a.place).map(|x| (x, ts, format!("out{}", w(a.weight)))));
+            }
         }
     }
-    Some(out)
+    (out, drawn)
 }
 
 /// The edges between boxes, counted (most first, at most `max`), the
-/// edges each box has to no node, and whether some were left out. With
-/// `arcs`, those are drawn in place of the stored edges.
+/// edges each box has to no node, and whether some were left out. The
+/// `arcs` are drawn in place of the stored edges of nodes in the parts
+/// `by_arcs` names.
 fn links(
     ix: &Index,
-    arcs: Option<&[Arrow]>,
+    arcs: &[Arrow],
+    by_arcs: &[String],
     items: &mut [Item],
     item_of: &[u32],
     max: usize,
 ) -> Links {
     let mut agg: HashMap<(u32, u32), (usize, &str)> = HashMap::new();
     let mut dangling: HashMap<u32, usize> = HashMap::new();
-    if let Some(arcs) = arcs {
-        for (r, i, label) in arcs {
-            let (a, b) = (item_of[*r as usize], item_of[*i as usize]);
-            if a == b {
-                items[a as usize].inner += 1;
-            } else {
-                agg.entry((a, b)).or_insert((0, label)).0 += 1;
-            }
+    for (r, i, label) in arcs {
+        let (a, b) = (item_of[*r as usize], item_of[*i as usize]);
+        if a == b {
+            items[a as usize].inner += 1;
+        } else {
+            agg.entry((a, b)).or_insert((0, label)).0 += 1;
         }
     }
-    for (slot, n) in ix.slots.iter().enumerate().filter(|_| arcs.is_none()) {
+    let whole = by_arcs.iter().any(String::is_empty);
+    for (slot, n) in ix.slots.iter().enumerate().filter(|_| !whole) {
         let Some(n) = n else { continue };
+        if by_arcs.iter().any(|p| n.label.starts_with(p.as_str())) {
+            continue;
+        }
         let a = item_of[slot];
         for e in &n.edges {
             match ix.keys.get(&e.to) {
@@ -752,7 +982,10 @@ fn node(l: &mut Live, reg: &Registry, req: &Request) -> Answer {
         .get(&label)
         .cloned()
         .ok_or_else(|| (404, format!("{label}: no such node in {path}")))?;
-    let kind = reg.kind_of(ix.labels()).clone();
+    let parts = ix.parts(reg);
+    let (kind, cut) = read_as(reg, &parts, &n.label);
+    let part = part_of(&parts, &n.label);
+    let role = kind.role(&n.label[cut..]);
     let mut f = vec![
         ("path", s(&path)),
         ("version", s(&root.to_hex())),
@@ -760,8 +993,12 @@ fn node(l: &mut Live, reg: &Registry, req: &Request) -> Answer {
         ("label", s(&n.label)),
         ("target", target_json(&n.target)),
     ];
-    if let Some(r) = kind.role(&n.label) {
-        f.push(("role", s(r)));
+    if let Some(p) = part {
+        f.push(("part", s(&p.prefix)));
+    }
+    f.push(("order", kind.order.as_deref().map_or(Json::Null, s)));
+    if let Some(r) = role {
+        f.push(("role", s(&format!("{}{r}", &n.label[..cut]))));
     }
     let frag = fragment(l, &n.target);
     if let Some((b, cut)) = &frag {
@@ -773,14 +1010,22 @@ fn node(l: &mut Live, reg: &Registry, req: &Request) -> Answer {
         }
     }
     let spec = req.param("spec").filter(|x| !x.is_empty());
-    let origin = chain_extras(l, &kind, root, &n.label, spec.as_deref(), &mut f)?;
+    let origin = if part.is_some_and(|p| p.prefix.is_empty()) {
+        chain_extras(l, kind, root, &n.label, spec.as_deref(), &mut f)?
+    } else {
+        let reach = reach_in(reg, &parts, &ix, &n.label);
+        if !reach.is_empty() {
+            f.push(("reach", Json::Arr(reach.iter().map(|x| s(x)).collect())));
+        }
+        None
+    };
     let ext = origin
         .as_deref()
         .and_then(ext_of)
         .or_else(|| ext_of(&n.label));
     let fr = Fragment {
         ext,
-        role: kind.role(&n.label),
+        role,
         kind: Some(&kind.name),
         bytes: frag.as_ref().map(|(b, _)| b.as_slice()),
     };
@@ -795,7 +1040,7 @@ fn node(l: &mut Live, reg: &Registry, req: &Request) -> Answer {
         }
         f.push(("lens", obj(lf)));
     }
-    f.push(("edges", edges_json(&ix, &kind, &n)));
+    f.push(("edges", edges_json(&ix, kind, &n)));
     let readers = ix.readers(&n.label);
     f.push(("readers_total", num(readers.len())));
     let rs = readers
@@ -832,6 +1077,31 @@ fn edges_json(ix: &Index, kind: &GraphKind, n: &Node) -> Json {
             })
             .collect(),
     )
+}
+
+/// E620: the pages of chain parts that read `label`, outright or through
+/// other nodes of those parts, each as its part's folder and its name.
+fn reach_in(reg: &Registry, parts: &[Part], ix: &Index, label: &str) -> BTreeSet<String> {
+    let out_role = ikam_kernel::artifacts::OUT;
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![label.to_string()];
+    let mut out = BTreeSet::new();
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x.clone()) {
+            continue;
+        }
+        for (r, _) in ix.readers(&x) {
+            let (kind, cut) = read_as(reg, parts, r);
+            if kind.write != "render" || cut == 0 {
+                continue;
+            }
+            if let Some(name) = r[cut..].strip_prefix(out_role) {
+                out.insert(format!("{}{name}", &r[..cut]));
+            }
+            stack.push(r.to_string());
+        }
+    }
+    out
 }
 
 /// For a node of a chain: the pages that read it, and the file it is
@@ -957,12 +1227,24 @@ fn changes(l: &mut Live, req: &Request) -> Answer {
 /// The edits a batch makes, node by node, over the graph as it was.
 struct Draft<'a> {
     ix: &'a Index,
-    kind: &'a GraphKind,
+    reg: &'a Registry,
+    /// E620: the graph's parts, and the parts it would have with every
+    /// label the batch names (so a folder it makes is read as its kind).
+    parts: &'a [Part],
+    named: &'a [Part],
     edits: BTreeMap<String, Option<Node>>,
     touched: BTreeSet<String>,
 }
 
-impl Draft<'_> {
+impl<'a> Draft<'a> {
+    /// What `label` is read as: the part it is in, or would be in.
+    fn at(&self, label: &str) -> (&'a GraphKind, usize) {
+        match part_of(self.parts, label).or_else(|| part_of(self.named, label)) {
+            Some(p) => (&self.reg.kinds[p.kind], p.prefix.len()),
+            None => (self.reg.fallback(), 0),
+        }
+    }
+
     fn get(&self, label: &str) -> Option<Node> {
         match self.edits.get(label) {
             Some(n) => n.clone(),
@@ -1020,9 +1302,14 @@ fn field<'a>(op: &'a Json, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("{key} is missing"))
 }
 
-fn content(l: &mut Live, kind: &GraphKind, label: &str, text: &str) -> Result<Target, String> {
+fn content(
+    l: &mut Live,
+    (kind, cut): (&GraphKind, usize),
+    label: &str,
+    text: &str,
+) -> Result<Target, String> {
     let text = if kind.write == "render" {
-        crate::render::fragment_text(label, text.to_string())?
+        crate::render::fragment_text(&label[cut..], text.to_string())?
     } else {
         text.to_string()
     };
@@ -1123,18 +1410,25 @@ fn inputs(kind: &GraphKind, j: &Json) -> Result<Vec<Edge>, String> {
     Ok(out)
 }
 
-fn new_label(kind: &GraphKind, label: &str) -> Result<String, String> {
+fn new_label(d: &Draft, label: &str) -> Result<String, String> {
     let label = label.trim().to_string();
     if label.is_empty() {
         return Err("a node's label is empty".into());
     }
-    let role = kind.role(&label);
-    let head = kind.head.as_deref() == Some(label.as_str());
-    if kind.every && !head && role.is_none_or(|r| r.len() == label.len()) {
+    let (kind, cut) = d.at(&label);
+    let rel = &label[cut..];
+    let role = kind.role(rel);
+    let head = kind.head.as_deref() == Some(rel);
+    if kind.every && !head && role.is_none_or(|r| r.len() == rel.len()) {
+        let roles: Vec<String> = kind
+            .roles
+            .iter()
+            .map(|r| format!("{}{r}", &label[..cut]))
+            .collect();
         return Err(format!(
             "{label}: a node's label in a {} starts with {} and goes on",
             kind.name,
-            kind.roles.join(", ")
+            roles.join(", ")
         ));
     }
     Ok(label)
@@ -1143,14 +1437,15 @@ fn new_label(kind: &GraphKind, label: &str) -> Result<String, String> {
 /// `set {node, text | file | target, edges | inputs}`: a node's fragment
 /// and edges (a node not there is added; what is not given is kept).
 fn op_set(l: &mut Live, d: &mut Draft, op: &Json) -> Result<(), String> {
-    let label = new_label(d.kind, field(op, "node")?)?;
+    let label = new_label(d, field(op, "node")?)?;
+    let at = d.at(&label);
     let mut n = d.get(&label).unwrap_or(Node {
         label: label.clone(),
         target: Target::None,
         edges: Vec::new(),
     });
     match (op.get("text"), op.get("file"), op.get("target")) {
-        (Some(Json::Str(t)), None, None) => n.target = content(l, d.kind, &label, t)?,
+        (Some(Json::Str(t)), None, None) => n.target = content(l, at, &label, t)?,
         (None, Some(Json::Str(f)), None) => {
             let f = norm(f);
             let Some((Kind::File, id)) = l.stat(&f)? else {
@@ -1164,7 +1459,7 @@ fn op_set(l: &mut Live, d: &mut Draft, op: &Json) -> Result<(), String> {
     }
     match (op.get("edges"), op.get("inputs")) {
         (Some(e), None) => n.edges = edges_given(e)?,
-        (None, Some(i)) => n.edges = inputs(d.kind, i)?,
+        (None, Some(i)) => n.edges = inputs(at.0, i)?,
         (None, None) => {}
         _ => return Err(format!("{label}: give edges or inputs, not both")),
     }
@@ -1195,7 +1490,7 @@ fn op_remove(d: &mut Draft, op: &Json) -> Result<(), String> {
     for r in readers {
         let mut n = d.need(&r)?;
         n.edges.retain(|e| e.to != key);
-        renumber(d.kind, &mut n.edges);
+        renumber(d.at(&r).0, &mut n.edges);
         d.put(n);
     }
     d.drop(&label);
@@ -1206,7 +1501,7 @@ fn op_remove(d: &mut Draft, op: &Json) -> Result<(), String> {
 /// named it naming the new one.
 fn op_rename(d: &mut Draft, op: &Json) -> Result<(), String> {
     let from = field(op, "node")?.to_string();
-    let to = new_label(d.kind, field(op, "to")?)?;
+    let to = new_label(d, field(op, "to")?)?;
     if d.get(&to).is_some() {
         return Err(format!("{to}: there is a node with that label"));
     }
@@ -1252,26 +1547,26 @@ fn op_connect(d: &mut Draft, op: &Json) -> Result<(), String> {
     let to = field(op, "to")?.to_string();
     let mut n = d.need(&label)?;
     let key = node_key(&to);
+    let kind = d.at(&label).0;
     let edge = match op.get("edge").and_then(Json::as_str) {
         Some(e) => e.to_string(),
         None => {
             let count = n
                 .edges
                 .iter()
-                .filter(|e| d.kind.order_index(&e.label).is_some())
+                .filter(|e| kind.order_index(&e.label).is_some())
                 .count();
             let at = match op.get("at") {
                 Some(Json::Num(a)) if *a >= 0.0 => (*a as usize).min(count),
                 _ => count,
             };
             for e in n.edges.iter_mut() {
-                if let Some(p) = d.kind.order_index(&e.label).filter(|p| *p >= at) {
-                    e.label = d.kind.order_label(p + 1).unwrap_or_default();
+                if let Some(p) = kind.order_index(&e.label).filter(|p| *p >= at) {
+                    e.label = kind.order_label(p + 1).unwrap_or_default();
                 }
             }
-            d.kind
-                .order_label(at)
-                .ok_or_else(|| format!("a {} orders no inputs: give edge", d.kind.name))?
+            kind.order_label(at)
+                .ok_or_else(|| format!("a {} orders no inputs: give edge", kind.name))?
         }
     };
     if n.edges.iter().any(|e| e.to == key && e.label == edge) {
@@ -1309,7 +1604,7 @@ fn op_disconnect(d: &mut Draft, op: &Json) -> Result<(), String> {
     if n.edges.len() == before {
         return Err(format!("{label}: no such edge"));
     }
-    renumber(d.kind, &mut n.edges);
+    renumber(d.at(&label).0, &mut n.edges);
     d.put(n);
     Ok(())
 }
@@ -1400,26 +1695,36 @@ fn batch(l: &mut Live, reg: &Registry, body: &[u8]) -> Answer {
         _ => return Err((404, format!("{path}: no graph there"))),
     };
     let ix = index(l, &path, root).map_err(not_found)?;
-    let kind = match ix.len() {
-        0 => reg.kind_of(
-            ops.iter()
-                .filter_map(|o| o.get("node").and_then(Json::as_str)),
-        ),
-        _ => reg.kind_of(ix.labels()),
-    }
-    .clone();
-    if kind.write == "render" && !l.render_tools {
-        return Err((
-            403,
-            format!(
-                "{path} is a {}: its edits are drawn with the render tools on (--render-tools)",
-                kind.name
-            ),
-        ));
+    let parts = ix.parts(reg);
+    // E620: labels the batch names that the graph does not have may make
+    // a folder of a kind; they are read as the parts would read them.
+    let named: Vec<&str> = ops
+        .iter()
+        .flat_map(|o| ["node", "to"].map(|k| o.get(k).and_then(Json::as_str)))
+        .flatten()
+        .map(str::trim)
+        .filter(|x| ix.get(x).is_none())
+        .collect();
+    let wide = if named.is_empty() {
+        Vec::new()
+    } else {
+        let mut all: Vec<&str> = ix.labels().chain(named.iter().copied()).collect();
+        all.sort_unstable();
+        all.dedup();
+        reg.parts(&all)
+    };
+    if let [p] = parts.as_slice()
+        && p.prefix.is_empty()
+        && reg.kinds[p.kind].write == "render"
+        && !l.render_tools
+    {
+        return Err(render_off(&path, &reg.kinds[p.kind].name));
     }
     let mut d = Draft {
         ix: &ix,
-        kind: &kind,
+        reg,
+        parts: &parts,
+        named: &wide,
         edits: BTreeMap::new(),
         touched: BTreeSet::new(),
     };
@@ -1445,9 +1750,10 @@ fn batch(l: &mut Live, reg: &Registry, body: &[u8]) -> Answer {
             ("summary", s("nothing changed")),
         ]));
     }
+    let checks = checks(l, reg, &ix, &parts, &changes)?;
     let undo = undo_of(&ix, &changes);
     let names: Vec<Json> = changes.keys().map(|k| s(k)).collect();
-    let summary = write(l, &kind, &path, root, changes).map_err(bad)?;
+    let summary = write(l, &path, root, changes, checks).map_err(bad)?;
     let version = match l.stat(&path).map_err(bad)? {
         Some((Kind::Graph, id)) => id,
         _ => root,
@@ -1458,6 +1764,137 @@ fn batch(l: &mut Live, reg: &Registry, body: &[u8]) -> Answer {
         ("changed", Json::Arr(names)),
         ("undo", undo),
     ]))
+}
+
+fn render_off(path: &str, kind: &str) -> (u16, String) {
+    (
+        403,
+        format!(
+            "{path} is a {kind}: its edits are drawn with the render tools on (--render-tools)"
+        ),
+    )
+}
+
+/// E620: what a batch's edits must still pass, part by part.
+enum Check {
+    /// The graph is one part: checked and written as its kind says.
+    Whole(GraphKind),
+    /// A part of a graph of several, as a graph of its own; for a chain,
+    /// as it was too (if it was one), so only what changed is drawn.
+    Part {
+        prefix: String,
+        kind: GraphKind,
+        old: Option<Vec<Node>>,
+        new: Vec<Node>,
+    },
+}
+
+/// E620: the checks a batch's edits run: every part that holds a node they
+/// change, and every chain part that reads one; refused if a part they
+/// change no longer fits its kind (unless they empty its folder).
+fn checks(
+    l: &Live,
+    reg: &Registry,
+    ix: &Index,
+    old: &[Part],
+    changes: &BTreeMap<String, Option<Node>>,
+) -> Result<Vec<Check>, (u16, String)> {
+    let g = Over::new(ix, changes);
+    let labels = g.labels();
+    let under = |prefix: &str| {
+        let a = labels.partition_point(|x| *x < prefix);
+        let b = a + labels[a..].partition_point(|x| x.starts_with(prefix));
+        &labels[a..b]
+    };
+    for p in old {
+        if !changes.keys().any(|c| c.starts_with(p.prefix.as_str())) {
+            continue;
+        }
+        let k = &reg.kinds[p.kind];
+        let now = under(&p.prefix);
+        if !now.is_empty() && !k.fits_at(&p.prefix, now) {
+            let what = if p.prefix.is_empty() {
+                "the graph".to_string()
+            } else {
+                p.prefix.clone()
+            };
+            return Err((
+                400,
+                format!(
+                    "{what} is a {}: after this {}; nothing changed",
+                    k.name,
+                    k.misfit(&p.prefix, now)
+                ),
+            ));
+        }
+    }
+    let new = reg.parts(&labels);
+    if let [p] = new.as_slice()
+        && p.prefix.is_empty()
+    {
+        return Ok(vec![Check::Whole(reg.kinds[p.kind].clone())]);
+    }
+    let mut run: BTreeSet<usize> = BTreeSet::new();
+    let index_of = |label: &str| {
+        let i = new.partition_point(|p| p.prefix.as_str() <= label);
+        (i > 0 && label.starts_with(new[i - 1].prefix.as_str())).then(|| i - 1)
+    };
+    let draws = new.iter().any(|p| reg.kinds[p.kind].write == "render");
+    let mut read_by: HashMap<[u8; 8], Vec<&str>> = HashMap::new();
+    if draws {
+        for n in changes.values().flatten() {
+            for e in &n.edges {
+                read_by.entry(e.to).or_default().push(&n.label);
+            }
+        }
+    }
+    for c in changes.keys() {
+        run.extend(index_of(c));
+        if !draws {
+            continue;
+        }
+        let mut readers: Vec<&str> = ix
+            .readers(c)
+            .into_iter()
+            .map(|(r, _)| r)
+            .filter(|r| !changes.contains_key(*r))
+            .collect();
+        readers.extend(read_by.get(&node_key(c)).into_iter().flatten());
+        for r in readers {
+            if let Some(i) = index_of(r)
+                && reg.kinds[new[i].kind].write == "render"
+            {
+                run.insert(i);
+            }
+        }
+    }
+    let none = BTreeMap::new();
+    let before = Over::new(ix, &none);
+    let mut out = Vec::new();
+    for i in run {
+        let p = &new[i];
+        let kind = reg.kinds[p.kind].clone();
+        let draw = kind.write == "render";
+        if draw && !l.render_tools {
+            return Err(render_off(
+                &format!("{}, {}", "the graph", p.prefix),
+                &kind.name,
+            ));
+        }
+        let was = old.iter().any(|o| o.prefix == p.prefix && o.kind == p.kind);
+        let new_nodes = part_nodes(&g, &p.prefix, draw)
+            .map_err(|e| (400, format!("{}: {e}; nothing changed", p.prefix)))?;
+        let old_nodes = (draw && was)
+            .then(|| part_nodes(&before, &p.prefix, true).ok())
+            .flatten();
+        out.push(Check::Part {
+            prefix: p.prefix.clone(),
+            kind,
+            old: old_nodes,
+            new: new_nodes,
+        });
+    }
+    Ok(out)
 }
 
 fn apply_op(l: &mut Live, d: &mut Draft, op: &Json) -> Result<(), String> {
@@ -1475,14 +1912,15 @@ fn apply_op(l: &mut Live, d: &mut Draft, op: &Json) -> Result<(), String> {
     }
 }
 
-/// Write a batch's edits as the graph's kind says: checked, then drawn
-/// and placed or put in the tree. Nothing changes on a refusal.
+/// Write a batch's edits as its checks say: the graph's kind, or each
+/// part's (a net must still read, a chain is drawn and its pages placed),
+/// then put in the tree. Nothing changes on a refusal.
 fn write(
     l: &mut Live,
-    kind: &GraphKind,
     path: &str,
     root: Id,
     changes: BTreeMap<String, Option<Node>>,
+    checks: Vec<Check>,
 ) -> Result<String, String> {
     let n = changes.len();
     let what = match n {
@@ -1493,21 +1931,57 @@ fn write(
         .repo
         .graph_edit(&root, changes)
         .map_err(|e| e.to_string())?;
-    match kind.check.as_str() {
-        "net" => {
-            l.repo
-                .net_fragments(&new)
-                .map_err(|e| format!("the net would not read after this ({e}); nothing changed"))?;
+    let mut draws = Vec::new();
+    for c in checks {
+        match c {
+            Check::Whole(kind) => {
+                match kind.check.as_str() {
+                    "net" => {
+                        l.repo.net_fragments(&new).map_err(|e| {
+                            format!("the net would not read after this ({e}); nothing changed")
+                        })?;
+                    }
+                    "net_graph" => {
+                        l.repo.net_at(&new).map_err(|e| {
+                            format!("the net would not read after this ({e}); nothing changed")
+                        })?;
+                    }
+                    _ => {}
+                }
+                if kind.write == "render" {
+                    return crate::render::place_edited(l, path, root, new, &format!("{what} in"));
+                }
+            }
+            Check::Part {
+                prefix,
+                kind,
+                old,
+                new: nodes,
+            } => {
+                let net = match kind.check.as_str() {
+                    "net" => l.repo.net_fragments_of(nodes.clone()).err(),
+                    "net_graph" => l.repo.net_at_nodes(nodes.clone()).err(),
+                    _ => None,
+                };
+                if let Some(e) = net {
+                    return Err(format!(
+                        "{prefix} would not read as a net after this ({e}); nothing changed"
+                    ));
+                }
+                if kind.write == "render" {
+                    let put =
+                        |l: &mut Live, n: Vec<Node>| l.repo.put_graph(n).map_err(|e| e.to_string());
+                    let old = match old {
+                        Some(o) => Some(put(l, o)?),
+                        None => None,
+                    };
+                    draws.push((prefix, old, put(l, nodes)?));
+                }
+            }
         }
-        "net_graph" => {
-            l.repo
-                .net_at(&new)
-                .map_err(|e| format!("the net would not read after this ({e}); nothing changed"))?;
-        }
-        _ => {}
     }
-    if kind.write == "render" {
-        return crate::render::place_edited(l, path, root, new, &format!("{what} in"));
+    if !draws.is_empty() {
+        return crate::render::place_parts(l, path, new, draws, &format!("{what} in"));
     }
     l.apply_edits(
         vec![Edit::PutGraph {
@@ -1950,6 +2424,171 @@ mod tests {
             body: b"{}".to_vec(),
         };
         assert_eq!(crate::studio::api(&lv, "batch", &req).status, 403);
+    }
+
+    /// E620: a net, a render chain and plain data in one graph, each part
+    /// read, checked and drawn as its own kind.
+    #[test]
+    fn one_graph_holds_a_net_a_chain_and_plain_data() {
+        let lv = live("mixed");
+        {
+            let mut l = lv.lock().unwrap();
+            l.render_tools = true;
+            let net = ikam_kernel::net::Net::parse(
+                "net n 1\nplace a 1\nplace b\ntransition go pure: a -> b\n",
+            )
+            .unwrap();
+            let g = l
+                .repo
+                .put_net_fragments(&net, ikam_kernel::net::Layout::Tree)
+                .unwrap();
+            let mut nodes = Vec::new();
+            for mut n in l.repo.graph_nodes(&g).unwrap() {
+                n.label = format!("orders/{}", n.label);
+                for e in &mut n.edges {
+                    let to = e.label.split_once(' ').unwrap().1;
+                    e.to = node_key(&format!("orders/{to}"));
+                }
+                nodes.push(n);
+            }
+            let csv = l
+                .repo
+                .put_content(b"Site,Q3\nNorth,165\nHill,81\n")
+                .unwrap()
+                .id;
+            nodes.push(Node {
+                label: "data/sales.csv".into(),
+                target: Target::Content(Arg::Whole(csv)),
+                edges: Vec::new(),
+            });
+            let g = l.repo.put_graph(nodes).unwrap();
+            l.apply_edits(
+                vec![Edit::PutGraph {
+                    path: "m.graph".into(),
+                    id: g,
+                }],
+                "a mixed graph",
+            )
+            .unwrap();
+        }
+        // A chain made in a folder of the graph, reading data outside it.
+        let a = post(
+            &lv,
+            r#"{"path":"m.graph","ops":[
+              {"op":"set","node":"report/op/total","text":"sum\ncol=Q3\nin=sales\n","inputs":["data/sales.csv"]},
+              {"op":"set","node":"report/out/total","text":"out/total.txt","inputs":["report/op/total"]},
+              {"op":"set","node":"notes/why.md","text":"Why Q3 grew.","edges":[["cites","data/sales.csv"]]}]}"#,
+        );
+        let said = a.get("summary").and_then(Json::as_str).unwrap();
+        assert!(
+            said.contains("report/") && said.contains("out/total.txt"),
+            "{said}"
+        );
+        let file = |lv: &Mutex<Live>, path: &str| {
+            let mut l = lv.lock().unwrap();
+            let Some((Kind::File, id)) = l.stat(path).unwrap() else {
+                panic!("{path}: no file")
+            };
+            String::from_utf8(l.read(&id).unwrap().to_vec()).unwrap()
+        };
+        assert_eq!(file(&lv, "out/total.txt"), "246");
+        let v = json(&lv, "view?path=m.graph");
+        assert_eq!(v.get("kind").and_then(Json::as_str), Some("mixed"));
+        let parts: Vec<String> = v
+            .get("parts")
+            .unwrap()
+            .as_arr()
+            .iter()
+            .map(|p| {
+                let f = |k: &str| p.get(k).and_then(Json::as_str).unwrap_or("").to_string();
+                format!("{} {} {}", f("prefix"), f("kind"), f("arcs"))
+            })
+            .collect();
+        assert_eq!(parts, ["orders/ net net", "report/ chain stored"]);
+        let links: Vec<String> = v
+            .get("links")
+            .unwrap()
+            .as_arr()
+            .iter()
+            .map(|e| {
+                let f = |k: &str| e.get(k).and_then(Json::as_str).unwrap_or("").to_string();
+                format!("{} {} {}", f("from"), f("label"), f("to"))
+            })
+            .collect();
+        assert!(
+            links.contains(&"n:orders/t/go in n:orders/p/a".to_string()),
+            "{links:?}"
+        );
+        assert!(
+            links.contains(&"n:report/op/total in/000 n:data/sales.csv".to_string()),
+            "{links:?}"
+        );
+        assert!(!links.iter().any(|l| l.contains(" next ")), "{links:?}");
+        let n = json(&lv, "node?path=m.graph&label=report/op/total");
+        let f = |n: &Json, k: &str| n.get(k).and_then(Json::as_str).map(str::to_string);
+        assert_eq!(f(&n, "kind").as_deref(), Some("chain"));
+        assert_eq!(f(&n, "part").as_deref(), Some("report/"));
+        assert_eq!(f(&n, "role").as_deref(), Some("report/op/"));
+        assert_eq!(f(&n, "order").as_deref(), Some("in/{i:03}"));
+        let d = json(&lv, "node?path=m.graph&label=data/sales.csv");
+        assert_eq!(f(&d, "kind").as_deref(), Some("graph"));
+        assert_eq!(
+            d.get("reach").map(|r| r.as_arr().len()),
+            Some(1),
+            "{}",
+            d.encode()
+        );
+        // Data the chain reads, edited: the chain's check runs and its page
+        // is drawn again.
+        post(
+            &lv,
+            r#"{"path":"m.graph","ops":[{"op":"set","node":"data/sales.csv","text":"Site,Q3\nNorth,200\nHill,81\n"}]}"#,
+        );
+        assert_eq!(file(&lv, "out/total.txt"), "281");
+        // Plain data no part reads: nothing is drawn.
+        let a = post(
+            &lv,
+            r#"{"path":"m.graph","ops":[{"op":"set","node":"notes/why.md","text":"Why."}]}"#,
+        );
+        assert!(
+            !a.get("summary")
+                .and_then(Json::as_str)
+                .unwrap()
+                .contains("drew")
+        );
+        // Each part keeps its kind's rules.
+        let refused = |body: &str, code: u16, has: &str| {
+            let (c, text) = call(&lv, "POST", "batch", body);
+            assert_eq!(c, code, "{text}");
+            assert!(text.contains(has), "{text}");
+        };
+        refused(
+            r#"{"path":"m.graph","ops":[{"op":"set","node":"orders/t/go","text":"x"}]}"#,
+            400,
+            "orders/ would not read as a net",
+        );
+        refused(
+            r#"{"path":"m.graph","ops":[{"op":"set","node":"orders/notes","text":"x"}]}"#,
+            400,
+            "starts with orders/p/, orders/t/",
+        );
+        refused(
+            r#"{"path":"m.graph","ops":[{"op":"remove","node":"orders/net","detach":true}]}"#,
+            400,
+            "orders/ is a net: after this it has no orders/net",
+        );
+        refused(
+            r#"{"path":"m.graph","ops":[{"op":"set","node":"report/op/total","text":"sum\ncol=Nope\nin=sales\n"}]}"#,
+            400,
+            "report/",
+        );
+        assert_eq!(file(&lv, "out/total.txt"), "281");
+        lv.lock().unwrap().render_tools = false;
+        refused(
+            r#"{"path":"m.graph","ops":[{"op":"set","node":"data/sales.csv","text":"Site,Q3\nNorth,1\n"}]}"#,
+            403,
+            "render tools",
+        );
     }
 
     /// E616 timings (`cargo test --release --bin ikam bench_editor --

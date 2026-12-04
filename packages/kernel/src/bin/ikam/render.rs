@@ -727,6 +727,76 @@ pub fn place_edited(
     )
 }
 
+/// E620: place the chain parts of a graph after an edit. Each part
+/// (named by its folder, with the part as a graph of its own before and
+/// after) is drawn and its pages planned as `place_edited` plans a whole
+/// chain's, with no hand edits taken back into it; then the pages and the
+/// whole graph `root` go in at `graph` in one change. Nothing changes if a
+/// part does not draw, or two parts would write one file.
+pub fn place_parts(
+    l: &mut Live,
+    graph: &str,
+    root: Id,
+    parts: Vec<(String, Option<Id>, Id)>,
+    what: &str,
+) -> Result<String, String> {
+    let graph = graph_path(graph)?;
+    let keep = l.render_hand_edits != HandEdits::Replace;
+    let mut edits = Vec::new();
+    let mut said = Vec::new();
+    let mut replaced = Vec::new();
+    let mut by: BTreeMap<String, String> = BTreeMap::new();
+    for (part, old_root, new_root) in parts {
+        let old = old_root.and_then(|r| artifacts::draw(&mut l.repo, r).ok().map(|(d, _)| d));
+        let drawn = match &old {
+            Some(o) => artifacts::redraw(&mut l.repo, o, new_root),
+            None => artifacts::draw(&mut l.repo, new_root),
+        };
+        let (new, work) = drawn.map_err(|e| format!("{graph}, {part}: {e}; nothing changed"))?;
+        let mut p = plan(l, &graph, old.as_ref(), &new, &[], &BTreeSet::new(), keep)?;
+        let mut n = 0;
+        for e in std::mem::take(&mut p.edits) {
+            let path = match &e {
+                Edit::PutGraph { .. } => continue,
+                Edit::Put { path, .. } | Edit::Remove { path } => path.clone(),
+                _ => String::new(),
+            };
+            if let Some(other) = by.insert(path.clone(), part.clone())
+                && other != part
+            {
+                return Err(format!(
+                    "{path} would be written by both {other} and {part}; nothing changed"
+                ));
+            }
+            edits.push(e);
+            n += 1;
+        }
+        replaced.extend(p.replaced.iter().cloned());
+        said.push(answer(
+            &format!("{graph}, {part}"),
+            &work,
+            &p,
+            n,
+            old.is_some(),
+        ));
+    }
+    if keep && !replaced.is_empty() {
+        return Err(format!(
+            "changed since the last draw, and this draw would replace: {}; nothing changed",
+            replaced.join("; ")
+        ));
+    }
+    if !l.has_room(0) {
+        return Err("the store is full (--max-store); nothing changed".into());
+    }
+    edits.push(Edit::PutGraph {
+        path: graph.clone(),
+        id: root,
+    });
+    l.apply_edits(edits, &format!("{what} {graph}"))?;
+    Ok(said.join("\n"))
+}
+
 /// The text a chain node `label` keeps for `text`: a decomposed page's
 /// line of words stays one line (see `one_line`), anything else as given.
 pub fn fragment_text(label: &str, text: String) -> Result<String, String> {

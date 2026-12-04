@@ -387,7 +387,7 @@
       return g;
     }
     function subOf(it) {
-      if (it.kind === 'group') return count(it.n, 'node') + (it.inner ? ' · ' + count(it.inner, 'edge') + ' inside' : '');
+      if (it.kind === 'group') return (it.part ? it.part + ' · ' : '') + count(it.n, 'node') + (it.inner ? ' · ' + count(it.inner, 'edge') + ' inside' : '');
       if (it.kind === 'range') return it.first + ' … ' + it.last;
       if (it.binary) return 'binary · ' + fmtSize(it.size);
       if (it.head) return it.head;
@@ -622,16 +622,28 @@
       if (!to) openPalette('new', { at, from: src.name });
     }
     function connect(reader, input, edge) {
-      if (netArcs()) return arc(reader, input, true);
+      const net = arcsOf(reader);
+      if (net && net === partOf(input)) return arc(reader, input, true, net);
       const op = { op: 'connect', node: reader, to: input };
-      if (edge) op.edge = edge; else if (!E.view.order) op.edge = 'link';
+      if (edge) op.edge = edge; else if (!orderOf(reader)) op.edge = 'link';
       return edit([op], 'Connected ' + tail(reader) + ' to ' + tail(input));
     }
+
+    // ---------- parts (E620): each kind of graph holds a folder ----------
+    // A graph may hold a net, a chain and plain data side by side: each
+    // node is read as the part it is in (its roles, order and arrows).
+    function partOf(label) {
+      let best = null;
+      for (const p of (E.view && E.view.parts) || []) if (label.startsWith(p.prefix) && (!best || p.prefix.length > best.prefix.length)) best = p;
+      return best;
+    }
+    function orderOf(label) { const p = partOf(label); return p ? p.order : null; }
+    // The net part whose arrows are its arcs, if `label` is in one.
+    function arcsOf(label) { const p = label ? partOf(label) : null; return p && p.arcs && p.arcs !== 'stored' ? p : null; }
 
     // ---------- a net's arcs: kept in its transitions' text ----------
     // `transition NAME KIND [CAP]: IN, 2*IN -> OUT`. A wire from a place to
     // a transition is an input arc; from a transition to a place, an output.
-    function netArcs() { return E.view && E.view.arcs && E.view.arcs !== 'stored'; }
     function parseArcs(text) {
       const line = text.split('\n')[0];
       const m = /^(transition\s[^:]*):(.*?)->(.*)$/.exec(line);
@@ -644,8 +656,8 @@
       const i = side(t.ins), o = side(t.outs);
       return t.head + ': ' + (i ? i + ' ' : '') + '->' + (o ? ' ' + o : '') + '\n' + t.rest.replace(/^\n+/, '');
     }
-    async function arc(reader, input, add) {
-      const [pl, tr] = E.view.roles;
+    async function arc(reader, input, add, net) {
+      const [pl, tr] = (net || arcsOf(reader) || arcsOf(input)).roles;
       const t = reader.startsWith(tr) && input.startsWith(pl) ? reader : input.startsWith(tr) && reader.startsWith(pl) ? input : null;
       if (!t) return toast('Not an arc', 'An arc joins a place (' + pl + ') and a transition (' + tr + ').', true);
       const place = (t === reader ? input : reader).slice(pl.length), into = t === reader ? 'ins' : 'outs';
@@ -743,7 +755,7 @@
       if (a) E.dirty = false;
     }
     async function reorder(i, j) {
-      const d = E.detail, tpl = E.view.order;
+      const d = E.detail, tpl = d.order;
       const es = d.edges.slice();
       const ord = es.filter((e) => orderIndex(tpl, e.label) >= 0);
       const [m] = ord.splice(i, 1); ord.splice(j, 0, m);
@@ -778,19 +790,19 @@
     }
     function groupPanel(it) {
       return h('div', { class: 'ge-pad' },
-        h('div', { class: 'ge-kicker' }, it.kind === 'range' ? 'Range of labels' : 'Group'),
+        h('div', { class: 'ge-kicker' }, it.kind === 'range' ? 'Range of labels' : it.part ? 'Part · ' + it.part : 'Group'),
         h('h3', null, it.name),
         h('p', { class: 'muted' }, count(it.n, 'node') + (it.inner ? ', ' + count(it.inner, 'edge') + ' between them' : '') + '. From ' + it.first + ' to ' + it.last + '.'),
         h('button', { class: 'ge-btn primary', onclick: () => toggle(it.id) }, E.open.has(it.id) ? 'Close' : 'Open'));
     }
     function edgePanel() {
-      const l = E.edge;
+      const l = E.edge, net = arcsOf(nameOf(l.from));
       return h('div', { class: 'ge-pad' },
         h('div', { class: 'ge-kicker' }, l.n > 1 ? count(l.n, 'edge') : 'Edge ' + (l.label || '')),
-        h('h3', null, netArcs() ? nameOf(l.to) + ' → ' + nameOf(l.from) : nameOf(l.from) + ' reads ' + nameOf(l.to)),
-        netArcs() && l.n === 1 && E.write && !E.root ? h('div', { class: 'ge-row' },
+        h('h3', null, net ? nameOf(l.to) + ' → ' + nameOf(l.from) : nameOf(l.from) + ' reads ' + nameOf(l.to)),
+        net && l.n === 1 && E.write && !E.root ? h('div', { class: 'ge-row' },
           h('button', { class: 'ge-btn danger', onclick: () => arc(nameOf(l.from), nameOf(l.to), false).then(() => { E.edge = null; renderSide(); }) }, 'Take the arc away')) : null,
-        !netArcs() && l.n === 1 && E.write && !E.root ? h('div', { class: 'ge-row' },
+        !net && l.n === 1 && E.write && !E.root ? h('div', { class: 'ge-row' },
           h('button', { class: 'ge-btn', onclick: () => openPalette('wire') }, 'Put a node on it'),
           h('button', { class: 'ge-btn danger', onclick: () => edit([{ op: 'disconnect', node: nameOf(l.from), edge: l.label, to: nameOf(l.to) }], 'Took away ' + l.label).then(() => { E.edge = null; renderSide(); }) }, 'Take it away')) : null);
     }
@@ -820,8 +832,8 @@
           E.write && !E.root ? h('button', { class: 'ge-btn danger', onclick: () => removeChosen(d.readers_total > 0) }, 'Remove') : null));
       return h('div', { class: 'ge-node' }, head,
         sec('Fragment', lensView(d, lens, ro)),
-        netArcs() ? arcsSec(d) : null,
-        edgesSec(d), netArcs() ? null : readersSec(d),
+        arcsOf(d.label) ? arcsSec(d) : null,
+        edgesSec(d), arcsOf(d.label) ? null : readersSec(d),
         d.reach ? sec('Pages that read it', h('ul', { class: 'ge-list' }, d.reach.map((p) => h('li', null, p)))) : null,
         groupsOf(d.label).length ? sec('In', h('div', { class: 'ge-row' }, groupsOf(d.label).map((g) => h('button', { class: 'ge-chip link', title: 'Close this group', onclick: () => shut(g) }, g, ' ×')))) : null,
         d.file ? sec('Loaded from', h('div', { class: 'mono' }, d.file + (d.select && d.select !== 'whole' ? ' · ' + d.select : ''))) : null);
@@ -919,7 +931,7 @@
       return [h('p', { class: 'muted' }, 'Binary, ' + fmtSize(d.bytes) + (d.lens && d.lens.view === 'image' ? ' (an image)' : '') + '. Its first bytes:'), h('pre', { class: 'ge-hex' }, lines.join('\n'))];
     }
     function edgesSec(d) {
-      const tpl = E.view && E.view.order;
+      const tpl = d.order;
       const ord = d.edges.filter((e) => orderIndex(tpl, e.label) >= 0);
       const rows = d.edges.map((e) => {
         const i = ord.indexOf(e);
@@ -932,7 +944,7 @@
           can ? h('button', { class: 'ge-mini-btn', title: 'Take away', onclick: () => edit([{ op: 'disconnect', node: d.label, edge: e.label, to: e.to }], 'Took away ' + e.label) }, '×') : null);
       });
       const add = E.write && !E.root ? h('button', { class: 'ge-btn', onclick: () => openPalette('input', { reader: d.label }) }, 'Add an input') : null;
-      if (netArcs()) return sec('Stored order (' + d.edges.length + ')', h('p', { class: 'muted' }, "A net's arrows are its transitions' arcs. These edges only keep the order it is stored in."), h('ul', { class: 'ge-list' }, rows));
+      if (arcsOf(d.label)) return sec('Stored order (' + d.edges.length + ')', h('p', { class: 'muted' }, "A net's arrows are its transitions' arcs. These edges only keep the order it is stored in."), h('ul', { class: 'ge-list' }, rows));
       return sec('Reads (' + d.edges.length + ')', d.edges.length ? h('ul', { class: 'ge-list' }, rows) : h('p', { class: 'muted' }, 'Nothing: it is a source.'), add);
     }
     // A net node's arcs, from the arrows drawn: what flows in, what flows out.
@@ -988,9 +1000,12 @@
       root.append(shade);
       E.palette = { mode, ctx, input, list, shade, rows: [], at: 0 };
       if (mode === 'new' || mode === 'wire') {
-        const roles = (E.view && E.view.roles) || [];
-        setKids(chips, roles.map((r) => h('button', { class: 'ge-chip link', onclick: () => { input.value = r + input.value.replace(/^[^/]*\//, ''); input.focus(); } }, r)));
-        if (roles.length && E.view.kind !== 'graph') input.value = roles[0];
+        // The roles of the part it is made from, or of every part.
+        const from = ctx.from && partOf(ctx.from);
+        const roles = from ? from.roles : (E.view && E.view.roles) || [];
+        const strip = (v) => { const r = roles.filter((x) => v.startsWith(x)).sort((a, b) => b.length - a.length)[0]; return r ? v.slice(r.length) : v.replace(/^[^/]*\//, ''); };
+        setKids(chips, roles.map((r) => h('button', { class: 'ge-chip link', onclick: () => { input.value = r + strip(input.value); input.focus(); } }, r)));
+        if (roles.length && (from || (E.view.kind !== 'graph' && E.view.kind !== 'mixed'))) input.value = roles[0];
       }
       input.addEventListener('input', () => fill());
       input.addEventListener('keydown', (e) => {
@@ -1054,7 +1069,7 @@
       if (mode === 'wire') return insertOnWire(label);
       if (!(await free(label))) return toast('Taken', label + ' is already a node here.', true);
       const ops = [{ op: 'set', node: label, text: '' }];
-      if (ctx.from) ops.push(E.view.order ? { op: 'connect', node: label, to: ctx.from } : { op: 'connect', node: label, to: ctx.from, edge: 'link' });
+      if (ctx.from) ops.push(orderOf(label) ? { op: 'connect', node: label, to: ctx.from } : { op: 'connect', node: label, to: ctx.from, edge: 'link' });
       if (ctx.at) { E.fixed.set('n:' + label, { x: ctx.at.x - W / 2, y: ctx.at.y - H / 2 }); keepPositions(); }
       E.pin.add(label);
       const a = await edit(ops, 'Added ' + tail(label));
