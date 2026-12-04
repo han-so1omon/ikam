@@ -22,6 +22,31 @@
 #             own edges, the default) or net / net_graph (the arcs of the
 #             net it holds: places under the first role, transitions
 #             under the second; a net's own edges only keep its order)
+#   types     E621: a node's semantic type, as head-or-role=type; a node
+#             with none is typed by its role, its extension, or fragment
+#   relations E621: the relation an edge stands for, as word=relation, by
+#             the edge label's first word (up to a space or a slash); an
+#             edge with none stands for its first word
+#   arcs      E621: the relation of a drawn arc, as in=... and out=...;
+#             every link reads along its arrow, from the node that depends
+#             to what it depends on (a transition consumes its input place;
+#             an output place is produced by the transition)
+#   own       E621: the first words of the edges the kind's check reads;
+#             any other edge is a free semantic link the check never sees,
+#             so any node may link to any other. Unset: every edge is the
+#             kind's own
+#
+# A graph holds many kinds at once (E620): a label folder whose labels
+# fit a kind is a part of that kind (kinds tried by rank, a folder taken
+# whole, parts never nested), and nodes in no part read as the fallback
+# kind (the first with neither head nor every). An edit runs the check of
+# every part it touches.
+#
+# semantics (E621): every node and edge reads as a semantic link, named
+# or not. Every node in a part links to it by `part`; an edge's relation
+# comes from its part's kind; `bind` relations make their target an
+# input of their source when the graph is computed (E623), and `watch`
+# relations mark their source stale when the target changes.
 #
 # lens.NAME: how a fragment is shown and edited. Every condition given
 # must hold; a list holds if any item does. The lowest rank that fits wins.
@@ -58,6 +83,58 @@ spec:
     # the next band starts below, so a long chain reads in lines; readable:
     # the smallest zoom (percent) at which a box's text reads, so a band
     # never holds more columns than fit the screen at that zoom.
+    semantics:
+      part: part_of
+      bind: [reads, consumes, produced_by]
+      watch: [evidence, depends, stated_in, describes]
+    # decompose (E622): ways of breaking a graph down to pack it, side by
+    # side. `by` is a list of rules, each cutting the groups the ones
+    # before it made: whole, node, part, type, ext, folder[:N],
+    # component[:REL|REL] (nodes joined by those relations), or store (as
+    # the store keeps a graph today: fragments one by one, node lists in
+    # chunks). `max` cuts a group over that many bytes; `cut: ir` splits
+    # fragments into line templates and cells first; `level` is zstd's.
+    # choose: `pick` names the one in use, or `auto` takes the best on
+    # the last scoring, weighed by `weights` (bytes, edit, read). A new
+    # decomposition is a new entry here.
+    decompose:
+      choose:
+        pick: store
+        weights: [bytes=1, edit=1, read=1]
+      store:
+        by: [store]
+      whole:
+        by: [whole]
+      folders:
+        by: [folder]
+      parts:
+        by: [part]
+      types:
+        by: [type]
+      types_ir:
+        by: [type]
+        cut: ir
+      types_64k:
+        by: [type]
+        max: 65536
+      parts_types:
+        by: [part, type]
+      parts_types_ir:
+        by: [part, type]
+        cut: ir
+      linked:
+        by: [component]
+    # flow (E623): the graph run as one computation. Each part is a step
+    # (a chain is drawn, a net fires its pure transitions until none is
+    # enabled, anything else is a value); a `bind` link makes its target
+    # an input of its source, a `watch` link marks its source stale when
+    # its target comes out different. `fires` bounds a net that never
+    # settles; `memo` keeps the last run so only what changed runs again.
+    # Off: the graph is lowered and shown, not run.
+    flow:
+      on: false
+      fires: 10000
+      memo: true
     kind:
       chain:
         rank: 10
@@ -67,6 +144,9 @@ spec:
         check: draw
         write: render
         order: "in/{i:03}"
+        types: [src/=source, op/=operation, wasm/=module, join/=join, out/=artifact]
+        relations: [in=reads]
+        own: [in]
       net:
         rank: 20
         head: net
@@ -76,6 +156,10 @@ spec:
         check: net
         write: graph
         links: net
+        types: [net=net, p/=place, t/=transition]
+        relations: [next=then, place=has, transition=has]
+        arcs: [in=consumes, out=produced_by]
+        own: [next, place, transition]
       net_graph:
         rank: 30
         head: net
@@ -85,6 +169,8 @@ spec:
         check: net_graph
         write: graph
         links: net_graph
+        types: [net=net, place/=place, transition/=transition]
+        arcs: [in=consumes, out=produced_by]
       semantic_links:
         rank: 40
         roles: [f/, d/, c/]
@@ -92,6 +178,7 @@ spec:
         split: ["/"]
         check: none
         write: graph
+        types: [f/=fragment, d/=document, c/=claim]
       graph:
         rank: 1000
         split: ["/"]

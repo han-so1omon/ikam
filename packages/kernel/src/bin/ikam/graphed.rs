@@ -47,6 +47,9 @@ const MAX_OPS: usize = 10_000;
 pub struct Cache {
     graphs: Vec<(String, Arc<Index>)>,
     spec: Option<(Option<Id>, Arc<Registry>)>,
+    /// E623: each graph's last run, by path, so the next runs only what
+    /// changed.
+    pub flows: Vec<(String, crate::flow::Memo)>,
 }
 
 /// One graph's nodes by label (in order), by edge key and by reader.
@@ -174,7 +177,7 @@ impl Index {
         out
     }
 
-    fn labels(&self) -> impl Iterator<Item = &str> + Clone {
+    pub fn labels(&self) -> impl Iterator<Item = &str> + Clone {
         self.order.keys().map(String::as_str)
     }
 
@@ -195,7 +198,7 @@ impl Index {
 
 /// E620: the part `label` is in, if any (parts are folders, sorted, and
 /// none is inside another).
-fn part_of<'p>(parts: &'p [Part], label: &str) -> Option<&'p Part> {
+pub fn part_of<'p>(parts: &'p [Part], label: &str) -> Option<&'p Part> {
     let i = parts.partition_point(|p| p.prefix.as_str() <= label);
     parts[..i]
         .last()
@@ -204,7 +207,7 @@ fn part_of<'p>(parts: &'p [Part], label: &str) -> Option<&'p Part> {
 
 /// E620: what `label` is read as: its part's kind and the length of the
 /// part's folder, or the kind for what no part holds.
-fn read_as<'r>(reg: &'r Registry, parts: &[Part], label: &str) -> (&'r GraphKind, usize) {
+pub fn read_as<'r>(reg: &'r Registry, parts: &[Part], label: &str) -> (&'r GraphKind, usize) {
     match part_of(parts, label) {
         Some(p) => (&reg.kinds[p.kind], p.prefix.len()),
         None => (reg.fallback(), 0),
@@ -285,12 +288,15 @@ impl<'a> Over<'a> {
 /// folder taken off each label and off what each edge names. With `draw`,
 /// an input from outside the part is a source of its own (`src/^LABEL`)
 /// holding that node's whole fragment, so the part draws by itself.
-fn part_nodes(g: &Over, prefix: &str, draw: bool) -> Result<Vec<Node>, String> {
+/// E621: only the edges `kind` owns are kept; free semantic links are
+/// not the check's to read.
+fn part_nodes(g: &Over, prefix: &str, kind: &GraphKind, draw: bool) -> Result<Vec<Node>, String> {
     let mut out: BTreeMap<String, Node> = BTreeMap::new();
     let mut outside: BTreeMap<String, Node> = BTreeMap::new();
     for n in g.under(prefix) {
         let mut m = n.clone();
         m.label = n.label[prefix.len()..].to_string();
+        m.edges.retain(|e| kind.owns(&e.label));
         for e in &mut m.edges {
             let Some(t) = g.label_of(&e.to) else { continue };
             if let Some(rel) = t.strip_prefix(prefix) {
@@ -323,6 +329,27 @@ fn part_nodes(g: &Over, prefix: &str, draw: bool) -> Result<Vec<Node>, String> {
         out.entry(label).or_insert(n);
     }
     Ok(out.into_values().collect())
+}
+
+/// E623: the part at `prefix` of the graph `ix` as a graph of its own,
+/// as `part_nodes` makes it.
+pub fn part_graph(
+    ix: &Index,
+    prefix: &str,
+    kind: &GraphKind,
+    draw: bool,
+) -> Result<Vec<Node>, String> {
+    part_nodes(&Over::new(ix, &BTreeMap::new()), prefix, kind, draw)
+}
+
+/// E621: whether a node of the graph has an edge `kind` does not own.
+fn has_free(ix: &Index, kind: &GraphKind) -> bool {
+    !kind.own.is_empty()
+        && ix
+            .slots
+            .iter()
+            .flatten()
+            .any(|n| n.edges.iter().any(|e| !kind.owns(&e.label)))
 }
 
 /// The index of the graph `root` held at `path`: the one held, patched by
@@ -390,6 +417,8 @@ pub fn api(l: &mut Live, name: &str, req: &Request) -> Response {
             "node" => node(l, &reg, req),
             "find" => find(l, req),
             "changes" => changes(l, req),
+            "decompose" => decompose(l, &reg, req),
+            "flow" => crate::flow::api(l, &reg, req),
             _ => batch(l, &reg, &req.body),
         });
     match r {
@@ -398,7 +427,7 @@ pub fn api(l: &mut Live, name: &str, req: &Request) -> Response {
     }
 }
 
-type Answer = Result<Json, (u16, String)>;
+pub type Answer = Result<Json, (u16, String)>;
 
 fn not_found(e: String) -> (u16, String) {
     (404, e)
@@ -406,7 +435,7 @@ fn not_found(e: String) -> (u16, String) {
 
 /// The graph a call reads: `path` in the tree, or (read only) `root`, a
 /// graph's id, such as a node's target that is a graph.
-fn graph_of(l: &mut Live, req: &Request) -> Result<(String, Id), (u16, String)> {
+pub fn graph_of(l: &mut Live, req: &Request) -> Result<(String, Id), (u16, String)> {
     if let Some(hex) = req.param("root").filter(|r| !r.is_empty()) {
         let id = hex
             .parse::<Id>()
@@ -699,6 +728,7 @@ fn summary(l: &mut Live, reg: &Registry, parts: &[Part], n: &Node) -> Vec<(&'sta
     if let Some(r) = role {
         f.push(("role", s(&format!("{}{r}", &n.label[..cut]))));
     }
+    f.push(("type", s(&kind.type_of(&n.label[cut..]))));
     f.push(("target", target_json(&n.target)));
     let lim = &reg.limits;
     if let Some((b, size)) = head_of(l, &n.target, lim.head * 4) {
@@ -751,7 +781,15 @@ fn view(l: &mut Live, reg: &Registry, req: &Request) -> Answer {
     }
     let (mut items, item_of, cut) = (walk.items, walk.item_of, walk.cut);
     let (arrows, drawn) = arcs(l, reg, &parts, &ix);
-    let (edges, dangling, edges_cut) = links(&ix, &arrows, &drawn, &mut items, &item_of, lim.edges);
+    let (edges, dangling, edges_cut) = links(
+        (reg, &parts),
+        &ix,
+        &arrows,
+        &drawn,
+        &mut items,
+        &item_of,
+        lim.edges,
+    );
     let mut out = Vec::with_capacity(items.len());
     for (i, it) in items.iter().enumerate() {
         let mut f = vec![
@@ -866,7 +904,8 @@ fn arcs(l: &Live, reg: &Registry, parts: &[Part], ix: &Index) -> (Vec<Arrow>, Ve
     for p in parts {
         let kind = &reg.kinds[p.kind];
         let whole = p.prefix.is_empty();
-        let nodes = || part_nodes(&Over::new(ix, &none), &p.prefix, false).ok();
+        let nodes = || part_nodes(&Over::new(ix, &none), &p.prefix, kind, false).ok();
+        let whole = whole && !has_free(ix, kind);
         let net = match kind.links.as_str() {
             "net" if whole => l.repo.net_fragments(&ix.root).ok(),
             "net_graph" if whole => l.repo.net_at(&ix.root).ok(),
@@ -907,6 +946,7 @@ fn arcs(l: &Live, reg: &Registry, parts: &[Part], ix: &Index) -> (Vec<Arrow>, Ve
 /// `arcs` are drawn in place of the stored edges of nodes in the parts
 /// `by_arcs` names.
 fn links(
+    (reg, parts): (&Registry, &[Part]),
     ix: &Index,
     arcs: &[Arrow],
     by_arcs: &[String],
@@ -914,31 +954,48 @@ fn links(
     item_of: &[u32],
     max: usize,
 ) -> Links {
-    let mut agg: HashMap<(u32, u32), (usize, &str)> = HashMap::new();
+    // E621: each edge with the relation it stands for; a count of many
+    // keeps its relation only while they all share it.
+    let mut agg: HashMap<(u32, u32), (usize, String, String)> = HashMap::new();
     let mut dangling: HashMap<u32, usize> = HashMap::new();
+    let mut add = |a: u32, b: u32, label: &str, rel: String| {
+        let e = agg
+            .entry((a, b))
+            .or_insert_with(|| (0, label.to_string(), rel.clone()));
+        e.0 += 1;
+        if e.2 != rel {
+            e.2.clear();
+        }
+    };
     for (r, i, label) in arcs {
         let (a, b) = (item_of[*r as usize], item_of[*i as usize]);
         if a == b {
             items[a as usize].inner += 1;
         } else {
-            agg.entry((a, b)).or_insert((0, label)).0 += 1;
+            // An arc runs from its transition (`in`) or to it (`out`).
+            let (t, dir) = if label.starts_with("out") {
+                (*i, "out")
+            } else {
+                (*r, "in")
+            };
+            let kind = read_as(reg, parts, &ix.at(t).label).0;
+            add(a, b, label, kind.arc_relation(dir));
         }
     }
-    let whole = by_arcs.iter().any(String::is_empty);
-    for (slot, n) in ix.slots.iter().enumerate().filter(|_| !whole) {
+    for (slot, n) in ix.slots.iter().enumerate() {
         let Some(n) = n else { continue };
-        if by_arcs.iter().any(|p| n.label.starts_with(p.as_str())) {
-            continue;
-        }
+        let drawn = by_arcs.iter().any(|p| n.label.starts_with(p.as_str()));
+        let kind = read_as(reg, parts, &n.label).0;
         let a = item_of[slot];
         for e in &n.edges {
+            // A part drawn by its arcs keeps its own edges for order only;
+            // its free links are drawn like any other.
+            if drawn && kind.owns(&e.label) {
+                continue;
+            }
             match ix.keys.get(&e.to) {
                 Some(t) if item_of[*t as usize] == a => items[a as usize].inner += 1,
-                Some(t) => {
-                    agg.entry((a, item_of[*t as usize]))
-                        .or_insert((0, &e.label))
-                        .0 += 1
-                }
+                Some(t) => add(a, item_of[*t as usize], &e.label, kind.relation(&e.label)),
                 None => *dangling.entry(a).or_default() += 1,
             }
         }
@@ -949,19 +1006,151 @@ fn links(
     all.truncate(max);
     let out = all
         .into_iter()
-        .map(|((a, b), (n, label))| {
+        .map(|((a, b), (n, label, rel))| {
             let mut f = vec![
                 ("from", s(&items[a as usize].id)),
                 ("to", s(&items[b as usize].id)),
                 ("n", num(n)),
             ];
             if n == 1 {
-                f.push(("label", s(label)));
+                f.push(("label", s(&label)));
+            }
+            if !rel.is_empty() {
+                f.push(("rel", s(&rel)));
             }
             obj(f)
         })
         .collect();
     (out, dangling, cut)
+}
+
+/// A fragment's bytes, whole.
+pub fn fragment_bytes(l: &mut Live, t: &Target) -> Option<Vec<u8>> {
+    match t {
+        Target::Inline(b) => Some(b.clone()),
+        Target::Content(Arg::Whole(id)) => l.read(id).ok().map(|b| b.to_vec()),
+        Target::Content(Arg::Range { id, start, len }) => {
+            l.repo.read_range(id, *start, *len).ok().map(|(b, _)| b)
+        }
+        _ => None,
+    }
+}
+
+/// E622: every node of the graph as the decompositions see it, in label
+/// order: its type, its part (or first folder), its links with their
+/// relations (stored edges and a net's arcs), its node bytes and its
+/// fragment.
+pub fn records(
+    l: &mut Live,
+    reg: &Registry,
+    parts: &[Part],
+    ix: &Index,
+) -> Vec<crate::decompose::Rec> {
+    let (arrows, _) = arcs(l, reg, parts, ix);
+    let mut arc_links: HashMap<u32, Vec<(String, String)>> = HashMap::new();
+    for (r, i, label) in &arrows {
+        let (t, dir) = if label.starts_with("out") {
+            (*i, "out")
+        } else {
+            (*r, "in")
+        };
+        let kind = read_as(reg, parts, &ix.at(t).label).0;
+        arc_links
+            .entry(*r)
+            .or_default()
+            .push((kind.arc_relation(dir), ix.at(*i).label.clone()));
+    }
+    let mut out = Vec::with_capacity(ix.order.len());
+    for (label, &slot) in &ix.order {
+        let n = ix.at(slot);
+        let (kind, cut) = read_as(reg, parts, label);
+        let part = match part_of(parts, label) {
+            Some(p) => p.prefix.clone(),
+            None => label
+                .find('/')
+                .map_or(String::new(), |i| label[..=i].to_string()),
+        };
+        let mut links: Vec<(String, String)> = n
+            .edges
+            .iter()
+            .filter_map(|e| Some((kind.relation(&e.label), ix.label_of(&e.to)?.to_string())))
+            .collect();
+        links.extend(arc_links.remove(&slot).unwrap_or_default());
+        let mut node = label.as_bytes().to_vec();
+        for e in &n.edges {
+            node.push(b'\n');
+            node.extend_from_slice(&e.to);
+            node.extend_from_slice(e.label.as_bytes());
+        }
+        let frag_id = match &n.target {
+            Target::Content(Arg::Whole(id)) => Some(*id.as_bytes()),
+            _ => None,
+        };
+        out.push(crate::decompose::Rec {
+            label: label.clone(),
+            ty: kind.type_of(&label[cut..]),
+            part,
+            links,
+            node,
+            frag: fragment_bytes(l, &n.target).unwrap_or_default(),
+            frag_id,
+        });
+    }
+    out
+}
+
+/// `GET decompose?path=G`: E622: every decomposition the spec sets,
+/// scored on this graph, and the one in use (by name, or the best by the
+/// spec's weights with `auto`).
+fn decompose(l: &mut Live, reg: &Registry, req: &Request) -> Answer {
+    let (path, root) = graph_of(l, req)?;
+    let ix = index(l, &path, root).map_err(not_found)?;
+    let parts = ix.parts(reg);
+    let recs = records(l, reg, &parts, &ix);
+    let spec = &reg.decompose;
+    let scores: Vec<crate::decompose::Score> = spec
+        .decomps
+        .iter()
+        .map(|d| crate::decompose::score(d, &recs))
+        .collect();
+    let best = crate::decompose::best(&scores, &spec.choose).map(|b| b.name.clone());
+    // The one in use is packed and unpacked, so its score is of something
+    // that holds the graph.
+    let held = best
+        .as_ref()
+        .and_then(|b| spec.decomps.iter().find(|d| d.name == *b))
+        .map(|d| crate::decompose::round_trips(d, &recs));
+    let f = |x: f64| Json::Num((x * 10.0).round() / 10.0);
+    let rows = scores
+        .iter()
+        .map(|sc| {
+            obj(vec![
+                ("name", s(&sc.name)),
+                ("groups", num(sc.groups)),
+                ("raw", num(sc.raw)),
+                ("packed", num(sc.packed)),
+                ("edit", f(sc.edit)),
+                ("read", f(sc.read)),
+                ("ms", f(sc.ms)),
+            ])
+        })
+        .collect();
+    Ok(obj(vec![
+        ("path", s(&path)),
+        ("version", s(&root.to_hex())),
+        ("nodes", num(recs.len())),
+        ("pick", s(&spec.choose.pick)),
+        ("use", best.as_deref().map_or(Json::Null, s)),
+        (
+            "round_trip",
+            match held {
+                Some(Ok(())) => Json::Bool(true),
+                Some(Err(e)) => s(&e),
+                None => Json::Null,
+            },
+        ),
+        ("scores", Json::Arr(rows)),
+    ]))
 }
 
 /// A node's whole fragment, up to `MAX_TEXT` bytes, and whether it was cut.
@@ -1000,6 +1189,8 @@ fn node(l: &mut Live, reg: &Registry, req: &Request) -> Answer {
     if let Some(r) = role {
         f.push(("role", s(&format!("{}{r}", &n.label[..cut]))));
     }
+    f.push(("type", s(&kind.type_of(&n.label[cut..]))));
+    f.push(("semantics", semantics_json(l, reg, &parts, &ix, &n)));
     let frag = fragment(l, &n.target);
     if let Some((b, cut)) = &frag {
         f.push(("bytes", num(b.len())));
@@ -1040,13 +1231,21 @@ fn node(l: &mut Live, reg: &Registry, req: &Request) -> Answer {
         }
         f.push(("lens", obj(lf)));
     }
-    f.push(("edges", edges_json(&ix, kind, &n)));
+    f.push(("edges", edges_json(reg, &ix, kind, &n)));
     let readers = ix.readers(&n.label);
     f.push(("readers_total", num(readers.len())));
     let rs = readers
         .iter()
         .take(reg.limits.readers)
-        .map(|(r, e)| obj(vec![("node", s(r)), ("edge", s(e))]))
+        .map(|(r, e)| {
+            let rel = read_as(reg, &parts, r).0.relation(e);
+            obj(vec![
+                ("node", s(r)),
+                ("edge", s(e)),
+                ("flow", s(reg.semantics.flow(&rel))),
+                ("rel", s(&rel)),
+            ])
+        })
         .collect();
     f.push(("readers", Json::Arr(rs)));
     Ok(obj(f))
@@ -1056,8 +1255,10 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// A node's edges, in the kind's order and then by label.
-fn edges_json(ix: &Index, kind: &GraphKind, n: &Node) -> Json {
+/// A node's edges, in the kind's order and then by label, each with the
+/// relation it stands for (E621), what that means for computing, and
+/// whether the kind's check reads it (`own`) or it is a free link.
+fn edges_json(reg: &Registry, ix: &Index, kind: &GraphKind, n: &Node) -> Json {
     let mut es: Vec<&Edge> = n.edges.iter().collect();
     es.sort_by_key(|e| {
         (
@@ -1068,7 +1269,13 @@ fn edges_json(ix: &Index, kind: &GraphKind, n: &Node) -> Json {
     Json::Arr(
         es.into_iter()
             .map(|e| {
-                let mut f = vec![("label", s(&e.label))];
+                let rel = kind.relation(&e.label);
+                let mut f = vec![
+                    ("label", s(&e.label)),
+                    ("rel", s(&rel)),
+                    ("flow", s(reg.semantics.flow(&rel))),
+                    ("own", Json::Bool(kind.owns(&e.label))),
+                ];
                 match ix.label_of(&e.to) {
                     Some(t) => f.push(("to", s(t))),
                     None => f.push(("key", s(&hex(&e.to)))),
@@ -1077,6 +1284,67 @@ fn edges_json(ix: &Index, kind: &GraphKind, n: &Node) -> Json {
             })
             .collect(),
     )
+}
+
+/// E621: every semantic link of `n` not among its stored edges: the part
+/// it belongs to (or, outside any part, its folder or the graph), and the
+/// arcs that touch it when its part is a net drawn by its arcs.
+fn semantics_json(l: &Live, reg: &Registry, parts: &[Part], ix: &Index, n: &Node) -> Json {
+    let rel = &reg.semantics.part;
+    let mut out = Vec::new();
+    let to = match part_of(parts, &n.label) {
+        Some(p) => p.prefix.clone(),
+        None => n
+            .label
+            .rfind('/')
+            .map_or(String::new(), |i| n.label[..=i].to_string()),
+    };
+    out.push(obj(vec![
+        ("rel", s(rel)),
+        ("to", s(&to)),
+        ("how", s("part")),
+        ("flow", s(reg.semantics.flow(rel))),
+    ]));
+    let (kind, cut) = read_as(reg, parts, &n.label);
+    if let ([place, tr, ..], "net" | "net_graph") = (kind.roles.as_slice(), kind.links.as_str()) {
+        let pre = &n.label[..cut];
+        let none = BTreeMap::new();
+        let nodes = part_nodes(&Over::new(ix, &none), pre, kind, false).ok();
+        let net = nodes.and_then(|ns| match kind.links.as_str() {
+            "net" => l.repo.net_fragments_of(ns).ok(),
+            _ => l.repo.net_at_nodes(ns).ok(),
+        });
+        let me = &n.label[cut..];
+        for t in net.iter().flat_map(|net| &net.transitions) {
+            let tl = format!("{tr}{}", t.name);
+            let arcs = t
+                .inputs
+                .iter()
+                .map(|a| ("in", a))
+                .chain(t.outputs.iter().map(|a| ("out", a)));
+            for (dir, a) in arcs {
+                let pl = format!("{place}{}", a.place);
+                // Along the arrow: from what depends to what it depends on.
+                let (from, to) = match dir {
+                    "in" => (format!("{pre}{tl}"), format!("{pre}{pl}")),
+                    _ => (format!("{pre}{pl}"), format!("{pre}{tl}")),
+                };
+                if me != tl && me != pl {
+                    continue;
+                }
+                let rel = kind.arc_relation(dir);
+                out.push(obj(vec![
+                    ("rel", s(&rel)),
+                    ("from", s(&from)),
+                    ("to", s(&to)),
+                    ("weight", num(a.weight as usize)),
+                    ("how", s("arc")),
+                    ("flow", s(reg.semantics.flow(&rel))),
+                ]));
+            }
+        }
+    }
+    Json::Arr(out)
 }
 
 /// E620: the pages of chain parts that read `label`, outright or through
@@ -1793,7 +2061,7 @@ enum Check {
 /// change, and every chain part that reads one; refused if a part they
 /// change no longer fits its kind (unless they empty its folder).
 fn checks(
-    l: &Live,
+    l: &mut Live,
     reg: &Registry,
     ix: &Index,
     old: &[Part],
@@ -1831,6 +2099,11 @@ fn checks(
     let new = reg.parts(&labels);
     if let [p] = new.as_slice()
         && p.prefix.is_empty()
+        && !has_free(ix, &reg.kinds[p.kind])
+        && !g.labels().iter().any(|x| {
+            g.get(x)
+                .is_some_and(|n| n.edges.iter().any(|e| !reg.kinds[p.kind].owns(&e.label)))
+        })
     {
         return Ok(vec![Check::Whole(reg.kinds[p.kind].clone())]);
     }
@@ -1871,6 +2144,7 @@ fn checks(
     let none = BTreeMap::new();
     let before = Over::new(ix, &none);
     let mut out = Vec::new();
+    let (mut settled, mut was_settled) = (HashMap::new(), HashMap::new());
     for i in run {
         let p = &new[i];
         let kind = reg.kinds[p.kind].clone();
@@ -1882,11 +2156,17 @@ fn checks(
             ));
         }
         let was = old.iter().any(|o| o.prefix == p.prefix && o.kind == p.kind);
-        let new_nodes = part_nodes(&g, &p.prefix, draw)
-            .map_err(|e| (400, format!("{}: {e}; nothing changed", p.prefix)))?;
-        let old_nodes = (draw && was)
-            .then(|| part_nodes(&before, &p.prefix, true).ok())
+        let fail = |e: String| (400, format!("{}: {e}; nothing changed", p.prefix));
+        let mut new_nodes = part_nodes(&g, &p.prefix, &kind, draw).map_err(fail)?;
+        let mut old_nodes = (draw && was)
+            .then(|| part_nodes(&before, &p.prefix, &kind, true).ok())
             .flatten();
+        if draw {
+            net_inputs(l, reg, &g, &new, &mut new_nodes, &mut settled).map_err(fail)?;
+            if let Some(o) = &mut old_nodes {
+                net_inputs(l, reg, &before, old, o, &mut was_settled).map_err(fail)?;
+            }
+        }
         out.push(Check::Part {
             prefix: p.prefix.clone(),
             kind,
@@ -1895,6 +2175,47 @@ fn checks(
         });
     }
     Ok(out)
+}
+
+/// E623: a chain part's inputs from a net part (`src/^LABEL` nodes) read
+/// what the net settles to, as a run of the graph reads them: a place
+/// as its tokens. Each net is settled once (`cache`, by its prefix).
+fn net_inputs(
+    l: &mut Live,
+    reg: &Registry,
+    g: &Over,
+    parts: &[Part],
+    nodes: &mut [Node],
+    cache: &mut HashMap<String, HashMap<String, Id>>,
+) -> Result<(), String> {
+    let src = format!("{}^", ikam_kernel::artifacts::SRC);
+    for n in nodes {
+        let Some(t) = n.label.strip_prefix(src.as_str()) else {
+            continue;
+        };
+        let i = parts.partition_point(|p| p.prefix.as_str() <= t);
+        let Some(p) = i
+            .checked_sub(1)
+            .map(|i| &parts[i])
+            .filter(|p| t.starts_with(p.prefix.as_str()))
+        else {
+            continue;
+        };
+        let kind = &reg.kinds[p.kind];
+        if !matches!(kind.check.as_str(), "net" | "net_graph") {
+            continue;
+        }
+        if !cache.contains_key(&p.prefix) {
+            let part = part_nodes(g, &p.prefix, kind, false)?;
+            let vals = crate::flow::settled(l, kind, part, reg.flow.fires)
+                .map_err(|e| format!("reads {t}, in {}, which {e}", p.prefix))?;
+            cache.insert(p.prefix.clone(), vals);
+        }
+        if let Some(v) = cache[&p.prefix].get(&t[p.prefix.len()..]) {
+            n.target = Target::Content(Arg::Whole(*v));
+        }
+    }
+    Ok(())
 }
 
 fn apply_op(l: &mut Live, d: &mut Draft, op: &Json) -> Result<(), String> {
@@ -2317,22 +2638,31 @@ mod tests {
             .get("edges")
             .unwrap()
             .encode();
-        assert_eq!(
-            edges,
-            r#"[{"label":"a0","to":"n4"},{"label":"a1","to":"n1"},{"label":"a2","to":"n2"}]"#
-        );
+        let order: Vec<String> = jsonfmt::parse(&edges)
+            .unwrap()
+            .as_arr()
+            .iter()
+            .map(|e| {
+                let f = |k: &str| e.get(k).and_then(Json::as_str).unwrap_or("").to_string();
+                format!("{} {}", f("label"), f("to"))
+            })
+            .collect();
+        assert_eq!(order, ["a0 n4", "a1 n1", "a2 n2"]);
         post(
             &lv,
             r#"{"path":"ops.graph","ops":[{"op":"disconnect","node":"n3","to":"n1"}]}"#,
         );
-        let edges = json(&lv, "node?path=ops.graph&label=n3")
+        let order: Vec<String> = json(&lv, "node?path=ops.graph&label=n3")
             .get("edges")
             .unwrap()
-            .encode();
-        assert_eq!(
-            edges,
-            r#"[{"label":"a0","to":"n4"},{"label":"a1","to":"n2"}]"#
-        );
+            .as_arr()
+            .iter()
+            .map(|e| {
+                let f = |k: &str| e.get(k).and_then(Json::as_str).unwrap_or("").to_string();
+                format!("{} {}", f("label"), f("to"))
+            })
+            .collect();
+        assert_eq!(order, ["a0 n4", "a1 n2"]);
         // A label outside the kind's roles would make it another kind.
         let (code, text) = call(
             &lv,
@@ -2492,6 +2822,16 @@ mod tests {
             String::from_utf8(l.read(&id).unwrap().to_vec()).unwrap()
         };
         assert_eq!(file(&lv, "out/total.txt"), "246");
+        // E623: a chain that reads a net's place is checked on what the
+        // place settles to, as a run of the graph reads it: `go` fires,
+        // so `b` holds one token.
+        post(
+            &lv,
+            r#"{"path":"m.graph","ops":[
+              {"op":"set","node":"report/op/ready","text":"sum\ncol=count\n","inputs":["orders/p/b"]},
+              {"op":"set","node":"report/out/ready","text":"out/ready.txt","inputs":["report/op/ready"]}]}"#,
+        );
+        assert_eq!(file(&lv, "out/ready.txt"), "1");
         let v = json(&lv, "view?path=m.graph");
         assert_eq!(v.get("kind").and_then(Json::as_str), Some("mixed"));
         let parts: Vec<String> = v
@@ -2583,6 +2923,78 @@ mod tests {
             "report/",
         );
         assert_eq!(file(&lv, "out/total.txt"), "281");
+        // E621: every node and edge reads as a semantic link. A net's place
+        // may link to anything: the link is free, so the net still reads,
+        // and it is drawn with the relation it stands for.
+        post(
+            &lv,
+            r#"{"path":"m.graph","ops":[{"op":"connect","node":"orders/p/a","to":"notes/why.md","edge":"evidence"},{"op":"connect","node":"report/op/total","to":"notes/why.md","edge":"describes"}]}"#,
+        );
+        assert_eq!(file(&lv, "out/total.txt"), "281");
+        let v = json(&lv, "view?path=m.graph");
+        let rels: Vec<String> = v
+            .get("links")
+            .unwrap()
+            .as_arr()
+            .iter()
+            .map(|e| {
+                let f = |k: &str| e.get(k).and_then(Json::as_str).unwrap_or("").to_string();
+                format!("{} {} {}", f("from"), f("rel"), f("to"))
+            })
+            .collect();
+        for want in [
+            "n:orders/t/go consumes n:orders/p/a",
+            "n:orders/p/b produced_by n:orders/t/go",
+            "n:report/op/total reads n:data/sales.csv",
+            "n:orders/p/a evidence n:notes/why.md",
+        ] {
+            assert!(rels.contains(&want.to_string()), "{want}: {rels:?}");
+        }
+        let a = json(&lv, "node?path=m.graph&label=orders/p/a");
+        assert_eq!(f(&a, "type").as_deref(), Some("place"));
+        let sem = a.get("semantics").unwrap().encode();
+        assert!(sem.contains(r#""rel":"part_of","to":"orders/""#), "{sem}");
+        assert!(
+            sem.contains(r#""rel":"consumes","from":"orders/t/go","to":"orders/p/a""#),
+            "{sem}"
+        );
+        let edges = a.get("edges").unwrap().encode();
+        assert!(
+            edges.contains(r#""rel":"then","flow":"none","own":true"#),
+            "{edges}"
+        );
+        assert!(
+            edges.contains(r#""rel":"evidence","flow":"watch","own":false"#),
+            "{edges}"
+        );
+        let t = json(&lv, "node?path=m.graph&label=report/op/total");
+        assert_eq!(f(&t, "type").as_deref(), Some("operation"));
+        assert!(
+            t.get("edges")
+                .unwrap()
+                .encode()
+                .contains(r#""rel":"reads","flow":"bind","own":true"#)
+        );
+        let d = json(&lv, "node?path=m.graph&label=data/sales.csv");
+        assert_eq!(f(&d, "type").as_deref(), Some("csv"));
+        assert!(
+            d.get("semantics")
+                .unwrap()
+                .encode()
+                .contains(r#""rel":"part_of","to":"data/""#)
+        );
+        assert!(
+            d.get("readers")
+                .unwrap()
+                .encode()
+                .contains(r#""rel":"reads""#)
+        );
+        // The net's own links still keep its rules.
+        refused(
+            r#"{"path":"m.graph","ops":[{"op":"disconnect","node":"orders/p/a","to":"orders/p/b","edge":"next p/b"}]}"#,
+            400,
+            "orders/ would not read as a net",
+        );
         lv.lock().unwrap().render_tools = false;
         refused(
             r#"{"path":"m.graph","ops":[{"op":"set","node":"data/sales.csv","text":"Site,Q3\nNorth,1\n"}]}"#,

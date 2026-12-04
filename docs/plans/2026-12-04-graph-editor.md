@@ -1,6 +1,6 @@
-# Graph editor for every artifact and fragment (E616 to E619)
+# Graph editor for every artifact and fragment (E616 to E623)
 
-Status: E616 to E619 built on exp/616-graph-editor, off by default (the studio's graph view: `ikam live --studio`, or `studio NAME` in an `ikam host` config). The rest of this plan is not built.
+Status: E616 to E623 built on exp/616-graph-editor, off by default (the studio's graph view: `ikam live --studio`, or `studio NAME` in an `ikam host` config; running a graph as one computation also needs `studio.flow.on`). The rest of this plan is not built.
 
 ## Why
 
@@ -41,6 +41,39 @@ Every artifact and fragment in the store is either a graph (a `put_graph` tree o
 
 Nothing about a type is in the code except the checks and the viewers they name. A project adds a kind (the demo adds `flow`) or a lens, or drops one with `off: true`, without a build.
 
+## One graph, many types (E620 to E623)
+
+The owner, on the first version of this plan:
+
+- "What do you mean “graph kinds”?"
+- "Graphs are mixed-type, though"
+- "And everything should have some type of semantic link, even if it’s not explicitly called that in the graph. Semantics is like a general term. A mixed-type graph should be able to be packed efficiently and made into an efficient computational graph in the monadic sense"
+- "Semantics is essentially the compression mechanism. Most compression algorithms seem to have one fixed way of breaking things down, but we should have the option to do many and ad-hoc including re-evaluating or inventing new ones"
+
+In E616 to E619 a "kind" described a whole graph: a graph was a net, or a chain, or plain. That was the wrong unit. A graph holds many types at once, so a kind now describes a **part** of a graph, and everything else follows from that.
+
+1. **Parts (E620).** A part is a label folder whose labels fit a kind: `orders/` holding `net`, `p/…` and `t/…` is a net, `report/` holding `op/…` and `out/…` is a chain, `claims/` holding `c/…` is semantic links. Kinds are tried by rank, a folder is taken whole, and parts are never nested; nodes in no part read as the fallback kind. An edit runs the check of every part it touches (a net must still read as a net, a chain must still draw), and a chain that reads a node outside its part reads it as `src/^LABEL`. A graph that is one part behaves as before.
+2. **A meaning on every node and edge (E621).** Nothing is left without a semantic link, whether or not the graph names one. Every node is `part_of` its part. Each edge's relation comes from its part's kind (a chain's `in/000` is `reads`, a net's order edges are `then` and `has`, and its arcs read as `consumes` and `produced_by` between a place and a transition), and an edge whose label the part's kind does not own is a free link that keeps its own name. `studio.semantics` in YAML sorts relations into two groups that the computation uses: `bind` (`reads`, `consumes`, `produced_by`: the target is an input) and `watch` (`evidence`, `depends`, `stated_in`, `describes`: the source goes stale when the target changes). The editor shows each node's meanings in a "Means" section, and each edge as its label and relation.
+3. **Many ways to break a graph down (E622).** A decomposition is a list of rules in YAML (`studio.decompose`), each cutting the groups the ones before made: `whole`, `node`, `part`, `type`, `ext`, `folder[:N]`, `component[:REL|REL]` (nodes joined by those relations), or `store` (as the store keeps a graph today), with `max` bytes a group, `cut: ir` (fragments split into line templates and cells first) and a zstd `level`. Any number sit side by side; each is scored on packed bytes, bytes repacked for one edit, and bytes unpacked to read one part; `choose` picks one by name or `auto` takes the best by `weights`. A new way of breaking things down is a new YAML entry, and every one is checked to unpack to the graph byte for byte. The editor's "Compare ways to pack this graph" shows the scores.
+4. **The graph as one computation (E623).** A mixed graph lowers to steps, one per part: a chain is drawn, a net fires its pure transitions until none is enabled, anything else is a value. A `bind` link to another part's node makes that part an input and passes its value along: a chain that reads a net's place reads its tokens as a table (`token,count`), both when the graph runs and when the chain is checked on a write. Steps run in dependency order; a failure stops only the steps that depend on it. What a step does to the world is returned as data, not done: `fired`, `waits` (a transition that needs a command, an agent or a person), `drew`, `stale` (a `watch` link whose target changed), `failed`, `skipped`. Each step is keyed by its nodes and inputs, so a run after an edit keeps every step whose part and inputs are unchanged and redraws a chain from its last drawing. This is the monadic sense: composable steps with their effects carried through as values. `studio.flow` (`on`, `fires`, `memo`) sets it; off, the plan is shown and not run. The editor's "Run the graph as one computation" shows the steps, what values came to, and the effects.
+
+Measured on a made-up mixed graph of 18,000 nodes (100 nets, 2,000 tables, 100 chains each reading a table and a net's place, 10,000 claims, 5,000 notes; about 996 KB as they are), release build, 4-core cloud container:
+
+| decomposition | groups | packed | repacked for one edit | unpacked to read one part |
+|---|---|---|---|---|
+| `store` (as the store keeps it today) | 17,241 | 1,431 KB | 4.0 KB | 11.8 KB |
+| `parts` (each part alone: the single-type baseline) | 203 | 108 KB | 26.0 KB | 0.5 KB |
+| `types` (one group a type of fragment) | 8 | 70 KB | 26.2 KB | 6.3 KB |
+| `types_ir` | 8 | 68 KB | 24.6 KB | 7.1 KB |
+| `types_64k` (64 KB at most a group) | 21 | 192 KB | 11.3 KB | 6.9 KB |
+| `parts_types` | 503 | 131 KB | 26.0 KB | 0.6 KB |
+| `linked` (nodes joined by links) | 2,100 | 505 KB | 0.3 KB | 5.6 KB |
+| `whole` | 1 | 65 KB | 65 KB | 65 KB |
+
+No one decomposition wins on all three: `whole` and `types` pack smallest, `linked` repacks least on an edit, `parts` reads one part cheapest. That is why the choice is a setting and the scores are shown.
+
+As one computation, the same graph lowered in 12 to 18 ms to 203 steps and 15,000 watches; the first run took 0.5 to 0.6 s. After one edit to one table, running every part again on its own (the single-type baseline) took 26 to 33 ms and marked nothing stale; the flow took 6 to 9 ms, ran 2 of the 203 steps, kept 201, and marked the 55 claims and notes that rest on what changed as stale.
+
 ## Decisions by type
 
 "Arrows" is what the diagram draws. "Edit" is what a person can change in place. "Built" means in E616 to E619; everything else in this table is the plan.
@@ -72,12 +105,13 @@ What changes for creation and rendering, beyond how things look:
 - **Rendering stays a kind's `write`.** `render` draws a chain's pages again after each write (about 3.5 ms on E615's demo). The same field can name other follow-ups later: rebuild a view, re-run a compute step through its lineage (E429), re-embed changed fragments. Each would be an option, off unless a kind names it.
 - **Arrows can come from meaning, not storage.** `links` already lets a net be drawn by its arcs instead of the edges that only keep its order. The same switch, with new values, draws claims over fragments and a spec's arrows to the files it names.
 
-## What is built (E616 to E619)
+## What is built (E616 to E623)
 
 - **E616, the server.** `/api/studio/view` returns a graph grouped by label (`split`), each group cut into at most `fan` boxes, the whole capped at `items` boxes and `edges` edges, with groups opened on request (`open`) or closed (`shut`). `node` returns one fragment with its lens and its readers. `find` searches labels and text. `changes` lists what changed since a version. `batch` writes, as above. The index of a graph is cached and, after an edit, patched from a pruned diff of the two versions rather than rebuilt.
 - **E617, pruned diffs.** The diff skips the chunks two versions share, so a view after an edit costs about the same as before it.
 - **E618, the client** (`studio/graph.js`, `studio/graph.css`, built into the binary, no outside loads). Boxes in columns by depth, wrapping into bands so a long chain reads in lines; groups shown as stacks with a count; a small graph opens fully by itself and any group closes again from a chip; the minimap appears only when the graph is bigger than the screen; on a dense graph only the chosen box's edges are drawn strongly; a side panel with the fragment in its lens, its readers, its edges, and the groups it is in. Editing: add (N, double-click, or let go of a wire on the canvas), connect by dragging from a box's port, put a node on a wire, remove (with or without the edges that read it), remove and reconnect its readers, rename, copy and paste, move, reorder inputs, undo and redo, and every command in one list (Tab, Ctrl+K).
 - **E619, kinds and lenses as YAML.** As above, with `open_below`, `rows`, `wrap` and `readable` for the layout and `links` for where arrows come from.
+- **E620 to E623, one graph of many types.** As in the section above. The demo adds `mixed/q3.graph`: the orders net, a table, a chain summing the table and the net's `paid` place, specs, claims and a note, run in the editor (`experiments/graph-editor`).
 
 Measured, release build, 4-core cloud container, through the server's own handler (no network):
 
@@ -104,10 +138,18 @@ In the browser, on the demo's 20,000-node corpus over loopback, a view answered 
 7. **Checks for kinds that have none** (semantic definitions, plain graphs), and whether a missing check should block writes or only warn.
 8. **Editing inside nested graphs.** Opening a graph inside a graph is read only now.
 9. **Bundled edges for dense graphs.** A citation-style graph still tangles when opened wide; bundling edges that run together would calm it, at some cost in drawing time.
+10. **How a part is marked.** Now a part is a label folder that fits a kind. The other way is an explicit pin (a node that says "this folder is a net"), which costs a node and is never guessed wrong. Parts are never nested now; a net inside a chain's folder would need nesting.
+11. **How a part reads outside itself.** A chain names an outside node as `src/^LABEL`. Edges whose label a part's kind does not own are kept as free links with their own name; the other way is to refuse them.
+12. **Which decomposition to use, and whether to store graphs by it.** The store keeps a graph as `store` does, which for many small fragments is larger than the fragments themselves (1.43 MB for 996 KB above). Storing by a chosen decomposition (for example `types` for size, `linked` for edits) would change the store's format, so it waits on the owner.
+13. **How a net runs inside a graph.** Now only pure, uncoloured transitions fire, the first enabled by name each time, up to `fires`; a place is read by a chain as a table of tokens. Other schedulers (random, by priority) and reading colours are options not built.
+14. **Turning the computation on.** `studio.flow.on` is off by default; the demo turns it on in its own YAML.
 
 ## Next
 
 - The planned kinds and checks above, one experiment each: `embedder`, `log`, claims as `links`, spec parse checks, read-only derived results.
+- Draw a mixed graph's parts as regions on the board, so a net and a chain in one graph are seen as two things.
+- Run a `cmd` or `agent` transition that waits, on the owner's yes, as a further effect.
+- Score decompositions on real stores, not only made-up graphs, and add ones invented from what the scores show.
 - The image lens showing the picture.
 - `project` reads every graph's nodes to list them; it should read only the heads.
 - Measured editing tasks, scored with the keystroke-level model (insert, rewire, group, find), not only timings.

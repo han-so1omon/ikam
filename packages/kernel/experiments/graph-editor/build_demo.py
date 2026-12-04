@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""E616-E619 demo: graphs of several kinds, made through the graph editor's
+"""E616-E623 demo: graphs of several kinds, made through the graph editor's
 own batch call (POST /api/studio/batch) on a running `ikam live --studio`.
 
-    python3 -I build_demo.py PORT [NODES] [knowledge,flow,net,corpus]
+    python3 -I build_demo.py PORT [NODES] [knowledge,flow,net,corpus,mixed]
 
 Makes, with made-up content:
 - knowledge/links.graph: fragments (text, a table, a page, a spec, JSON,
@@ -14,6 +14,12 @@ Makes, with made-up content:
   the net kind, checked to still read as a net after every edit.
 - corpus/big.graph: NODES paragraphs (20000 if not given) in volumes, each
   reading the one before and citing another: a large plain graph.
+- mixed/q3.graph (E620-E623): one graph of many types. The orders net
+  under orders/, a table under data/, a render chain under report/ that
+  sums the table's Q3 column and the tokens in the net's `paid` place,
+  specs, claims resting on the data and on the chain's outputs, and a
+  note reading one output. Each folder is a part of its own kind, and the
+  graph runs as one computation (`flow`).
 """
 import json
 import os
@@ -76,18 +82,36 @@ def flow():
     ]
 
 
-def net():
+def net(prefix=""):
     lines = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo", "nets", "orders.net")).read().splitlines()
     places = [l.split()[1] for l in lines if l.startswith("place ")]
     trans = [l.split()[1] for l in lines if l.startswith("transition ")]
     text = {("p/" + l.split()[1] if l.startswith("place") else "t/" + l.split()[1]): l + "\n"
             for l in lines[1:]}
-    ops = [node("net", lines[0] + "\n", [(f"place p/{places[0]}", f"p/{places[0]}"), (f"transition t/{trans[0]}", f"t/{trans[0]}")])]
+    ops = [node(prefix + "net", lines[0] + "\n", [(f"place p/{places[0]}", f"{prefix}p/{places[0]}"),
+                                                (f"transition t/{trans[0]}", f"{prefix}t/{trans[0]}")])]
     for kind, names in (("p", places), ("t", trans)):
         for i, n in enumerate(names):
-            nxt = [(f"next {kind}/{names[i + 1]}", f"{kind}/{names[i + 1]}")] if i + 1 < len(names) else []
-            ops.append(node(f"{kind}/{n}", text[f"{kind}/{n}"], nxt))
+            nxt = [(f"next {kind}/{names[i + 1]}", f"{prefix}{kind}/{names[i + 1]}")] if i + 1 < len(names) else []
+            ops.append(node(f"{prefix}{kind}/{n}", text[f"{kind}/{n}"], nxt))
     return ops
+
+
+def mixed():
+    return net("orders/") + [
+        node("data/sales.csv", "site,Q2,Q3\nnorth,140,165\nharbour,95,110\nhill,72,81\n"),
+        node("report/op/total", "sum\ncol=Q3\n", [("in/000", "data/sales.csv")]),
+        node("report/out/total", "out/total.txt", [("in/000", "report/op/total")]),
+        node("report/op/paid", "sum\ncol=count\n", [("in/000", "orders/p/paid")]),
+        node("report/out/paid", "out/paid.txt", [("in/000", "report/op/paid")]),
+        node("specs/report.yaml", "report:\n  col: Q3\n  out: out/total.txt\n"),
+        node("specs/limits.json", '{"bikes_per_site": 200}\n'),
+        node("claims/c/q3", "Every site rented more bikes in Q3 than in Q2.\n", [("evidence", "data/sales.csv")]),
+        node("claims/c/total", "The three sites rented 356 bikes in Q3.\n",
+             [("depends", "report/out/total"), ("stated_in", "notes/summary.md")]),
+        node("claims/c/paid", "Every new order has been paid.\n", [("depends", "report/out/paid")]),
+        node("notes/summary.md", "# Q3\n\nThe total is in the report.\n", [("reads", "report/out/total"), ("describes", "specs/report.yaml")]),
+    ]
 
 
 def corpus():
@@ -106,6 +130,7 @@ def corpus():
 
 ONLY = sys.argv[3].split(",") if len(sys.argv) > 3 else None
 for name, path, make in (("knowledge", "knowledge/links.graph", knowledge), ("flow", "flows/intake.graph", flow),
-                         ("net", "nets/orders.graph", net), ("corpus", "corpus/big.graph", corpus)):
+                         ("net", "nets/orders.graph", net), ("corpus", "corpus/big.graph", corpus),
+                         ("mixed", "mixed/q3.graph", mixed)):
     if not ONLY or name in ONLY:
         batch(path, make())

@@ -798,7 +798,7 @@
     function edgePanel() {
       const l = E.edge, net = arcsOf(nameOf(l.from));
       return h('div', { class: 'ge-pad' },
-        h('div', { class: 'ge-kicker' }, l.n > 1 ? count(l.n, 'edge') : 'Edge ' + (l.label || '')),
+        h('div', { class: 'ge-kicker' }, (l.n > 1 ? count(l.n, 'edge') : 'Edge ' + (l.label || '')) + (l.rel && l.rel !== l.label ? ' · ' + l.rel : '')),
         h('h3', null, net ? nameOf(l.to) + ' → ' + nameOf(l.from) : nameOf(l.from) + ' reads ' + nameOf(l.to)),
         net && l.n === 1 && E.write && !E.root ? h('div', { class: 'ge-row' },
           h('button', { class: 'ge-btn danger', onclick: () => arc(nameOf(l.from), nameOf(l.to), false).then(() => { E.edge = null; renderSide(); }) }, 'Take the arc away')) : null,
@@ -823,7 +823,7 @@
       const ro = !E.write || !!E.root || lens.edit === 'none' || d.cut || d.hex != null;
       const name = h('h3', { class: 'ge-name', title: 'F2 to rename' }, d.label);
       const head = h('div', { class: 'ge-pad ge-head' },
-        h('div', { class: 'ge-kicker' }, h('span', { class: 'ge-dot', style: { background: colour(d.role) } }), (d.role || 'node') + ' · ' + lens.name + ' lens' + (d.bytes != null ? ' · ' + fmtSize(d.bytes) : '')),
+        h('div', { class: 'ge-kicker' }, h('span', { class: 'ge-dot', style: { background: colour(d.role) } }), (d.type || d.role || 'node') + ' · ' + lens.name + ' lens' + (d.bytes != null ? ' · ' + fmtSize(d.bytes) : '')),
         name,
         h('div', { class: 'ge-row' },
           d.target && d.target.type === 'graph' ? h('button', { class: 'ge-btn primary', onclick: () => into(d.label, d.target) }, 'Open this graph') : null,
@@ -833,7 +833,7 @@
       return h('div', { class: 'ge-node' }, head,
         sec('Fragment', lensView(d, lens, ro)),
         arcsOf(d.label) ? arcsSec(d) : null,
-        edgesSec(d), arcsOf(d.label) ? null : readersSec(d),
+        edgesSec(d), arcsOf(d.label) ? null : readersSec(d), meansSec(d),
         d.reach ? sec('Pages that read it', h('ul', { class: 'ge-list' }, d.reach.map((p) => h('li', null, p)))) : null,
         groupsOf(d.label).length ? sec('In', h('div', { class: 'ge-row' }, groupsOf(d.label).map((g) => h('button', { class: 'ge-chip link', title: 'Close this group', onclick: () => shut(g) }, g, ' ×')))) : null,
         d.file ? sec('Loaded from', h('div', { class: 'mono' }, d.file + (d.select && d.select !== 'whole' ? ' · ' + d.select : ''))) : null);
@@ -937,7 +937,7 @@
         const i = ord.indexOf(e);
         const can = E.write && !E.root;
         return h('li', { class: 'ge-edgerow' },
-          h('span', { class: 'ge-elabel' }, e.label),
+          h('span', { class: 'ge-elabel', title: e.own === false ? 'A free link: the part\'s check does not read it' : (e.flow && e.flow !== 'none' ? e.rel + ' ' + e.flow + 's' : '') }, relText(e)),
           e.to ? h('button', { class: 'ge-link', onclick: () => goTo(e.to) }, e.to) : h('span', { class: 'ge-warn' }, 'no node (' + e.key.slice(0, 8) + ')'),
           can && i > 0 ? h('button', { class: 'ge-mini-btn', title: 'Earlier', onclick: () => reorder(i, i - 1) }, '↑') : null,
           can && i >= 0 && i < ord.length - 1 ? h('button', { class: 'ge-mini-btn', title: 'Later', onclick: () => reorder(i, i + 1) }, '↓') : null,
@@ -946,6 +946,73 @@
       const add = E.write && !E.root ? h('button', { class: 'ge-btn', onclick: () => openPalette('input', { reader: d.label }) }, 'Add an input') : null;
       if (arcsOf(d.label)) return sec('Stored order (' + d.edges.length + ')', h('p', { class: 'muted' }, "A net's arrows are its transitions' arcs. These edges only keep the order it is stored in."), h('ul', { class: 'ge-list' }, rows));
       return sec('Reads (' + d.edges.length + ')', d.edges.length ? h('ul', { class: 'ge-list' }, rows) : h('p', { class: 'muted' }, 'Nothing: it is a source.'), add);
+    }
+    // E621: an edge as its label and the relation it stands for.
+    function relText(e) {
+      const r = e.rel && e.rel !== e.label && e.rel !== e.label.split(/[ /]/)[0] ? e.label + ' · ' + e.rel : e.label;
+      return e.own === false ? r + ' (link)' : r;
+    }
+    // E621: what the node means beyond its stored edges: its part, and a
+    // net's arcs read as relations.
+    function meansSec(d) {
+      const rows = (d.semantics || []).map((m) => h('li', { class: 'ge-edgerow' },
+        h('span', { class: 'ge-elabel' }, m.rel + (m.flow && m.flow !== 'none' ? ' · ' + m.flow : '')),
+        m.how === 'arc' ? [h('button', { class: 'ge-link', onclick: () => goTo(m.from) }, m.from === d.label ? 'this' : m.from), ' → ', h('button', { class: 'ge-link', onclick: () => goTo(m.to) }, m.to === d.label ? 'this' : m.to)]
+          : h('span', { class: 'mono' }, m.to || '(the top)')));
+      return rows.length ? sec('Means', h('ul', { class: 'ge-list' }, rows)) : null;
+    }
+    // ---------- E623 and E622: the graph run as one computation, and the
+    // ways it can be packed ----------
+    async function showFlow() {
+      try { side.replaceChildren(flowPanel(await call('flow'))); } catch (e) { toast(e.message, '', true); }
+    }
+    function flowPanel(f) {
+      const run = f.run;
+      const how = new Map(run ? run.steps.map((o) => [o.name, o]) : []);
+      const cls = { ran: 'ok', failed: 'bad', skipped: 'muted', kept: 'muted' };
+      const rows = f.steps.map((st) => {
+        const o = how.get(st.name);
+        const binds = st.binds.map((b) => b || '(top)').join(', ');
+        return h('tr', null, h('td', null, h('div', null, st.name || '(top)'), h('div', { class: 'muted small' }, count(st.nodes, 'node'))),
+          h('td', null, h('div', null, st.does + (st.kind ? ' · ' + st.kind : '')), binds ? h('div', { class: 'muted small' }, 'reads ' + binds) : null),
+          run ? h('td', { class: o ? cls[o.how] : 'muted' }, o ? o.how : '') : null);
+      });
+      const said = run ? Object.entries(run.counts).filter(([, n]) => n).map(([k, n]) => n + ' ' + k).join(', ') : '';
+      return h('div', { class: 'ge-pad' },
+        h('div', { class: 'ge-kicker' }, 'The graph as one computation'),
+        h('h3', null, count(f.steps.length, 'step') + ', ' + count(f.watches, 'watch', 'watches')),
+        h('p', { class: 'muted' }, run ? 'Ran in ' + run.ms + ' ms: ' + said + '. A step whose nodes and inputs are as they were is kept.'
+          : 'Lowered, not run: the project\'s studio spec runs it with studio.flow.on.'),
+        h('div', { class: 'ge-gridwrap' }, h('table', { class: 'ge-grid' }, h('tr', null, ['Step', 'Does', run ? 'Last run' : null].filter(Boolean).map((t) => h('th', null, t))), rows)),
+        run && run.came_to && run.came_to.length ? sec('What it came to', h('ul', { class: 'ge-list' }, run.came_to.map((c) => h('li', null,
+          h('button', { class: 'ge-link', onclick: () => goTo(c.node) }, c.node),
+          c.text === 'token,count\n' ? h('span', { class: 'muted' }, ' no tokens') : h('pre', { class: 'ge-came' }, c.text))))) : null,
+        run ? sec('Effects (' + (run.effects.length + run.more) + ')', run.effects.length ? h('ul', { class: 'ge-list' }, run.effects.map(effectLine)) : h('p', { class: 'muted' }, 'None: nothing changed since the last run.')) : null,
+        run ? h('div', { class: 'ge-row' }, h('button', { class: 'ge-btn primary', onclick: showFlow }, 'Run again')) : null);
+    }
+    function effectLine(e) {
+      const go = (l) => h('button', { class: 'ge-link', onclick: () => goTo(l) }, l);
+      const at = (st) => st || '(top)';
+      if (e.effect === 'fired') return h('li', null, at(e.step) + ' fired ' + e.transition + ' ' + (e.times === 1 ? 'once' : e.times + ' times'));
+      if (e.effect === 'waits') return h('li', null, at(e.step) + ' ' + e.transition + ' is enabled and waits on ' + e.who);
+      if (e.effect === 'drew') return h('li', null, at(e.step) + ' drawn: ' + e.ran + ' ran, ' + e.reused + ' reused');
+      if (e.effect === 'stale') return h('li', { class: 'ge-line' }, go(e.node), ' is stale: ', go(e.on), ' changed (' + e.rel + ')');
+      if (e.effect === 'failed') return h('li', { class: 'bad' }, at(e.step) + ' failed: ' + e.why);
+      if (e.effect === 'skipped') return h('li', { class: 'muted' }, at(e.step) + ' skipped: ' + at(e.after) + ' failed');
+      return h('li', null, JSON.stringify(e));
+    }
+    async function showPacking() {
+      try { side.replaceChildren(packPanel(await call('decompose'))); } catch (e) { toast(e.message, '', true); }
+    }
+    function packPanel(d) {
+      const rows = d.scores.map((x) => h('tr', null, h('td', null, x.name + (x.name === d.use ? ' (in use)' : '')), h('td', null, String(x.groups)),
+        h('td', null, fmtSize(x.packed)), h('td', null, fmtSize(Math.round(x.edit))), h('td', null, fmtSize(Math.round(x.read)))));
+      return h('div', { class: 'ge-pad' },
+        h('div', { class: 'ge-kicker' }, 'Ways to pack this graph'),
+        h('h3', null, count(d.scores.length, 'decomposition')),
+        h('p', { class: 'muted' }, count(d.nodes, 'node') + ', ' + fmtSize(d.scores.length ? d.scores[0].raw : 0) + ' as they are. Packed: every group compressed. Edit: repacked when one node changes, on average. Read: unpacked to load one part. studio.decompose sets them and picks the one in use'
+          + (d.round_trip === true ? ', which unpacks to the graph byte for byte.' : '.')),
+        h('div', { class: 'ge-gridwrap' }, h('table', { class: 'ge-grid' }, h('tr', null, ['Decomposition', 'Groups', 'Packed', 'Edit', 'Read'].map((t) => h('th', null, t))), rows)));
     }
     // A net node's arcs, from the arrows drawn: what flows in, what flows out.
     function arcsSec(d) {
@@ -963,7 +1030,7 @@
     }
     function readersSec(d) {
       if (!d.readers_total) return sec('Read by', h('p', { class: 'muted' }, 'Nothing reads it.'));
-      return sec('Read by (' + d.readers_total + ')', h('ul', { class: 'ge-list' }, d.readers.map((r) => h('li', null, h('button', { class: 'ge-link', onclick: () => goTo(r.node) }, r.node), h('span', { class: 'muted' }, ' · ' + r.edge))),
+      return sec('Read by (' + d.readers_total + ')', h('ul', { class: 'ge-list' }, d.readers.map((r) => h('li', null, h('button', { class: 'ge-link', onclick: () => goTo(r.node) }, r.node), h('span', { class: 'muted' }, ' · ' + (r.rel && r.rel !== r.edge ? r.edge + ' · ' + r.rel : r.edge)))),
         d.readers_total > d.readers.length ? h('li', { class: 'muted' }, '…and ' + (d.readers_total - d.readers.length) + ' more') : null));
     }
 
@@ -988,6 +1055,8 @@
       ['Paste', 'Ctrl+V', paste, () => E.clip],
       ['Put a node on the chosen wire', '', () => openPalette('wire'), () => E.edge && E.edge.n === 1],
       ['Go up a graph', 'Alt+↑', () => up(1), () => E.trail.length],
+      ['Run the graph as one computation', '', showFlow],
+      ['Compare ways to pack this graph', '', showPacking],
     ];
     function openPalette(mode, ctx) {
       ctx = ctx || {};
@@ -1116,7 +1185,7 @@
     const api = {
       E, reload, fit, choose, toggle, shut, arc, goTo, into, up, step, edit, connect, dropWire, removeChosen, rename, moveChosen,
       copyChosen, paste, insertOnWire, bridge, openPalette, closePalette, runPalette, fill, pickEdge, saveText, reorder, zoom, centre,
-      toggleChanges, addNode, layout, paint, renderSide,
+      toggleChanges, addNode, layout, paint, renderSide, showFlow, showPacking,
       ready: (async () => { try { await reload(); fit(); renderSide(); } catch (e) { el.replaceChildren(h('div', { class: 'ge-pad bad' }, 'Could not open ' + E.path + ': ' + e.message)); } })(),
     };
     return api;

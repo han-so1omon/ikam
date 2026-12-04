@@ -122,3 +122,7 @@
 .ge-toast.bad span { color: #fde2df; }
 .ge-toast .ge-btn { height: 26px; }
 @media (max-width: 900px) { .ge-main { grid-template-columns: 1fr; grid-template-rows: 1fr 40vh; } .ge-toast { right: 12px; } }
+.ge-came { margin: 2px 0 6px; padding: 4px 8px; background: var(--sunk); border-radius: 6px; font-size: 12px; white-space: pre-wrap; max-height: 6em; overflow: auto; }
+.ge-side .small { font-size: 12px; margin-top: 1px; }
+.ge-list li.ge-line { display: block; word-break: normal; }
+.ge-list li.ge-line .ge-link { display: inline; padding: 0; }

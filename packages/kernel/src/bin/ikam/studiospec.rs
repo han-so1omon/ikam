@@ -43,6 +43,32 @@ pub struct GraphKind {
     /// edges; `net` or `net_graph`, the arcs of the net it holds (places
     /// under the first role, transitions under the second).
     pub links: String,
+    /// E621: a node's semantic type, by its head or role (`net=net`,
+    /// `p/=place`); a node with none is typed by its role, its extension
+    /// or as a fragment.
+    pub types: Vec<(String, String)>,
+    /// E621: the relation an edge stands for, by the edge label's first
+    /// word (`next=then`, `in=reads`); an edge with none is its first word.
+    pub relations: Vec<(String, String)>,
+    /// E621: the relation of a drawn arc, by its direction (`in`, `out`).
+    pub arcs: Vec<(String, String)>,
+    /// E621: the first words of the edges the kind's check reads; any other
+    /// edge is a free semantic link the check does not see. Empty: every
+    /// edge is the kind's own.
+    pub own: Vec<String>,
+}
+
+/// E621: what relations mean for computing, `studio.semantics.*`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Semantics {
+    /// The relation every node in a part has to its part.
+    pub part: String,
+    /// Relations whose target is an input of their source: a change to
+    /// the target recomputes the source (E623).
+    pub bind: Vec<String>,
+    /// Relations whose target the source rests on: a change to the target
+    /// marks the source stale.
+    pub watch: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +110,11 @@ pub struct Registry {
     pub kinds: Vec<GraphKind>,
     pub lenses: Vec<Lens>,
     pub limits: Limits,
+    pub semantics: Semantics,
+    /// E622: the decompositions to score a graph by, and the one in use.
+    pub decompose: crate::decompose::Spec,
+    /// E623: whether and how a graph is run as one computation.
+    pub flow: crate::flow::Spec,
 }
 
 /// E620: a part of a graph: the labels under the folder `prefix` (""
@@ -131,7 +162,7 @@ pub fn load(l: &mut Live) -> Result<Registry, String> {
     parse(text.as_deref())
 }
 
-fn text(v: &Value) -> Option<String> {
+pub fn text(v: &Value) -> Option<String> {
     match v {
         Value::Word(w) | Value::Str(w) => Some(w.clone()),
         Value::Num(n) => Some(n.to_string()),
@@ -140,7 +171,7 @@ fn text(v: &Value) -> Option<String> {
     }
 }
 
-fn list(key: &str, v: &Value) -> Result<Vec<String>, String> {
+pub fn list(key: &str, v: &Value) -> Result<Vec<String>, String> {
     match v {
         Value::List(vs) => vs
             .iter()
@@ -152,14 +183,46 @@ fn list(key: &str, v: &Value) -> Result<Vec<String>, String> {
     }
 }
 
-fn num(key: &str, v: &Value) -> Result<f64, String> {
+/// A list of `name=value` words.
+pub fn pairs(key: &str, v: &Value) -> Result<Vec<(String, String)>, String> {
+    list(key, v)?
+        .into_iter()
+        .map(|w| match w.split_once('=') {
+            Some((a, b)) if !a.is_empty() && !b.is_empty() => Ok((a.to_string(), b.to_string())),
+            _ => Err(format!("{key}: {w} is not name=value")),
+        })
+        .collect()
+}
+
+fn semantics(all: &BTreeMap<String, Value>) -> Result<Semantics, String> {
+    let lead = "studio.semantics.";
+    let mut s = Semantics {
+        part: "part_of".into(),
+        bind: Vec::new(),
+        watch: Vec::new(),
+    };
+    for (k, v) in all
+        .range(lead.to_string()..)
+        .take_while(|(k, _)| k.starts_with(lead))
+    {
+        match &k[lead.len()..] {
+            "part" => s.part = text(v).ok_or_else(|| format!("{k}: a word"))?,
+            "bind" => s.bind = list(k, v)?,
+            "watch" => s.watch = list(k, v)?,
+            f => return Err(format!("{lead}{f}: not one of part, bind, watch")),
+        }
+    }
+    Ok(s)
+}
+
+pub fn num(key: &str, v: &Value) -> Result<f64, String> {
     match v {
         Value::Num(n) => Ok(*n),
         _ => Err(format!("{key}: a number")),
     }
 }
 
-fn flag(key: &str, v: &Value) -> Result<bool, String> {
+pub fn flag(key: &str, v: &Value) -> Result<bool, String> {
     match v {
         Value::Bool(b) => Ok(*b),
         _ => Err(format!("{key}: true or false")),
@@ -208,6 +271,10 @@ fn kind(name: &str, f: &BTreeMap<String, (String, &Value)>) -> Result<GraphKind,
         write: "graph".into(),
         order: None,
         links: "stored".into(),
+        types: Vec::new(),
+        relations: Vec::new(),
+        arcs: Vec::new(),
+        own: Vec::new(),
     };
     for (field, (key, v)) in f {
         match field.as_str() {
@@ -220,6 +287,10 @@ fn kind(name: &str, f: &BTreeMap<String, (String, &Value)>) -> Result<GraphKind,
             "write" => k.write = one_of(key, v, &WRITES)?,
             "order" => k.order = Some(text(v).ok_or_else(|| format!("{key}: a pattern"))?),
             "links" => k.links = one_of(key, v, &LINKS)?,
+            "types" => k.types = pairs(key, v)?,
+            "relations" => k.relations = pairs(key, v)?,
+            "arcs" => k.arcs = pairs(key, v)?,
+            "own" => k.own = list(key, v)?,
             "off" => {}
             _ => return Err(format!("{key}: not a field of a kind")),
         }
@@ -325,10 +396,14 @@ fn from_entries(all: &BTreeMap<String, Value>) -> Result<Registry, String> {
     if let Some(k) = all.keys().find(|k| {
         !(k.starts_with("studio.kind.")
             || k.starts_with("studio.lens.")
-            || k.starts_with("studio.view."))
+            || k.starts_with("studio.view.")
+            || k.starts_with("studio.semantics.")
+            || k.starts_with(crate::decompose::LEAD)
+            || k.starts_with(crate::flow::LEAD))
     }) {
         return Err(format!(
-            "{k}: a studio spec sets studio.kind, studio.lens and studio.view"
+            "{k}: a studio spec sets studio.kind, studio.lens, studio.view, \
+             studio.semantics, studio.decompose and studio.flow"
         ));
     }
     let mut kinds = Vec::new();
@@ -349,10 +424,59 @@ fn from_entries(all: &BTreeMap<String, Value>) -> Result<Registry, String> {
         kinds,
         lenses,
         limits: limits(all)?,
+        semantics: semantics(all)?,
+        decompose: crate::decompose::load(all)?,
+        flow: crate::flow::load(all)?,
     })
 }
 
+/// An edge label's first word: up to a space or a slash.
+pub fn first_word(label: &str) -> &str {
+    label.split([' ', '/']).next().unwrap_or(label)
+}
+
 impl GraphKind {
+    /// E621: the semantic type of the node labelled `label` (read from its
+    /// part's folder).
+    pub fn type_of(&self, label: &str) -> String {
+        let named = self.types.iter().find(|(k, _)| k == label).or_else(|| {
+            self.role(label)
+                .and_then(|r| self.types.iter().find(|(k, _)| k == r))
+        });
+        if let Some((_, t)) = named {
+            return t.clone();
+        }
+        if let Some(r) = self.role(label) {
+            return r.trim_end_matches('/').to_string();
+        }
+        match label.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() && !ext.contains('/') => ext.to_lowercase(),
+            _ => "fragment".into(),
+        }
+    }
+
+    /// E621: the relation an edge labelled `edge` stands for.
+    pub fn relation(&self, edge: &str) -> String {
+        let w = first_word(edge);
+        self.relations
+            .iter()
+            .find(|(k, _)| k == w)
+            .map_or_else(|| w.to_string(), |(_, r)| r.clone())
+    }
+
+    /// E621: the relation of a drawn arc in direction `dir` (`in`, `out`).
+    pub fn arc_relation(&self, dir: &str) -> String {
+        self.arcs
+            .iter()
+            .find(|(k, _)| k == dir)
+            .map_or_else(|| dir.to_string(), |(_, r)| r.clone())
+    }
+
+    /// E621: whether the kind's check reads an edge labelled `edge`.
+    pub fn owns(&self, edge: &str) -> bool {
+        self.own.is_empty() || self.own.iter().any(|w| w == first_word(edge))
+    }
+
     /// The longest role prefix `label` starts with.
     pub fn role<'a>(&'a self, label: &str) -> Option<&'a str> {
         self.roles
@@ -450,6 +574,20 @@ impl GraphKind {
         (!mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit()))
             .then(|| mid.parse().ok())
             .flatten()
+    }
+}
+
+impl Semantics {
+    /// E621: what a relation means for computing: `bind`, `watch` or
+    /// `none`.
+    pub fn flow(&self, rel: &str) -> &'static str {
+        if self.bind.iter().any(|r| r == rel) {
+            "bind"
+        } else if self.watch.iter().any(|r| r == rel) {
+            "watch"
+        } else {
+            "none"
+        }
     }
 }
 
@@ -554,6 +692,23 @@ mod tests {
         assert_eq!(chain.order_index("reads"), None);
         assert_eq!(r.limits.fan, 48);
         assert_eq!((r.limits.wrap, r.limits.readable), (8, 70));
+        // E621: types, relations and free links, from the YAML.
+        let net = r.kind("net").unwrap();
+        assert_eq!(chain.type_of("op/total"), "operation");
+        assert_eq!(net.type_of("net"), "net");
+        assert_eq!(net.type_of("t/go"), "transition");
+        assert_eq!(r.fallback().type_of("data/sales.csv"), "csv");
+        assert_eq!(r.fallback().type_of("notes/why"), "fragment");
+        assert_eq!(net.relation("next p/b"), "then");
+        assert_eq!(chain.relation("in/003"), "reads");
+        assert_eq!(r.fallback().relation("evidence"), "evidence");
+        assert_eq!(net.arc_relation("out"), "produced_by");
+        assert!(net.owns("place p/a") && !net.owns("evidence"));
+        assert!(r.fallback().owns("anything"));
+        assert_eq!(r.semantics.flow("reads"), "bind");
+        assert_eq!(r.semantics.flow("evidence"), "watch");
+        assert_eq!(r.semantics.flow("then"), "none");
+        assert_eq!(r.semantics.part, "part_of");
     }
 
     #[test]

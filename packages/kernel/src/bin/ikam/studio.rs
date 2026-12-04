@@ -108,7 +108,8 @@ pub fn api(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
             )
         }
         ("GET", "canvas") => canvas(&mut l, req),
-        ("GET", "view" | "node" | "find" | "changes") | ("POST", "batch") => {
+        ("GET", "view" | "node" | "find" | "changes" | "decompose" | "flow")
+        | ("POST", "batch") => {
             return crate::graphed::api(&mut l, name, req);
         }
         ("POST", "graph") => {
