@@ -18,9 +18,10 @@ plans: `docs/experiments/log.md`, E700 to E710.
   ```
 
   The search space and method can come from a spec instead of the command
-  line: `run --spec e700.yaml` reads `e700.yaml`, a `kind: Improve` spec
+  line: `run --spec e700.yaml` reads `e700.yaml`, a `kind: Improve` object
   (the sketch in the research note, E701) with E700's own values; it needs
-  PyYAML. The scorer is PR 218's, so a spec that asks for other objectives,
+  PyYAML. In the plan the object is a node of the graph (E711); until ikam
+  reads config from the graph, the harness reads this file. The scorer is PR 218's, so a spec that asks for other objectives,
   another keep rule or keys the harness does not know is refused.
 
   ```sh

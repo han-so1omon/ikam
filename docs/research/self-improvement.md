@@ -14,7 +14,7 @@ inventing new ones".
 
 This note ranks what was read, says what ikam would take from each, and
 maps them to the four uses. Every mechanism it takes is a config option
-in a spec stored in ikam, not a feature in code (the last section). The
+kept in the graph itself, not a feature in code (the last section). The
 planned experiments are E701 to E710 in `docs/experiments/log.md`; E700 is
 a first measured one.
 
@@ -192,9 +192,10 @@ synonyms (14 to 40 different outcomes of 720 scored); comparing
 decompositions by the groups they make, before packing, is the next step. E702 adds
 invented abstractions under babble's description-length test, E703 search
 structures scored in a recall band, E704 a choice fitted to the store's own
-reads and edits. The service is a stored Improve spec (below): it keeps a
-front per graph, re-scores it when the graph or its workload moves, and
-writes what it keeps as a new version of the project's `studio.yaml`.
+reads and edits. The service is an Improve object kept in the graph (below):
+it keeps a front per graph, re-scores it when the graph or its workload
+moves, and writes what it keeps as a new version of the graph's studio
+config node.
 
 **2. Simulation and exploration while rendering and editing.** An option is
 another chain node over the same inputs (E566), so steps options share are
@@ -223,55 +224,94 @@ fixed scorers per use, split by industry and size so that what is tuned on
 four industries is checked on the other two, reported as an RSI-Index and as
 the share of a gain that holds on the held-out ones.
 
-## Every mechanism a config option, through ikam's own specs
+## Every mechanism a config option, kept in the graph
 
 The owner asked for self-improvement to be "configurable, not like a
 tightly coupled feature", and for options to be "config options not coded
 into the system", in YAML. On Dec 4, after reading this survey: "Those self
 improvement mechanisms should be configurable options using ikam
-self-configuration".
+self-configuration", and then: "Self configuration is like config lives in
+ikam similar to how k8s config lives in k8s (but literally in the graph), or
+like Linux config lives in Linux filesystem".
 
-ikam already configures itself from specs stored in ikam. The studio reads
-the `studio.yaml` shipped with the binary, then the project's own
-`studio.yaml` over it (E622). A search spec is locked and kept with the
-files it names on `specs/search/NAME` (E501). A build spec is a file in the
-store, versioned and merged like any other, locked to a content id that
-keys every derivation built from it (E510, E511). This note reads "ikam
-self-configuration" as that path. A self-improvement loop is a stored spec
-that ikam reads, and what the loop finds is written back as a new version of
-a stored spec. Three rules follow.
+Kubernetes keeps every object, its config included, in its own store as a
+record with `apiVersion`, `kind`, `metadata` and `spec`, and controllers
+watch those records and act on them. Linux keeps its config as files under
+`/etc` in the filesystem it configures, with a package's defaults under
+`/usr/lib` and an admin's file over them. In ikam, config is a part of the
+graph it configures, under the label folder `config/` (ikam's `/etc`). Each
+object is one node, `config/<kind>/<name>`, whose text is the object in the
+build-spec format (E510, E515). References between objects, and from an
+object to what it configures, are edges. A component reads its settings
+from those nodes at the graph's root, not from a file beside the store, so
+config gets what graphs have: a version per root, branches, diffs, merges,
+structural sharing, and edits checked by the part's kind.
 
-1. **Each mechanism is a key with a default that is off or today's
-   behaviour.** The mechanisms the references use (a held-out gate, a
-   rejection memory, a front, a quality-diversity archive, a recall band,
-   the pay-for-itself test, learnability) are keys or named values of one
-   spec kind, `kind: Improve` (E701), and nothing in code chooses one. A
-   loop runs only when a stored Improve spec names it and something runs
+**What ikam has toward this.**
+
+- Graphs are versioned prolly trees of labelled nodes, with branches and
+  diffs (`graph.rs`), and nets live in graphs as versioned artifacts (E422).
+- A node whose text starts with `apiVersion:` is opened and edited as a
+  spec (the `spec` lens, E619, in #218). A graph mixes kinds by label
+  folder, and every edit runs the checks of the parts it touches (E620).
+- `bind` and `watch` links and the flow (E621, E623): a part reruns when
+  what it is bound to changes, which is a controller's watch.
+- Config is already lowered into graphs in two places: a Render spec
+  becomes a chain graph (E566), and an embedder is a graph of stage nodes
+  whose id is a hash chain over their parameters (E464).
+- The spec format and its lock (E510, E511).
+
+**What it lacks.** Nothing reads its settings from graph nodes yet. The
+studio reads `studio.yaml` as a file (shipped, then the project's over it,
+E619), a search spec is a file locked and committed under its own ref
+(E501), and the `--spec FILE` flags read files. E711 plans that step for all
+config, and E701 puts the self-improvement objects on it.
+
+Four rules follow.
+
+1. **Config is a part of the graph.** The `config` kind checks each
+   `config/<kind>/<name>` node against its kind's keys on every edit, so
+   unknown keys and wrong types are refused as the spec reader refuses them
+   now. Layering is by label: the shipped defaults are a graph of their own
+   (ikam's `/usr/lib`), a node at the same label in the project's graph
+   replaces the default, and `off: true` drops one. An object's lock id is
+   its node's content id with what it uses resolved, and it keys every
+   derivation built from it.
+2. **Each mechanism is a key with a default that is off or today's
+   behaviour.** The mechanisms the references use are keys of one object
+   kind, `kind: Improve`, and nothing in code chooses one. A loop runs only
+   while a `config/improve/<name>` node is in the graph and something runs
    it.
-2. **The result is config, not code.** A candidate is a set of the target
-   spec's keys, so no candidate needs a build. A trial is a recorded step
-   keyed by the Improve spec's lock id and the candidate's, so a rerun is a
-   cache hit. What a run keeps is committed as a new version of the target
-   spec (a project's `studio.yaml`, a search spec, a Render spec, a net) on a
-   draft branch, `improve/NAME/RUN`. The project reads it once that branch
-   is merged, like any other change. `adopt: auto` merges it without a
-   person, and the lock refuses `auto` unless a held-out gate is set.
-3. **The frozen part is config too, and the lock enforces it.** `fixed`
-   names the keys and files no candidate may set. It always holds `score`,
-   `split`, `gate`, `fixed` and `budget`, and the scorer's own files, and a
-   spec may only add to it. The lock refuses a spec whose `target` overlaps
-   `fixed`, and a candidate that sets a key outside `target` is refused and
-   logged. An Improve spec is itself a stored spec with registered keys, so
-   another Improve spec can target it: the loop tuning its own `method` and
-   `novelty` (E709), with the scorer out of its reach.
+3. **The loop is a controller, its record is status, and its result is
+   config.** Like a Kubernetes controller, the loop watches its Improve node
+   and writes what it does as nodes beside it, under
+   `status/improve/<name>/`: each trial with its candidate and scores, the
+   front, and refused or rejected edits. Kubernetes keeps an object's status
+   apart from its spec the same way, and Linux keeps `/proc` and `/var`
+   apart from `/etc`. A trial is a recorded step keyed by the Improve node's
+   id and the candidate's, so a rerun is a cache hit. What a run keeps is a
+   new version of the target config node (the studio's settings for
+   decompositions, `config/search/<name>` for an index, a Render object, a
+   net) on a draft branch of the graph, `improve/<name>/<run>`. The graph
+   reads it once that branch is merged. `adopt: auto` merges it without a
+   person, and is refused unless a held-out gate is set.
+4. **The graph enforces the fixed part.** `fixed` names the keys and nodes
+   no candidate may set. It always holds `score`, `split`, `gate`, `fixed`
+   and `budget`, and the scorer's nodes, and an object may only add to it.
+   The `config` kind's check refuses an edit by the loop that touches a
+   fixed key or a key outside `target`, and the refusal is written as a
+   status node. An Improve object is a config node like any other, so
+   another Improve object can target it: the loop tuning its own `method`
+   and `novelty` (E709), with the scorer out of its reach.
 
 Each mechanism, as config:
 
 | Mechanism | Taken from | As config | Default | In |
 | --- | --- | --- | --- | --- |
-| What a candidate may set | all of them | `target` (a key prefix of a stored spec), `space` (the grammar) | no loop | E701 |
+| Where config lives | Kubernetes, Linux `/etc` | nodes `config/<kind>/<name>` in the graph, layered over a shipped defaults graph | a graph with no `config/` part reads as today | E711 |
+| What a candidate may set | all of them | `target` (a config node and a key prefix), `space` (the grammar) | no loop | E701 |
 | How candidates are proposed | DGM, CodeEvolve, AFlow, GEPA | `method.name`: `random`, `archive`, `tree` or `reflect` (a model proposer, off unless ML is on) | `random` | E700, E701 |
-| What the proposer sees | LLM-guided ANN tuning | `method.history`: `all`, `last:N` or `none` | `all` | E703 |
+| What the proposer sees | LLM-guided ANN tuning | `method.history`: `all`, `last:N` or `none`, read from the status nodes | `all` | E703 |
 | Parent choice | DGM, Hyperagents | `method.parents`: `front`, `best` or `score_novelty` | `front` | E700 |
 | Novelty skip | ShinkaEvolve | `novelty.on`: `spec`, `outcome` or `off`; `novelty.min` | `spec` (skip exact repeats) | E700, E701 |
 | What is kept | multi-objective search, SICA | `keep`: `front`, `weights` or `best`; `keep.weights` | `front` | E700 |
@@ -280,18 +320,20 @@ Each mechanism, as config:
 | Throughput inside a recall band | CRINN, SIEVE | `score.band`: metric, from, to, floor | off | E703 |
 | An abstraction pays for itself | babble | `score.library: count` and `accept: pays` | off | E702 |
 | Commit only if held-out cases hold | Procedural Graphs, AIDE² | `gate`: `none`, `held_out_not_worse` or `held_out_margin` with `gate.margin` | `none` | E707 |
-| Remember rejected edits | Procedural Graphs | `memory`: `off` or `findings` | `off` | E707 |
-| Fitted to the store's reads and edits | self-improving algorithms, LITune | `choose: workload` in the target spec, with `workload.window`, `workload.margin`, `workload.fallback` | `auto` (as now) | E704 |
-| Try several versions of an edit | E566's drafts | `edit.try: K` in a Render or edit spec, a one-round Improve with `keep: front` | `1` | E706 |
-| Tasks kept while learnable | Absolute Zero | `tasks.from` (a generator spec), `tasks.keep: learnable`, `tasks.learnable: [low, high]` | off | E708 |
-| Frozen scorer and outer loop | STOP, Hyperagents | `fixed` (only added to) | always on | E709 |
-| Budget and what a run may touch | RSIGym | `budget`: trials, seconds, bytes; `permit`: keys and paths | none: a spec without a budget is refused | E701 |
+| Remember rejected edits | Procedural Graphs | `memory`: `off` or `findings` (status nodes the proposer reads) | `off` | E707 |
+| Fitted to the store's reads and edits | self-improving algorithms, LITune | `choose: workload` in the studio's config node, with `workload.window`, `workload.margin`, `workload.fallback` | `auto` (as now) | E704 |
+| Try several versions of an edit | E566's drafts | `edit.try: K` in a Render object, a one-round Improve with `keep: front` | `1` | E706 |
+| Tasks kept while learnable | Absolute Zero | `tasks.from` (a generator object), `tasks.keep: learnable`, `tasks.learnable: [low, high]` | off | E708 |
+| Frozen scorer and outer loop | STOP, Hyperagents | `fixed` (only added to), enforced by the `config` kind's check | always on | E709 |
+| Budget and what a run may touch | RSIGym | `budget`: trials, seconds, bytes; `permit`: keys and nodes | none: an object without a budget is refused | E701 |
 | Held-out split | AIDE², RSIGym | `split`: `train`, `held_out`, or `by: industry` over the cases | required with a gate | E710 |
-| What a run reports | RSIGym | `report`: `front`, `rsi_index`, `held_out_share` | `front` | E710 |
-| How a result is adopted | (ikam's own) | `adopt`: `draft` or `auto` | `draft` | E701, E704 |
+| What a run reports | RSIGym | `report`: `front`, `rsi_index`, `held_out_share`, as status nodes | `front` | E710 |
+| How a result is adopted | (ikam's own) | `adopt`: `draft` (a branch of the graph) or `auto` | `draft` | E701, E704 |
 
-A sketch, not built (`packages/kernel/experiments/rsi/e700.yaml` is the
-part of it E700's harness reads today):
+A sketch, not built. It is the text of the node
+`config/improve/decompositions` in a project's graph.
+`packages/kernel/experiments/rsi/e700.yaml` is the part of it that E700's
+harness reads today, from a file until E711 lets it read the node.
 
 ```yaml
 apiVersion: ikam/v1
@@ -299,7 +341,9 @@ kind: Improve
 metadata:
   name: decompositions
 spec:
-  target: studio.decompose          # keys of the project's studio.yaml
+  target:
+    node: config/studio/project     # the studio's settings, a node of this graph
+    keys: decompose
   space:                            # the grammar candidates come from
     by: {rules: [part, type, ext, folder:1, folder:2, folder:3, component], length: [1, 1, 2, 2, 3]}
     max: [none, 16384, 65536, 262144]
@@ -310,20 +354,20 @@ spec:
     keep: front
     check: round_trip
   split:
-    train: [graphs/mixed.graph]
-    held_out: [graphs/cases.graph, graphs/corpus.graph]
+    train: [graph:e700/mixed]
+    held_out: [graph:e700/cases, graph:e700/corpus]
   method: {name: archive, parents: front, history: all, per_round: 6, seed: 1}
   novelty: {on: outcome}
   gate: held_out_not_worse
-  memory: findings
+  memory: findings                  # rejected edits under status/improve/decompositions/
   budget: {trials: 120}
-  adopt: draft                      # a new studio.yaml on improve/decompositions/N
+  adopt: draft                      # a new version of config/studio/project on improve/decompositions/N
   report: [front, held_out_share]
   # fixed: score, split, gate, fixed and budget are always fixed; list more here
 ```
 
-The same keys with another `target` (an index's settings, a Render spec's
-template keys, a net's arcs, another Improve spec's `method`) run the other
+The same keys with another `target` (`config/search/<name>`, a Render
+object, a net's arcs, another `config/improve/<name>`) run the other
 experiments.
 
 ## Sources
