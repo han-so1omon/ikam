@@ -5,7 +5,9 @@
 //! batch (E671) and plain writes (E672) change speed, not records; a
 //! whole graph's kept output list (E675) still needs its outputs here; on
 //! the pack store's ref log a run's step refs wait for its next sync
-//! (E677), and a kill before it costs only work done again.
+//! (E677), and a kill before it costs only work done again; a per-node
+//! check runs its heavy nodes apart on threads (E679) and judges the same
+//! nodes as one at a time.
 
 use std::collections::BTreeMap;
 
@@ -153,6 +155,68 @@ fn a_check_refuses_a_record_with_other_bits() {
 }
 
 #[test]
+fn checks_apart_judge_the_nodes_one_at_a_time_would() {
+    // E679: three products and a transpose, every one heavy enough to be
+    // checked on a thread of its own.
+    let mut g = Graph::new();
+    let m = g.input("m");
+    let s = g.input("s");
+    let p = g.push(Op::MatMul, &[m, m]);
+    let q = g.push(Op::MatMul, &[p, m]);
+    let mt = g.push(Op::Transpose, &[m]);
+    let r = g.push(Op::MatMul, &[q, mt]);
+    let y = g.mul(r, s);
+    let out = g.sum(y);
+    g.outputs = vec![out];
+    let n = 6;
+    let data: Vec<f64> = (0..n * n).map(|i| (i * 37 % 11) as f64 / 7.0 - 0.6).collect();
+    let mt_ = Tensor::new(vec![n, n], data).unwrap();
+    let env = Env::from([("m".into(), mt_.clone()), ("s".into(), Tensor::scalar(0.5))]);
+    let want = ids_of(&eval(&g, &env).unwrap());
+    let ops = g.nodes.iter().filter(|n| !matches!(n.op, Op::Input(_))).count();
+    let apart = StepOptions { check_threads: 4, check_min_work: 1, ..StepOptions::default() };
+    let one = StepOptions { check_threads: 1, ..apart.clone() };
+    let mut repo = Repo::new(MemStore::default());
+    assert_eq!(eval_steps(&mut repo, &g, &env, false, &apart).unwrap().0, want);
+    for o in [&apart, &one] {
+        let (ids, s) = eval_steps(&mut repo, &g, &env, true, o).unwrap();
+        assert_eq!((ids, s.misses, s.hits), (want.clone(), 0, ops));
+    }
+    // A check with nothing recorded runs one at a time and records.
+    let mut fresh = Repo::new(MemStore::default());
+    let (ids, s) = eval_steps(&mut fresh, &g, &env, true, &apart).unwrap();
+    assert_eq!((ids, s.misses), (want.clone(), ops));
+    // A wrong value filed for the first product: a plain run trusts it and
+    // files the nodes after it from it; a check, apart or not, reruns the
+    // product first in order and refuses it there, not at a node it fed.
+    let mut repo = Repo::new(MemStore::default());
+    let mid = repo.put_content(&env["m"].encode()).unwrap().id;
+    let fbytes = [b"ikam-compute op 1\n".as_slice(), &Op::MatMul.encode()].concat();
+    let fid = repo.put_content(&fbytes).unwrap().id;
+    let key = StepKey::new(fid, vec![Arg::Whole(mid), Arg::Whole(mid)], StepKind::Recorded, "pinned");
+    let mut bad = eval(&{
+        let mut h = Graph::new();
+        let a = h.input("m");
+        let pp = h.push(Op::MatMul, &[a, a]);
+        h.outputs = vec![pp];
+        h
+    }, &env)
+    .unwrap()
+    .remove(0);
+    bad.data[0] += 1.0;
+    let wrong = bad.encode();
+    repo.step_cached(&key, None, Some(&mut || Ok(wrong.clone()))).unwrap();
+    let (ids, _) = eval_steps(&mut repo, &g, &env, false, &apart).unwrap();
+    assert_ne!(ids, want);
+    for o in [&apart, &one] {
+        match eval_steps(&mut repo, &g, &env, true, o) {
+            Err(Error::Nondeterministic { recorded, .. }) => assert_eq!(recorded, Id::of_content(&wrong)),
+            other => panic!("expected nondeterminism, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn platform_and_salt_are_part_of_the_key() {
     let (g, env) = rod(10);
     let ops = g.nodes.iter().filter(|n| !matches!(n.op, Op::Input(_))).count();
@@ -262,6 +326,13 @@ fn records_come_from_a_build_spec() {
     assert_eq!(
         Records::from_spec(&format!("{head}spec:\n  compute.records: steps\n")).unwrap(),
         Records::Steps(StepOptions::default())
+    );
+    assert_eq!(
+        Records::from_spec(&format!(
+            "{head}spec:\n  compute.steps.check_threads: 1\n  compute.steps.check_min_work: 4096\n"
+        ))
+        .unwrap(),
+        Records::Steps(StepOptions { check_threads: 1, check_min_work: 4096, ..StepOptions::default() })
     );
     assert!(Records::from_spec(&format!("{head}spec:\n  compute.records: wal\n")).is_err());
     assert!(Records::from_spec(&format!("{head}spec:\n  compute.memo: 1\n")).is_err());

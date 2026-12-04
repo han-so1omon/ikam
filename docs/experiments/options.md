@@ -447,7 +447,7 @@ is the guide.
 | `backup.repack`, `--repack` | off | re-plans the backup's storage after the run, so it can keep an edit against content the source no longer holds; the next run copies back the source plan's pieces the repack dropped (a few hundred bytes in the tests) | repacked once after 40 rounds: 1,513,432 to 804,826 B (kernel src), 838,824 to 641,456 (docs), 12 and 32 s (E579) |
 | `backup.passes`, `--passes N` | 3 | the most copy passes a run makes when its check finds an object missing (the source moved it mid-run) before it fails and records nothing | about 1,200 runs in the concurrent test never needed a third pass; a store hiding an object twice needs 3 (E579) |
 
-## Compute's stored records (E670 to E675)
+## Compute's stored records (E670 to E679)
 
 `ikam_compute::steps::Records`, from code or a YAML build spec (`steps::Records::from_spec`). Steps keep a stored evaluation as the kernel's recorded steps; the memo keeps its own database (E431, E452).
 
@@ -458,4 +458,6 @@ is the guide.
 | `compute.steps.batch` | on | a run's step refs (and on `FsStore` its objects) are made durable together at its end, so a crash mid-run keeps none of that run's refs; off, each ref is synced as it is filed | per-node first runs on disk 1.1 to 8.7x faster; nothing gained on `MemStore` (E671, E674) |
 | `compute.steps.plain_writes` | on | step values are stored without the planner's search during a run, so more bytes until the cold pass or a repack plans them | per-node first runs on `MemStore` 1.4 to 3.3x faster (E672, E674) |
 | `compute.steps.sync_later` (kernel `Repo::step_sync_later`, off unless set) | on | on a store that keeps refs in order without a sync (the pack store's ref log, or its later log in `db serve --packs`, E678), a run's step refs wait for the store's next sync, durable ref move or close (`Store::set_refs_later`): a crash before then loses them and their results are computed again, never a ref ahead of its output; every other store moves them durably as when off | whole-graph first runs on the ref log 5.52 to 11.7x the memo (rod, mixed) and 1.36 to 1.73x (matrix, chain), from 1.09 to 1.79x with durable step refs; per-node first runs 1.61 to 4.51x (E677); on `db serve --packs` with the later log 1.69 to 4.23x, whole-graph first runs 5.58 to 11.9x (rod, mixed) (E678) |
+| `compute.steps.check_threads` | 0 (every core) | a per-node check computes its heavy nodes on up to this many threads, each from the values its step recorded as inputs, then compares every node in order; 1 checks one node at a time | the matrix stage's per-node checks 1.57 to 1.99x the memo on every store, from 1.04 to 1.21x one at a time (E679) |
+| `compute.steps.check_min_work` | 2^20 multiply-adds | the least work for a node to be checked on a thread of its own; a check with fewer than two such nodes runs one node at a time | (E679) |
 | `Repo::step_keep` | 65,536 | memory: each kept lookup holds its ref name and decoded record; 0 keeps none | exact reruns per node 12 to 25x faster than the memo on `MemStore` (E673, E674) |

@@ -58,7 +58,7 @@ use ikam_kernel::{Db, FsStore, Id, MemStore, Repo, Store};
 mod workloads;
 use workloads::{Work, chain_step, median, works};
 
-const METHODS: [&str; 11] = [
+const METHODS: [&str; 12] = [
     "memo per node (eval_stored)",
     "memo whole graph (eval_graph_stored)",
     "steps per node, options off (eval_steps)",
@@ -66,10 +66,11 @@ const METHODS: [&str; 11] = [
     "steps per node, batch (E671)",
     "steps per node, batch, plain writes (E672)",
     "steps whole graph, plain writes (E672)",
-    "steps per node, defaults (E671 to E677)",
-    "steps whole graph, defaults (E671 to E677)",
+    "steps per node, defaults (E671 to E679)",
+    "steps whole graph, defaults (E671 to E678)",
     "steps per node, defaults, durable step refs (E676)",
     "steps whole graph, defaults, durable step refs (E676)",
+    "steps per node, defaults, checks one node at a time (before E679)",
 ];
 
 /// The fewest exact or checked reruns timed in a row (E674).
@@ -77,7 +78,7 @@ const RERUNS: usize = 3;
 
 /// Whether method `m` is per node.
 fn per_node(m: usize) -> bool {
-    matches!(m, 0 | 2 | 4 | 5 | 7 | 9)
+    matches!(m, 0 | 2 | 4 | 5 | 7 | 9 | 11)
 }
 
 /// The step options of method `m`, and the lookups its repo keeps.
@@ -89,6 +90,7 @@ fn options(m: usize) -> (StepOptions, usize) {
         4 => (StepOptions { plain_writes: false, sync_later: false, ..d }, 0),
         5 | 6 => (StepOptions { sync_later: false, ..d }, 0),
         9 | 10 => (StepOptions { sync_later: false, ..d }, keep),
+        11 => (StepOptions { check_threads: 1, ..d }, keep),
         _ => (d, keep),
     }
 }
@@ -349,8 +351,8 @@ fn sweeps(kind: &Kind, reps: usize, hot: bool) {
         // time swings 2 to 5x over minutes with the machine's disk, so the
         // pair is timed under the same conditions and neither always goes
         // first.
-        const ORDER: [[usize; 11]; 2] =
-            [[0, 7, 1, 8, 2, 3, 4, 5, 6, 9, 10], [7, 0, 8, 1, 10, 9, 6, 5, 4, 3, 2]];
+        const ORDER: [[usize; 12]; 2] =
+            [[0, 7, 1, 8, 2, 3, 4, 5, 6, 9, 10, 11], [7, 0, 8, 1, 11, 10, 9, 6, 5, 4, 3, 2]];
         for r in 0..reps {
             for m in ORDER[r % 2].into_iter().filter(|m| methods.contains(m)) {
                 rows[m].push(one(kind, &w, m, r, hot));
@@ -361,7 +363,7 @@ fn sweeps(kind: &Kind, reps: usize, hot: bool) {
         // memo time over steps time (above 1, steps are faster), the
         // median of each repetition's own ratio (E674; E670 divided the
         // medians).
-        for (s, m) in [(7, 0), (8, 1), (9, 0), (10, 1), (5, 0), (6, 1)] {
+        for (s, m) in [(7, 0), (8, 1), (9, 0), (10, 1), (5, 0), (6, 1), (11, 0)] {
             if rows[s].is_empty() || rows[m].is_empty() {
                 continue;
             }

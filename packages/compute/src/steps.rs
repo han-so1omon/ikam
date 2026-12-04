@@ -36,9 +36,15 @@
 //! Each value is encoded once, into a buffer the store hashes it in, and
 //! no value is copied to be read; a whole graph's input names are kept by
 //! its id (E674).
+//!
+//! Checks (E679): a per-node check reruns each step on the values its step
+//! recorded as inputs, so steps can be checked apart. The nodes whose work
+//! reaches `check_min_work` run on up to `check_threads` threads, the rest
+//! in order, and each is compared with its record as when checked one at a
+//! time; the first node in order whose bits differ is the one reported.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use ikam_kernel::spec::{self, Key, Local, Origin, Spec, Ty, Value};
@@ -75,11 +81,28 @@ pub struct StepOptions {
     /// next sync loses its step refs, and their results are computed
     /// again. Every other store syncs as when off.
     pub sync_later: bool,
+    /// The threads a per-node check runs its heavy nodes on, each from the
+    /// values its step recorded as inputs (E679): 0, the default, is every
+    /// core the machine offers; 1 checks one node at a time, in order.
+    pub check_threads: usize,
+    /// The least work, in multiply-adds as the inputs' shapes give it, for
+    /// a node to be checked on a thread of its own (E679; default 2^20, a
+    /// product of two 102 by 102 matrices). A check with fewer than two
+    /// such nodes runs one node at a time.
+    pub check_min_work: u64,
 }
 
 impl Default for StepOptions {
     fn default() -> StepOptions {
-        StepOptions { platform: "pinned".into(), salt: String::new(), batch: true, plain_writes: true, sync_later: true }
+        StepOptions {
+            platform: "pinned".into(),
+            salt: String::new(),
+            batch: true,
+            plain_writes: true,
+            sync_later: true,
+            check_threads: 0,
+            check_min_work: 1 << 20,
+        }
     }
 }
 
@@ -160,6 +183,20 @@ pub const KEYS: &[Key] = &[
         doc: "on a store that keeps refs in order without a sync (the pack store's ref log), a run's step refs wait for its next sync; a crash before then loses them and their results are computed again (steps only)",
         since: "E677",
     },
+    Key {
+        name: "compute.steps.check_threads",
+        ty: Ty::Int,
+        default: "0",
+        doc: "threads a per-node check runs its heavy nodes on, each from the values its step recorded as inputs; 0 is every core, 1 one node at a time (steps only)",
+        since: "E679",
+    },
+    Key {
+        name: "compute.steps.check_min_work",
+        ty: Ty::Int,
+        default: "1048576",
+        doc: "the least work (multiply-adds) for a node to be checked on a thread of its own (steps only)",
+        since: "E679",
+    },
 ];
 
 impl Records {
@@ -174,6 +211,10 @@ impl Records {
             _ => d.to_string(),
         };
         let on = |k: &str| !matches!(entries.get(k), Some(Value::Bool(false)));
+        let int = |k: &str, d: u64| match entries.get(k) {
+            Some(Value::Num(n)) if *n >= 0.0 => *n as u64,
+            _ => d,
+        };
         Ok(match entries.get("compute.records") {
             Some(Value::Word(w)) if w == "memo" => Records::Memo,
             _ => Records::Steps(StepOptions {
@@ -182,6 +223,8 @@ impl Records {
                 batch: on("compute.steps.batch"),
                 plain_writes: on("compute.steps.plain_writes"),
                 sync_later: on("compute.steps.sync_later"),
+                check_threads: int("compute.steps.check_threads", 0) as usize,
+                check_min_work: int("compute.steps.check_min_work", 1 << 20),
             }),
         })
     }
@@ -285,6 +328,9 @@ fn eval_steps_in<S: Store>(
     check: bool,
     opts: &StepOptions,
 ) -> Result<(Vec<Id>, Stats), Error> {
+    if check && let Some(out) = check_apart(repo, g, env, opts)? {
+        return Ok(out);
+    }
     let mut ids: Vec<Id> = Vec::with_capacity(g.nodes.len());
     // The values in hand, by id: inputs borrowed from `env` and computed
     // values owned, so no value is copied to be read (E674).
@@ -345,6 +391,150 @@ fn eval_steps_in<S: Store>(
         ids.push(id);
     }
     Ok((g.outputs.iter().map(|o| ids[*o]).collect(), stats))
+}
+
+/// A node's work in multiply-adds, from its inputs' and output's shapes:
+/// a product's rows by inner by columns, any other op the larger of what
+/// it reads and what it writes.
+fn work(op: &Op, args: &[usize], shapes: &[Vec<usize>], out: usize) -> u64 {
+    let n = |i: usize| shapes[i].iter().map(|d| *d as u64).product::<u64>();
+    match op {
+        Op::MatMul if args.len() == 2 => n(args[0]) * shapes[args[1]].last().map_or(1, |c| *c as u64),
+        _ => args.iter().map(|a| n(*a)).sum::<u64>().max(n(out)),
+    }
+}
+
+/// The threads a check with `check_threads` 0 runs on: every core the
+/// machine offers, asked once (the answer reads files on Linux).
+fn cores() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+/// A node computed on a check's thread: its value and the value's id.
+type Ran = Result<(Tensor, Id), Error>;
+
+/// A per-node check with its heavy nodes run apart (E679). Every node's
+/// step is found first, under the outputs the steps recorded; the nodes
+/// whose work reaches `check_min_work` are then computed on threads, each
+/// from the values its step recorded as inputs, and every node is
+/// compared with its record in order, the rest computed there as in the
+/// check one at a time. A node upstream whose bits differ is reported at
+/// its own place before any node that read it, as one at a time. `None`
+/// (the check runs one node at a time) with one thread, with fewer than
+/// two heavy nodes, or when a node has no step or its output is not here.
+fn check_apart<S: Store>(
+    repo: &mut Repo<S>,
+    g: &Graph,
+    env: &Env,
+    opts: &StepOptions,
+) -> Result<Option<(Vec<Id>, Stats)>, Error> {
+    let threads = match opts.check_threads {
+        0 => cores(),
+        n => n,
+    };
+    if threads < 2 {
+        return Ok(None);
+    }
+    let inputs: BTreeMap<String, Vec<usize>> = env.iter().map(|(k, t)| (k.clone(), t.shape.clone())).collect();
+    let Ok(shapes) = g.shapes(&inputs) else {
+        return Ok(None);
+    };
+    let heavy: Vec<(usize, u64)> = (g.nodes.iter().enumerate())
+        .filter(|(_, n)| !matches!(n.op, Op::Input(_) | Op::Const(_)))
+        .map(|(i, n)| (i, work(&n.op, &n.args, &shapes, i)))
+        .filter(|(_, w)| *w >= opts.check_min_work)
+        .collect();
+    if heavy.len() < 2 {
+        return Ok(None);
+    }
+    // Every step, under the recorded outputs.
+    let mut ids: Vec<Id> = Vec::with_capacity(g.nodes.len());
+    let mut records: Vec<Option<(Id, StepKey)>> = Vec::with_capacity(g.nodes.len());
+    let mut cache: HashMap<Id, Cow<'_, Tensor>> = HashMap::new();
+    for n in &g.nodes {
+        if let Op::Input(name) = &n.op {
+            let t = env.get(name).ok_or_else(|| Error::MissingInput(name.clone()))?;
+            let id = put_tensor(repo, t)?;
+            cache.entry(id).or_insert(Cow::Borrowed(t));
+            ids.push(id);
+            records.push(None);
+            continue;
+        }
+        let key = opts.key(Id::of_content(&op_bytes(&n.op)), n.args.iter().map(|a| Arg::Whole(ids[*a])).collect());
+        let Some((record, run)) = repo.step_cache_get(&key)? else {
+            return Ok(None);
+        };
+        if !repo.has_content(&run.output)? {
+            return Ok(None);
+        }
+        ids.push(run.output);
+        records.push(Some((record, key)));
+    }
+    // The heavy nodes' inputs, as their steps recorded them.
+    for (i, _) in &heavy {
+        for a in &g.nodes[*i].args {
+            if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(ids[*a]) {
+                e.insert(Cow::Owned(Tensor::decode(&repo.read_content(&ids[*a])?)?));
+            }
+        }
+    }
+    // The heaviest first, each to the least loaded thread.
+    let mut by_work = heavy.clone();
+    by_work.sort_by_key(|b| std::cmp::Reverse(b.1));
+    let mut buckets: Vec<(u64, Vec<usize>)> = vec![(0, Vec::new()); threads.min(heavy.len())];
+    for (i, w) in by_work {
+        let b = buckets.iter_mut().min_by_key(|b| b.0).expect("a thread");
+        b.0 += w;
+        b.1.push(i);
+    }
+    let ran: Vec<(usize, Ran)> = std::thread::scope(|s| {
+        let (cache, ids) = (&cache, &ids);
+        let handles: Vec<_> = (buckets.iter())
+            .map(|(_, nodes)| {
+                s.spawn(move || {
+                    (nodes.iter())
+                        .map(|&i| {
+                            let n = &g.nodes[i];
+                            let refs: Vec<&Tensor> = n.args.iter().map(|a| cache[&ids[*a]].as_ref()).collect();
+                            (
+                                i,
+                                apply(&n.op, &refs, env).map(|out| {
+                                    let id = id_of(&out);
+                                    (out, id)
+                                }),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().expect("a check thread")).collect()
+    });
+    let mut ran: HashMap<usize, Ran> = ran.into_iter().collect();
+    // Every node in order, compared with its record.
+    let mut stats = Stats::default();
+    for (i, n) in g.nodes.iter().enumerate() {
+        let Some((record, key)) = &records[i] else {
+            continue;
+        };
+        let (out, id) = match ran.remove(&i) {
+            Some(r) => r?,
+            None => {
+                let refs: Vec<&Tensor> = n.args.iter().map(|a| cache[&ids[*a]].as_ref()).collect();
+                let out = apply(&n.op, &refs, env)?;
+                let id = id_of(&out);
+                (out, id)
+            }
+        };
+        if id != ids[i] {
+            let r = repo.rerun(record, Some(&out.encode()))?;
+            return Err(Error::Nondeterministic { key: key.ref_name()?, recorded: r.first, now: r.now });
+        }
+        stats.hits += 1;
+        cache.insert(id, Cow::Owned(out));
+    }
+    Ok(Some((g.outputs.iter().map(|o| ids[*o]).collect(), stats)))
 }
 
 fn ids_of(bytes: &[u8]) -> Vec<Id> {

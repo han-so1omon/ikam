@@ -50,7 +50,8 @@ and `Repo::lineage` walks a value back to the inputs.
 `steps::Records` picks steps (the default) or the memo, from code or from
 a build spec's `compute.records` (`steps` or `memo`),
 `compute.steps.platform`, `compute.steps.salt`, `compute.steps.batch`,
-`compute.steps.plain_writes` and `compute.steps.sync_later` keys. A run's step refs and objects are
+`compute.steps.plain_writes`, `compute.steps.sync_later`, `compute.steps.check_threads` and
+`compute.steps.check_min_work` keys. A run's step refs and objects are
 written with one round of syncs (E671, E674), step values skip the
 content planner's search (E672), a repo handle keeps its step lookups
 (E673), each value is hashed where it is encoded (E674), and a whole
@@ -58,8 +59,9 @@ graph's output list is kept by its id, so an exact rerun reads no content
 (E675), and on the pack store's ref log a run's step refs wait for the
 store's next sync, so a crash costs only work done again (E677); on a pack
 store with ref files (`db serve --packs`) step refs are records in its
-packs too, in place of a ref file each (E678); E671 to E678 measure each
-against the memo.
+packs too, in place of a ref file each (E678); and a per-node check runs
+its heavy nodes on more cores, each from the inputs its step recorded
+(E679); E671 to E679 measure each against the memo.
 
 ```
 cargo test

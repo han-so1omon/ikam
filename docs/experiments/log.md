@@ -12725,3 +12725,43 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Checks: kernel `cargo test --release --features embed` 836 pass, 7 ignored, 0 failed (1 new, and one internal); compute `cargo test --release` 55 pass (the later log added to two); `cargo clippy --release --all-targets -- -D warnings` clean on compute and on the kernel (with `--features embed`); privacy scan clean.
 - Not done: checked reruns stay bound by the arithmetic on every store; the lever left there is running a check's arithmetic on more cores (each node's step names its recorded inputs, so a per-node check can rerun nodes apart), tried next (E679). A store with later records is not moved back to ref files by `--no-later-log`.
 - Run: from `packages/compute`: `E670_SKIP=chain E670_METHODS=0,1,7,8,9,10 cargo run --release --example e670_steps -- 6 packs DIR`; `E670_ONLY="last window" E670_METHODS=1,8,10 cargo run --release --example e670_steps -- 3 packs DIR`; every store: `E670_SKIP=chain E670_METHODS=0,1,7,8 cargo run --release --example e670_steps -- 6` (and `fs DIR`, `packs DIR`, `packs-files DIR`, `packs-log DIR`) and `E670_ONLY="last window" E670_METHODS=1,8` with 3 repetitions on each; `cargo test --release`; from `packages/kernel`: `cargo test --release --features embed`.
+
+### E679 check-apart (a per-node check runs its heavy nodes on more cores)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / E678
+- Question: after E678 every phase of compute's per-node steps beats the memo on every store but checked reruns of the matrix stage, 0.87 to 1.21x across passes: a check runs the graph's arithmetic again, as the memo's check does, and three 128 by 128 products are most of it. Each node's step names the values it read, so a check need not wait for the node before it. Can a per-node check run its nodes apart and win there too?
+- Hypothesis: with every step found first, the heavy nodes can be computed at once on threads, each from the values its step recorded as inputs, and compared with their records in order afterwards; the first node in order whose bits differ is still the one reported, as a check one node at a time reports it, since every input a node read was checked at its own place before it.
+- Change:
+  1. Compute: `StepOptions::check_threads` (`compute.steps.check_threads`, 0 by default: every core) and `check_min_work` (`compute.steps.check_min_work`, 2^20 multiply-adds by default: a product of two 102 by 102 matrices). A per-node check with two or more nodes at or above the least work finds every node's step first under the recorded outputs, reads the heavy nodes' recorded inputs, computes the heavy nodes on up to that many threads (the heaviest first, each to the least loaded thread), then compares every node in order, computing the light ones there. With one thread, fewer than two heavy nodes, or a node with no step or no output here, the check runs one node at a time as before. A node's work is its product's rows by inner by columns, or the larger of what it reads and what it writes.
+  2. The core count is asked once per process: `available_parallelism` reads files on Linux, and a first pass that asked on every check cost the rod's 37-node checks about 20 us (0.8x of before); kept, it costs nothing measurable.
+  3. Tests: compute `checks_apart_judge_the_nodes_one_at_a_time_would` (a graph of three products checked apart and one at a time gives the same ids and hits; a check with nothing recorded records as before; a wrong value filed for the first product is refused there, apart and one at a time, not at a node it fed) and the build spec keys in `records_come_from_a_build_spec`.
+  4. `examples/e670_steps.rs`: method 11 is the per-node defaults with `check_threads: 1` (checks one node at a time, as before E679), set against the memo too.
+- Method: E678's benchmark, per node only (`E670_SKIP=chain E670_METHODS=0,7,11`, 6 repetitions), on `MemStore`, `FsStore`, `db serve --packs` and `db serve --live`, each method against the memo of its kind by the median of each repetition's ratio. Linux cloud, 4 CPUs, ext4 on a virtual disk.
+- Results, the matrix stage's per-node checked reruns against the memo (above 1, steps are faster):
+
+| store | scale sweep: apart / one at a time | matrix sweep: apart / one at a time |
+| --- | --- | --- |
+| `MemStore` | 1.98 / 1.14 | 1.59 / 1.04 |
+| `FsStore` | 1.91 / 1.21 | 1.99 / 1.10 |
+| `PackStore`, `db serve --packs` | 1.79 / 1.12 | 1.72 / 1.16 |
+| `PackStore`, `db serve --live` | 1.57 / 1.04 | 1.98 / 1.15 |
+
+- Runs, us (median): the matrix stage's per-node checks 3,863 to 4,431 against 6,162 to 6,979 one at a time and the memo's 6,794 to 7,736.
+- Results, every store, per-node steps with the defaults against the memo, the least and the most over the nine workloads (no chain; `MemStore` has no cold phase):
+
+| store | first / in use / exact / checked / sweep / cold |
+| --- | --- |
+| `MemStore` | 1.64 to 4.27 / 1.93 to 126 / 1.91 to 20.2 / 1.59 to 12.1 / 2.19 to 84.3 / - |
+| `FsStore` | 1.32 to 3.79 / 1.95 to 8.52 / 2.32 to 11.0 / 1.91 to 8.68 / 2.55 to 6.40 / 163 to 270 |
+| `PackStore`, `db serve --packs` | 1.63 to 5.55 / 2.20 to 136 / 2.25 to 22.4 / 1.72 to 14.9 / 2.29 to 83.5 / 83.3 to 181 |
+| `PackStore`, `db serve --live` | 1.66 to 4.28 / 1.79 to 151 / 2.27 to 22.0 / 1.57 to 12.4 / 2.78 to 88.2 / 81.1 to 197 |
+
+- Findings:
+  1. The matrix stage's per-node checks are 1.57 to 1.99x the memo on every store, where one node at a time gave 1.04 to 1.21x in the same pass (0.87 to 1.03x in E678's): the three products run at once and the check takes about the time of one product and the rest. Every phase of every per-node workload is now above 1 on every store with the defaults; the least is a first run on `FsStore`, 1.32x.
+  2. Graphs with no node at the least work (the rod, the mixed gradient) check one node at a time, as before; their checks read the same as with `check_threads: 1` within the spread of a pass.
+  3. The win is more cores, not the records alone: the memo's per-node records name their inputs too, and a memo check could run apart the same way. Steps are compute's records, so this is where it is done.
+  4. The cost is threads during a check (up to every core) and, for each heavy node, its recorded inputs read and decoded before it runs. A check that finds a difference reports the same node as before; nothing is written but what a check one node at a time writes.
+- Verdict: **kept**, on by default (`compute.steps.check_threads: 1` checks one node at a time).
+- Checks: compute `cargo test --release` 56 pass (one new); clippy and the kernel unchanged from E678.
+- Not done: a whole graph's step records only its outputs, so its check runs the graph's arithmetic in order on both sides and stays near a tie (1.0 to 1.4x in E678); a whole-graph run that also filed the values at a few cuts would let its check run parts apart, tried next (E680).
+- Run: from `packages/compute`: `E670_SKIP=chain E670_METHODS=0,7,11 cargo run --release --example e670_steps -- 6` (and `fs DIR`, `packs DIR`, `packs-log DIR`); `cargo test --release`.
