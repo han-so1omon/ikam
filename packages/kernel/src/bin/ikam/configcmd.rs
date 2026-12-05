@@ -20,8 +20,9 @@
 //! branch's, and `diff` and `merge` work by object.
 //!
 //! On by default, over shipped defaults (as `/etc` over `/usr/lib`). The
-//! binary ships one layer: `backup/default`, `serve/default` and
-//! `mcp/default`, each with every key at its default (`spec::defaults`),
+//! binary ships one layer: `backup/default`, `serve/default`,
+//! `mcp/default` and `read/default` (E717, read by every command), each
+//! with every key at its default (`spec::defaults`),
 //! which is what each reader did with no spec. A reader given no `--spec
 //! FILE` reads `config/<kind>/default` through that layer and the store's
 //! `config` branch, so an object the store keeps replaces the shipped one,
@@ -45,7 +46,7 @@ use std::path::Path;
 
 use ikam_kernel::backends::{PackOptions, PackStore};
 use ikam_kernel::config::{self, Change, Kind, Merged, TEMPLATE};
-use ikam_kernel::spec::{self, SpecKind};
+use ikam_kernel::spec::{self, Spec, SpecKind};
 use ikam_kernel::{FsStore, Id, Overlay, Repo, Store};
 
 use crate::{err, is_pack_store, take_flag};
@@ -57,8 +58,36 @@ pub const KINDS: &[Kind] = &[
     Kind::new("backup", SpecKind::Build, crate::backupcmd::BACKUP_KEYS),
     Kind::new("serve", SpecKind::Build, crate::servespec::SERVE_KEYS),
     Kind::new("mcp", SpecKind::Build, crate::mcpspec::MCP_KEYS),
+    Kind::new("read", SpecKind::Build, READ_KEYS),
     TEMPLATE,
 ];
+
+/// The keys a `read` object may set (E717): how every command reads the
+/// store.
+pub const READ_KEYS: &[spec::Key] = &[spec::Key {
+    name: "read.groups.cache",
+    ty: spec::Ty::Int,
+    default: "67108864",
+    doc: "keep up to this many bytes of groups and related bases decoded whole, so a command decodes each once rather than once per member read; 0 decodes a group up to each member, as before E717 (`--group-cache BYTES`)",
+    since: "E717",
+}];
+
+/// `read.groups.cache` from `read/default` (the shipped default unless
+/// the store's config branch keeps one): `Repo::group_cache`.
+pub fn group_cache(store_dir: &str) -> Result<usize, String> {
+    let default = || READ_KEYS[0].default.parse().map_err(err);
+    let Some(r) = read(store_dir, "read", None)? else {
+        return default();
+    };
+    match Spec::parse(&r.text)
+        .map_err(err)?
+        .entries
+        .get(READ_KEYS[0].name)
+    {
+        Some(spec::Value::Num(n)) if *n >= 0.0 => Ok(*n as usize),
+        _ => default(),
+    }
+}
 
 const USAGE: &str = "usage: ikam [--store DIR] config ls [--branch B]
        ikam config get KIND NAME[@BRANCH] [--lock]
@@ -107,7 +136,7 @@ pub const DEFAULT: &str = "default";
 
 /// The kinds the binary ships a `default` object of. A `search` object is
 /// a named search, served as it is, so none is shipped.
-const SHIPPED: [&str; 3] = ["backup", "serve", "mcp"];
+const SHIPPED: [&str; 4] = ["backup", "serve", "mcp", "read"];
 
 /// The shipped layer: each of [`SHIPPED`]'s kinds' `default` object with
 /// every key at its default, built in `r`.

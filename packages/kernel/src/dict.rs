@@ -848,14 +848,24 @@ impl<S: Store> Repo<S> {
     /// in any plain encoding but "Q", "M", "F" or "S" (one step, no chains), and
     /// verified.
     pub(crate) fn related_base(&self, base: &Id) -> Result<Vec<u8>, Error> {
+        // E717: a base decoded by an earlier read, while it is stored.
+        if self.group_cache > 0
+            && let Some(bytes) = self.kept_decoded(base)
+        {
+            return Ok(bytes.to_vec());
+        }
         let stored = self.store.read(base)?;
         if matches!(stored.first(), Some(b'Q' | b'M' | b'S' | b'F')) {
             return Err(Error::Corrupt(*base));
         }
         let bytes = self.decode_plain(base, &stored)?;
-        (Id::of_content(&bytes) == *base)
-            .then_some(bytes)
-            .ok_or(Error::Corrupt(*base))
+        if Id::of_content(&bytes) != *base {
+            return Err(Error::Corrupt(*base));
+        }
+        if self.group_cache > 0 {
+            self.keep_decoded(*base, bytes.clone(), false);
+        }
+        Ok(bytes)
     }
 
     /// True if some stored "Q" or "M" encoding uses `id` as a context.

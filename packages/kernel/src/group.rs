@@ -11,7 +11,8 @@
 //! other (shared seeds), and kept only if smaller than the members stored
 //! separately; gc keeps a group while a member names it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use crate::dict::framer;
 use crate::{Error, Id, Repo, Store, matcher};
@@ -197,6 +198,44 @@ pub(crate) fn member_span(encoded: &[u8]) -> Option<(&[u8], usize, usize)> {
     Some((prefix, start, start.checked_add(varint(&mut rest)?)?))
 }
 
+/// Groups and related bases decoded whole, kept by `Repo::group_cache`
+/// (E717), dropped oldest first; a group is also found by the prefix its
+/// members name.
+#[derive(Default)]
+pub(crate) struct Decoded {
+    map: HashMap<Id, Arc<Vec<u8>>>,
+    order: VecDeque<Id>,
+    prefix: HashMap<[u8; GROUP_REF_LEN], Id>,
+    bytes: usize,
+}
+
+impl Decoded {
+    fn put(&mut self, id: Id, bytes: Arc<Vec<u8>>, limit: usize) {
+        if bytes.len() > limit || self.map.contains_key(&id) {
+            return;
+        }
+        while self.bytes + bytes.len() > limit {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(b) = self.map.remove(&old) {
+                self.bytes -= b.len();
+            }
+            let p = prefix_of(&old);
+            if self.prefix.get(&p) == Some(&old) {
+                self.prefix.remove(&p);
+            }
+        }
+        self.bytes += bytes.len();
+        self.order.push_back(id);
+        self.map.insert(id, bytes);
+    }
+}
+
+fn prefix_of(id: &Id) -> [u8; GROUP_REF_LEN] {
+    id.as_bytes()[..GROUP_REF_LEN].try_into().unwrap()
+}
+
 /// A member's stored entry.
 fn member_entry(group: &Id, start: usize, len: usize) -> Vec<u8> {
     let mut out = [&b"S"[..], &group.as_bytes()[..GROUP_REF_LEN]].concat();
@@ -219,20 +258,43 @@ impl<S: Store> Repo<S> {
         if !rest.is_empty() {
             return Err(bad());
         }
+        let end = start.saturating_add(len);
+        let member = |at: usize, b: &[u8]| {
+            b.get(start - at..end - at)
+                .is_some_and(|r| Id::of_content(r) == *id)
+        };
+        // E717: the group decoded whole by an earlier read, while it is stored.
+        if self.group_cache > 0
+            && let Some(bytes) = self.kept_group(prefix)
+            && member(0, &bytes[..])
+        {
+            return Ok(bytes[start..end].to_vec());
+        }
         for group in self.store.ids_with_prefix(prefix)? {
             let stored = self.store.read(&group)?;
             // A group is never itself a member, so decoding never chains.
             if stored.first() == Some(&b'S') {
                 continue;
             }
+            // E717: the whole group, kept for its other members. Damage past
+            // this member fails the whole decode; the member is then read as
+            // below, as it was before.
+            if self.group_cache > 0 {
+                let whole = match stored.first() {
+                    Some(b'K') => self.decode_blocks(&group, &stored, 0, usize::MAX, &member),
+                    _ => self
+                        .decode_prefix(&group, &stored, usize::MAX, &|b| member(0, b))
+                        .map(|b| (0, b)),
+                };
+                if let Ok((0, bytes)) = whole {
+                    let out = bytes[start..end].to_vec();
+                    self.keep_decoded(group, bytes, true);
+                    return Ok(out);
+                }
+            }
             // Decode only what the member needs (the group up to its end, or
             // the blocks it overlaps); the member is verified by its own id
             // (the group's id is not checked).
-            let end = start.saturating_add(len);
-            let member = |at: usize, b: &[u8]| {
-                b.get(start - at..end - at)
-                    .is_some_and(|r| Id::of_content(r) == *id)
-            };
             let span = match stored.first() {
                 Some(b'K') => self.decode_blocks(&group, &stored, start, end, &member),
                 _ => self
@@ -244,6 +306,32 @@ impl<S: Store> Repo<S> {
             }
         }
         Err(bad())
+    }
+
+    /// The group kept under `prefix` (E717), while its stored copy exists.
+    fn kept_group(&self, prefix: &[u8]) -> Option<Arc<Vec<u8>>> {
+        let p: [u8; GROUP_REF_LEN] = prefix.try_into().ok()?;
+        let id = *self.groups.lock().unwrap().prefix.get(&p)?;
+        self.kept_decoded(&id)
+    }
+
+    /// The bytes kept for `id` (E717), while its stored copy exists.
+    pub(crate) fn kept_decoded(&self, id: &Id) -> Option<Arc<Vec<u8>>> {
+        let bytes = self.groups.lock().unwrap().map.get(id).cloned()?;
+        self.store.has(id).then_some(bytes)
+    }
+
+    /// Keep `bytes`, decoded from the stored copy of `id`, if `group_cache`
+    /// is on (E717); a `group` is also found by its prefix.
+    pub(crate) fn keep_decoded(&self, id: Id, bytes: Vec<u8>, group: bool) {
+        if self.group_cache == 0 {
+            return;
+        }
+        let mut d = self.groups.lock().unwrap();
+        d.put(id, Arc::new(bytes), self.group_cache);
+        if group && d.map.contains_key(&id) {
+            d.prefix.insert(prefix_of(&id), id);
+        }
     }
 
     /// Group the small contents stored on their own: sorted by bytes, so
@@ -506,6 +594,55 @@ mod tests {
             .sum::<usize>()
             + repo.store().read(&group).unwrap().len();
         assert!(after < before, "{after} >= {before}");
+    }
+
+    /// E717: with `group_cache` on, every member reads back the same, its
+    /// group is decoded once rather than once per member, and nothing is
+    /// served from a group no longer stored.
+    #[test]
+    fn kept_groups_decode_once() {
+        let mut repo = Repo::new(MemStore::default());
+        let docs: Vec<Vec<u8>> = (0..40)
+            .map(|i| {
+                format!(
+                    "# Note {i}\n\nShared boilerplate for every note, item {}.\n",
+                    i * 7
+                )
+                .into_bytes()
+            })
+            .collect();
+        let entries: Vec<TreeEntry> = docs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| TreeEntry {
+                name: format!("n{i:02}.md"),
+                kind: Kind::File,
+                id: repo.put_content(d).unwrap().id,
+            })
+            .collect();
+        let tree = repo.put(&Object::tree(entries).unwrap()).unwrap();
+        repo.commit("main", tree, "").unwrap();
+        repo.group_small().unwrap();
+        let entry = repo.store().read(&Id::of_content(&docs[0])).unwrap();
+        assert_eq!(entry[0], b'S');
+        let group = repo
+            .store()
+            .ids_with_prefix(&entry[1..1 + GROUP_REF_LEN])
+            .unwrap()[0];
+        let read_all = |repo: &Repo<MemStore>| {
+            let before = crate::decode_cost();
+            for d in &docs {
+                assert_eq!(&repo.read_content(&Id::of_content(d)).unwrap(), d);
+            }
+            crate::decode_cost() - before
+        };
+        let off = read_all(&repo);
+        repo.group_cache = 1 << 20;
+        let on = read_all(&repo);
+        assert!(on * 4 < off, "decoded {on} with the cache, {off} without");
+        assert_eq!(read_all(&repo), 0, "a second pass decodes nothing");
+        repo.store.delete(&group).unwrap();
+        assert!(repo.read_content(&Id::of_content(&docs[0])).is_err());
     }
 
     /// A group stored against a context only it needs: gc keeps the context

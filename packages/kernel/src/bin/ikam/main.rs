@@ -48,7 +48,7 @@ use ikam_kernel::{Arg, FsStore, Id, Object, Repo, Store, snapshot};
 
 use corpus::{err, lookup};
 
-const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] [--slow-codec-max BYTES] [--group-size BYTES] [--needed-index] [--no-needed-index] [--read-memo] [--screen-trials] [--trial-threads N|all] [--trial-log FILE] <command>
+const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] [--slow-codec-max BYTES] [--group-size BYTES] [--group-cache BYTES] [--needed-index] [--no-needed-index] [--read-memo] [--screen-trials] [--trial-threads N|all] [--trial-log FILE] <command>
   ingest DIR [-m MSG] [--ref REF]  commit DIR, repack, verify; print what it cost
   ls [REV[:PATH]] [-r]             list a directory of REV (default main)
   backup --to DEST [--keep N] [--verify new|all|fsck|none] [--repack] [--spec FILE]
@@ -975,6 +975,13 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
             .filter(|&n: &usize| n > 0)
             .ok_or_else(|| "--group-size BYTES".to_string())?;
     }
+    // E717: how much of the store's decoded groups a command keeps, from
+    // `read/default` on its config branch, else the shipped default; the
+    // flag wins.
+    repo.group_cache = match take_flag(args, "--group-cache") {
+        Some(n) => n.parse().map_err(|_| "--group-cache BYTES".to_string())?,
+        None => configcmd::group_cache(store_dir)?,
+    };
     let message = take_flag(args, "-m").unwrap_or_default();
     let refname = take_flag(args, "--ref").unwrap_or_else(|| "main".into());
     let by = take_flag(args, "--by");

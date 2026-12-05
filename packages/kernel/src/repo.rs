@@ -284,6 +284,17 @@ pub struct Repo<S: Store> {
     /// empties it.
     pub read_cache: usize,
     pub(crate) cache: Arc<std::sync::Mutex<Cache>>,
+    /// Keep up to this many bytes of groups and related bases decoded whole
+    /// (E717). 0, the default, keeps none: a group member is read by
+    /// decoding its group up to the member's end, so reading every member
+    /// of a group decodes it once per member. On, the first member read
+    /// decodes its group to the end and keeps it, and the group's other
+    /// members, and other contents compressed against the same base, are
+    /// taken from what is kept, dropped oldest first. Each is still checked
+    /// against its own id, and served only while the stored copy it was
+    /// decoded from exists. Shared with siblings; gc empties it.
+    pub group_cache: usize,
+    pub(crate) groups: Arc<std::sync::Mutex<crate::group::Decoded>>,
     /// When content is neither stored nor derivable, look once for
     /// derivation records written since the ledger was built, then try
     /// again (E298). Off by default. The ledger is built once per handle
@@ -518,6 +529,8 @@ impl<S: Store> Repo<S> {
             graph_update: Default::default(),
             graph_kept: Default::default(),
             read_cache: 0,
+            group_cache: 0,
+            groups: Default::default(),
             refresh_ledger: false,
             cache: Default::default(),
             replace_hints: false,
@@ -938,6 +951,8 @@ impl<S: Store> Repo<S> {
         r.refresh_ledger = self.refresh_ledger;
         r.lean_ledger = self.lean_ledger;
         r.cache = self.cache.clone();
+        r.group_cache = self.group_cache;
+        r.groups = self.groups.clone();
         r.graph_cache = self.graph_cache;
         r.chunk_cache = self.chunk_cache.clone();
         r.read_threads = self.read_threads;
@@ -990,6 +1005,7 @@ impl<S: Store> Repo<S> {
         self.dict = OnceLock::new();
         *self.needed.lock().unwrap() = None;
         *self.cache.lock().unwrap() = Cache::default();
+        *self.groups.lock().unwrap() = Default::default();
         *self.chunk_cache.lock().unwrap() = Default::default();
         *self.graph_ledger.lock().unwrap() = None;
     }

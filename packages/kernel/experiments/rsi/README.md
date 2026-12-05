@@ -1,4 +1,4 @@
-# Recursive self-improvement experiments (E700 to E716)
+# Recursive self-improvement experiments (E700 to E717)
 
 Background and references: `docs/research/self-improvement.md`. Results and
 plans: `docs/experiments/log.md`, E700 to E710.
@@ -43,6 +43,15 @@ plans: `docs/experiments/log.md`, E700 to E710.
 
   ```sh
   python3 -I e716_reads.py DIR corpus-s corpus corpus-l
+  ```
+
+- `e717_groups.py` (E717): the same commands on the same stores with the
+  group cache off and on (`--group-cache 0` and 64 MiB): time, peak memory,
+  and that every output with it on is one the command gave with it off;
+  then single `cat` reads of 40 files each way.
+
+  ```sh
+  python3 -I e717_groups.py DIR corpus-s corpus corpus-l > e717.json
   ```
 
 Every name and number in the generated graphs is made up; the business
