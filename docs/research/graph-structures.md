@@ -139,7 +139,7 @@ Ranked by fit to ikam's workloads. "Today" is what ikam has.
 | 10 | **Node reordering** (BFS, recursive bisection, shingles) | large community graphs with poor natural order | path-labelled graphs whose label order is already good; versioned graphs, where a global relabel rewrites every id | E740: −3% to +3%. Literature: 1.3 to 4 times on social graphs. |
 | 11 | **More permutation indexes** (all six triple orders) | arbitrary join patterns | everything else: up to 5 to 6 times the space, every insert pays | Hexastore: `ops` "seldom used". |
 | 12 | **In-memory dynamic structures** (PMA family, Teseo, Sortledton, LiveGraph) | a stream of single-edge transactions in memory | storage; versioning; memory 1.6 to 2.1 times CSR | Su et al.: coarse versions and contiguous layouts are better; ikam's batch commits already are. |
-| 13 | **Grammars, MDL summaries, clique codes** (Re-Pair, gRePair, SWeG, GraphZIP) | repeated motifs; dense bicliques; unions of many versions | sparse, path-like graphs; slow offline builds | gRePair: 0.12 bits an edge on a version union. Facebook stays at 80% or more under MDL. |
+| 13 | **Grammars, MDL summaries, clique codes** (Re-Pair, gRePair, SWeG, GraphZIP) | repeated motifs; dense bicliques; unions of many versions | sparse, path-like graphs; slow offline builds | gRePair: 0.12 bits an edge on a version union. Facebook stays at 80% or more under MDL. E750: on ikam's graphs, Re-Pair loses 6 to 14% to zstd within a version and is 7 to 10 times smaller than versions coded alone; templates save 2 to 14%. |
 | 14 | **Learned indexes and coders** (PGM, ALEX; neural graph coders) | read accelerators on sorted keys rebuilt at load; cold archives | inserts; random access (9 ms a list) | PGM: B+-tree speed in 87 KiB. |
 | 15 | **Content-addressed links per edge** (IPLD) | between chunks and versions | per edge: about 41 bytes a link | Keep ids between chunks, ordinals inside them. |
 
@@ -152,7 +152,8 @@ Ranked by fit to ikam's workloads. "Today" is what ikam has.
 5. **A decoded CSR as the read form** in the graph cache: the stored form stays whatever pays on disk.
 6. **A static compact form for read-mostly or archived graphs** (gap-coded CSR or a k²-tree), chosen by the planner at the archive read weight.
 7. **Hub splitting**, only if E748 finds hub nodes.
-8. **Not now**: global reordering, MDL summaries, grammar or clique coding, learned coders and extra triple orders. They pay on large, dense or repetitive graphs that ikam does not hold yet. They stay candidate decompositions for the planner to try ad hoc (E747), not layouts to build in.
+8. **Fragments with their own ids, grouped by a configured index, and projections for the rest** (G9, G10): see "Fragments and projections" below.
+9. **Not now**: global reordering, MDL summaries, grammar or clique coding, learned coders and extra triple orders. They pay on large, dense or repetitive graphs that ikam does not hold yet. They stay candidate decompositions for the planner to try ad hoc (E747), not layouts to build in.
 
 ## Choosing a layout by configuration
 
@@ -175,6 +176,93 @@ Two rules keep this safe:
 
 - **The graph's identity does not depend on its layout** [inf]. Today a graph's id is its prolly root, which depends on chunking constants. Layouts should be stored encodings of the same canonical graph, verified on write the way content plans are verified, so changing a layout, or re-evaluating it later, never changes an id or a commit. The kernel already does this for contents: the id is over canonical bytes, and the stored form is a plan.
 - **`auto` means priced, not guessed.** For each candidate layout the planner already has what it needs: stored bytes, plus `read_weight` times decode work for the workload (E069, E093). E740's numbers are what such a price would see. With `auto`, repack prices the candidates per graph, stores the winner and records the choice in the config graph, so it can be read, overridden or re-evaluated. That is "choose and support the best method" as a measured decision. It also lets new decompositions (E622) compete as layouts.
+
+## Fragments and projections (E749, E750)
+
+A later question turned the layout question around. A chunk is not the unit of meaning; a fragment is: one node, one edge, one content fragment, each with its own id. Everything chunk-like is then a **projection** from fragments: a map to another structure that keeps some information and forgets some. Projections compose, and a stored projection is itself a fragment, with an id, so it can be shared, versioned and projected again. Compression is choosing projections whose forgotten part is cheap to recover from a small residual: stored bytes are the projection plus the residual, and a read pays to recover what was forgotten.
+
+Fragments can be concrete (bytes, a node, an edge) or abstract (a rule, model or transform that generates concrete fragments). An abstract fragment is a generator projection read backwards: store the generator and the residual, and the concrete fragments come back on read.
+
+### Kinds of projection
+
+| projection | keeps | forgets | recovered from | in ikam today | measured |
+|---|---|---|---|---|---|
+| quotient by content (ids, dedup) | which fragments are equal | every copy after the first | the one copy | content ids, `put_content` dedup | every store in E749 |
+| computed id | that an id is its content's hash | the id itself | hashing the content on read | object ids | E749 fragments, layers |
+| index (sorted, hashed, inverted) | a key to fragments | nothing; it is redundant | rebuilt from fragments | prolly label order | E749 adjacency both ways, segment index |
+| grouping by an index (chunk, pack, frame) | members kept together in one record and frame | each fragment's own record | the group's offsets | graph chunks by label, packs | E749 `index=` |
+| version slice, change layer | what changed | what did not | the parent version | slices, frames, E740's layers | E740, E749 `layers` |
+| coarse-graining (a higher level) | groups and the edges between them | each member's own edges | the level below | none for graphs | E749 `level=group` |
+| refinement (a deeper level) | the parts of a fragment and what shares them | the whole as one token | joining the parts | none for graphs | E749 `level=segments` |
+| sketch (Bloom, MinHash, counts) | approximate membership or similarity | exactness | a check against fragments | none for graphs | E749 Bloom per group, E750 MinHash bases |
+| generator (grammar, template, transform) | a rule or model | each concrete instance | the residual: sequences, targets, corrections | derivations, templates and frames for content | E750 |
+| embedding | a position in a semantic space | exact content | not recoverable; it points back to fragments | `embed_graph`, semantic search | not here |
+| render, render chain | an artifact | everything not rendered | the fragments it was rendered from | renders and views | not here |
+| dataflow computation | a result | the steps | recomputing from the inputs | derivations | not here |
+| lens (both ways) | an editable view | the rest of the source | put-back merges a view's edits into fragments | none | not here (E755) |
+
+ikam's content side already works this way: content ids are identity, derivations, slices, templates and frames are abstract fragments, and packs are the grouping (E579 found one file per object costs 3.8 to 5.9 times git). Graphs are the exception: a graph chunk fixes one grouping (label order) for every job.
+
+### Fragments on their own (E749)
+
+Storing each node and edge as its own record costs 4.2x (objects) to 8.8x (links) the bytes of chunks and 14 to 16x the bytes of layers, because a record costs about 84 bytes of framing and index against about 64 bytes of content. So fragments keep their own ids, and records group them. Layers do exactly that (fragments grouped by the version they changed in, ids computed on read) and are the smallest store measured.
+
+Which index groups them decides which job a group does well:
+
+| job a chunk does | best grouping on ikam's graphs | measured |
+|---|---|---|
+| sharing across versions, transfer | time (first version) | 3.2x (links) and 14x (objects) fewer bytes over 40 versions than label order; 4 to 15x less to send a version |
+| one version's bytes | whole graph (links), directory (objects) | 7.7 KB; 718 KB |
+| point lookup | directory (links), label (objects, today) | 9.8 µs; 15 µs |
+| bulk read and feeding computation | any; the projection is rebuilt from groups | 0.9 to 2.1 ms (links), 52 to 72 ms (objects) |
+| none | hash buckets | worst at all of them |
+
+The projection that serves lookups is cheap to keep: adjacency both ways is updated in 0.008 to 0.2 ms a version, checked against a rebuild, and answers out-edges 500 to 3,600 times faster than chunks read from the store. A coarser level (directories, or first versions) answers "what depends on this group" from a 1 to 7 KB summary and prunes in-edge scans by 27 to 50%. A finer level (path or name segments) costs 32 to 65% more bytes and turns segment queries into lookups.
+
+### Abstract fragments (E750, and a survey of generator families)
+
+Read for this section; numbers are as each source states them.
+
+| family | what it stores | wins | costs | fits an exact, versioned store? |
+|---|---|---|---|---|
+| fractal / IFS (Jacquin 1992; collage theorem) | contractive maps; the data is their fixed point | resolution independence; fast decode; about 10:1 on images (15 to 20:1 with entropy coding) | lossy, no residual; slow encode; a local edit changes many maps | no: keep as a lossy projection [inf] |
+| Kronecker graphs (Leskovec et al.) | a 2×2 initiator, four numbers | degree distribution, diameter, densification | edges are sampled, so it matches statistics, not edges | no |
+| string grammars: Re-Pair, straight-line programs | rules X → ab and a start sequence | very repetitive collections; access in O(log N) | smallest grammar is NP-hard; never smaller than the LZ77 parse | yes; locally consistent grammars (GCIS) keep rules stable across edits |
+| graph Re-Pair on adjacency (Claude, Navarro) | rules shared across adjacency lists | 4.47 bits an edge on EU-2005; navigation 1.5 to 2x faster than WebGraph | out-edges only | yes |
+| graph grammars (gRePair; ITR) | hyperedge-replacement rules | RDF 4.85 bits an edge; version graphs compressed together; ITR answers triples 100x faster | rule ids depend on node order | yes, when versions are coded together |
+| MDL summaries (Navlakha; SWeG; VoG; MoSSo) | supernodes, superedges and corrections | exact at ε = 0; SWeG+ under 0.7 bits an edge on web graphs; MoSSo updates in under 0.1 ms an edge | corrections are 70 to 80% of the bytes; Facebook stays above 80% | yes: corrections become per-version deltas [inf] |
+| motifs (SUBDUE; Bloem and de Rooij) | a substructure replaced by one vertex, repeated | small chemical and CAD graphs at 0.26 to 0.91 of their size | inexact matching is exponential; exact rebuild not shown | as an index, not as storage |
+
+Sources: [collage theorem](https://en.wikipedia.org/wiki/Collage_theorem), [Jacquin 1992](https://uni-konstanz.de/mmsp/fractal2/html/Publi/Jacq92.html), [fractal coding in practice](https://math.uwaterloo.ca/~ervrscay/papers/mathties.pdf), [Kronecker graphs](https://ar5iv.arxiv.org/html/0812.4905), [Re-Pair](https://en.wikipedia.org/wiki/Re-Pair), [smallest grammar bounds](https://arxiv.org/pdf/1908.06428), [grammar random access](https://arxiv.org/abs/1001.1565v3), [repetitive collections](https://arxiv.org/pdf/2004.02781v8), [sensitivity to edits](https://arxiv.org/abs/2107.08615v6), [Re-Pair on web graphs](https://users.dcc.uchile.cl/~gnavarro/ps/tweb10.pdf), [gRePair](https://arxiv.org/pdf/1704.05254), [ITR](https://arxiv.org/html/2306.01028v3), [Navlakha et al.](https://snl.salk.edu/~navlakha/pubs/sigmod2008.pdf), [SWeG](https://www.cs.cmu.edu/~kijungs/papers/swegWWW2019.pdf), [VoG](https://arxiv.org/pdf/1406.3411), [MoSSo](https://ar5iv.labs.arxiv.org/html/2006.09935), [SUBDUE](https://arxiv.org/pdf/cs/9402102), [Bloem and de Rooij](https://arxiv.org/abs/1701.02026).
+
+On ikam's own graphs (E750):
+
+- Within one version, only templates win (a node's label sequence as a shared model, its targets as the residual): 2% on `links`, 14% on `objects`. Re-Pair rules lose 6 to 14% to plain zstd, and edits of a similar node save at most 3%. zstd already is a generator (LZ77 copies earlier bytes), so a rule pays only where it separates structure zstd cannot see.
+- Across 40 versions, one grammar with rules shared between versions is 7.4 to 10.5 times smaller than coding each version alone and keeps random access, but one long-window frame over the history is 1.6 to 1.7 times smaller still.
+- The strongest generator on these graphs is the history: each version is a small edit of the last, which is what layers store. The second is the computed id, with no residual at all. Labels are 70 to 78% of a version's bytes, and no adjacency generator touches them.
+
+### Projections as configuration
+
+Each choice above is a setting on a graph, not code. Extending the `graph-layout` sketch (fields optional, defaults are today's behaviour):
+
+```yaml
+kind: graph-layout
+name: objects
+match: { graph: "objects/*" }
+fragments: items               # chunks (today) | items: each node and edge keeps its own content id
+group_by: time                 # how fragments share records: label (today) | time | directory | hash | whole
+group_cap: 4096                # fragments a group at most, so one directory cannot take 77%
+projections:                   # each one stored as a fragment, rebuilt from groups, updated per version
+  - { kind: index, ways: both, keep: stored }            # memory | stored | none
+  - { kind: sketch, sketch: bloom, per: group, bits_per_key: 10 }
+  - { kind: level, direction: up, by: directory }         # summary of groups and their edges
+  - { kind: level, direction: down, split: "/._-" }       # segments and an inverted index
+generators:                    # abstract fragments, each with its residual
+  - { kind: template, over: edge-labels }
+  - { kind: grammar, over: versions, consistent: local }
+```
+
+With `auto` (G8), the planner prices each grouping and generator at the caller's read weight; E749 and E750 give the numbers such a price would see.
 
 ## Hypotheses
 
@@ -200,6 +288,26 @@ Continuing `graph-storage.md`'s numbering. G2 and G4 are updated there.
 - Expected: per graph, the cheaper of today's layout, delta layers, typed labels and a static form, with no loss on any corpus.
 - Status: `open` (E747).
 
+**G9. Fragments keep their ids; records group them by a configured index (sources: E749; layers in TerminusDB and E740).**
+- Change: a graph's nodes and edges become fragments with content ids, grouped into records by `group_by` (time for versioned and append-only graphs, label for lookup-heavy ones, directory with a cap); a version's membership and its lookups are projections.
+- Expected: within 10% of layers' bytes when grouped by time, with per-fragment identity, against today's chunks: 3 to 4x smaller on the objects graph over 40 versions [inf from E749's groups].
+- Status: `open` (E751).
+
+**G10. Projections are configured and stored as fragments (sources: E749; RDF-3X and GraphAr reverse tables).**
+- Change: adjacency both ways, a Bloom filter per group and levels up and down, each declared in config, stored as a fragment, rebuilt from groups and updated per version.
+- Expected: lookups under 1 µs and updates under 1 ms a version. Stored both ways with its labels, the projection is about two thirds of the latest version's bytes (E749), so `keep: memory`, rebuilt in 0.1 to 3 ms, should be the default and `stored` the option.
+- Status: `open` (E752).
+
+**G11. Templates as a graph generator (source: E750).**
+- Change: each node's edge-label sequence stored once as a template, targets as the residual.
+- Expected: about 14% less adjacency on graphs with repeated shapes (objects), nothing on path graphs (links).
+- Status: `open` (E753).
+
+**G12. One grammar over a graph's history (sources: E750; gRePair's version graphs; GCIS).**
+- Change: a locally consistent grammar over all versions, so rules stay stable and are stored as shared fragments.
+- Expected: within 2x of a long-window frame over the history, with random access per node; to be priced against layers (E741).
+- Status: `open` (E754).
+
 ## Planned experiments
 
 | id | slug | kind | question and change | measure |
@@ -212,6 +320,13 @@ Continuing `graph-storage.md`'s numbering. G2 and G4 are updated there.
 | E746 | graph-archive-form | option | gap-coded CSR or a k²-tree as the stored form at the archive weight (`archive_form`) | north score and archive bytes of graph objects |
 | E747 | graph-layout-auto | capability | G8: `auto` prices the layouts above per graph at the read weight and records the choice | both scores; the choice per graph on repo-graph, the objects graph and E622's mixed graph |
 | E748 | graph-degree-probe | measurement | the degree distribution of ikam's graphs (bench, views, fragment and run graphs) | whether any graph has hub nodes that need tiering (Terrace, Dgraph) |
+| E749 | graph-fragments | measurement | done: each node and edge its own fragment; chunk-like jobs as projections (indexes, groups, levels, Bloom filters) | in the log |
+| E750 | graph-generators | measurement | done: abstract fragments (grammar, templates, edits of similar nodes) on adjacency, one version and 40 | in the log |
+| E751 | graph-fragments-option | option | G9 (`fragments: items`, `group_by`, `group_cap`) | bytes over versions and lookup cost against chunks and layers; bench score |
+| E752 | graph-projections | option | G10 (`projections:`) | bytes added, update cost a version, query cost; equal to a rebuild |
+| E753 | graph-templates | option | G11 (`generators: template`) | adjacency bytes on the objects graph and E622's mixed graph |
+| E754 | graph-history-grammar | option | G12 (`generators: grammar over versions`) | bytes and point reads against layers and one long-window frame |
+| E755 | projection-lenses | measurement | renders, computations and embeddings declared as projections over fragments, with put-back for editable views | cost of an edit made on a view against one made on its fragments |
 
 ## Unknowns
 
