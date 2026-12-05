@@ -12148,3 +12148,89 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Costs and limits: as E592, anyone who knows a user name can keep it paused by failing on purpose, and the owner then gets 429 too; on `live --public` guests still read meanwhile. Names are counted per server process, in memory, so a restart forgets them. Counting is by name, not by client address, so guesses at many names from one client are each allowed N per unit.
 - Not done: a pause by client address (behind a proxy such as Tailscale Serve or Funnel every client has the proxy's address); a growing pause after repeated pauses; a slower password hash.
 - Run: `cargo test --bin ikam -- failed_sign_ins fails_keep live_counts db_serve_counts a_spec_sets`; with release builds of main and this branch, from `packages/kernel`: `python3 -I experiments/auth-fails/guess_probe.py IKAM_BIN WORK 3`, then the same with `--auth-fails 10/m`, then with `spec`.
+
+### E760 yardstick-fidelity (does one north corpus rank the self-loop's candidates like the whole north?)
+- Branch / parent: claude/project-thread-o11wur / main 8bee982
+- Question: DuoDiscover (arXiv 2610.17184) lets a cheap "yardstick" rank candidates only while its ranking agrees with the true score: Kendall tau at least 0.5 over pairs the truth separates, a permutation test at 0.05, and every gain confirmed by the truth. Its ablation scored a yardstick with no such test below no yardstick at all. The self-loop pays a full build and a full north run for every candidate. Would one north corpus, or two, pass that test on the catalog's candidates, and what would screening with it save? (Literature: `docs/research/2026-12-05-duodiscover-and-similar.md`.)
+- Hypothesis: `north/cases`, the largest and most varied corpus, passes and the smaller two do not; a screen with a valid yardstick then confirms the best candidates in well under the time of running every one on the full north.
+- Change: none in the kernel. `packages/kernel/experiments/yardstick/fidelity.py`: `run` builds each of `self-loop/catalog.tsv`'s 28 single changes in a worktree of main with its own target folder (the line edited, the bench rebuilt, the line restored), runs the full north once (`bench --json north/cases north/multiformat north/tables`), and times each corpus alone on the base commit; `analyse` takes the truth as the full north (the geometric mean of kernel over baseline bytes, deterministic, so the noise floor is 0 and only exact ties are dropped), each corpus alone and each pair as yardsticks, computes tau over pairs with distinct truth and a permutation p (5,000 shuffles), and replays a screen (all candidates on the yardstick, then the truth in yardstick order) against the truth in catalog order, the loop's fixed ranking.
+- Result (one 4-core cloud x86-64 machine; `results.jsonl`):
+
+  | yardstick | Kendall tau (323 pairs) | permutation p | DuoDiscover's bar | its cost alone, base |
+  |---|---|---|---|---|
+  | `north/cases` | 0.663 | below 0.001 | valid | 25 s |
+  | `north/multiformat` | 0.706 | below 0.001 | valid | 18 s |
+  | `north/tables` | 0.282 | 0.023 | invalid | 9 s |
+  | cases + multiformat | 0.728 | below 0.001 | valid | 43 s |
+  | cases + tables | 0.848 | below 0.001 | valid | 34 s |
+  | multiformat + tables | 0.669 | below 0.001 | valid | 27 s |
+  | (truth: full north) | | | | 51 s |
+
+  - 11 of the 28 changes leave every byte of all three corpora as it was (`star-candidates`, `dict-shortlist`, `neighbors`, `search-max-chunk`, `graph-min-chunk`, `graph-max-chunk`, `seed-positions`), so 323 of the 378 pairs separate.
+  - No change passes the keep rule (north better by more than 0.5%). The best is `seed` 24 at 0.26% better (cases 0.43% worse, tables 1.14% better), then `store-level` 21 at 0.20% better. The worst is `group-size` 128 KiB: north 6.9% worse, cases 19.1% worse, but tables 0.65% *better*, so `north/tables` alone would have ranked the worst change as an improvement.
+  - Each candidate rebuilt the bench in a median 38 s before its 51 s north run, so a candidate costs about 89 s and the rebuild is 43% of it.
+
+  Time until the best change has been confirmed by the truth (there are no keeps, so the best stands in for them), from the run's own times; "no rebuild" is the same sum with the build removed, as if the constants were read at run time, not measured separately:
+
+  | | with a rebuild each | no rebuild |
+  |---|---|---|
+  | truth on all 28, catalog order | 41.6 min; best after 14.8 (it is 10th) | 23.9 min; best after 8.5 |
+  | screen with `north/multiformat`, then truth in its order | screen 26.2 min; best after 29.6 (ranked 4th); top 5 confirmed after 30.4 | screen 8.5 min; best after 11.9 |
+  | screen with `north/cases` | screen 29.4; best after 43.9 (ranked 17th) | screen 11.7; best after 26.2 |
+  | screen with cases + tables | screen 33.6; best after 34.5 (ranked 1st) | screen 15.9; best after 16.8 |
+  | screen with `north/tables` (invalid) | screen 21.9; best after 24.5 (ranked 3rd) | screen 4.2; best after 6.8 |
+
+- Hypothesis partly confirmed: `north/cases` passes (0.66), but so does `north/multiformat`, more strongly (0.71); `north/tables` fails, and its failure is the kind DuoDiscover's test exists for, since it inverts the worst change. A screen does not reach the best change sooner here: the catalog's own order lists it 10th, the valid yardsticks rank it 4th and 17th, and every screened candidate still pays a rebuild. Screening with `multiformat` and confirming the top five saves about a quarter of a round (30 against 42 minutes); without rebuilds, a third or more.
+- Verdict: **measured.** Two corpora are valid yardsticks for this catalog from main, and one is not. A screen saves little while each candidate needs a rebuild, so E761's screen waits on the catalog's tunables being read from config at run time (E510's `experiments/bench.yaml`, kept in the graph by E711's kinds) rather than compiled in.
+- Not measured: fidelity from another base, for a larger or multi-line catalog, or on another machine; the no-rebuild times (summed, not run); the cost score (only bytes were compared); a yardstick from a subset of fixture files (E762).
+- Run: `git worktree add --detach /path/to/wt 8bee982`, then from `packages/kernel/experiments/yardstick`: `python3 fidelity.py run /path/to/wt /path/to/target results.jsonl` (about 45 minutes) and `python3 fidelity.py analyse results.jsonl`.
+
+### E761 yardstick-screen (a valid yardstick screens the self-loop's candidates; the north confirms)
+- Branch / parent: claude/project-thread-o11wur / E760, E711 (PR 219, config kept in the graph)
+- Question: E760 measured whether one north corpus ranks the catalog like the full north. If one does, can the loop screen every candidate with it, send only the top k to the full north, and keep the same keeps in less time, with the screen and its fidelity test kept as config in the graph rather than in code?
+- Hypothesis: with a yardstick E760 found valid, `confirm_top: k` finds every keep the full loop finds at k well below the candidate count, and a round's time falls by the share of north runs skipped, less the yardstick runs; with no valid yardstick, the screen turns itself off and the loop runs as now. (Source: DuoDiscover, arXiv 2610.17184, whose ablation scored a yardstick with no fidelity test below no yardstick at all; goal-md's Locked and Split ruler modes; `docs/research/2026-12-05-duodiscover-and-similar.md`.)
+- Change (planned): a `Yardstick` kind (`stands_for`, `run`, `score`, `targets`, and `fidelity`: test, `min_tau` 0.5, `min_states` 6, `alpha` 0.05, `noise` 0, `retest`, `invalidate_below`) and a `screen` key on the loop's object (`yardstick`, `confirm_top`), both under E711's `config/<kind>/<name>` nodes; the fidelity check writes valid or invalid, with tau, pairs and p, into the graph after every true run; `ruler: locked` (as now) or `split` (the loop may add or replace yardsticks, never north or `fixed.py`). Off unless the loop's object names a screen.
+- Measure: E401's rounds replayed and two new rounds, with and without the screen, at equal seconds: keeps found, true runs spent, seconds, and how often the yardstick was invalidated.
+- Verdict: planned.
+
+### E762 faithful-subset (a subset of north's fixtures, chosen to keep the ranking, as a yardstick)
+- Branch / parent: claude/project-thread-o11wur / E760
+- Question: a whole corpus may be a poor or a slow yardstick. Does a small subset of north's fixture files, chosen to keep E760's ranking, rank held-out candidates as well, and do yardsticks per catalog region (dictionary levels, templates, grouping, chunking) rank better than one for the whole catalog?
+- Hypothesis: a greedy subset of under a fifth of the files keeps tau above 0.5 on held-out candidates, and per-region yardsticks beat one loop-wide yardstick, as in DuoDiscover's ablation (12.98 against 13.25 on SWE-fficiency). (Source: LEVI, arXiv 2605.09764, proxy subset by rank faithfulness 0.5, separation 0.5, redundancy 0.15; DuoDiscover table 4.)
+- Change (planned): the subset as a config object listing fixture ids, read by a bench option; the bench is a protected file, so that option waits on the owner's yes. Selection on half of E760's candidates, test on the other half and on two new catalog rounds.
+- Verdict: planned.
+
+### E763 cost-halving (successive halving for the cost score's reruns)
+- Branch / parent: claude/project-thread-o11wur / E401
+- Question: north is deterministic and needs one run, but the cost score is time, noisy within the 2% tolerance, and the loop reruns the full bench twice for every candidate that improves north. Does successive halving over those improvers keep the same verdicts at fewer reruns?
+- Hypothesis: one rerun each, then a second only for the improvers still in doubt, keeps every keep and hold verdict of E401's rounds at about half the reruns. (Source: EvalAlloc, arXiv 2610.37276: "final selection remains sensitive to uncertainty among top candidates"; successive halving for the final pick.)
+- Change (planned): a `reruns` key on the loop's object (`fixed: 2`, as now, or `halving` with its rungs), read by the loop, not by `fixed.py`; the keep rule stays.
+- Verdict: planned.
+
+### E764 frontier-audit (loop comparisons on a seeds by seconds frontier, with each keep audited)
+- Branch / parent: claude/project-thread-o11wur / E401, E700
+- Question: E700 found the archive no better than random at equal budget. Do the loop's policies keep their order across seeds and budgets, and does each keep hold when rerun alone from main?
+- Hypothesis: on the catalog's small space the orders cross along the frontier, as Cloudcast's did, and every past keep holds on a rerun, since north is bytes and `fixed.py` is protected. (Source: Evolution or Illusion, arXiv 2609.19799; Compare by tokens, arXiv 2610.23977; OptiArena, arXiv 2609.32227, fixed budgets with over budget counted as failure.)
+- Change (planned): a replay script over `history.jsonl` and new rounds that charges every candidate its build and run seconds and draws keeps found against seconds for 1 to N seeds; an audit step that reruns each keep alone. The budget per candidate as a config value; over budget counts as a failed candidate.
+- Verdict: planned.
+
+### E765 adaptive-search (explore rate from recent improvement, stall restarts, diverse seed parents)
+- Branch / parent: claude/project-thread-o11wur / E401, E700
+- Question: the loop's `rank` and `parents` steps are fixed policies. Does an explore rate set from recent improvement, a restart when a lineage stalls, or a set of diverse seed parents find more keeps per second?
+- Hypothesis: on the catalog none of them beats random at equal seconds (E700's result), and they pay only on a larger space such as E700's decompositions. (Source: AdaEvolve, arXiv 2602.20133; EvoX, arXiv 2602.23413; AVO, arXiv 2603.24517; LEVI's bootstrap seeds.)
+- Change (planned): each a value of the loop's `rank` or `parents` step in its config object, with the current policy as the default; compared with E764's frontier.
+- Verdict: planned.
+
+### E766 learned-evaluators (a cost-model portfolio credited by true runs, and a pairwise judge)
+- Branch / parent: claude/project-thread-o11wur / E761
+- Question: when the space is larger than 28 one-line changes, can a learned evaluator screen like a yardstick without running the bench at all?
+- Hypothesis: a portfolio of small models fit on `history.jsonl`, credited after each true run, with a share of candidates always sent unranked to the north, saves true runs only once the space has hundreds of candidates; a pairwise LLM judge over whole diffs ranks below a valid yardstick. (Source: Janus, arXiv 2608.08189, 59.1% fewer real runs; SIFT, arXiv 2609.19526.)
+- Change (planned): both as `Yardstick` objects of another kind (`model`, `judge`) under E761's fidelity test. The judge needs a model key, so it waits on the owner's yes.
+- Verdict: planned.
+
+### E767 combine-confirmed (merge kept changes from separate lineages, kept only if the north confirms)
+- Branch / parent: claude/project-thread-o11wur / E401
+- Question: the loop stacks changes along one lineage. Do keeps from separate lineages combine into a better state, or interfere?
+- Hypothesis: pairs of keeps on different catalog lines mostly add, and a pair on the same module sometimes cancels; the north decides each merge. (Source: DuoDiscover's orchestrator, whose combine step was worth 80.80 against 76.38 SOL-Exec; HGM, arXiv 2510.21614.)
+- Change (planned): a `combine` value of the `parents` step (pairs of kept heads, merged and run once on the full north).
+- Verdict: planned.
