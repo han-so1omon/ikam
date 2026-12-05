@@ -256,6 +256,9 @@ pub struct Live {
     /// render tool's draw does with an artifact's file changed since its
     /// last draw.
     pub render_hand_edits: crate::render::HandEdits,
+    /// `--studio` (E615, off): the editor for the project's artifacts,
+    /// fragments and graphs at `/studio`.
+    pub studio: bool,
     /// Desktop metadata files (`is_junk`) a WebDAV client wrote: kept in
     /// memory for the client, never stored.
     pub junk: BTreeMap<String, (Vec<u8>, SystemTime)>,
@@ -430,6 +433,7 @@ impl Live {
             view_specs: false,
             render_tools: false,
             render_hand_edits: crate::render::HandEdits::Replace,
+            studio: false,
             junk: BTreeMap::new(),
             locks: HashMap::new(),
         };

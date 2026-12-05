@@ -133,3 +133,30 @@ fragments without changing ikam.
   the copies' chunks; what the chain buys is that every copy is right.
 - Not here: rendering through a browser (PNG, PDF), which would be an
   optional op; a page that serves the artifacts (E560's view routes can).
+
+## E615: the studio
+
+The owner, Dec 3, on a demo of the chains: "I want to see it work as well as
+Claude design", and "it's an artifact editor or knowledge editor or fragment
+editor or graph editor or whatever you want to call it". So the studio
+(`ikam live --studio`, a host's `studio NAME`; off) is one editor at
+`/studio` for everything above, not a page builder beside it:
+
+- A chain opens on a canvas of the pages it draws, at desktop, tablet and
+  phone widths. A word or a number on a page is traced back through the ops
+  to the fragment it came from, and an edit made on the page goes there: a
+  file the spec reads is written and the spec drawn again; a fragment held
+  only in the graph is edited with `render_edit`. Either way the pages that
+  read it, and only those, are drawn again.
+- A page's shared styles are knobs: colours, typefaces and sizes, previewed
+  on every page while they move and saved to the fragment that holds them.
+  A contrast check lists the texts below WCAG AA.
+- Any graph opens as a diagram of its nodes and edges, any CSV as a grid
+  and any other file as text, in the same editor.
+- Every write goes through a route that already checks roles (WebDAV, the
+  render tools, and one new call for plain graphs), so in a host a reader
+  sees everything and changes nothing.
+
+Not yet: comments and a conversation in the editor (agents edit through
+E569's tools meanwhile), moving and resizing elements by dragging, and
+export. A demo project: `packages/kernel/experiments/studio/`.
