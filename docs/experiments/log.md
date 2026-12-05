@@ -12450,3 +12450,38 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   - Not changed: a container's own compressed bytes are still searched as they are (a match there is rare and was listed before too); parts of a container inside a container are not searched (one level, as before).
 - Verdict: fixed. `grep` lists each file's own lines, or a container's parts' text, in a fixed order: one output per pattern on every run, no line from another content, and no file that does not hold the text, where the build before listed up to 8 outputs over 8 runs, lines of other contents (1,164 of 7,906 at L) and files without the text (106 for `Revenue` at L).
 - Measure: as planned.
+
+### E719 recorded-sizes (ls and stats take lengths from what the store records, or from lengths kept)
+- Branch / parent: claude/project-thread-7f9nzl (PR 219) / E718
+- Question: the owner, Dec 5, "Build it", on what E716 found: `ls -r` and `stats` unpack every file only to learn its length. Can they take lengths without unpacking, as an option? And, the owner the same day: "File size may change frequently, though, as graph shape changes etc". Can a length taken that way go stale when a store's graph shape changes?
+- Change: a group member's entry already records its range in the group (`S`, group, start, length), and a `concat` or `render` derivation its arguments' lengths (E166). `Repo::content_size` (`src/range.rs`) takes a length from those when `Repo::recorded_sizes` is on, reading only the entry's first bytes (`read_head`), and otherwise reads the content whole, as before. `ikam ls` and `ikam stats` take lengths through `corpus::Sizes`, which with `kept` also keeps every length it works out in `<store>/cache/sizes`, the file `ikam live` keeps (an `ID LENGTH` line each), and takes it from there next time. One config key, `read.sizes` in the `read` kind (E717), `read`, `recorded` or `kept`, shipped default `kept`; the flag `--sizes` wins over it; `config put` refuses other values. Tests: `recorded_sizes_decode_nothing` (`group.rs`: the same lengths with it off and on, no decoding with it on, and a member's length still taken after its group is deleted) and `kept_sizes_are_taken_from_the_store_file` (`corpus.rs`).
+- Why a kept length cannot go stale: it is kept under the content's id, and an id is the hash of the content's bytes. Regrouping, re-encoding, repacking and new derivations change how a content is stored, never its bytes, so its id and length stay. A file that changes gets new bytes, so a new id and a new line; the old line stays true of the old content.
+- Result: `python3 -I packages/kernel/experiments/rsi/e719_sizes.py DIR corpus-s corpus corpus-l` on E716's stores, 9 rounds, the order rotated each round. `read` unpacks every file, as the build before did; `kept first` is `kept` with `cache/sizes` removed before each run. Median ms (peak MB at L):
+
+  | | read | recorded | kept first | kept |
+  |---|---|---|---|---|
+  | S `ls -r` | 50.5 | 41.1 | 42.9 | 5.7 |
+  | S `stats` | 49.1 | 42.6 | 44.0 | 7.3 |
+  | M `ls -r` | 76.5 | 46.0 | 45.8 | 11.1 |
+  | M `stats` | 73.1 | 45.1 | 43.9 | 13.6 |
+  | L `ls -r` | 483.4 (28.6) | 439.3 (23.5) | 444.1 (24.0) | 67.6 (16.2) |
+  | L `stats` | 467.5 (28.9) | 444.7 (23.8) | 406.1 (24.1) | 72.8 (16.2) |
+
+  - Every output of every mode equals `read`'s, in every round.
+  - `kept` takes 81 to 89% less time than `read`; `recorded`, 5 to 40% less: at L most of the time is 240 `deflate-pack` files (297 of 404 ms summed, profiled), which record no length, nor do zstd frames (written without their size), brotli or xz.
+  - `cache/sizes`: 186 lines, 13,153 bytes at S; 439 and 30,972 at M; 1,594 and 111,453 at L, about 70 bytes per content listed.
+- Result, staleness: `python3 -I packages/kernel/experiments/rsi/e719_stale.py DIR corpus WORK` on a copy of M. At each step `ls -r` and `stats` with `recorded`, `kept` and `kept` again print exactly what `read` prints:
+
+  | step | objects by kind | kept lines |
+  |---|---|---|
+  | as ingested | 405 in groups, 82 zstd+dict, 34 zstd+related, 7 brotli, 35 derivations | 0 to 439 |
+  | the same files in a new store, other settings, the first store's `cache/sizes` copied in | 12 in groups, 281 zstd+dict, 163 zstd+related, no brotli, 37 derivations | 439 to 439 |
+  | 3 files changed (one grown, one cut to half, one emptied), 1 added, committed | 6 raw added | 439 to 443 |
+  | repacked and gc | 414 in groups, 84 zstd+dict, 29 zstd+related, 8 brotli, 44 derivations | 443 to 443 |
+
+  - In the new store every length came from the first store's file, though nearly every content was stored another way, and each was right. The 4 changed or added files got 4 new lines; after repack and gc no line was added or needed.
+  - Config, on the new store: `config get read default` shows both keys; with `read.sizes: read` put, `config check` passes and `ls -r` writes no `cache/sizes`; `--sizes kept` then wins; `read.sizes: sometimes` is refused by `config put`, and `--sizes maybe` by the command.
+  - Tests: the library's 114 pass and the binary's 186 (1 and 4 ignored stay ignored), the two new ones among them, and every integration suite; clippy reports nothing.
+  - Not covered: a recorded or kept length is not checked against the content's bytes, so a damaged group still lists its members' lengths, and a wrong line written into `cache/sizes` by hand would be believed; fsck checks the bytes, not this file. The file only grows, a line for each content ever listed, until it is removed (it is a cache: removing it loses nothing). Containers and zstd, brotli and xz contents are still unpacked once.
+- Verdict: kept as an option, default `kept`. `ls -r` and `stats` take 81 to 89% less time on all three stores with the lengths kept, and 5 to 40% less with recorded lengths alone, with the same output; a kept length stays right across regrouping, re-encoding, repack and gc, since it belongs to the content's bytes. `read` gives the build before's checked reads.
+- Measure: as planned.

@@ -645,6 +645,73 @@ mod tests {
         assert!(repo.read_content(&Id::of_content(&docs[0])).is_err());
     }
 
+    /// E719: with `recorded_sizes` on, a member's length comes from its
+    /// entry and a `concat`'s from its arguments, decoding nothing, and
+    /// each equals the length read; a member whose group is gone still has
+    /// one, where reading it fails (fsck finds it).
+    #[test]
+    fn recorded_sizes_decode_nothing() {
+        use crate::{Arg, func};
+        let mut repo = Repo::new(MemStore::default());
+        let docs: Vec<Vec<u8>> = (0..40)
+            .map(|i| format!("# Note {i}\n\nShared boilerplate, item {}.\n", i * 7).into_bytes())
+            .collect();
+        let entries: Vec<TreeEntry> = docs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| TreeEntry {
+                name: format!("n{i:02}.md"),
+                kind: Kind::File,
+                id: repo.put_content(d).unwrap().id,
+            })
+            .collect();
+        let tree = repo.put(&Object::tree(entries).unwrap()).unwrap();
+        repo.commit("main", tree, "").unwrap();
+        repo.group_small().unwrap();
+        let mut ids: Vec<Id> = docs.iter().map(|d| Id::of_content(d)).collect();
+        let joined = [docs[1].as_slice(), &docs[2][..6]].concat();
+        let args = vec![
+            Arg::Whole(ids[1]),
+            Arg::Range {
+                id: ids[2],
+                start: 0,
+                len: 6,
+            },
+        ];
+        ids.push(
+            repo.put_derivation(&joined, func::concat(), args)
+                .unwrap()
+                .unwrap()
+                .id,
+        );
+        let read: Vec<u64> = ids
+            .iter()
+            .map(|id| repo.read_content(id).unwrap().len() as u64)
+            .collect();
+        let sizes = |repo: &Repo<MemStore>| -> (Vec<u64>, usize) {
+            let before = crate::decode_cost();
+            let s = ids
+                .iter()
+                .map(|id| repo.content_size(id).unwrap())
+                .collect();
+            (s, crate::decode_cost() - before)
+        };
+        let (off, off_cost) = sizes(&repo);
+        repo.recorded_sizes = true;
+        let (on, on_cost) = sizes(&repo);
+        assert_eq!((&off, &on), (&read, &read));
+        assert!(off_cost > 0);
+        assert_eq!(on_cost, 0);
+        let entry = repo.store().read(&ids[0]).unwrap();
+        let group = repo
+            .store()
+            .ids_with_prefix(&entry[1..1 + GROUP_REF_LEN])
+            .unwrap()[0];
+        repo.store.delete(&group).unwrap();
+        assert_eq!(repo.content_size(&ids[0]).unwrap(), read[0]);
+        assert!(repo.read_content(&ids[0]).is_err());
+    }
+
     /// A group stored against a context only it needs: gc keeps the context
     /// too, so the members stay readable (E268: a full repack of a store the
     /// grouped cold pass left lost such contexts in its final gc).

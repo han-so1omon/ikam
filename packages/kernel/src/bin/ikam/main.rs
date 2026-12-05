@@ -48,7 +48,7 @@ use ikam_kernel::{Arg, FsStore, Id, Object, Repo, Store, snapshot};
 
 use corpus::{err, lookup};
 
-const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] [--slow-codec-max BYTES] [--group-size BYTES] [--group-cache BYTES] [--needed-index] [--no-needed-index] [--read-memo] [--screen-trials] [--trial-threads N|all] [--trial-log FILE] <command>
+const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] [--slow-codec-max BYTES] [--group-size BYTES] [--group-cache BYTES] [--sizes read|recorded|kept] [--needed-index] [--no-needed-index] [--read-memo] [--screen-trials] [--trial-threads N|all] [--trial-log FILE] <command>
   ingest DIR [-m MSG] [--ref REF]  commit DIR, repack, verify; print what it cost
   ls [REV[:PATH]] [-r]             list a directory of REV (default main)
   backup --to DEST [--keep N] [--verify new|all|fsck|none] [--repack] [--spec FILE]
@@ -975,12 +975,22 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
             .filter(|&n: &usize| n > 0)
             .ok_or_else(|| "--group-size BYTES".to_string())?;
     }
-    // E717: how much of the store's decoded groups a command keeps, from
-    // `read/default` on its config branch, else the shipped default; the
-    // flag wins.
+    // E717: how much of the store's decoded groups a command keeps, and
+    // E719: how ls and stats learn lengths, from `read/default` on its
+    // config branch, else the shipped default; a flag wins.
+    let (cache, sizes) = configcmd::read_options(store_dir)?;
     repo.group_cache = match take_flag(args, "--group-cache") {
         Some(n) => n.parse().map_err(|_| "--group-cache BYTES".to_string())?,
-        None => configcmd::group_cache(store_dir)?,
+        None => cache,
+    };
+    let sizes = take_flag(args, "--sizes").unwrap_or(sizes);
+    if !configcmd::SIZES.contains(&sizes.as_str()) {
+        return Err("--sizes read|recorded|kept".into());
+    }
+    repo.recorded_sizes = sizes != "read";
+    let sizes = || match sizes.as_str() {
+        "kept" => corpus::Sizes::kept(store_dir),
+        _ => corpus::Sizes::default(),
     };
     let message = take_flag(args, "-m").unwrap_or_default();
     let refname = take_flag(args, "--ref").unwrap_or_else(|| "main".into());
@@ -1140,7 +1150,7 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
                 .get(1)
                 .filter(|a| *a != "-r")
                 .map_or("main", String::as_str);
-            list(&repo, spec, recursive)?;
+            list(&repo, spec, recursive, &mut sizes())?;
         }
         Some("grep") => {
             let root = corpus::tree(
@@ -1156,7 +1166,7 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
         }
         Some("stats") => {
             let rev = lookup(&repo, args.get(1).map_or("main", String::as_str)).ok();
-            let s = corpus::stats(&repo, rev.as_ref()).map_err(err)?;
+            let s = corpus::stats(&repo, rev.as_ref(), &mut sizes()).map_err(err)?;
             println!(
                 "files={} input_bytes={} stored_bytes={}",
                 s.files, s.input, s.stored
@@ -1773,7 +1783,7 @@ fn ingest(
         }
     }
     let verify_ms = t.elapsed().as_millis();
-    let s = corpus::stats(repo, Some(&commit)).map_err(err)?;
+    let s = corpus::stats(repo, Some(&commit), &mut Default::default()).map_err(err)?;
     println!("{commit}");
     println!(
         "files={} input_bytes={} stored_bytes={} ratio={:.4} repack_applied={} ingest_ms={ingest_ms} repack_ms={repack_ms} verify_ms={verify_ms} fsck_failures={} mismatched={mismatched}",
@@ -1791,14 +1801,19 @@ fn ingest(
     }
 }
 
-fn list(repo: &Repo<FsStore>, spec: &str, recursive: bool) -> Result<(), String> {
+fn list(
+    repo: &Repo<FsStore>,
+    spec: &str,
+    recursive: bool,
+    sizes: &mut corpus::Sizes,
+) -> Result<(), String> {
     let mut id = lookup(repo, spec)?;
     if let Ok(Object::Commit(c)) = repo.get(&id) {
         id = c.tree;
     }
     if recursive {
         for f in corpus::files(repo, &id).map_err(err)? {
-            let len = repo.read_content(&f.id).map_err(err)?.len();
+            let len = sizes.len(repo, &f.id).map_err(err)?;
             println!("{len:>10} {}", f.path);
         }
         return Ok(());
@@ -1809,7 +1824,7 @@ fn list(repo: &Repo<FsStore>, spec: &str, recursive: bool) -> Result<(), String>
     for e in entries {
         match e.kind {
             ikam_kernel::Kind::File => {
-                let len = repo.read_content(&e.id).map_err(err)?.len();
+                let len = sizes.len(repo, &e.id).map_err(err)?;
                 println!("{len:>10} {}", e.name);
             }
             _ => println!("{:>10} {}/", "-", e.name),

@@ -237,7 +237,7 @@ fn search_page<S: Store>(repo: &Repo<S>, rev: &str, q: &str) -> Result<Page, Str
 
 fn stats_page<S: Store>(repo: &Repo<S>, rev: &str) -> Result<Page, String> {
     let rev_id = corpus::lookup(repo, rev).ok();
-    let s = corpus::stats(repo, rev_id.as_ref()).map_err(err)?;
+    let s = corpus::stats(repo, rev_id.as_ref(), &mut Default::default()).map_err(err)?;
     let mut html = format!(
         "<p><a href=\"/\">home</a></p><p>{} files ({} distinct-content bytes) in {rev}; {} bytes stored in all ({:.1}%).</p><table>",
         s.files,

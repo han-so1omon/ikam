@@ -295,6 +295,13 @@ pub struct Repo<S: Store> {
     /// decoded from exists. Shared with siblings; gc empties it.
     pub group_cache: usize,
     pub(crate) groups: Arc<std::sync::Mutex<crate::group::Decoded>>,
+    /// Take a content's length from what the store records where it can
+    /// (E719, `content_size`): a group member's entry records its range in
+    /// the group, a `concat` or `render` derivation its arguments' lengths.
+    /// Off, the default, `content_size` reads the content whole and checks
+    /// it. On, a recorded length is not checked against the bytes (fsck
+    /// checks them), so a damaged group's members still have lengths.
+    pub recorded_sizes: bool,
     /// When content is neither stored nor derivable, look once for
     /// derivation records written since the ledger was built, then try
     /// again (E298). Off by default. The ledger is built once per handle
@@ -531,6 +538,7 @@ impl<S: Store> Repo<S> {
             read_cache: 0,
             group_cache: 0,
             groups: Default::default(),
+            recorded_sizes: false,
             refresh_ledger: false,
             cache: Default::default(),
             replace_hints: false,
@@ -953,6 +961,7 @@ impl<S: Store> Repo<S> {
         r.cache = self.cache.clone();
         r.group_cache = self.group_cache;
         r.groups = self.groups.clone();
+        r.recorded_sizes = self.recorded_sizes;
         r.graph_cache = self.graph_cache;
         r.chunk_cache = self.chunk_cache.clone();
         r.read_threads = self.read_threads;

@@ -64,29 +64,43 @@ pub const KINDS: &[Kind] = &[
 
 /// The keys a `read` object may set (E717): how every command reads the
 /// store.
-pub const READ_KEYS: &[spec::Key] = &[spec::Key {
-    name: "read.groups.cache",
-    ty: spec::Ty::Int,
-    default: "67108864",
-    doc: "keep up to this many bytes of groups and related bases decoded whole, so a command decodes each once rather than once per member read; 0 decodes a group up to each member, as before E717 (`--group-cache BYTES`)",
-    since: "E717",
-}];
+pub const READ_KEYS: &[spec::Key] = &[
+    spec::Key {
+        name: "read.groups.cache",
+        ty: spec::Ty::Int,
+        default: "67108864",
+        doc: "keep up to this many bytes of groups and related bases decoded whole, so a command decodes each once rather than once per member read; 0 decodes a group up to each member, as before E717 (`--group-cache BYTES`)",
+        since: "E717",
+    },
+    spec::Key {
+        name: "read.sizes",
+        ty: spec::Ty::Word(SIZES),
+        default: "kept",
+        doc: "how ls and stats learn a file's length: read unpacks every file; recorded takes a group member's from its entry and a concat's from its arguments; kept also keeps every length worked out in cache/sizes, as live does, and takes it from there next time. Recorded and kept lengths are not checked against the bytes; fsck checks those (`--sizes read|recorded|kept`)",
+        since: "E719",
+    },
+];
 
-/// `read.groups.cache` from `read/default` (the shipped default unless
-/// the store's config branch keeps one): `Repo::group_cache`.
-pub fn group_cache(store_dir: &str) -> Result<usize, String> {
-    let default = || READ_KEYS[0].default.parse().map_err(err);
-    let Some(r) = read(store_dir, "read", None)? else {
-        return default();
+/// The values of `read.sizes` (E719), trusting more from left to right.
+pub const SIZES: &[&str] = &["read", "recorded", "kept"];
+
+/// `read.groups.cache` and `read.sizes` from `read/default` (the shipped
+/// default unless the store's config branch keeps one): `Repo::group_cache`
+/// and how ls and stats learn lengths.
+pub fn read_options(store_dir: &str) -> Result<(usize, String), String> {
+    let entries = match read(store_dir, "read", None)? {
+        Some(r) => Spec::parse(&r.text).map_err(err)?.entries,
+        None => Default::default(),
     };
-    match Spec::parse(&r.text)
-        .map_err(err)?
-        .entries
-        .get(READ_KEYS[0].name)
-    {
-        Some(spec::Value::Num(n)) if *n >= 0.0 => Ok(*n as usize),
-        _ => default(),
-    }
+    let cache = match entries.get(READ_KEYS[0].name) {
+        Some(spec::Value::Num(n)) if *n >= 0.0 => *n as usize,
+        _ => READ_KEYS[0].default.parse().map_err(err)?,
+    };
+    let sizes = match entries.get(READ_KEYS[1].name) {
+        Some(spec::Value::Word(w)) if SIZES.contains(&w.as_str()) => w.clone(),
+        _ => READ_KEYS[1].default.to_string(),
+    };
+    Ok((cache, sizes))
 }
 
 const USAGE: &str = "usage: ikam [--store DIR] config ls [--branch B]

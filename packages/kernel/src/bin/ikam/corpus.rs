@@ -364,7 +364,11 @@ pub struct Stats {
     pub input: usize,
 }
 
-pub fn stats<S: Store>(repo: &Repo<S>, rev: Option<&Id>) -> Result<Stats, Error> {
+pub fn stats<S: Store>(
+    repo: &Repo<S>,
+    rev: Option<&Id>,
+    sizes: &mut Sizes,
+) -> Result<Stats, Error> {
     let mut kinds: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut stored = 0;
     for id in repo.store().ids()? {
@@ -380,7 +384,7 @@ pub fn stats<S: Store>(repo: &Repo<S>, rev: Option<&Id>) -> Result<Stats, Error>
         for f in files(repo, &root)? {
             files_n += 1;
             if seen.insert(f.id) {
-                input += repo.read_content(&f.id)?.len();
+                input += sizes.len(repo, &f.id)? as usize;
             }
         }
     }
@@ -390,6 +394,69 @@ pub fn stats<S: Store>(repo: &Repo<S>, rev: Option<&Id>) -> Result<Stats, Error>
         files: files_n,
         input,
     })
+}
+
+/// Contents' lengths for ls and stats (E719): `Repo::content_size`, and
+/// with `read.sizes: kept` the lengths kept in `<store>/cache/sizes`, the
+/// file `ikam live` keeps (an `ID LENGTH` line each). Every length worked
+/// out is added to it when this is dropped. A content's length never
+/// changes, so a line cannot go stale; like a recorded length, it is not
+/// checked against the bytes (fsck checks those).
+#[derive(Default)]
+pub struct Sizes {
+    kept: HashMap<Id, u64>,
+    file: Option<std::path::PathBuf>,
+    new: String,
+}
+
+impl Sizes {
+    pub fn kept(store_dir: &str) -> Sizes {
+        let file = std::path::Path::new(store_dir).join("cache/sizes");
+        let kept = std::fs::read_to_string(&file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (id, n) = l.split_once(' ')?;
+                Some((id.parse().ok()?, n.parse().ok()?))
+            })
+            .collect();
+        Sizes {
+            kept,
+            file: Some(file),
+            new: String::new(),
+        }
+    }
+
+    pub fn len<S: Store>(&mut self, repo: &Repo<S>, id: &Id) -> Result<u64, Error> {
+        if let Some(&n) = self.kept.get(id) {
+            return Ok(n);
+        }
+        let n = repo.content_size(id)?;
+        if self.file.is_some() {
+            self.kept.insert(*id, n);
+            self.new += &format!("{id} {n}\n");
+        }
+        Ok(n)
+    }
+}
+
+impl Drop for Sizes {
+    /// Keep the new lengths; a store that cannot take them (read-only) is
+    /// read the same way next time.
+    fn drop(&mut self) {
+        use std::io::Write;
+        if let Some(file) = &self.file
+            && !self.new.is_empty()
+            && let Some(dir) = file.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+            && let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file)
+        {
+            let _ = f.write_all(self.new.as_bytes());
+        }
+    }
 }
 
 /// Objects by kind, contents by how they are encoded (see `dict.rs`).
@@ -490,5 +557,25 @@ mod tests {
         assert_eq!(pdf_text(s), "1. Strip the cable\nHello (world)\n");
         let one = b"BT /F32 20.6 Tf 89.2 690.6 Td [(1)-550(Y)92(our)-367(Chapter)]TJ 0 -36.9 Td [(Lorem)-331(ipsum)]TJ ET";
         assert_eq!(pdf_text(one), "1 Your Chapter\nLorem ipsum\n");
+    }
+
+    /// E719: a length worked out with `read.sizes: kept` is added to the
+    /// store's `cache/sizes` and taken from there next time, without the
+    /// content; without kept sizes nothing is written.
+    #[test]
+    fn kept_sizes_are_taken_from_the_store_file() {
+        use ikam_kernel::MemStore;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        let mut repo = Repo::new(MemStore::default());
+        let id = repo.put_content(b"twelve bytes").unwrap().id;
+        assert_eq!(Sizes::default().len(&repo, &id).unwrap(), 12);
+        assert!(!dir.path().join("cache").exists());
+        assert_eq!(Sizes::kept(d).len(&repo, &id).unwrap(), 12);
+        let file = std::fs::read_to_string(dir.path().join("cache/sizes")).unwrap();
+        assert_eq!(file, format!("{id} 12\n"));
+        let empty = Repo::new(MemStore::default());
+        assert!(Sizes::default().len(&empty, &id).is_err());
+        assert_eq!(Sizes::kept(d).len(&empty, &id).unwrap(), 12);
     }
 }

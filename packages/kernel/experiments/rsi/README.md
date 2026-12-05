@@ -1,4 +1,4 @@
-# Recursive self-improvement experiments (E700 to E718)
+# Recursive self-improvement experiments (E700 to E719)
 
 Background and references: `docs/research/self-improvement.md`. Results and
 plans: `docs/experiments/log.md`, E700 to E710.
@@ -60,6 +60,26 @@ plans: `docs/experiments/log.md`, E700 to E710.
 
   ```sh
   python3 -I e718_grep.py DIR corpus-s corpus corpus-l > e718.json
+  ```
+
+- `e719_sizes.py` (E719): `ls -r` and `stats` with each `--sizes` mode
+  (`read`, `recorded`, `kept` with its file removed first, `kept`) on the
+  same stores: time, peak memory, whether every output equals `read`'s,
+  and the size of the kept file.
+
+  ```sh
+  python3 -I e719_sizes.py DIR corpus-s corpus corpus-l > e719.json
+  ```
+
+- `e719_stale.py` (E719): on a copy of one store, whether kept lengths
+  stay right as the graph's shape changes: the same files ingested into a
+  new store with other settings and the first store's kept file copied in,
+  files changed and committed, then repack and gc. At each step `ls -r`
+  and `stats` with `recorded` and `kept` against `read`, the objects by
+  kind, and the kept file's lines.
+
+  ```sh
+  python3 -I e719_stale.py DIR corpus WORK > e719_stale.json
   ```
 
 Every name and number in the generated graphs is made up; the business
