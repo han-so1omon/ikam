@@ -142,7 +142,7 @@ We want a graph layer in the kernel: labelled nodes (optionally pointing at byte
 - Change: store a graph commit as small `+E`/`−E` objects over a parent, and roll up when the chain exceeds a bound. This mirrors git `pack.depth` and Mercurial's 2× rule from tree-metadata.md.
 - Expected effect: the smallest per-commit bytes for small edits. Reads cost O(chain).
 - This is the alternative to G1: run it on a separate branch and compare it on the same corpus.
-- **Status:** `open` (not yet run).
+- **Status:** `open`, supported by the E740 probe (no kernel change): on ikam's repo-graph and object graph at 40 versions, delta layers took 9.0x and 17.6x fewer bytes than shared prolly chunks as stored (4.9x and 10.7x fewer than chunks compressed one by one); a full layer every 8 versions costs 1.7 to 2.3x the bytes. Kernel run planned as E741 (see `graph-structures.md`).
 
 **G3. WebGraph-style reference adjacency as a semantic-dedup derivation (source: Boldi–Vigna reference compression, copy blocks, chain bound R).**
 - Change: in the ledger, allow an adjacency list (or edge chunk) to be derived as `copy-blocks(ref list) + extras`. The reference is chosen within a window, and the chain is capped at R ≈ 3.
@@ -152,7 +152,7 @@ We want a graph layer in the kernel: labelled nodes (optionally pointing at byte
 **G4. Dictionary-coded node ids per immutable segment (sources: HDT/TerminusDB front-coded dictionaries; HDTCat merge by id remap).**
 - Change: inside a stored edge chunk, replace 32 B node ids with ordinals into a per-chunk sorted id table. Gaps plus varints, as in WebGraph, keep the canonical (hashed) form full-width. This is analogous to E006.
 - Expected effect: edge bytes fall from ~64+ B per edge to a few bytes plus the amortized id table. The size is not predicted until measured.
-- **Status:** `open` (not yet run).
+- **Status:** `open`, partly measured by E740: node and edge labels are 77% (repo-graph) and 93% (object graph) of a compact graph's bytes, adjacency 7 to 20%; a graph whose labels are ids keeps them as 64 hex characters of text. Planned as E742 (`graph-structures.md`, G5).
 
 ## Unknowns
 

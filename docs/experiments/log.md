@@ -12148,3 +12148,49 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Costs and limits: as E592, anyone who knows a user name can keep it paused by failing on purpose, and the owner then gets 429 too; on `live --public` guests still read meanwhile. Names are counted per server process, in memory, so a restart forgets them. Counting is by name, not by client address, so guesses at many names from one client are each allowed N per unit.
 - Not done: a pause by client address (behind a proxy such as Tailscale Serve or Funnel every client has the proxy's address); a growing pause after repeated pauses; a slower password hash.
 - Run: `cargo test --bin ikam -- failed_sign_ins fails_keep live_counts db_serve_counts a_spec_sets`; with release builds of main and this branch, from `packages/kernel`: `python3 -I experiments/auth-fails/guess_probe.py IKAM_BIN WORK 3`, then the same with `--auth-fails 10/m`, then with `spec`.
+
+### E740 graph-layouts (how much would other graph layouts save on ikam's own graphs, and where do the bytes go?)
+
+- Branch / parent: claude/project-thread-sz4yyd / main 8bee982
+- Question: ikam stores every graph as one prolly tree of sorted, content-chunked nodes (E011, E045), with no reverse index, and versions share whole chunks. The survey in `docs/research/graph-structures.md` names the other layouts worth having: dictionary-coded CSR, gap coding, reordering, k²-trees, a reverse index, delta layers. On ikam's own graphs, how big is each, how fast does it answer a node's out- and in-edges, and how do versions cost under each scheme? And of a compact graph's bytes, how many are labels and how many adjacency?
+- Change: none to the kernel. A probe, `examples/e740_graph_layouts.rs`, builds two graphs at 40 commits spread evenly over main's first-parent history and stores each version in every layout:
+  - `links`: the bench's repo-graph pattern (`imports`, markdown `links`, Rust `uses`) over `packages` and `docs`, the same matcher as `bench.rs`. Path labels; edited between versions.
+  - `objects`: `packages` at each commit ingested into one store (`put_content`, so containers unpack to derivations) and committed; every object in the store is a node (labels are ids), every link an edge (labels are entry names, `tree`, `parent`, argument names). Append-only.
+  - Layouts: an edge list (zstd 19); prolly (`put_graph`, unique chunks as encoded, and each chunk alone with zstd 3); CSR over a node dictionary (front-coded labels, or 32 raw bytes for 64-hex ids) with 4-byte targets; CSR with gap-coded varint targets, in label, BFS, in-degree and random node orders; that plus a reverse (CSC) copy; a k²-tree (k = 2, rank per word) plus the dictionary and an edge-label stream. Each part is compressed with zstd 3.
+  - Versions: a snapshot each; prolly with chunks shared across versions; delta layers (added and removed nodes and edges as lines, zstd 19) with no rollup and with a full layer every 8; and one zstd 19 long-window frame of every version as a lower bound.
+  - Every layout and every version is decoded back and checked equal. Queries: 10,000 random nodes' out-edges and 1,000 nodes' in-edges, the fastest of at least 3 runs and 200 ms, in memory.
+- Result (a 4-core cloud Xeon; two runs gave the same bytes):
+
+  | latest version | links (489 nodes, 802 edges, 3 edge labels) | objects (6,686 nodes, 44,265 edges, 25,690 edge labels) |
+  |---|---|---|
+  | prolly, chunks as encoded (today) | 15,621 B, 5 chunks | 1,420,934 B, 195 chunks |
+  | prolly, each chunk zstd 3 | 8,251 | 844,028 |
+  | edge list, zstd 19 | 4,574 | 479,066 |
+  | CSR, 4-byte targets | 4,906 | 467,637 |
+  | CSR, gap coded: label, BFS, in-degree, random order | 4,595; 4,752; 4,722; 6,095 | 461,446; 446,730; 452,142; 461,284 |
+  | gap-coded CSR + reverse, label order | 5,443 (+18%) | 567,963 (+23%) |
+  | k²-tree + labels: label, BFS order | 4,359; 4,537 | 477,292; 447,351 |
+  | of gap-coded CSR (label order): node labels, edge-label names, edge-label ids, adjacency | 77%, 1%, 2%, 20% | 46%, 31%, 16%, 7% |
+  | out-edges of a node, µs: prolly from the store, prolly cached, CSR, k²-tree | 27.5, 0.35, 0.045, 0.32 | 67.8, 0.82, 0.06, 1.26 (BFS order) |
+  | in-edges of a node, µs: prolly scan, CSR scan, CSC, k²-tree | 0.88, 0.81, 0.026, 0.26 | 79, 16.6, 0.041, 1.27 |
+
+  | 40 versions | links bytes | read the latest | objects bytes | read the latest |
+  |---|---|---|---|---|
+  | a snapshot each (gap-coded CSR) | 187,691 | | 9,187,219 | |
+  | prolly, chunks shared (today), as encoded; each chunk zstd 3 | 292,734; 158,299 | 0.33 ms | 17,800,898; 10,867,179 | 29 ms |
+  | new chunks a version, mean (chunks in the latest graph) | 3 (5) | | 68 (195) | |
+  | delta layers, no rollup | 32,508 | 2.6 ms | 1,012,252 | 27 ms |
+  | delta layers, a full layer every 8 | 56,636 | 0.67 ms | 2,287,268 | 26 ms |
+  | one zstd 19 long-window frame (no random access) | 12,340 | | 521,506 | |
+
+  The `objects` store held 40 commits, 526 trees, 1,310 derivations and 3,614 content objects; the other nodes are link targets stored inside them.
+- What it shows:
+  - Labels are the bytes: 77% on `links`, 93% on `objects`. Adjacency is 7 to 20%, so gap coding, reordering and k²-trees move totals by 3 to 5%.
+  - Today's layout is 3.1 to 3.4x gap-coded CSR for one version, 1.8x once each chunk is compressed: labels as text in every chunk, 8-byte target keys on every edge, ids as 64 hex characters.
+  - Delta layers are 9.0x (links) and 17.6x (objects) smaller than shared prolly chunks as encoded, and 4.9x and 10.7x smaller than compressed chunks. On the append-only, hash-labelled `objects` graph, new nodes land in about a third of all chunks each version, and shared prolly ends up larger than a snapshot of every version.
+  - A reverse copy costs 18 to 23% and answers in-edges 30x (links) to 400x (objects) faster than a scan.
+  - A decoded CSR answers out-edges 8 to 14x faster than ikam's cached chunks.
+  - BFS order shortens adjacency 22 to 34% but breaks front coding of path labels (dictionary +10% on `links`); on id labels it saves 3%. A random order costs 33% on `links`.
+- Limits: small graphs (at most 6,686 nodes); in memory; the prolly sizes are chunks one by one, without repack's groups or dictionaries; the delta layers are text lines, untuned, and read through string sets.
+- Verdict: **measurement**. No kernel change. Supports G2 (delta layers) and G4 (dictionary-coded ids) in `docs/research/graph-storage.md`; proposes G5 to G8 and E741 to E748 in `docs/research/graph-structures.md`.
+- Run: from `packages/kernel`, `cargo run --release --example e740_graph_layouts -- 40` (a full git history is needed: `git fetch --unshallow`). JSON lines on stdout, counts on stderr.
