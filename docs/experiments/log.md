@@ -12149,6 +12149,147 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Not done: a pause by client address (behind a proxy such as Tailscale Serve or Funnel every client has the proxy's address); a growing pause after repeated pauses; a slower password hash.
 - Run: `cargo test --bin ikam -- failed_sign_ins fails_keep live_counts db_serve_counts a_spec_sets`; with release builds of main and this branch, from `packages/kernel`: `python3 -I experiments/auth-fails/guess_probe.py IKAM_BIN WORK 3`, then the same with `--auth-fails 10/m`, then with `spec`.
 
+### E740 graph-layouts (how much would other graph layouts save on ikam's own graphs, and where do the bytes go?)
+
+- Branch / parent: claude/project-thread-sz4yyd / main 8bee982
+- Question: ikam stores every graph as one prolly tree of sorted, content-chunked nodes (E011, E045), with no reverse index, and versions share whole chunks. The survey in `docs/research/graph-structures.md` names the other layouts worth having: dictionary-coded CSR, gap coding, reordering, k²-trees, a reverse index, delta layers. On ikam's own graphs, how big is each, how fast does it answer a node's out- and in-edges, and how do versions cost under each scheme? And of a compact graph's bytes, how many are labels and how many adjacency?
+- Change: none to the kernel. A probe, `examples/e740_graph_layouts.rs`, builds two graphs at 40 commits spread evenly over main's first-parent history and stores each version in every layout:
+  - `links`: the bench's repo-graph pattern (`imports`, markdown `links`, Rust `uses`) over `packages` and `docs`, the same matcher as `bench.rs`. Path labels; edited between versions.
+  - `objects`: `packages` at each commit ingested into one store (`put_content`, so containers unpack to derivations) and committed; every object in the store is a node (labels are ids), every link an edge (labels are entry names, `tree`, `parent`, argument names). Append-only.
+  - Layouts: an edge list (zstd 19); prolly (`put_graph`, unique chunks as encoded, and each chunk alone with zstd 3); CSR over a node dictionary (front-coded labels, or 32 raw bytes for 64-hex ids) with 4-byte targets; CSR with gap-coded varint targets, in label, BFS, in-degree and random node orders; that plus a reverse (CSC) copy; a k²-tree (k = 2, rank per word) plus the dictionary and an edge-label stream. Each part is compressed with zstd 3.
+  - Versions: a snapshot each; prolly with chunks shared across versions; delta layers (added and removed nodes and edges as lines, zstd 19) with no rollup and with a full layer every 8; and one zstd 19 long-window frame of every version as a lower bound.
+  - Every layout and every version is decoded back and checked equal. Queries: 10,000 random nodes' out-edges and 1,000 nodes' in-edges, the fastest of at least 3 runs and 200 ms, in memory.
+- Result (a 4-core cloud Xeon; two runs gave the same bytes):
+
+  | latest version | links (489 nodes, 802 edges, 3 edge labels) | objects (6,686 nodes, 44,265 edges, 25,690 edge labels) |
+  |---|---|---|
+  | prolly, chunks as encoded (today) | 15,621 B, 5 chunks | 1,420,934 B, 195 chunks |
+  | prolly, each chunk zstd 3 | 8,251 | 844,028 |
+  | edge list, zstd 19 | 4,574 | 479,066 |
+  | CSR, 4-byte targets | 4,906 | 467,637 |
+  | CSR, gap coded: label, BFS, in-degree, random order | 4,595; 4,752; 4,722; 6,095 | 461,446; 446,730; 452,142; 461,284 |
+  | gap-coded CSR + reverse, label order | 5,443 (+18%) | 567,963 (+23%) |
+  | k²-tree + labels: label, BFS order | 4,359; 4,537 | 477,292; 447,351 |
+  | of gap-coded CSR (label order): node labels, edge-label names, edge-label ids, adjacency | 77%, 1%, 2%, 20% | 46%, 31%, 16%, 7% |
+  | out-edges of a node, µs: prolly from the store, prolly cached, CSR, k²-tree | 27.5, 0.35, 0.045, 0.32 | 67.8, 0.82, 0.06, 1.26 (BFS order) |
+  | in-edges of a node, µs: prolly scan, CSR scan, CSC, k²-tree | 0.88, 0.81, 0.026, 0.26 | 79, 16.6, 0.041, 1.27 |
+
+  | 40 versions | links bytes | read the latest | objects bytes | read the latest |
+  |---|---|---|---|---|
+  | a snapshot each (gap-coded CSR) | 187,691 | | 9,187,219 | |
+  | prolly, chunks shared (today), as encoded; each chunk zstd 3 | 292,734; 158,299 | 0.33 ms | 17,800,898; 10,867,179 | 29 ms |
+  | new chunks a version, mean (chunks in the latest graph) | 3 (5) | | 68 (195) | |
+  | delta layers, no rollup | 32,508 | 2.6 ms | 1,012,252 | 27 ms |
+  | delta layers, a full layer every 8 | 56,636 | 0.67 ms | 2,287,268 | 26 ms |
+  | one zstd 19 long-window frame (no random access) | 12,340 | | 521,506 | |
+
+  The `objects` store held 40 commits, 526 trees, 1,310 derivations and 3,614 content objects; the other nodes are link targets stored inside them.
+- What it shows:
+  - Labels are the bytes: 77% on `links`, 93% on `objects`. Adjacency is 7 to 20%, so gap coding, reordering and k²-trees move totals by 3 to 5%.
+  - Today's layout is 3.1 to 3.4x gap-coded CSR for one version, 1.8x once each chunk is compressed: labels as text in every chunk, 8-byte target keys on every edge, ids as 64 hex characters.
+  - Delta layers are 9.0x (links) and 17.6x (objects) smaller than shared prolly chunks as encoded, and 4.9x and 10.7x smaller than compressed chunks. On the append-only, hash-labelled `objects` graph, new nodes land in about a third of all chunks each version, and shared prolly ends up larger than a snapshot of every version.
+  - A reverse copy costs 18 to 23% and answers in-edges 30x (links) to 400x (objects) faster than a scan.
+  - A decoded CSR answers out-edges 8 to 14x faster than ikam's cached chunks.
+  - BFS order shortens adjacency 22 to 34% but breaks front coding of path labels (dictionary +10% on `links`); on id labels it saves 3%. A random order costs 33% on `links`.
+- Limits: small graphs (at most 6,686 nodes); in memory; the prolly sizes are chunks one by one, without repack's groups or dictionaries; the delta layers are text lines, untuned, and read through string sets.
+- Verdict: **measurement**. No kernel change. Supports G2 (delta layers) and G4 (dictionary-coded ids) in `docs/research/graph-storage.md`; proposes G5 to G8 and E741 to E748 in `docs/research/graph-structures.md`.
+- Run: from `packages/kernel`, `cargo run --release --example e740_graph_layouts -- 40 8bee982` (versions, then the commit whose history is sampled; default HEAD). A full git history is needed: `git fetch --unshallow`. JSON lines on stdout, counts on stderr. The shared graph code is in `examples/graph_corpus/mod.rs` (E749 uses it too); after moving it there the run gave the same bytes.
+
+### E749 graph-fragments (what does storing each node and edge on its own cost, and which projections over those fragments do a chunk's jobs?)
+
+- Branch / parent: claude/project-thread-sz4yyd / main 8bee982
+- Question: a graph chunk today is one stored record holding many nodes in label order. It does several jobs at once: one record and one compression frame for many items, membership (a version's root lists its chunks), lookup by label, and sharing between versions. Suppose instead each node and each edge is its own fragment, and every chunk-like job is a projection from the fragments: an index, and the groups it makes. What does storing fragments on their own cost, and which index groups best for each job?
+- Change: none to the kernel. A probe, `examples/e749_graph_items.rs`, on E740's two graphs and 40 versions (the shared graph code is now `examples/graph_corpus/mod.rs`).
+  - Fragments: a node is `N` + its label (`H` + 32 raw bytes for a 64-hex id); an edge is `E` + its source's id + its target's id + its label. A fragment's id is its content id, so a node's id is computed from its label.
+  - Stores, each a fresh PackStore with one commit per version, then repack and compaction: `chunks` (today's `put_graph`); `layers` (E740's change layers as content, a full layer every 8); `items/flat` (each fragment its own content, a version one tree naming every fragment it holds); `items/fanout` (that tree split 256 ways by id); `items/delta` (membership as the fragments added and removed, the whole list every 8).
+  - Projections built from the fragments: adjacency both ways (rebuilt, updated per version, stored); index groupings, each group one zstd 3 frame as a chunk is: `whole`, `hash` (buckets of fragment ids), `label` (label order cut into groups of about 256, like today's chunks), `time` (the version a fragment first appeared in), `directory` (links: the file's directory; objects: the first two parts of the tree path); a Bloom filter per group; a coarser level (links: directories; objects: first version) and a finer one (path segments; edge-label name segments).
+  - Every store's latest version is read back and checked, and every incremental update is checked equal to a rebuild.
+- Result (a 4-core cloud Xeon):
+
+  | 40 versions, on disk after repack | links bytes | records | read the latest | repack | objects bytes | records | read the latest | repack |
+  |---|---|---|---|---|---|---|---|---|
+  | chunks (today) | 60,175 | 231 | 0.7 ms | 0.7 s | 2,776,971 | 8,175 | 112 ms | 46 s |
+  | layers | 36,985 | 123 | 1.0 ms | 0.7 s | 743,521 | 155 | 35 ms | 37 s |
+  | fragments, one tree a version | 529,345 | 3,055 | 23 ms | 8.6 s | 11,618,925 | 51,134 | 1.7 s | 247 s |
+  | fragments, 256 subtrees | 783,747 | 4,727 | 39 ms | 10.4 s | 16,679,594 | 78,351 | 0.9 s | 336 s |
+  | fragments, membership as deltas | 506,202 | 3,013 | 22 ms | 8.6 s | 8,841,598 | 51,089 | 1.5 s | 154 s |
+
+  | adjacency projection, latest version | links (802 edges) | objects (44,265 edges) |
+  |---|---|---|
+  | rebuild in memory; update per version (mean edges changed) | 0.11 ms; 0.008 ms (46) | 2.7 ms; 0.20 ms (1,103) |
+  | rebuild from fragment records; from layers | 24 ms; 1.7 ms | 1,612 ms; 74 ms |
+  | stored copy, out-edges; both ways (zstd 3) | 4,674; 5,608 B | 449,962; 530,873 B |
+  | out-edges, µs: chunks from the store; projection; projection then fetch each edge fragment | 64; 0.13; 50 | 972; 0.27; 195 |
+  | in-edges, µs: chunk scan; projection | 0.86; 0.12 | 69; 0.28 |
+
+  Index groupings. "All versions" is every distinct group once, each compressed alone, before ikam's pack compression (which brought label-order chunks to 2.78 MB on `objects`, against 14.2 MB here):
+
+  | index | links: groups | latest | all versions | new groups a version | transfer a version | out-edges | objects: groups | latest | all versions | new groups a version | transfer a version | out-edges |
+  |---|---|---|---|---|---|---|---|---|---|---|---|---|
+  | whole | 1 | 7,685 | 236,354 | 0.8 | 5,752 | 31 µs | 1 | 808,043 | 14,127,128 | 1 | 360,658 | 973 µs |
+  | hash | 5 | 12,360 | 358,732 | 3.9 | 8,699 | 28 µs | 199 | 3,153,919 | 54,460,947 | 185 | 1,392,394 | 221 µs |
+  | label (today) | 6 | 8,186 | 127,082 | 2.6 | 2,927 | 16 µs | 190 | 1,254,739 | 14,234,870 | 67 | 362,227 | 15 µs |
+  | time | 33 | 10,938 | 39,668 | 1 | 708 | 11 µs | 40 | 1,021,913 | 1,021,913 | 1 | 24,627 | 42 µs |
+  | directory | 73 | 11,949 | 76,827 | 4.1 | 1,506 | 10 µs | 78 (largest 39,197) | 718,091 | 10,572,703 | 9.2 | 269,357 | 474 µs |
+
+  Out-edges through a group decompress it each time (no cache). Reading the latest version in bulk into the projection took 0.9 to 2.1 ms (links) and 52 to 72 ms (objects) under every index. A Bloom filter per group (10 bits a key) costs 1.6 to 1.9 KB (links) and 64 KB (objects) and adds 0.2 to 80 µs a lookup over an exact index, from false hits.
+
+  | levels | links | objects |
+  |---|---|---|
+  | coarser: groups, edges between them; summary + reverse | 73 directories, 77; 1,068 + 732 B | 40 first versions, 784; 6,811 + 32,706 B |
+  | what depends on a group: summary; scan | 0.001; 0.86 µs | 0.001; 56 µs |
+  | in-edges pruned by group; full scan (share scanned) | 0.38; 0.76 µs (40%) | 12.6; 17.2 µs (67%) |
+  | finer: strings into segments; plain labels; segment coded; inverted index | 489 into 560; 3,559; 4,681; 1,172 B | 25,690 into 30,029; 106,332; 175,107; 108,574 B |
+  | strings holding a segment: index; scan | 0.001; 60 µs | 0.001; 2,648 µs |
+
+- What it shows:
+  - A chunk holds many nodes because a record costs about 84 bytes on its own (40 bytes of framing and a 44-byte sealed index entry), and a version names each record with a 32-byte id, against about 64 bytes of content per fragment. One fragment a record makes the store 4.2x (objects) to 8.8x (links) bigger than chunks and 14 to 16x bigger than layers; repack is 5 to 13x slower and reading the latest version 15 to 33x slower. Splitting membership 256 ways makes it worse; membership as deltas saves 4 to 24%.
+  - Identity and storage separate cleanly. A fragment keeps its own id, computed from its content, while a record holds many fragments. Layers already do this: fragments grouped by the version they changed in, ids computed on read. They are the smallest store here, and the projection rebuilds from them 14 to 22x faster than from one record per fragment.
+  - The grouping index decides which job a chunk does well. Grouping by time shares best: 3.2x (links) and 14x (objects) fewer bytes over 40 versions than label order, and 4 to 15x less to transfer a version, because old groups never change. Directory gives the fastest out-edges on `links` and the smallest latest version on `objects`, but there one directory holds 77% of the fragments, so it needs a size cap. Label order (today) is the fastest lookup on `objects`. Hash buckets lose everywhere: every version touches nearly every bucket. One whole-graph group is the smallest single version on `links` and the worst for versions.
+  - The adjacency projection is cheap to keep: an update per version costs 0.008 to 0.2 ms and matches a rebuild. It answers out-edges 500x (links) to 3,600x (objects) faster than chunks read from the store; fetching each edge fragment after the lookup costs 50 to 195 µs, so the projection should hold what queries need.
+  - A coarser level pays for dependency questions (a 1 to 7 KB summary answers "what depends on this group" without a scan) and prunes in-edge scans by 27 to 50%. A finer level pays for queries, not bytes: segment coding is 32 to 65% bigger than plain labels, while a segment query becomes a lookup.
+- Limits: small graphs, one machine. Groups are compressed one by one, without ikam's frames and dictionaries across them, so the "all versions" bytes are upper bounds. Time grouping follows the order fragments were written, which suits append-mostly graphs. The directory grouping of `objects` has no size cap. Lookups through groups have no cache.
+- Verdict: **measurement**. No kernel change. Proposes G9 and G10 and E751 and E752 in `docs/research/graph-structures.md`.
+- Run: from `packages/kernel`, `TMPDIR=/path/to/scratch cargo run --release --example e749_graph_items -- 40 8bee982 [GRAPH] [PART]` (GRAPH `links`, `objects` or `all`; PART `stores`, `index` or `all`). A full git history is needed. The stores on `objects` take about 15 minutes.
+
+### E750 graph-generators (do abstract fragments that generate graph structure beat plain coding on ikam's graphs?)
+
+- Branch / parent: claude/project-thread-sz4yyd / main 8bee982
+- Question: a fragment can be abstract: a rule, model or transform that generates concrete fragments, so repeated or self-similar structure is stored once. A survey (in `docs/research/graph-structures.md`, "Abstract fragments") found which generator families fit an exact, versioned, content-addressed store: grammars (Re-Pair, straight-line programs, graph grammars), model plus residual (MDL summaries with corrections, templates), and edits of a similar fragment. Fractal (IFS) and stochastic generators reproduce statistics, not data. On ikam's own graphs, which ones beat plain coding, within one version and across 40?
+- Change: none to the kernel. A probe, `examples/e750_graph_generators.rs`, on E740's two graphs. The adjacency is each node's out-edges as (target, label), sorted by label then target; labels are coded the same way under every scheme and reported apart.
+  - `plain`: gap-coded varints, zstd 3 (and 19).
+  - `grammar`: approximate Re-Pair (up to 1,000 pairs replaced a round; rules used once inlined after). A rule is an abstract fragment that expands to a run of edges; the residual is each node's rule sequence.
+  - `template`: each node's label sequence as a shared template (the model); its targets as the residual.
+  - `delta`: a node as an edit (positions dropped, edges added) of an earlier node, the base found by tree path (`objects`) or by a MinHash sketch of its edges (16 hashes in 4 bands); kept only where smaller.
+  - Across versions: every version's adjacency in one grammar, so rules are shared between versions, against each version coded alone and one zstd 19 long-window frame.
+  - Every coding is decoded back and checked.
+- Result:
+
+  | latest version, adjacency bytes (zstd 3) | links (489 nodes, 802 edges) | objects (6,686 nodes, 44,265 edges) |
+  |---|---|---|
+  | labels, the same under every scheme (not counted below) | 3,574 | 340,124 |
+  | plain; zstd 19 | 992; 945 | 145,146; 136,064 |
+  | grammar (rules, edges a rule) | 1,050 (52, 2.9) | 166,027 (2,436, 4.6) |
+  | template (templates, nodes sharing one) | 973 (34, 97%) | 124,384 (1,132, 84%) |
+  | edit of an earlier node, base by tree path (nodes coded as edits) | | 141,176 (3.5%) |
+  | edit of an earlier node, base by MinHash | 1,063 (30%) | 143,172 (3.0%) |
+  | out-edges of a node through the grammar | 0.015 µs | 0.032 µs |
+
+  | 40 versions, adjacency bytes | links | objects |
+  |---|---|---|
+  | each version coded alone, zstd 3 | 38,439 | 2,478,011 |
+  | one grammar over all versions (rules) | 5,199 (668) | 236,335 (24,464) |
+  | one zstd 19 long-window frame (no random access) | 3,123 | 145,622 |
+
+- What it shows:
+  - Within one version only templates win: 2% on `links` and 14% on `objects`. Grammar rules lose 6 to 14% to plain zstd, and edits of similar nodes save at most 3% (and lose on `links`). zstd already finds repeats: an LZ77 copy from earlier bytes is a generator too, and no grammar is smaller than the LZ77 parse. An explicit model pays only where it separates structure that zstd cannot, as a template separates labels from targets.
+  - Across versions, rules shared between versions cut adjacency 7.4x (links) and 10.5x (objects) against coding each version alone, and keep random access per node. One long-window frame over the whole history is 1.6 to 1.7x smaller still, but is read whole.
+  - On these graphs the strongest generator is the history itself: each version is a small edit of the one before, which is what layers store (E740, E749).
+  - Labels are 78% (links) and 70% (objects) of a version's bytes, and no adjacency generator touches them. On `objects` most labels are ids, and an id is computed from its content: a generator with no residual, which E749's fragments already use.
+  - Fractal (IFS) coding was not tried: it is lossy, slow to encode and unstable under edits, and ikam's graphs are not self-similar in its sense.
+- Limits: approximate Re-Pair, not locally consistent, so rule numbers change between separately coded versions; adjacency only, not content; small graphs; path and MinHash bases looked at up to 8 candidates.
+- Verdict: **measurement**. No kernel change. Proposes G11 and G12 and E753 and E754 in `docs/research/graph-structures.md`.
+- Run: from `packages/kernel`, `cargo run --release --example e750_graph_generators -- 40 8bee982`. A full git history is needed. About 10 seconds.
 ### E690 web-ingest (techniques from Firecrawl Local, Firecrawl's Alexandria, alexandria.org and similar to build into ikam)
 - Branch / parent: claude/project-thread-b3v1ws / main (8bee982)
 - Question: the owner asked to look into "Firecrawl local, Alexandria, and similar", then said what for: "Not necessarily to use with ikam although maybe but to incorporate ideas from those into ikam". ikam can pin a link by content id in a load spec, but ships no downloader, web loader or crawler; `ikam live` searches an HTML page's text with its tags, scripts and menus; PDFs and Office files are searched as flat text in 12-line windows. Which of these tools' techniques should ikam take in as spec options, and how is each measured?
