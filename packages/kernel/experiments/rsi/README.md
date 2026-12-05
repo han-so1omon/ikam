@@ -1,4 +1,4 @@
-# Recursive self-improvement experiments (E700 to E719)
+# Recursive self-improvement experiments (E700 to E720)
 
 Background and references: `docs/research/self-improvement.md`. Results and
 plans: `docs/experiments/log.md`, E700 to E710.
@@ -80,6 +80,15 @@ plans: `docs/experiments/log.md`, E700 to E710.
 
   ```sh
   python3 -I e719_stale.py DIR corpus WORK > e719_stale.json
+  ```
+
+- `e720_ingest.py` (E720): with the build before and after, `ingest` and
+  `commit` into new stores, then the first `ls -r` and `stats`: time,
+  whether each first output equals `--sizes read`'s, and the kept file's
+  lines after ingest and after commit.
+
+  ```sh
+  python3 -I e720_ingest.py DIR ROUNDS corpus-s corpus corpus-l > e720.json
   ```
 
 Every name and number in the generated graphs is made up; the business

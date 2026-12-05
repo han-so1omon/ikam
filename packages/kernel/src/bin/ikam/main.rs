@@ -1022,8 +1022,15 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
             std::io::stdout().write_all(&bytes).map_err(err)?;
         }
         Some("commit") => {
-            let tree = snapshot::snapshot(&mut repo, Path::new(&arg(1)?), Path::new(store_dir))
-                .map_err(err)?;
+            // E720: each file's length is kept as it is stored.
+            let mut kept = sizes();
+            let tree = snapshot::snapshot_with(
+                &mut repo,
+                Path::new(&arg(1)?),
+                Path::new(store_dir),
+                &mut |id, n| kept.note(id, n),
+            )
+            .map_err(err)?;
             let id = repo.commit(&refname, tree, &message).map_err(err)?;
             println!("{id}");
             say!("new_bytes={}", repo.bytes_written);
@@ -1141,7 +1148,14 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
             None => println!("no smaller derivation found"),
         },
         Some("ingest") => {
-            ingest(&mut repo, store_dir, &arg(1)?, &refname, &message)?;
+            ingest(
+                &mut repo,
+                store_dir,
+                &arg(1)?,
+                &refname,
+                &message,
+                &mut sizes(),
+            )?;
             check_drops(&repo)?;
         }
         Some("ls") => {
@@ -1764,9 +1778,15 @@ fn ingest(
     dir: &str,
     refname: &str,
     message: &str,
+    sizes: &mut corpus::Sizes,
 ) -> Result<(), String> {
     let t = Instant::now();
-    let tree = snapshot::snapshot(repo, Path::new(dir), Path::new(store_dir)).map_err(err)?;
+    // E720: each file's length is kept as it is stored, and the stats below
+    // take it from there.
+    let tree = snapshot::snapshot_with(repo, Path::new(dir), Path::new(store_dir), &mut |id, n| {
+        sizes.note(id, n)
+    })
+    .map_err(err)?;
     let message = if message.is_empty() { dir } else { message };
     let commit = repo.commit(refname, tree, message).map_err(err)?;
     let ingest_ms = t.elapsed().as_millis();
@@ -1783,7 +1803,7 @@ fn ingest(
         }
     }
     let verify_ms = t.elapsed().as_millis();
-    let s = corpus::stats(repo, Some(&commit), &mut Default::default()).map_err(err)?;
+    let s = corpus::stats(repo, Some(&commit), sizes).map_err(err)?;
     println!("{commit}");
     println!(
         "files={} input_bytes={} stored_bytes={} ratio={:.4} repack_applied={} ingest_ms={ingest_ms} repack_ms={repack_ms} verify_ms={verify_ms} fsck_failures={} mismatched={mismatched}",
@@ -2232,5 +2252,51 @@ mod tests {
             request_line(&req(None)),
             "PROPFIND /dav/a%20b host=mac.ts.net [WebDAVFS/3.0.0, no password]"
         );
+    }
+
+    /// E720: `commit` and `ingest` keep each file's length as they store it
+    /// with `read.sizes: kept`, the shipped default, a line per content,
+    /// and none with `read`.
+    #[test]
+    fn commit_and_ingest_keep_each_files_length() {
+        let store = tempfile::tempdir().unwrap();
+        let s = store.path().to_str().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let t = tree.path().to_str().unwrap();
+        std::fs::create_dir(tree.path().join("d")).unwrap();
+        std::fs::write(tree.path().join("a.txt"), "twelve bytes").unwrap();
+        std::fs::write(tree.path().join("d/b.txt"), "").unwrap();
+        std::fs::write(tree.path().join("d/c.txt"), "twelve bytes").unwrap();
+        let args = |a: &[&str]| a.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let kept = || std::fs::read_to_string(store.path().join("cache/sizes"));
+        let lines = || -> Vec<(Id, u64)> {
+            let kept = kept().unwrap();
+            let mut l: Vec<_> = kept
+                .lines()
+                .map(|l| {
+                    let (id, n) = l.split_once(' ').unwrap();
+                    (id.parse().unwrap(), n.parse().unwrap())
+                })
+                .collect();
+            l.sort();
+            l
+        };
+        run(s, &mut args(&["--sizes", "read", "commit", t]), false).unwrap();
+        assert!(kept().is_err());
+        run(s, &mut args(&["commit", t]), false).unwrap();
+        let repo = Repo::new(FsStore::open(s).unwrap());
+        let first = lines();
+        assert_eq!(first.len(), 2);
+        for (id, n) in &first {
+            assert_eq!(repo.read_content(id).unwrap().len() as u64, *n);
+        }
+        std::fs::write(tree.path().join("d/e.txt"), "a new file\n").unwrap();
+        run(s, &mut args(&["ingest", t]), false).unwrap();
+        let second = lines();
+        assert_eq!(second.len(), 3);
+        assert!(first.iter().all(|l| second.contains(l)));
+        let mut other = Repo::new(ikam_kernel::MemStore::default());
+        let new = other.put_content(b"a new file\n").unwrap().id;
+        assert!(second.contains(&(new, 11)));
     }
 }

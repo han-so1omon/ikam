@@ -399,7 +399,8 @@ pub fn stats<S: Store>(
 /// Contents' lengths for ls and stats (E719): `Repo::content_size`, and
 /// with `read.sizes: kept` the lengths kept in `<store>/cache/sizes`, the
 /// file `ikam live` keeps (an `ID LENGTH` line each). Every length worked
-/// out is added to it when this is dropped. A content's length never
+/// out, and each file's as `ingest` or `commit` stores it (E720), is added
+/// to it when this is dropped. A content's length never
 /// changes, so a line cannot go stale; like a recorded length, it is not
 /// checked against the bytes (fsck checks those).
 #[derive(Default)]
@@ -432,11 +433,18 @@ impl Sizes {
             return Ok(n);
         }
         let n = repo.content_size(id)?;
-        if self.file.is_some() {
-            self.kept.insert(*id, n);
+        self.note(*id, n);
+        Ok(n)
+    }
+
+    /// Keep `n` as the length of content `id`, learned from its bytes: by
+    /// `ingest` and `commit` as they store each file (E720), so the first
+    /// `ls` after them reads no file. Nothing with `read.sizes` other than
+    /// `kept`.
+    pub fn note(&mut self, id: Id, n: u64) {
+        if self.file.is_some() && self.kept.insert(id, n).is_none() {
             self.new += &format!("{id} {n}\n");
         }
-        Ok(n)
     }
 }
 

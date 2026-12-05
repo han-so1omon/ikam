@@ -12485,3 +12485,26 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   - Not covered: a recorded or kept length is not checked against the content's bytes, so a damaged group still lists its members' lengths, and a wrong line written into `cache/sizes` by hand would be believed; fsck checks the bytes, not this file. The file only grows, a line for each content ever listed, until it is removed (it is a cache: removing it loses nothing). Containers and zstd, brotli and xz contents are still unpacked once.
 - Verdict: kept as an option, default `kept`. `ls -r` and `stats` take 81 to 89% less time on all three stores with the lengths kept, and 5 to 40% less with recorded lengths alone, with the same output; a kept length stays right across regrouping, re-encoding, repack and gc, since it belongs to the content's bytes. `read` gives the build before's checked reads.
 - Measure: as planned.
+
+### E720 kept-at-store (ingest and commit keep each file's length as they store it)
+- Branch / parent: claude/project-thread-7f9nzl (PR 219) / E719
+- Question: the owner, Dec 5, "Build it", on what E719 left: with `read.sizes: kept`, the first `ls -r` or `stats` on a store still unpacks every file to learn its length, then keeps it. Can `ingest` and `commit` keep each file's length as they store it, from the bytes they already hold, so the first `ls` is as fast as the next?
+- Change: `snapshot::snapshot_with` (`src/snapshot.rs`) tells its caller each file's content id and length as it stores the file (`snapshot` is it with nothing told, as before). `ikam ingest` and `ikam commit` (`src/bin/ikam/main.rs`) give each to `corpus::Sizes::note`, which adds an `ID LENGTH` line to `<store>/cache/sizes` for a content not kept yet, under the same option as E719: with `read.sizes: kept`, the shipped default, and nothing with `read` or `recorded`. The length is that of the bytes just hashed into the id, so it is exact. `ingest`'s own `stats` line takes lengths from there too. No new key; the key's doc says it. Test `commit_and_ingest_keep_each_files_length` (`main.rs`: a line per content with its length after `commit`, none with `--sizes read`, the new content's line after `ingest`, the old lines kept), which fails on the build before.
+- Result: `python3 -I packages/kernel/experiments/rsi/e720_ingest.py DIR 3 corpus-s corpus corpus-l` on E716's corpora, the E719 build (before) against this change (after), both at the default, 3 rounds, the builds' order alternated, each into new stores; medians, ms:
+
+  | | S before | S after | M before | M after | L before | L after |
+  |---|---|---|---|---|---|---|
+  | `ingest` | 35,088 | 35,079 | 39,480 | 39,299 | 68,718 | 70,383 |
+  | first `ls -r` after it | 56.2 | 9.6 | 50.4 | 18.2 | 525.7 | 88.9 |
+  | first `stats` after it | 68.2 | 9.3 | 54.8 | 17.0 | 489.1 | 108.3 |
+  | `commit` into a new store | 1,021 | 831 | 1,775 | 1,844 | 6,510 | 6,475 |
+  | first `ls -r` after it | 27.0 | 2.9 | 34.5 | 3.3 | 422.4 | 9.7 |
+  | lines kept after `ingest` and after `commit` | 0 | 186 | 0 | 439 | 0 | 1,594 |
+
+  - Every first output equals what `--sizes read` (every file unpacked) prints on the same store, in every round, and so does the input bytes line `ingest` prints.
+  - The first `ls -r` or `stats` after an ingest takes 64 to 86% less time, and after a commit 89 to 98% less: every file's content is kept, so no file is unpacked; what is left is walking the trees and reading the kept file.
+  - `ingest` takes the same time within noise: 0.5% less at S and M and 2.4% more at L, at the median of 3 runs of 35 to 70 s; at L, repack is about 90% of an ingest (one ingest of L before this run took 72 s with the build before and 76 s with this one). `commit` moves either way (19% less at S, 4% more at M, 0.5% less at L) with the same work but one line written per content.
+  - Tests: the library's 114 and the binary's 187 pass (1 and 4 ignored stay ignored), the new one among them, and every integration suite; clippy reports nothing.
+  - Not changed: what E719 says of kept lengths holds (keyed by content id, not checked against the bytes, the file only grows). `ikam live` already kept each length as it wrote a file.
+- Verdict: kept, under `read.sizes: kept` (on by default). The first `ls -r` and `stats` after an ingest or a commit take 64 to 98% less time, with the same output, at no cost to ingest or commit.
+- Measure: as planned.

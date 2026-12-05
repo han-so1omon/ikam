@@ -76,7 +76,7 @@ pub const READ_KEYS: &[spec::Key] = &[
         name: "read.sizes",
         ty: spec::Ty::Word(SIZES),
         default: "kept",
-        doc: "how ls and stats learn a file's length: read unpacks every file; recorded takes a group member's from its entry and a concat's from its arguments; kept also keeps every length worked out in cache/sizes, as live does, and takes it from there next time. Recorded and kept lengths are not checked against the bytes; fsck checks those (`--sizes read|recorded|kept`)",
+        doc: "how ls and stats learn a file's length: read unpacks every file; recorded takes a group member's from its entry and a concat's from its arguments; kept also keeps every length worked out, and each file's as ingest or commit stores it (E720), in cache/sizes, as live does, and takes it from there next time. Recorded and kept lengths are not checked against the bytes; fsck checks those (`--sizes read|recorded|kept`)",
         since: "E719",
     },
 ];
