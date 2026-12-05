@@ -89,11 +89,33 @@ impl<S: Store> Repo<S> {
     /// abbreviated form.
     pub(crate) fn expand(&self, id: &Id, short: &[u8]) -> Result<Vec<u8>, Error> {
         let entries = entries(short, true).ok_or(Error::Corrupt(*id))?;
+        // E721: first from the ids the ledger listed when it was built, in
+        // memory, not a look in the store per entry; then, if no choice
+        // hashes to the tree (an object written since), from the store.
+        let listed = |key: &[u8]| Ok(self.ledger()?.listed_with_prefix(key));
+        let stored = |key: &[u8]| self.ids_with_prefix(key);
+        for resolve in [&listed as Resolve, &stored] {
+            if let Some(rest) = Self::expand_with(id, short, &entries, resolve)? {
+                return Ok(rest);
+            }
+        }
+        Err(Error::Corrupt(*id))
+    }
+
+    /// The tree's canonical encoding (after its tag) from its entries, each
+    /// short id looked up with `resolve`, or `None` if no choice hashes to
+    /// `id`.
+    fn expand_with(
+        id: &Id,
+        short: &[u8],
+        entries: &[Entry<'_>],
+        resolve: Resolve,
+    ) -> Result<Option<Vec<u8>>, Error> {
         let mut candidates = Vec::with_capacity(entries.len());
-        for (_, key) in &entries {
+        for (_, key) in entries {
             candidates.push(match key.len() {
                 32 => vec![Id::from_bytes((*key).try_into().unwrap())],
-                _ => self.ids_with_prefix(key)?,
+                _ => resolve(key)?,
             });
         }
         let tries: usize = candidates.iter().map(Vec::len).product();
@@ -106,7 +128,7 @@ impl<S: Store> Repo<S> {
                 rest.extend_from_slice(c[p].as_bytes());
             }
             if Id::of(&[&b"T"[..], &rest].concat()) == *id {
-                return Ok(rest);
+                return Ok(Some(rest));
             }
             for (p, c) in pick.iter_mut().zip(&candidates) {
                 *p += 1;
@@ -116,7 +138,7 @@ impl<S: Store> Repo<S> {
                 *p = 0;
             }
         }
-        Err(Error::Corrupt(*id))
+        Ok(None)
     }
 }
 
@@ -266,6 +288,62 @@ mod tests {
         let mut decoy = *entries[7].id.as_bytes();
         decoy[31] ^= 1;
         repo.store.write(Id::from_bytes(decoy), b"Bdecoy").unwrap();
+        assert_eq!(repo.expand(&tree.id(), &short).unwrap(), &canonical[1..]);
+    }
+
+    /// E722: with `short_trees` off, a tree keeps every id whole.
+    #[test]
+    fn trees_keep_whole_ids_with_short_trees_off() {
+        let mut repo = Repo::new(MemStore::default());
+        let file = repo.put_content(b"one file in a directory").unwrap().id;
+        let tree = Object::tree(vec![TreeEntry {
+            name: "notes.md".into(),
+            kind: Kind::File,
+            id: file,
+        }])
+        .unwrap();
+        let short = |e: &[u8]| e[0] == b't' && e[1] & crate::dict::ABBREVIATED != 0;
+        assert!(short(&repo.encode_object(&tree.encode())));
+        repo.short_trees = false;
+        let encoded = repo.encode_object(&tree.encode());
+        assert!(!short(&encoded));
+        assert_eq!(
+            repo.decode_object(&tree.id(), encoded).unwrap(),
+            tree.encode()
+        );
+    }
+
+    /// E721: a short id is looked up in the ledger's listing first; one
+    /// stored after the listing is found in the store.
+    #[test]
+    fn short_ids_stored_after_the_listing_are_found_in_the_store() {
+        let mut repo = Repo::new(MemStore::default());
+        let early = repo.put_content(b"stored before the listing").unwrap().id;
+        repo.reset_projections(); // the next lookup lists the store afresh
+        let listed = |repo: &Repo<MemStore>, id: Id| {
+            repo.ledger()
+                .unwrap()
+                .listed_with_prefix(&id.as_bytes()[..8])
+        };
+        assert_eq!(listed(&repo, early), [early]);
+        let late = repo.put_content(b"stored after the listing").unwrap().id;
+        assert!(listed(&repo, late).is_empty());
+        let tree = Object::tree(vec![
+            TreeEntry {
+                name: "early".into(),
+                kind: Kind::File,
+                id: early,
+            },
+            TreeEntry {
+                name: "late".into(),
+                kind: Kind::File,
+                id: late,
+            },
+        ])
+        .unwrap();
+        let canonical = tree.encode();
+        let short = repo.abbreviate(&canonical[1..]).unwrap().unwrap();
+        assert_eq!(short.len(), canonical.len() - 1 - 2 * 23);
         assert_eq!(repo.expand(&tree.id(), &short).unwrap(), &canonical[1..]);
     }
 

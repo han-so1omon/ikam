@@ -9,6 +9,17 @@ use crate::{Error, Id, Kind, Object, Repo, Store, TreeEntry};
 /// Store the directory at `dir` and return its tree id. Entries whose path
 /// equals `skip` (e.g. the store itself) are left out.
 pub fn snapshot<S: Store>(repo: &mut Repo<S>, dir: &Path, skip: &Path) -> Result<Id, Error> {
+    snapshot_with(repo, dir, skip, &mut |_, _| {})
+}
+
+/// `snapshot`, telling `stored` each file's content id and length as it is
+/// stored (E720), so a caller can keep lengths without reading them back.
+pub fn snapshot_with<S: Store>(
+    repo: &mut Repo<S>,
+    dir: &Path,
+    skip: &Path,
+    stored: &mut dyn FnMut(Id, u64),
+) -> Result<Id, Error> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -22,9 +33,12 @@ pub fn snapshot<S: Store>(repo: &mut Repo<S>, dir: &Path, skip: &Path) -> Result
             .map_err(|n| Error::InvalidName(n.to_string_lossy().into()))?;
         let ty = entry.file_type()?;
         let (kind, id) = if ty.is_dir() {
-            (Kind::Tree, snapshot(repo, &path, skip)?)
+            (Kind::Tree, snapshot_with(repo, &path, skip, stored)?)
         } else if ty.is_file() {
-            (Kind::File, repo.put_content(&fs::read(&path)?)?.id)
+            let bytes = fs::read(&path)?;
+            let id = repo.put_content(&bytes)?.id;
+            stored(id, bytes.len() as u64);
+            (Kind::File, id)
         } else {
             continue;
         };

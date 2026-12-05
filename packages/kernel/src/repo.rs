@@ -62,9 +62,10 @@ pub(crate) struct Ledger {
     pub(crate) records: BTreeMap<Id, Vec<Id>>,
     pub(crate) lean: bool,
     pub(crate) by_key: HashMap<Id, Id>,
-    /// Every stored id this ledger has looked at, so `refresh_ledger`
-    /// (E298) reads only objects written since (by another process).
-    pub(crate) seen: std::collections::HashSet<Id>,
+    /// Every stored id this ledger has looked at, in id order, so
+    /// `refresh_ledger` (E298) reads only objects written since (by another
+    /// process), and a short id can be looked up here (E721).
+    pub(crate) seen: Vec<Id>,
 }
 
 impl Ledger {
@@ -88,6 +89,28 @@ impl Ledger {
         if !ds.contains(&d) {
             ds.push(d);
         }
+    }
+
+    /// Ids in `seen` or recorded outputs starting with `prefix` (E721):
+    /// what `Repo::ids_with_prefix` found when this ledger was built, with
+    /// no look in the store.
+    pub(crate) fn listed_with_prefix(&self, prefix: &[u8]) -> Vec<Id> {
+        let start = Id::from_bytes(std::array::from_fn(|i| prefix.get(i).copied().unwrap_or(0)));
+        let at = self.seen.partition_point(|id| *id < start);
+        let mut out: Vec<Id> = self.seen[at..]
+            .iter()
+            .take_while(|id| id.as_bytes().starts_with(prefix))
+            .copied()
+            .collect();
+        for id in self.outputs_from(start) {
+            if !id.as_bytes().starts_with(prefix) {
+                break;
+            }
+            if !out.contains(id) {
+                out.push(*id);
+            }
+        }
+        out
     }
 
     /// True if `id` has a recorded derivation.
@@ -162,6 +185,12 @@ pub struct Repo<S: Store> {
     /// E104), at the price of a two-pass ledger build and a prefix lookup per
     /// id. Reading always accepts both forms, so it can be switched at will.
     pub short_records: bool,
+    /// Store a tree's entry ids short (`abbrev.rs`): on, as before, an id
+    /// the store can resolve is cut to its first 8 bytes; off (E722), every
+    /// id is kept whole, so reading the tree looks nothing up and needs no
+    /// ledger, at about twice the tree's bytes (E721). On by default.
+    /// Reading always accepts both forms.
+    pub short_trees: bool,
     /// Drop a removed key range from the `kv` view a chunk at a time (E240):
     /// chunks wholly inside the range are cut out without being read, and
     /// only the chunks at its two ends are rewritten. Off by default, when
@@ -284,6 +313,24 @@ pub struct Repo<S: Store> {
     /// empties it.
     pub read_cache: usize,
     pub(crate) cache: Arc<std::sync::Mutex<Cache>>,
+    /// Keep up to this many bytes of groups and related bases decoded whole
+    /// (E717). 0, the default, keeps none: a group member is read by
+    /// decoding its group up to the member's end, so reading every member
+    /// of a group decodes it once per member. On, the first member read
+    /// decodes its group to the end and keeps it, and the group's other
+    /// members, and other contents compressed against the same base, are
+    /// taken from what is kept, dropped oldest first. Each is still checked
+    /// against its own id, and served only while the stored copy it was
+    /// decoded from exists. Shared with siblings; gc empties it.
+    pub group_cache: usize,
+    pub(crate) groups: Arc<std::sync::Mutex<crate::group::Decoded>>,
+    /// Take a content's length from what the store records where it can
+    /// (E719, `content_size`): a group member's entry records its range in
+    /// the group, a `concat` or `render` derivation its arguments' lengths.
+    /// Off, the default, `content_size` reads the content whole and checks
+    /// it. On, a recorded length is not checked against the bytes (fsck
+    /// checks them), so a damaged group's members still have lengths.
+    pub recorded_sizes: bool,
     /// When content is neither stored nor derivable, look once for
     /// derivation records written since the ledger was built, then try
     /// again (E298). Off by default. The ledger is built once per handle
@@ -496,6 +543,7 @@ impl<S: Store> Repo<S> {
             search_rate: 0.0,
             search_sample: Vec::new(),
             short_records: false,
+            short_trees: true,
             db_range_drop: false,
             catch_up_flush: 0,
             markup_layers: false,
@@ -518,6 +566,9 @@ impl<S: Store> Repo<S> {
             graph_update: Default::default(),
             graph_kept: Default::default(),
             read_cache: 0,
+            group_cache: 0,
+            groups: Default::default(),
+            recorded_sizes: false,
             refresh_ledger: false,
             cache: Default::default(),
             replace_hints: false,
@@ -775,8 +826,8 @@ impl<S: Store> Repo<S> {
                 found.push((id, whole.then(|| head.to_vec())));
             }
         })?;
-        // Built once at its full size, not grown an insert at a time.
-        ledger.seen = listed.into_iter().collect();
+        listed.sort_unstable();
+        ledger.seen = listed;
         // In id order, as the listing gave them before E367.
         found.sort_unstable_by_key(|(id, _)| *id);
         for (id, head) in found {
@@ -839,7 +890,7 @@ impl<S: Store> Repo<S> {
         let mut outputs = std::collections::BTreeSet::new();
         let mut new_ids = Vec::new();
         for id in self.store.ids()? {
-            if seen.contains(&id) {
+            if seen.binary_search(&id).is_ok() {
                 continue;
             }
             new_ids.push(id);
@@ -889,6 +940,7 @@ impl<S: Store> Repo<S> {
             return Ok(false);
         };
         ledger.seen.extend(new_ids);
+        ledger.seen.sort_unstable();
         let added = !found.is_empty();
         for (d, id) in found {
             ledger.insert(d, id);
@@ -938,6 +990,9 @@ impl<S: Store> Repo<S> {
         r.refresh_ledger = self.refresh_ledger;
         r.lean_ledger = self.lean_ledger;
         r.cache = self.cache.clone();
+        r.group_cache = self.group_cache;
+        r.groups = self.groups.clone();
+        r.recorded_sizes = self.recorded_sizes;
         r.graph_cache = self.graph_cache;
         r.chunk_cache = self.chunk_cache.clone();
         r.read_threads = self.read_threads;
@@ -946,6 +1001,7 @@ impl<S: Store> Repo<S> {
         r.short_chunk_records = self.short_chunk_records;
         r.direct_chunks = self.direct_chunks;
         r.short_records = self.short_records;
+        r.short_trees = self.short_trees;
         r.catch_up_flush = self.catch_up_flush;
         r.markup_layers = self.markup_layers;
         r.object_templates = self.object_templates;
@@ -990,6 +1046,7 @@ impl<S: Store> Repo<S> {
         self.dict = OnceLock::new();
         *self.needed.lock().unwrap() = None;
         *self.cache.lock().unwrap() = Cache::default();
+        *self.groups.lock().unwrap() = Default::default();
         *self.chunk_cache.lock().unwrap() = Default::default();
         *self.graph_ledger.lock().unwrap() = None;
     }
@@ -1172,6 +1229,19 @@ impl<S: Store> Repo<S> {
         Object::decode(&encoded)?; // only canonical objects are stored
         let id = Id::of(&encoded);
         self.write(id, &encoded)?;
+        Ok(id)
+    }
+
+    /// Store an object in its canonical encoding as it is, so a reader can
+    /// decode it from the store alone (E712): no dictionary, no derivation
+    /// and so no ledger. A blob is stored as content (`Id::of_content`).
+    pub(crate) fn put_plain(&mut self, obj: &Object) -> Result<Id, Error> {
+        let encoded = obj.encode();
+        let id = Id::of(&encoded);
+        if self.store.write(id, &encoded)? {
+            self.note_needs(&encoded);
+            self.bytes_written += encoded.len();
+        }
         Ok(id)
     }
 

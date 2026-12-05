@@ -14,6 +14,7 @@ macro_rules! say {
 mod ask;
 mod auth;
 mod backupcmd;
+mod configcmd;
 mod corpus;
 mod dav;
 mod dbsearch;
@@ -47,7 +48,7 @@ use ikam_kernel::{Arg, FsStore, Id, Object, Repo, Store, snapshot};
 
 use corpus::{err, lookup};
 
-const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] [--slow-codec-max BYTES] [--group-size BYTES] [--needed-index] [--no-needed-index] [--read-memo] [--screen-trials] [--trial-threads N|all] [--trial-log FILE] <command>
+const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] [--slow-codec-max BYTES] [--group-size BYTES] [--group-cache BYTES] [--sizes read|recorded|kept] [--trees short|whole] [--needed-index] [--no-needed-index] [--read-memo] [--screen-trials] [--trial-threads N|all] [--trial-log FILE] <command>
   ingest DIR [-m MSG] [--ref REF]  commit DIR, repack, verify; print what it cost
   ls [REV[:PATH]] [-r]             list a directory of REV (default main)
   backup --to DEST [--keep N] [--verify new|all|fsck|none] [--repack] [--spec FILE]
@@ -55,9 +56,14 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    refs, adding only objects DEST lacks (E579,
                                    backupcmd.rs); backup list --from DEST; backup
                                    restore --from DEST [--snapshot N] --to NEWDIR [--prune]
+  config ls|get|put|off|rm|check|branch|merge|diff
+                                   settings kept as nodes of the store's own config
+                                   graph, on a branch (E711, configcmd.rs), over
+                                   shipped defaults; with no --spec FILE, readers
+                                   read KIND/default, or --config NAME[@BRANCH]
   grep TEXT [REV]                  files of REV containing TEXT, with lines
   stats [REV]                      objects and bytes the store holds
-  db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]... [--keep-on-hangup] [--auth-fails N/m] [--spec FILE] [PORT]
+  db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]... [--search-config NAME[@BRANCH]]... [--keep-on-hangup] [--auth-fails N/m] [--spec FILE | --config NAME] [PORT]
                                    the store's databases over HTTP, for programs
                                    (default port 8740, 127.0.0.1 only; dbserve.rs);
                                    --live turns on the options a live database
@@ -77,7 +83,10 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    record ids in memory, not derivations (E391, off);
                                    --search-spec NAME=FILE locks a search build spec
                                    (YAML, and the files it names) for search?spec=NAME
-                                   (E501, searchspec.rs; none: search as before)
+                                   (E501, searchspec.rs; none: search as before);
+                                   --search-config NAME reads it from the store's
+                                   config graph instead, which serves every search
+                                   object on its config branch too (E711)
                                    --auth-fails N/m lets each user name fail its
                                    password N times, then once each minute/N; past
                                    that it waits (429), the right password included
@@ -288,6 +297,15 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args.first().map(String::as_str) == Some("config") {
+        return match configcmd::config_cmd(&store_dir, &args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                say!("{msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.first().map(String::as_str) == Some("backup") {
         return match backupcmd::backup_cmd(&store_dir, &args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
@@ -473,7 +491,7 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
         return db_squash(store_dir, &args[1..]);
     }
     if args.first().map(String::as_str) != Some("serve") {
-        return Err("usage: ikam [--store DIR] db squash [--cold [--group]] | db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]... [--allow-host NAME]... [--log-requests] [--keep-on-hangup] [--auth-fails N/m] [--spec FILE] [PORT]".into());
+        return Err("usage: ikam [--store DIR] db squash [--cold [--group]] | db serve [--live] [--packs] [--plain-events] [--no-object-templates] [--concurrent-reads] [--edit-index] [--plain-writes] [--hnsw] [--hnsw-threads N] [--vector-codes BITS] [--vector-rescore N] [--bm25-pack BYTES] [--lean-ledger] [--keep-search] [--no-keep-search] [--shared-store] [--skip-unchanged] [--keep-counts N] [--defer-kv N] [--fold-flush N] [--fold-idle MS] [--seed-index-max N] [--views FILE] [--plain-view-writes] [--view-chunk BYTES] [--keep-views] [--search-spec NAME=FILE]... [--search-config NAME[@BRANCH]]... [--allow-host NAME]... [--log-requests] [--keep-on-hangup] [--auth-fails N/m] [--spec FILE | --config NAME] [PORT]".into());
     }
     args.remove(0);
     let keep_on_hangup = take_switch(&mut args, "--keep-on-hangup");
@@ -509,6 +527,21 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
     let mut specs = Vec::new();
     while let Some(arg) = take_flag(&mut args, "--search-spec") {
         specs.push(searchspec::read(&arg)?);
+    }
+    // E711: a search spec kept in the store's own config graph, and with
+    // no flag every search object on its `config` branch; a flag of the
+    // same name wins.
+    while let Some(arg) = take_flag(&mut args, "--search-config") {
+        let lock = configcmd::read(store_dir, "search", Some(&arg))?
+            .ok_or("--search-config: no such object")?
+            .text;
+        let name = arg.split_once('@').map_or(arg.as_str(), |(n, _)| n);
+        specs.push(searchspec::from_config(name, &lock)?);
+    }
+    for (name, lock) in configcmd::searches(store_dir)? {
+        if !specs.iter().any(|s| s.name == name) {
+            specs.push(searchspec::from_config(&name, &lock)?);
+        }
     }
     let views = match take_flag(&mut args, "--views") {
         Some(path) => {
@@ -546,7 +579,7 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
     };
     let (packs, log_requests, mut serve_opts) =
         db_flags(&mut args, keep_counts, defer_kv, seed_index_max);
-    serve_opts.auth_fails = servespec::take(&mut args)?.auth_fails;
+    serve_opts.auth_fails = servespec::take(&mut args, store_dir)?.auth_fails;
     if let Some(n) = fold_flush {
         if serve_opts.defer_kv == 0 {
             return Err("--fold-flush needs --defer-kv N (or --live)".into());
@@ -942,6 +975,29 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
             .filter(|&n: &usize| n > 0)
             .ok_or_else(|| "--group-size BYTES".to_string())?;
     }
+    // E717: how much of the store's decoded groups a command keeps, E719:
+    // how ls and stats learn lengths, and E722: how repack stores trees,
+    // from `read/default` on its config branch, else the shipped default;
+    // a flag wins.
+    let (cache, sizes, trees) = configcmd::read_options(store_dir)?;
+    repo.group_cache = match take_flag(args, "--group-cache") {
+        Some(n) => n.parse().map_err(|_| "--group-cache BYTES".to_string())?,
+        None => cache,
+    };
+    let sizes = take_flag(args, "--sizes").unwrap_or(sizes);
+    if !configcmd::SIZES.contains(&sizes.as_str()) {
+        return Err("--sizes read|recorded|kept".into());
+    }
+    repo.recorded_sizes = sizes != "read";
+    let trees = take_flag(args, "--trees").unwrap_or(trees);
+    if !configcmd::TREES.contains(&trees.as_str()) {
+        return Err("--trees short|whole".into());
+    }
+    repo.short_trees = trees == "short";
+    let sizes = || match sizes.as_str() {
+        "kept" => corpus::Sizes::kept(store_dir),
+        _ => corpus::Sizes::default(),
+    };
     let message = take_flag(args, "-m").unwrap_or_default();
     let refname = take_flag(args, "--ref").unwrap_or_else(|| "main".into());
     let by = take_flag(args, "--by");
@@ -972,8 +1028,15 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
             std::io::stdout().write_all(&bytes).map_err(err)?;
         }
         Some("commit") => {
-            let tree = snapshot::snapshot(&mut repo, Path::new(&arg(1)?), Path::new(store_dir))
-                .map_err(err)?;
+            // E720: each file's length is kept as it is stored.
+            let mut kept = sizes();
+            let tree = snapshot::snapshot_with(
+                &mut repo,
+                Path::new(&arg(1)?),
+                Path::new(store_dir),
+                &mut |id, n| kept.note(id, n),
+            )
+            .map_err(err)?;
             let id = repo.commit(&refname, tree, &message).map_err(err)?;
             println!("{id}");
             say!("new_bytes={}", repo.bytes_written);
@@ -1091,7 +1154,14 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
             None => println!("no smaller derivation found"),
         },
         Some("ingest") => {
-            ingest(&mut repo, store_dir, &arg(1)?, &refname, &message)?;
+            ingest(
+                &mut repo,
+                store_dir,
+                &arg(1)?,
+                &refname,
+                &message,
+                &mut sizes(),
+            )?;
             check_drops(&repo)?;
         }
         Some("ls") => {
@@ -1100,7 +1170,7 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
                 .get(1)
                 .filter(|a| *a != "-r")
                 .map_or("main", String::as_str);
-            list(&repo, spec, recursive)?;
+            list(&repo, spec, recursive, &mut sizes())?;
         }
         Some("grep") => {
             let root = corpus::tree(
@@ -1116,7 +1186,7 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
         }
         Some("stats") => {
             let rev = lookup(&repo, args.get(1).map_or("main", String::as_str)).ok();
-            let s = corpus::stats(&repo, rev.as_ref()).map_err(err)?;
+            let s = corpus::stats(&repo, rev.as_ref(), &mut sizes()).map_err(err)?;
             println!(
                 "files={} input_bytes={} stored_bytes={}",
                 s.files, s.input, s.stored
@@ -1135,7 +1205,7 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
             let stdin = std::io::stdin();
             let mut rest = args.to_vec();
             // E555: settings from a spec; a flag turns its setting on too.
-            let spec = mcpspec::take(&mut rest)?.unwrap_or_default();
+            let spec = mcpspec::take(&mut rest, store_dir)?.unwrap_or_default();
             let passage_index = spec.passages || rest.iter().any(|a| a == "--passage-index");
             let mut rank = mcp::RankFlags::take(&mut rest)?;
             rank.rank_files |= spec.rank_files;
@@ -1333,7 +1403,7 @@ fn live_cmd(
     args.retain(|a| a != "--public");
     let public = args.len() != before;
     let auth = auth::Auth::from_env()?;
-    let fails_rate = servespec::take(&mut args)?.auth_fails;
+    let fails_rate = servespec::take(&mut args, store_dir)?.auth_fails;
     if fails_rate.is_some() && auth.is_none() {
         return Err(servespec::NEEDS_AUTH.into());
     }
@@ -1714,9 +1784,15 @@ fn ingest(
     dir: &str,
     refname: &str,
     message: &str,
+    sizes: &mut corpus::Sizes,
 ) -> Result<(), String> {
     let t = Instant::now();
-    let tree = snapshot::snapshot(repo, Path::new(dir), Path::new(store_dir)).map_err(err)?;
+    // E720: each file's length is kept as it is stored, and the stats below
+    // take it from there.
+    let tree = snapshot::snapshot_with(repo, Path::new(dir), Path::new(store_dir), &mut |id, n| {
+        sizes.note(id, n)
+    })
+    .map_err(err)?;
     let message = if message.is_empty() { dir } else { message };
     let commit = repo.commit(refname, tree, message).map_err(err)?;
     let ingest_ms = t.elapsed().as_millis();
@@ -1733,7 +1809,7 @@ fn ingest(
         }
     }
     let verify_ms = t.elapsed().as_millis();
-    let s = corpus::stats(repo, Some(&commit)).map_err(err)?;
+    let s = corpus::stats(repo, Some(&commit), sizes).map_err(err)?;
     println!("{commit}");
     println!(
         "files={} input_bytes={} stored_bytes={} ratio={:.4} repack_applied={} ingest_ms={ingest_ms} repack_ms={repack_ms} verify_ms={verify_ms} fsck_failures={} mismatched={mismatched}",
@@ -1751,14 +1827,19 @@ fn ingest(
     }
 }
 
-fn list(repo: &Repo<FsStore>, spec: &str, recursive: bool) -> Result<(), String> {
+fn list(
+    repo: &Repo<FsStore>,
+    spec: &str,
+    recursive: bool,
+    sizes: &mut corpus::Sizes,
+) -> Result<(), String> {
     let mut id = lookup(repo, spec)?;
     if let Ok(Object::Commit(c)) = repo.get(&id) {
         id = c.tree;
     }
     if recursive {
         for f in corpus::files(repo, &id).map_err(err)? {
-            let len = repo.read_content(&f.id).map_err(err)?.len();
+            let len = sizes.len(repo, &f.id).map_err(err)?;
             println!("{len:>10} {}", f.path);
         }
         return Ok(());
@@ -1769,7 +1850,7 @@ fn list(repo: &Repo<FsStore>, spec: &str, recursive: bool) -> Result<(), String>
     for e in entries {
         match e.kind {
             ikam_kernel::Kind::File => {
-                let len = repo.read_content(&e.id).map_err(err)?.len();
+                let len = sizes.len(repo, &e.id).map_err(err)?;
                 println!("{len:>10} {}", e.name);
             }
             _ => println!("{:>10} {}/", "-", e.name),
@@ -2177,5 +2258,106 @@ mod tests {
             request_line(&req(None)),
             "PROPFIND /dav/a%20b host=mac.ts.net [WebDAVFS/3.0.0, no password]"
         );
+    }
+
+    /// E720: `commit` and `ingest` keep each file's length as they store it
+    /// with `read.sizes: kept`, the shipped default, a line per content,
+    /// and none with `read`.
+    #[test]
+    fn commit_and_ingest_keep_each_files_length() {
+        let store = tempfile::tempdir().unwrap();
+        let s = store.path().to_str().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let t = tree.path().to_str().unwrap();
+        std::fs::create_dir(tree.path().join("d")).unwrap();
+        std::fs::write(tree.path().join("a.txt"), "twelve bytes").unwrap();
+        std::fs::write(tree.path().join("d/b.txt"), "").unwrap();
+        std::fs::write(tree.path().join("d/c.txt"), "twelve bytes").unwrap();
+        let args = |a: &[&str]| a.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let kept = || std::fs::read_to_string(store.path().join("cache/sizes"));
+        let lines = || -> Vec<(Id, u64)> {
+            let kept = kept().unwrap();
+            let mut l: Vec<_> = kept
+                .lines()
+                .map(|l| {
+                    let (id, n) = l.split_once(' ').unwrap();
+                    (id.parse().unwrap(), n.parse().unwrap())
+                })
+                .collect();
+            l.sort();
+            l
+        };
+        run(s, &mut args(&["--sizes", "read", "commit", t]), false).unwrap();
+        assert!(kept().is_err());
+        run(s, &mut args(&["commit", t]), false).unwrap();
+        let repo = Repo::new(FsStore::open(s).unwrap());
+        let first = lines();
+        assert_eq!(first.len(), 2);
+        for (id, n) in &first {
+            assert_eq!(repo.read_content(id).unwrap().len() as u64, *n);
+        }
+        std::fs::write(tree.path().join("d/e.txt"), "a new file\n").unwrap();
+        run(s, &mut args(&["ingest", t]), false).unwrap();
+        let second = lines();
+        assert_eq!(second.len(), 3);
+        assert!(first.iter().all(|l| second.contains(l)));
+        let mut other = Repo::new(ikam_kernel::MemStore::default());
+        let new = other.put_content(b"a new file\n").unwrap().id;
+        assert!(second.contains(&(new, 11)));
+    }
+
+    #[test]
+    fn trees_keep_whole_ids_when_asked() {
+        let store = tempfile::tempdir().unwrap();
+        let s = store.path().to_str().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let t = tree.path().to_str().unwrap();
+        std::fs::create_dir(tree.path().join("d")).unwrap();
+        std::fs::write(tree.path().join("a.txt"), "one file").unwrap();
+        std::fs::write(tree.path().join("d/b.txt"), "another file").unwrap();
+        let args = |a: &[&str]| a.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        // Trees whose ids are short: tag `t`, ABBREVIATED (0x80) in the mode.
+        let short = || {
+            let fs = FsStore::open(s).unwrap();
+            let ids = fs.ids().unwrap();
+            ids.iter()
+                .filter(|id| matches!(fs.read(id).unwrap()[..], [b't', m, ..] if m & 0x80 != 0))
+                .count()
+        };
+        // Every tree, read back, and nothing fsck finds wrong.
+        let ls = || {
+            let repo = Repo::new(FsStore::open(s).unwrap());
+            assert!(repo.fsck().unwrap().is_empty());
+            let ids = repo.store().ids().unwrap();
+            ids.iter()
+                .filter(|id| matches!(repo.store().read(id).unwrap()[0], b't' | b'T'))
+                .map(|id| (*id, repo.get(id).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        run(s, &mut args(&["ingest", t]), false).unwrap();
+        assert!(short() > 0);
+        let want = ls();
+        run(s, &mut args(&["--trees", "whole", "repack"]), false).unwrap();
+        assert_eq!(short(), 0);
+        assert_eq!(ls(), want);
+        // The store's config sets it too; the flag wins.
+        let file = store.path().join("read.yaml");
+        std::fs::write(
+            &file,
+            "apiVersion: ikam/v1\nkind: Build\nspec:\n  read.trees: whole\n",
+        )
+        .unwrap();
+        configcmd::config_cmd(
+            s,
+            &args(&["put", "read", "default", file.to_str().unwrap()]),
+        )
+        .unwrap();
+        run(s, &mut args(&["--trees", "short", "repack"]), false).unwrap();
+        assert!(short() > 0);
+        run(s, &mut args(&["repack"]), false).unwrap();
+        assert_eq!(short(), 0);
+        let got = ls();
+        assert!(want.iter().all(|t| got.contains(t)));
+        assert!(run(s, &mut args(&["--trees", "long", "ls"]), false).is_err());
     }
 }
