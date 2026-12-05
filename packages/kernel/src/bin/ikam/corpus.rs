@@ -1,9 +1,9 @@
 //! Corpus-level reads shared by the CLI and the local web view: paths in a
 //! revision, search with matching lines, and what the store holds.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use ikam_kernel::{Error, Id, Kind, Object, Repo, Store};
+use ikam_kernel::{Arg, Error, Id, Kind, Object, Repo, Store, func};
 
 /// One file of a revision: its path and content id.
 pub struct File {
@@ -94,48 +94,68 @@ const MAX_LINES: usize = 5;
 /// found through the store's search index when it has one.
 pub fn grep<S: Store>(repo: &Repo<S>, root: &Id, pattern: &str) -> Result<Vec<Hit>, Error> {
     let all = files(repo, root)?;
-    // Each searched content and the files it is (part of).
-    let mut owners: HashMap<Id, Vec<usize>> = HashMap::new();
-    let mut whole = std::collections::HashSet::new();
-    for (k, f) in all.iter().enumerate() {
-        owners.entry(f.id).or_default().push(k);
-        whole.insert(f.id);
-        for d in repo.derivations(&f.id)?.iter().take(1) {
-            for a in &d.args {
-                owners.entry(a.id()).or_default().push(k);
-            }
+    let whole: HashSet<Id> = all.iter().map(|f| f.id).collect();
+    // What each file is searched as, in order: itself, then the parts a
+    // container's `deflate-pack` derivation stores separately (a docx's
+    // XML, a PDF's streams), which its own bytes hold only compressed.
+    // Other derivations' inputs are not the file's (E718): a `concat` copies
+    // spans of other contents, whose other lines are not the file's, and
+    // what it copies is in the file's own bytes.
+    let mut searched = Vec::with_capacity(all.len());
+    for f in &all {
+        let mut ids = vec![f.id];
+        let ds = repo.derivations(&f.id)?;
+        if let Some(d) = ds.iter().find(|d| d.func == func::deflate_pack()) {
+            ids.extend(d.args.iter().map(Arg::id));
         }
+        searched.push(ids);
     }
-    let ids: Vec<Id> = owners.keys().copied().collect();
+    let ids: Vec<Id> = searched
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
     let index = repo.search_index()?;
     let (found, _) = repo.search(pattern.as_bytes(), &ids, index.as_ref())?;
-    let mut lines: BTreeMap<usize, Vec<(usize, String)>> = BTreeMap::new();
+    // Each found content's matching lines. A part is searched as the text a
+    // reader sees (a docx's XML without its markup); a file as it is.
+    let mut text: HashMap<Id, Vec<(usize, String)>> = HashMap::new();
     for id in found {
         let bytes = repo.read_content(&id)?;
-        // A part of a file (a docx's XML member) is searched as the text a
-        // reader sees, not its markup; a file itself is searched as it is.
-        let text = match whole.contains(&id) {
+        let lines = match whole.contains(&id) {
             false if looks_like_xml(&bytes) => matching_lines(xml_text(&bytes).as_bytes(), pattern),
             false if is_pdf_text(&bytes) => matching_lines(pdf_text(&bytes).as_bytes(), pattern),
             _ => matching_lines(&bytes, pattern),
         };
-        if text.is_empty() && !whole.contains(&id) {
-            continue;
+        text.insert(id, lines);
+    }
+    // A file's lines in that order, so a search gives the same output on
+    // every run (E718: they were gathered in hash order, then cut).
+    let mut hits = Vec::new();
+    for (f, ids) in all.iter().zip(&searched) {
+        let mut lines = Vec::new();
+        let mut hit = false;
+        for id in ids {
+            match text.get(id) {
+                Some(t) if !t.is_empty() || whole.contains(id) => {
+                    hit = true;
+                    lines.extend(t.iter().cloned());
+                }
+                _ => {}
+            }
         }
-        for &k in &owners[&id] {
-            let l = lines.entry(k).or_default();
-            l.extend(text.iter().cloned());
-            l.truncate(MAX_LINES);
+        if hit {
+            lines.truncate(MAX_LINES);
+            hits.push(Hit {
+                path: f.path.clone(),
+                id: f.id,
+                lines,
+            });
         }
     }
-    Ok(lines
-        .into_iter()
-        .map(|(k, lines)| Hit {
-            path: all[k].path.clone(),
-            id: all[k].id,
-            lines,
-        })
-        .collect())
+    Ok(hits)
 }
 
 /// A part holding XML: a member, or several members the kernel stores as
@@ -418,6 +438,49 @@ mod tests {
         );
         assert_eq!(matching_lines(xml_text(doc).as_bytes(), "revenue")[0].0, 1);
         assert_eq!(xml_text(b"<p>a</p>\0\0xmlns:r=\"x\""), "a\n");
+    }
+
+    /// E718: a file stored as spans copied from another content lists only
+    /// its own lines, at its own line numbers, the same on every search.
+    #[test]
+    fn grep_lists_a_files_own_lines() {
+        use ikam_kernel::{MemStore, TreeEntry};
+        let mut repo = Repo::new(MemStore::default());
+        let other = b"alpha\nPetri one\nbeta\nPetri two\n";
+        let other = repo.put_content(other).unwrap().id;
+        let own = repo.put_content(b"Petri here\n").unwrap().id;
+        let file = b"Petri here\nalpha\n";
+        let args = vec![
+            Arg::Whole(own),
+            Arg::Range {
+                id: other,
+                start: 0,
+                len: 6,
+            },
+        ];
+        let id = repo
+            .put_derivation(file, func::concat(), args)
+            .unwrap()
+            .unwrap()
+            .id;
+        let entry = TreeEntry {
+            name: "f.md".into(),
+            kind: Kind::File,
+            id,
+        };
+        let root = repo.put(&Object::tree(vec![entry]).unwrap()).unwrap();
+        let lines = |repo: &Repo<MemStore>| {
+            let hits = grep(repo, &root, "Petri").unwrap();
+            hits.into_iter()
+                .map(|h| (h.path, h.lines))
+                .collect::<Vec<_>>()
+        };
+        let first = lines(&repo);
+        assert_eq!(
+            first,
+            vec![("f.md".to_string(), vec![(1, "Petri here".to_string())])]
+        );
+        assert!((0..20).all(|_| lines(&repo) == first));
     }
 
     #[test]

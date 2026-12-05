@@ -1,4 +1,4 @@
-# Recursive self-improvement experiments (E700 to E717)
+# Recursive self-improvement experiments (E700 to E718)
 
 Background and references: `docs/research/self-improvement.md`. Results and
 plans: `docs/experiments/log.md`, E700 to E710.
@@ -52,6 +52,14 @@ plans: `docs/experiments/log.md`, E700 to E710.
 
   ```sh
   python3 -I e717_groups.py DIR corpus-s corpus corpus-l > e717.json
+  ```
+
+- `e718_grep.py` (E718): `grep` with the build before and after on the
+  same stores, five patterns: distinct outputs over 8 runs, listed lines
+  that are not the file's own, listed files without the pattern, and time.
+
+  ```sh
+  python3 -I e718_grep.py DIR corpus-s corpus corpus-l > e718.json
   ```
 
 Every name and number in the generated graphs is made up; the business

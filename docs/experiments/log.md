@@ -12428,3 +12428,25 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   - Not measured: the owner's Mac; stores whose groups pass the limit (a group is at most `group_size`, 64 KB, so that takes at least about 1,000 groups read in one command, and the oldest are then decoded again).
 - Verdict: kept as an option, on by default. The four read commands take 22–39% less time at S, 39–44% at M and 46–54% at L (`ls -r` 980 to 475 ms), with the same outputs, 1–14 MB more peak memory and single reads unchanged within noise. Leads: (1) lengths without unpacking for `ls -r` and `stats`, E716's first lead; (2) fewer directory listings, now 28% of `ls -r`'s system time at L; (3) `grep`'s lines from a file's derivation arguments, above.
 - Measure: as planned.
+
+### E718 grep-own-lines (grep lists only each file's own lines, the same every run)
+- Branch / parent: claude/project-thread-7f9nzl (PR 219) / E717
+- Question: the owner, Dec 5, "Fix grep", on what E717 found: `grep` gave one of several outputs from run to run, and could list another content's lines under a file. Can it list only a file's own lines, and the text of its parts for a docx or a PDF, the same on every run?
+- Cause: `corpus::grep` searched each file and the inputs of its first recorded derivation, to reach the parts a container stores separately (a docx's XML, a PDF's text streams; E105). But most derivations of a text file are not a container's: a `concat` copies spans of other contents (`docs/experiments/log.md` at M is 39 such spans), and a `fill` fills a template. Each such input was searched whole, so its other lines were listed under the file at the input's own line numbers, and a file that did not hold the text at all was listed when an input did. The lines were gathered from a `HashMap` in its per-process order and cut at `MAX_LINES` (5), so which showed varied from run to run.
+- Change (`src/bin/ikam/corpus.rs`, used by `ikam grep` and `ikam serve`'s search): a file is searched as itself, then, only if it has a `deflate-pack` derivation (a container), as that derivation's parts, in that order; the inputs of other derivations are not searched, since what a file copies from them is in its own bytes. Lines are put together per file in that fixed order, then cut. Test `grep_lists_a_files_own_lines`: a file stored as its own line plus a span of another content lists only its own line, the same over 20 searches; the build before lists four lines: its own twice and two of the other content's.
+- Result: `python3 -I packages/kernel/experiments/rsi/e718_grep.py DIR corpus-s corpus corpus-l` on E716's stores, PR 219 at 1c82416 (before) against this change (after), alternated, 8 runs each of five patterns. Files that are containers (a docx, a PDF) are left out of the line and file checks, since they are listed by their parts' text.
+
+  | | S before | S after | M before | M after | L before | L after |
+  |---|---|---|---|---|---|---|
+  | patterns with more than one output over 8 runs | 2 of 5 (up to 3 outputs) | 0 of 5 | 4 of 5 (up to 8) | 0 of 5 | 4 of 5 (up to 8) | 0 of 5 |
+  | listed lines that are not the file's own line, all patterns | 5 of 1,911 | 0 of 1,904 | 281 of 4,939 | 0 of 4,877 | 1,164 of 7,906 | 0 of 7,041 |
+  | listed files without the text, all patterns | 1 | 0 | 2 | 0 | 196 | 0 |
+  | `grep Revenue` at L: files; lines not the file's own | | | | | 197; 318 of 429 | 91; 0 of 111 |
+  | `grep` median ms, `ikam` / `the` | 72.8 / 76.4 | 70.7 / 73.6 | 128.1 / 128.3 | 109.0 / 102.8 | 511.9 / 836.7 | 505.5 / 843.7 |
+
+  - Containers: L holds 240 files with a `deflate-pack` derivation. For `the` and `Revenue`, the same 240 and 47 of them are listed before and after, and every line listed after is one the build before listed in some run (checked by hand, 8 runs before). Their lines now come in a fixed order: the file's own, then its parts' in the derivation's order.
+  - Time: the same or less; fewer contents are searched. At M, 9 to 20% less; at S and L within noise (2% either way at S, 4% at L).
+  - Tests: the binary's 185 pass (4 ignored stay ignored), the new one among them, and it fails on the build before; clippy reports nothing on `corpus.rs`.
+  - Not changed: a container's own compressed bytes are still searched as they are (a match there is rare and was listed before too); parts of a container inside a container are not searched (one level, as before).
+- Verdict: fixed. `grep` lists each file's own lines, or a container's parts' text, in a fixed order: one output per pattern on every run, no line from another content, and no file that does not hold the text, where the build before listed up to 8 outputs over 8 runs, lines of other contents (1,164 of 7,906 at L) and files without the text (106 for `Revenue` at L).
+- Measure: as planned.
