@@ -291,6 +291,28 @@ mod tests {
         assert_eq!(repo.expand(&tree.id(), &short).unwrap(), &canonical[1..]);
     }
 
+    /// E722: with `short_trees` off, a tree keeps every id whole.
+    #[test]
+    fn trees_keep_whole_ids_with_short_trees_off() {
+        let mut repo = Repo::new(MemStore::default());
+        let file = repo.put_content(b"one file in a directory").unwrap().id;
+        let tree = Object::tree(vec![TreeEntry {
+            name: "notes.md".into(),
+            kind: Kind::File,
+            id: file,
+        }])
+        .unwrap();
+        let short = |e: &[u8]| e[0] == b't' && e[1] & crate::dict::ABBREVIATED != 0;
+        assert!(short(&repo.encode_object(&tree.encode())));
+        repo.short_trees = false;
+        let encoded = repo.encode_object(&tree.encode());
+        assert!(!short(&encoded));
+        assert_eq!(
+            repo.decode_object(&tree.id(), encoded).unwrap(),
+            tree.encode()
+        );
+    }
+
     /// E721: a short id is looked up in the ledger's listing first; one
     /// stored after the listing is found in the store.
     #[test]

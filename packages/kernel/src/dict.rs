@@ -651,7 +651,7 @@ impl<S: Store> Repo<S> {
             return canonical.to_vec();
         };
         let short = match tag {
-            b'T' if abbreviate => self.abbreviate(rest).ok().flatten(),
+            b'T' if abbreviate && self.short_trees => self.abbreviate(rest).ok().flatten(),
             b'D' if self.short_records || (self.short_chunk_records && self.writing_object) => {
                 crate::abbrev::abbreviate_derivation(rest, &|p| self.ids_with_prefix(p))
                     .ok()

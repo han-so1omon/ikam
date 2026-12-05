@@ -48,7 +48,7 @@ use ikam_kernel::{Arg, FsStore, Id, Object, Repo, Store, snapshot};
 
 use corpus::{err, lookup};
 
-const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] [--slow-codec-max BYTES] [--group-size BYTES] [--group-cache BYTES] [--sizes read|recorded|kept] [--needed-index] [--no-needed-index] [--read-memo] [--screen-trials] [--trial-threads N|all] [--trial-log FILE] <command>
+const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] [--slow-codec-max BYTES] [--group-size BYTES] [--group-cache BYTES] [--sizes read|recorded|kept] [--trees short|whole] [--needed-index] [--no-needed-index] [--read-memo] [--screen-trials] [--trial-threads N|all] [--trial-log FILE] <command>
   ingest DIR [-m MSG] [--ref REF]  commit DIR, repack, verify; print what it cost
   ls [REV[:PATH]] [-r]             list a directory of REV (default main)
   backup --to DEST [--keep N] [--verify new|all|fsck|none] [--repack] [--spec FILE]
@@ -975,10 +975,11 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
             .filter(|&n: &usize| n > 0)
             .ok_or_else(|| "--group-size BYTES".to_string())?;
     }
-    // E717: how much of the store's decoded groups a command keeps, and
-    // E719: how ls and stats learn lengths, from `read/default` on its
-    // config branch, else the shipped default; a flag wins.
-    let (cache, sizes) = configcmd::read_options(store_dir)?;
+    // E717: how much of the store's decoded groups a command keeps, E719:
+    // how ls and stats learn lengths, and E722: how repack stores trees,
+    // from `read/default` on its config branch, else the shipped default;
+    // a flag wins.
+    let (cache, sizes, trees) = configcmd::read_options(store_dir)?;
     repo.group_cache = match take_flag(args, "--group-cache") {
         Some(n) => n.parse().map_err(|_| "--group-cache BYTES".to_string())?,
         None => cache,
@@ -988,6 +989,11 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
         return Err("--sizes read|recorded|kept".into());
     }
     repo.recorded_sizes = sizes != "read";
+    let trees = take_flag(args, "--trees").unwrap_or(trees);
+    if !configcmd::TREES.contains(&trees.as_str()) {
+        return Err("--trees short|whole".into());
+    }
+    repo.short_trees = trees == "short";
     let sizes = || match sizes.as_str() {
         "kept" => corpus::Sizes::kept(store_dir),
         _ => corpus::Sizes::default(),
@@ -2298,5 +2304,60 @@ mod tests {
         let mut other = Repo::new(ikam_kernel::MemStore::default());
         let new = other.put_content(b"a new file\n").unwrap().id;
         assert!(second.contains(&(new, 11)));
+    }
+
+    #[test]
+    fn trees_keep_whole_ids_when_asked() {
+        let store = tempfile::tempdir().unwrap();
+        let s = store.path().to_str().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let t = tree.path().to_str().unwrap();
+        std::fs::create_dir(tree.path().join("d")).unwrap();
+        std::fs::write(tree.path().join("a.txt"), "one file").unwrap();
+        std::fs::write(tree.path().join("d/b.txt"), "another file").unwrap();
+        let args = |a: &[&str]| a.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        // Trees whose ids are short: tag `t`, ABBREVIATED (0x80) in the mode.
+        let short = || {
+            let fs = FsStore::open(s).unwrap();
+            let ids = fs.ids().unwrap();
+            ids.iter()
+                .filter(|id| matches!(fs.read(id).unwrap()[..], [b't', m, ..] if m & 0x80 != 0))
+                .count()
+        };
+        // Every tree, read back, and nothing fsck finds wrong.
+        let ls = || {
+            let repo = Repo::new(FsStore::open(s).unwrap());
+            assert!(repo.fsck().unwrap().is_empty());
+            let ids = repo.store().ids().unwrap();
+            ids.iter()
+                .filter(|id| matches!(repo.store().read(id).unwrap()[0], b't' | b'T'))
+                .map(|id| (*id, repo.get(id).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        run(s, &mut args(&["ingest", t]), false).unwrap();
+        assert!(short() > 0);
+        let want = ls();
+        run(s, &mut args(&["--trees", "whole", "repack"]), false).unwrap();
+        assert_eq!(short(), 0);
+        assert_eq!(ls(), want);
+        // The store's config sets it too; the flag wins.
+        let file = store.path().join("read.yaml");
+        std::fs::write(
+            &file,
+            "apiVersion: ikam/v1\nkind: Build\nspec:\n  read.trees: whole\n",
+        )
+        .unwrap();
+        configcmd::config_cmd(
+            s,
+            &args(&["put", "read", "default", file.to_str().unwrap()]),
+        )
+        .unwrap();
+        run(s, &mut args(&["--trees", "short", "repack"]), false).unwrap();
+        assert!(short() > 0);
+        run(s, &mut args(&["repack"]), false).unwrap();
+        assert_eq!(short(), 0);
+        let got = ls();
+        assert!(want.iter().all(|t| got.contains(t)));
+        assert!(run(s, &mut args(&["--trees", "long", "ls"]), false).is_err());
     }
 }

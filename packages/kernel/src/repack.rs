@@ -22,7 +22,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::dict::{
-    DICT_REF, DICT_REF_LEN, MEASURE_LEVEL, STORE_LEVEL, block_frames, block_frames_at, framer, is_plain, object_tag,
+    ABBREVIATED, DICT_REF, DICT_REF_LEN, MEASURE_LEVEL, STORE_LEVEL, block_frames, block_frames_at, framer, is_plain, object_tag,
     tree_content, zstd_frame,
 };
 use crate::group::{GROUP_REF_LEN, member_span};
@@ -81,6 +81,7 @@ impl<S: Store + Sync> Repo<S> {
         let repacked = self.replan_store()?;
         self.function_library()?;
         self.unshare_trees()?;
+        self.move_trees()?;
         self.gc()?;
         // A search index, if it pays for the described workload (E065).
         let (_, roots) = self.reachable()?;
@@ -132,6 +133,9 @@ impl<S: Store + Sync> Repo<S> {
         }
         if self.screen_trials {
             h.update(b"screen_trials");
+        }
+        if !self.short_trees {
+            h.update(b"whole_trees");
         }
         if self.float_planes {
             h.update(b"float_planes");
@@ -398,6 +402,7 @@ impl<S: Store + Sync> Repo<S> {
         let mut fresh = Repo::new(MemStore::default());
         fresh.read_weight = self.read_weight;
         fresh.short_records = self.short_records;
+        fresh.short_trees = self.short_trees;
         fresh.short_chunk_records = self.short_chunk_records;
         fresh.markup_layers = self.markup_layers;
         fresh.slow_codec_max = self.slow_codec_max;
@@ -522,6 +527,26 @@ impl<S: Store + Sync> Repo<S> {
                 && !framed.contains(&content)
             {
                 let encoded = self.encode_object(&self.read_object(&id)?);
+                self.store.replace(id, &encoded)?;
+                self.note_needs(&encoded);
+            }
+        }
+        Ok(())
+    }
+
+    /// Trees stored in the other form than `short_trees` asks (E722) are
+    /// stored again in that form. A plan is kept only if it costs less, so
+    /// without this a store would keep the form it has.
+    fn move_trees(&mut self) -> Result<(), Error> {
+        let is_short = |e: &[u8]| matches!(e, [b't', m, ..] if m & ABBREVIATED != 0);
+        for id in self.store.ids()? {
+            let head = self.store.read_head(&id, 2)?;
+            // Trees only, and not those stored as a content pointer.
+            if object_tag(&head) != Some(b'T') || head == [b't', 2] || is_short(&head) == self.short_trees {
+                continue;
+            }
+            let encoded = self.encode_object(&self.read_object(&id)?);
+            if is_short(&encoded) == self.short_trees {
                 self.store.replace(id, &encoded)?;
                 self.note_needs(&encoded);
             }

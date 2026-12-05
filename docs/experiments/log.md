@@ -12532,3 +12532,28 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   - Tests: the library's 115 and the binary's 187 pass (1 and 4 ignored stay ignored), the new one among them, and every integration suite; clippy reports nothing.
 - Verdict: cause found, and half of it removed. Kept: short tree ids are looked up in the ledger's listing in memory, so a listing after an ingest takes up to 52% less time, with the same output and stored bytes. The other half is the ledger build that any short id needs; trees that keep whole ids avoid it at about twice the tree bytes, which would be a storage-against-speed option for the owner to choose, not built here.
 - Measure: as planned; the whole-id probe is measured, not built.
+
+### E722 whole-tree-ids (trees that keep whole ids, as an option)
+- Branch / parent: claude/project-thread-7f9nzl (PR 219) / E721
+- Question: the owner, Dec 5, "Add the option", on what E721 left: after E721, listing an ingested store still builds the ledger, because a tree stored with short ids needs it. Can trees keep whole ids, as a config option, and what does that cost and save?
+- Change: `Repo::short_trees` (default on, as before). Off, `encode_object_with` (`src/dict.rs`) never shortens a tree's ids, so repack, and so `ingest`, stores every id whole; reading such a tree looks nothing up and builds no ledger. Reading accepts both forms, as before. A new repack pass, `move_trees` (`src/repack.rs`), stores again any tree in the other form than the option asks: without it a store kept its form, since a plan is kept only if it costs less (a `--trees whole repack` on a short store reported `applied=false` and changed nothing). The pass reads two bytes of each stored object (2,816 at L) and re-encodes only trees in the other form; its cost on a repack was not measured apart. The repack memo's fingerprint includes the option, so a change of it is never skipped. Config: `read.trees: short|whole` in the `read` kind (`configcmd.rs`, shipped default `short`), and `--trees short|whole`, which wins. Tests `trees_keep_whole_ids_with_short_trees_off` (`abbrev.rs`: the same tree short by default and whole with the option off, both decoding to the same bytes) and `trees_keep_whole_ids_when_asked` (`main.rs`: short after `ingest`, none after `--trees whole repack`, the store's `read.trees: whole` applied and the flag winning over it, every tree read back the same and `fsck` clean at each step, a wrong value refused).
+- Result: `python3 -I packages/kernel/experiments/rsi/e722_trees.py DIR 3 corpus-s corpus corpus-l` on E716's corpora with this build: 3 rounds, the two settings' order alternated, of `ingest` into new stores with `--trees short` and `--trees whole`, then 3 rounds of each read on the last two stores, warm; medians, ms:
+
+  | | S short | S whole | M short | M whole | L short | L whole |
+  |---|---|---|---|---|---|---|
+  | `ingest` | 31,730 | 30,561 | 34,947 | 35,139 | 54,154 | 53,600 |
+  | `ls -r` | 4.0 | 2.5 | 8.1 | 4.2 | 27.3 | 6.4 |
+  | `ls` | 3.1 | 2.1 | 6.6 | 2.5 | 21.8 | 2.1 |
+  | `stats` | 5.7 | 5.3 | 12.0 | 8.8 | 36.6 | 15.7 |
+  | tree bytes | 3,936 | 8,909 | 8,170 | 19,501 | 41,503 | 85,465 |
+  | stored bytes | 1,706,473 | 1,711,446 | 2,298,472 | 2,309,803 | 3,443,566 | 3,487,528 |
+  | files opened in one `ls -r` | 437 | 34 | 891 | 43 | 3,351 | 251 |
+  | folder reads in it | 320 | 0 | 492 | 0 | 514 | 0 |
+
+  - `ls -r` and `ls` print the same on both stores, in every round.
+  - With whole ids, `ls -r` takes 38%, 48% and 77% less time at S, M and L, `ls` 32%, 62% and 90% less, and `stats` 7%, 27% and 57% less. Without the ledger build, `ls -r` reads no folder and opens 34 to 251 files; at L it takes about what it does after a `commit` (E721: 5.8 ms).
+  - The cost: trees take 2.1 to 2.4 times the bytes, and the store 0.3%, 0.5% and 1.3% more (5 KB, 11 KB and 44 KB). `ingest` takes the same time within noise.
+  - Moving a store: on a copy of each short store, `--trees whole repack` left no short tree (tree bytes 9,476, 20,794 and 90,285) and a plain `repack` (short, the default) made them short again (4,407, 9,181 and 44,349), `ls -r` the same at each step. Trees moved by repack take 6% more bytes than trees stored by `ingest` with that setting, short ones 7 to 12% more: the pass encodes each tree alone, where ingest's plan chose their encodings with the rest of the store.
+  - Tests: the library's 116 and the binary's 188 pass (1 and 4 ignored stay ignored), the two new ones among them, and every integration suite; clippy reports nothing.
+- Verdict: kept, as an option, with the shipped default unchanged (`read.trees: short`). `whole` makes a listing after an ingest as fast as after a commit, at 0.3 to 1.3% more stored bytes on these stores; which way the default should go is the owner's choice.
+- Measure: as planned.

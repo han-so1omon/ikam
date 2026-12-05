@@ -79,15 +79,26 @@ pub const READ_KEYS: &[spec::Key] = &[
         doc: "how ls and stats learn a file's length: read unpacks every file; recorded takes a group member's from its entry and a concat's from its arguments; kept also keeps every length worked out, and each file's as ingest or commit stores it (E720), in cache/sizes, as live does, and takes it from there next time. Recorded and kept lengths are not checked against the bytes; fsck checks those (`--sizes read|recorded|kept`)",
         since: "E719",
     },
+    spec::Key {
+        name: "read.trees",
+        ty: spec::Ty::Word(TREES),
+        default: "short",
+        doc: "how repack, and so ingest, stores a tree's entry ids: short cuts each id the store can resolve to its first 8 bytes, and reading the tree then builds the ledger and looks each one up; whole keeps every id, so reading looks nothing up, at about twice the tree bytes (E721). A store keeps the form its last repack chose; the next repack moves it (`--trees short|whole`)",
+        since: "E722",
+    },
 ];
 
 /// The values of `read.sizes` (E719), trusting more from left to right.
 pub const SIZES: &[&str] = &["read", "recorded", "kept"];
 
-/// `read.groups.cache` and `read.sizes` from `read/default` (the shipped
-/// default unless the store's config branch keeps one): `Repo::group_cache`
-/// and how ls and stats learn lengths.
-pub fn read_options(store_dir: &str) -> Result<(usize, String), String> {
+/// The values of `read.trees` (E722).
+pub const TREES: &[&str] = &["short", "whole"];
+
+/// `read.groups.cache`, `read.sizes` and `read.trees` from `read/default`
+/// (the shipped default unless the store's config branch keeps one):
+/// `Repo::group_cache`, how ls and stats learn lengths, and
+/// `Repo::short_trees`.
+pub fn read_options(store_dir: &str) -> Result<(usize, String, String), String> {
     let entries = match read(store_dir, "read", None)? {
         Some(r) => Spec::parse(&r.text).map_err(err)?.entries,
         None => Default::default(),
@@ -100,7 +111,11 @@ pub fn read_options(store_dir: &str) -> Result<(usize, String), String> {
         Some(spec::Value::Word(w)) if SIZES.contains(&w.as_str()) => w.clone(),
         _ => READ_KEYS[1].default.to_string(),
     };
-    Ok((cache, sizes))
+    let trees = match entries.get(READ_KEYS[2].name) {
+        Some(spec::Value::Word(w)) if TREES.contains(&w.as_str()) => w.clone(),
+        _ => READ_KEYS[2].default.to_string(),
+    };
+    Ok((cache, sizes, trees))
 }
 
 const USAGE: &str = "usage: ikam [--store DIR] config ls [--branch B]

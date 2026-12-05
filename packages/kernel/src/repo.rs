@@ -185,6 +185,12 @@ pub struct Repo<S: Store> {
     /// E104), at the price of a two-pass ledger build and a prefix lookup per
     /// id. Reading always accepts both forms, so it can be switched at will.
     pub short_records: bool,
+    /// Store a tree's entry ids short (`abbrev.rs`): on, as before, an id
+    /// the store can resolve is cut to its first 8 bytes; off (E722), every
+    /// id is kept whole, so reading the tree looks nothing up and needs no
+    /// ledger, at about twice the tree's bytes (E721). On by default.
+    /// Reading always accepts both forms.
+    pub short_trees: bool,
     /// Drop a removed key range from the `kv` view a chunk at a time (E240):
     /// chunks wholly inside the range are cut out without being read, and
     /// only the chunks at its two ends are rewritten. Off by default, when
@@ -537,6 +543,7 @@ impl<S: Store> Repo<S> {
             search_rate: 0.0,
             search_sample: Vec::new(),
             short_records: false,
+            short_trees: true,
             db_range_drop: false,
             catch_up_flush: 0,
             markup_layers: false,
@@ -994,6 +1001,7 @@ impl<S: Store> Repo<S> {
         r.short_chunk_records = self.short_chunk_records;
         r.direct_chunks = self.direct_chunks;
         r.short_records = self.short_records;
+        r.short_trees = self.short_trees;
         r.catch_up_flush = self.catch_up_flush;
         r.markup_layers = self.markup_layers;
         r.object_templates = self.object_templates;
