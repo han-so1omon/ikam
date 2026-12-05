@@ -591,6 +591,13 @@ impl<S: Store> Repo<S> {
 
     /// Read a net stored by `put_net`.
     pub fn net_at(&self, graph: &Id) -> Result<Net, Error> {
+        self.net_at_nodes(self.graph_nodes(graph)?)
+    }
+
+    /// E620: `net_at` over nodes not stored as a graph of their own (a net
+    /// kept in a folder of a larger graph, its labels taken from the
+    /// folder), in label order.
+    pub fn net_at_nodes(&self, nodes: Vec<Node>) -> Result<Net, Error> {
         let bad = || Error::Decode("net graph");
         let text = |r: &Self, n: &Node| -> Result<String, Error> {
             match &n.target {
@@ -607,7 +614,7 @@ impl<S: Store> Repo<S> {
             transitions: vec![],
         };
         let mut transitions: Vec<(usize, Transition)> = Vec::new();
-        for n in self.graph_nodes(graph)? {
+        for n in nodes {
             let body = text(self, &n)?;
             let l: Vec<&str> = body.split('\n').collect();
             if n.label == "net" {

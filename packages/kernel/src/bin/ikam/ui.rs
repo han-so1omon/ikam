@@ -17,6 +17,7 @@ use crate::{ask, corpus, json as jsonfmt, mcp, serve, text, viewspec};
 const PREVIEW: usize = 256 * 1024;
 
 pub fn handle(live: &Mutex<Live>, req: &Request) -> Response {
+    STUDIO.with(|s| s.set(live.lock().unwrap().studio));
     let route = req.path.trim_start_matches('/');
     let (name, rest) = route.split_once('/').unwrap_or((route, ""));
     let result = match (req.method.as_str(), name) {
@@ -54,6 +55,17 @@ pub fn handle(live: &Mutex<Live>, req: &Request) -> Response {
         ("GET", "stats") => stats_page(&live.lock().unwrap()),
         ("GET", "view") => return view_route(live, req),
         ("GET", "design") => return design_route(live, req),
+        ("GET", "studio") => {
+            let l = live.lock().unwrap();
+            if !l.studio {
+                return Response::text(404, crate::studio::OFF);
+            }
+            return crate::studio::page(
+                &req.param("open").unwrap_or_default(),
+                may_write(),
+                l.render_tools,
+            );
+        }
         ("GET", "api") => return api(live, rest, req),
         ("POST", "api") => return api(live, rest, req),
         _ => return Response::text(404, "no such page"),
@@ -79,6 +91,8 @@ thread_local! {
     /// and run its maintenance (repack). A host sets both for each call
     /// from the user's role; outside a host the one user does both.
     static RIGHTS: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((true, true)) };
+    /// E615: whether the studio is on, so the nav links it.
+    static STUDIO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// E608: run `f` with the nav linking the shares page when `owner`.
@@ -132,6 +146,11 @@ pub fn page(title: &str, body: &str) -> Vec<u8> {
     } else {
         ""
     };
+    let studio = if STUDIO.with(|o| o.get()) {
+        " · <a href=\"studio\">studio</a>"
+    } else {
+        ""
+    };
     let shared = if HOSTED.with(|o| o.get()) {
         " · <a href=\"shared\">shared with us</a>"
     } else {
@@ -139,7 +158,7 @@ pub fn page(title: &str, body: &str) -> Vec<u8> {
     };
     format!(
         "<!doctype html><meta charset=utf-8><base href=\"/\"><meta name=viewport content=\"width=device-width\"><title>{t}</title><style>{}{EXTRA}</style>\
-<nav><a href=\"./\">files</a> · <a href=\"log\">changes</a> · <a href=\"stats\">store</a>{shares}{shared}\
+<nav><a href=\"./\">files</a> · <a href=\"log\">changes</a> · <a href=\"stats\">store</a>{studio}{shares}{shared}\
 <form action=\"search\"><input name=q placeholder=\"search text\"></form>\
 <form action=\"ask\"><input name=q placeholder=\"ask a question\" size=30></form></nav><h1>{t}</h1>{body}<script>{SCRIPT}</script>",
         serve::STYLE,
@@ -695,6 +714,9 @@ fn api(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
             }
             ("GET", "tools") => json(mcp::tool_list_for(live.lock().unwrap().render_tools)),
             (_, t) if t.starts_with("tool/") => tool(live, &t["tool/".len()..], req),
+            (_, t) if t.starts_with("studio/") => {
+                return Ok(crate::studio::api(live, &t["studio/".len()..], req));
+            }
             ("POST", "commit") => {
                 // E360: `?message=` names the commit.
                 let mut l = live.lock().unwrap();

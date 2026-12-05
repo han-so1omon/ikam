@@ -572,7 +572,13 @@ impl<S: Store> Repo<S> {
     /// read, and the nodes the net it reads as would be stored with built
     /// again and compared. The full check of a fragment version.
     pub fn net_fragments_full(&self, root: &Id) -> Result<Net, Error> {
-        let nodes = self.graph_nodes(root)?;
+        self.net_fragments_of(self.graph_nodes(root)?)
+    }
+
+    /// E620: `net_fragments_full` over nodes not stored as a graph of
+    /// their own (a net kept in a folder of a larger graph, its labels
+    /// taken from the folder), in label order.
+    pub fn net_fragments_of(&self, nodes: Vec<Node>) -> Result<Net, Error> {
         let mut read = HashMap::new();
         for n in &nodes {
             read.insert(n.label.clone(), self.read_node(n)?);
@@ -625,6 +631,12 @@ impl<S: Store> Repo<S> {
             _ => fragment_nodes(&net).into_iter().map(|(n, _)| n).collect(),
         };
         want.sort_by(|a, b| a.label.cmp(&b.label));
+        // A node's edges are a set (their labels differ), so a graph that
+        // stored them in another order names the same links.
+        let by_edges = |n: &mut Node| n.edges.sort_by(|a, b| a.label.cmp(&b.label));
+        want.iter_mut().for_each(by_edges);
+        let mut nodes = nodes;
+        nodes.iter_mut().for_each(by_edges);
         if want != nodes {
             return Err(Error::Decode("net fragments: not this net's nodes"));
         }

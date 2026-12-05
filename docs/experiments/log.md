@@ -12957,3 +12957,323 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Checks: kernel `cargo test --release` (`--features embed`) 839 pass, 7 ignored (one new); compute 60 pass; clippy clean in both crates.
 - Not done: a first run that must be durable at its end, per node, on light graphs, with ref files alone: each step ref is a folder and a file by that option's choice, and the later log (on with `--packs`) is the way to have both. The cost of making folders here depends on the disk (this one's creates wait on it); a Mac's or another disk's would read differently.
 - Run: from `packages/compute`: `E670_SKIP=chain E670_METHODS=0,1,7,8 cargo run --release --example e670_steps -- 6` (and `fs DIR`, `packs DIR`, `packs-files DIR`, `packs-log DIR`), then `E670_ONLY="last window" E670_METHODS=1,8 ... -- 6` on each; `cargo test --release` in both crates.
+### E615 studio (one editor for a project's pages, the fragments they are drawn from and the graphs that hold them)
+- Branch / parent: exp/615-render-editor / main 8bee982 (E566, E567, E568, E569)
+- Question: E566 to E569 made a page a render chain that agents edit through tools, and E560's view routes serve the pages, but a person could only look at the output or edit source files by hand. Can one editor in the browser, served by `ikam live` and a host, let a person work on the pages as a design tool lets them (see the page, change it where it shows, try a colour live, check it at phone width), with every change going to the fragment it came from, so the chain stays the page's source? And can the same editor open any graph and any file in the project, not only a chain's pages?
+- Found: what makes a design tool work, taken from Claude Design and its peers: the page itself is the place you edit (a live canvas, not a form); pointing at anything says what it is; a change shows at once and everywhere it applies; shared styles (colours, type, spacing) are knobs with a live preview and saved in one place; device widths; a check that catches what looks wrong (contrast); undo. Taken here: all of those. Not taken: conversation and comments in the editor (agents already edit through E569's tools), dragging and resizing elements, export.
+- Hypothesis: the chain already knows where every byte of a page came from (E567's slots and decomposed runs, the spec's `file:` sources and selects), so a click on a word can be traced to its source and an edit written there through the routes that already check roles (WebDAV, `/api/tool/render*`), and a draw redraws exactly the pages that read it. A thin page over that, with no new store format and no new write route but one for plain graphs, is enough for a design tool's core loop.
+- Change (off by default: `ikam live --studio`, a host's `studio NAME`):
+  - `src/bin/ikam/studio.rs`: `GET /studio` (the page; 404 while off) and `/api/studio/`: `project` (every page, graph, data file, note, design file and spec, and which chain draws which page), `graph?path=&spec=` (a graph's nodes, edges, kind: `chain`, `net` or `graph`, and for a chain the source file and select of each `src/` node, read from the spec that draws the same pages), `canvas?graph=&page=` or `?path=` (a page drawn with each run of words and each slot's output marked, so the page knows which fragment each word came from; the page sits in a frame whose policy turns scripts, forms and loads from other sites off), and `POST graph` (add, edit or remove one node of a graph that is not a chain; a chain is refused and pointed to `render_edit`, a net is checked to still read as a net). `POST graph` needs `X-Ikam` and in a host the write role.
+  - `artifacts::slot_spans`: where each input of a `slots` op lands in its output and where its hole is in the template.
+  - The page (`studio/studio.js`, `studio/studio.css`, built into the binary, no outside loads): a canvas of the page at 1280, 820 or 390 px, scaled to fit, with the page's own small-screen CSS; a strip of the chain's pages as live thumbnails; hover and click show a fragment's trail to its source (page, op, input, file and lines or row); double-click edits words in place, Enter saves to the source (a notes line, a CSV cell through `field`, a decomposed run through `render_edit`) and the pages that read it are drawn again and flash; Design: every custom property of the page's stylesheet (colours as swatches, fonts as typefaces, lengths as sliders), previewed in the page and the thumbnails while it moves and saved on release; a WCAG AA contrast check of every text on the page, listed with the failing pairs; Graph (any graph as a diagram, nodes edited in the inspector), Data (a CSV as a grid you type into) and Source (any file as text) views; undo and redo of saved edits (refused, with the reason, if the fragment changed since); Save version commits.
+  - A reader in a host gets every view and nothing that writes.
+- Checks: `studio::tests` (7): the page keeps its boot data inside the script; graph kinds; runs found as `markup::split` moves them; marks placed with the doctype first; off answers 404 to every call; a plain graph's nodes added, edited (edges kept), unchanged, removed, a missing node, a bad body and a missing graph refused, a write without `X-Ikam` 403; a chain's node refused with `render_edit` named. `host::studio_follows_roles_and_is_off_unless_configured`: a reader gets the page with `write: false` and the graph, its edit 403, a writer's 200, a project without the line 404 everywhere and nothing written. Host config reads `studio NAME` and refuses an unknown project. `artifacts::tests::slot_spans_place_each_input_and_its_hole`. Whole kernel suite with the branch: 809 passed, 0 failed, 7 ignored (93 groups); clippy `-D warnings` clean; privacy scan clean.
+- Result: on a fresh store of the demo project (7 files, a 23-node chain drawing 3 pages), release build, 4-core cloud container, over loopback, 7 runs each, median (min, max) in ms:
+
+  | call | ms | what it did |
+  |---|---|---|
+  | open: `project` | 1.0 (0.9, 3.9) | every page, graph, file and spec |
+  | open: `graph` | 1.4 (1.2, 1.7) | 23 nodes with sources and selects |
+  | open: `canvas` | 1.0 (0.8, 1.2) | the review page with every run and slot marked |
+  | save a line of notes, then `render` | 3.4 (2.5, 29.2) | 2 of 10 steps run, 1 page written |
+  | save one CSV cell, then `render` | 3.7 (3.4, 35.7) | 6 steps run, 2 pages written |
+  | save `--muted` in theme.css, then `render` | 3.7 (3.0, 20.9) | 3 steps run, 3 pages written |
+
+  The contrast check found 14 texts below AA with `--muted: #94a3b8` and none with `#5b6b80`. The walkthrough found five faults in the page, fixed here: the hover box stayed after the pointer left the canvas; a contrast row's swatch squeezed its text; reopening a chain went to its first page instead of the one last shown; the graph and data views lost their own header to the page tabs; page tabs could wrap.
+- Verdict: **kept as an option** (off; with it off, `/studio` and `/api/studio/` answer 404 and nothing else changes).
+- Not measured: the editor in a real browser by a person (the walkthrough below was drawn without one); the owner's judgement against Claude Design, which is the measure that counts; large chains (the demo has 23 nodes; E569's 2,009-node graph draws its diagram but was not timed here); two people editing at once (each save is a WebDAV write with `If-Match` or a render tool call, so the second of two clashing edits is refused, but the page does not yet show others' edits until it reloads).
+- Not done: comments and a conversation in the editor; moving and resizing elements by dragging; export (PDF, PNG); a colour picker of the editor's own (the browser's is used); fonts other than four system stacks.
+- Walkthrough: the real page and script were driven in jsdom against a real `ikam live --studio` on the demo project, with layout from WeasyPrint, 15 steps through the page's own events (clicks, double-clicks, typing, pointer drags), about two minutes of video. Not a screen capture: the cloud browser this run had cannot open a loopback or private address, and no browser was started from a shell. The times in its toasts include the drawing rig's own load, so they run higher than the table above.
+- Run: `cargo test --release --bin ikam studio`; the demo project and how to open it: `experiments/studio/README.md`; timings: start the demo as its README says, then `python3 -I experiments/studio/time_studio.py 8790 7` (times `/api/studio/project`, `graph` and `canvas`, and a WebDAV write followed by `render` for one line of notes, one CSV cell and one theme colour, each put back after).
+
+### E616 graph-view (a graph of any size sent to the editor in groups, and edited in batches that are checked and undone)
+- Branch / parent: exp/616-graph-editor / main 83e32ec (E615)
+- Question: E615's graph view sends a whole graph and draws it at once: 1,406 ms and 32 MB at 200,000 nodes, and a picture nobody can read past a few hundred boxes. Can the server send any graph as a view a person can work in, and take edits of every kind through one checked call, fast enough that an edit and its redraw feel immediate at 200,000 nodes?
+- Found: a survey of node editors (Houdini, Blender, Unreal, TouchDesigner, ComfyUI, Node-RED, Grasshopper), canvas tools (tldraw, Figma, Excalidraw, React Flow, yEd), knowledge-graph tools (Neo4j Bloom, Kumu, Gephi, Obsidian, Tana) and studies of layout and editing. The tools that stay usable on big graphs never draw them whole: they start from a search or an overview and open what is asked for (van Ham and Perer's degree of interest, Bloom's expand, Kumu's focus). About 200 nodes is where detailed tasks stop working (Yoghourdjian et al. 2018), and crossings are what hurts reading most (Purchase 1997). Ten mechanisms and where each stands are in `docs/plans/2026-12-04-graph-editor.md`.
+- Hypothesis: a graph's labels already form a tree (`vol003/para0412`), so grouping by label prefix, capping each group at a fan-out and the whole view at a number of boxes gives an overview that opens on request, and a cached index of the graph makes each view cheap.
+- Change (off by default: the studio's graph routes, under `ikam live --studio` or a host's `studio NAME`; with it off they answer 404):
+  - `src/bin/ikam/graphed.rs`: `GET /api/studio/view?path=&open=&shut=` (groups by the kind's `split`, each cut into at most `fan` boxes as ranges of labels, at most `items` boxes and `edges` edges, edges between groups summed with a count), `node` (one fragment with its lens, edges and up to `readers` readers), `find` (labels and text), `changes?since=` (what changed since a version), `POST batch` (`set`, `remove`, `rename`, `connect`, `disconnect`, `put`, `delete`; `create: true` makes the graph; answers the operations that undo it).
+  - A batch with the version the editor last saw is refused with 409 only if a node it touches was changed since; edits elsewhere go through. A node still read is removed only with `detach`, which drops the edges that read it. The graph's kind check runs before the commit (E619).
+  - The index (labels in order, readers, groups) is held per graph path, the last few kept.
+- Checks: `graphed::tests` (9 and an ignored bench): a wide graph sent as groups and ranges; a small graph shown open until a group is shut; one node in full and finding labels; a batch edits at once, answers its undo and patches the index; a batch against an old version refused only where it clashes; a node still read removed only with its edges; ordered inputs and kinds from the project spec; a net drawn by its arcs; a net must still read and a chain needs the render tools.
+- Result: release build, 4-core cloud container, through the server's own handler (no network), one run; a graph of N nodes in folders of 1,000, each reading the two before it:
+
+  | call | 2,000 nodes | 20,000 | 200,000 |
+  |---|---|---|---|
+  | view, first (index built) | 5.0 ms | 30 ms | 372 ms |
+  | view, index held | 0.27 ms | 1.9 ms | 36 ms |
+  | view with one folder open | 0.75 ms | 2.0 ms | 35 ms |
+  | one fragment (`node`) | 0.04 ms | 0.04 ms | 0.05 ms |
+  | `find` | 0.16 ms | 0.95 ms | 14 ms |
+  | batch of two edits, committed | 5.4 ms | 8.5 ms | 6.0 ms |
+  | view after the batch (index patched, E617) | 0.54 ms | 2.2 ms | 44 ms |
+  | `changes` since the version before the batch | 0.39 ms | 0.43 ms | 0.52 ms |
+  | answer size, view | 511 B | 3.2 KB | 8.7 KB |
+  | E615's whole graph, for comparison | 10.5 ms, 317 KB | 127 ms, 3.2 MB | 1,339 ms, 32 MB |
+
+  In the editor over loopback, on the demo's 20,000-node corpus, a view answered in about 8 to 17 ms and a fragment in 1 to 5 ms; making the corpus took two batches of 10,000 operations, each about 4 s.
+- Verdict: **kept as an option** (off with the studio).
+- Costs and limits: the first view of a graph reads all its nodes (372 ms at 200,000); later views use the held index. Groups come from labels, so a graph whose labels carry no structure (hashes) shows as ranges of labels in order, not by meaning. Held indexes are in memory, per server process.
+- Not done: groups by meaning (clusters, communities, degree of interest) where labels carry none; a renderer other than SVG (not needed while a view holds at most `items` boxes).
+- Run: `cargo test --release --bin ikam graphed`; timings: `cargo test --release --bin ikam bench_editor -- --ignored --nocapture`; the demo: `experiments/graph-editor/README.md`.
+
+### E617 graph-index-patch (the editor's index patched from a pruned diff after an edit, not rebuilt)
+- Branch / parent: exp/616-graph-editor / E616
+- Question: after an edit the graph has a new root, so E616's held index no longer fits it. Rebuilding it reads every node again (339 ms at 200,000 nodes on the E616 bench). Can the index be patched from what changed instead?
+- Change: when the held index's root differs from the graph's, `graph_diff_counted(old, new, prune)` (E249's walk, which skips the chunks two versions share unread) gives the nodes added, removed and changed, and `Index::patch` updates labels, readers and groups from them. The same diff answers `changes?since=`.
+- Result: on the E616 bench at 200,000 nodes, the first view after a batch of two edits: 44 ms patched (339 ms rebuilt, measured on the same bench before the patch was added); `changes` since the version before the batch, 0.52 ms. Smaller graphs in the E616 table.
+- Checks: `a_batch_edits_at_once_answers_its_undo_and_patches_the_index` (the patched index answers as a new one would).
+- Verdict: **kept** (part of the E616 option).
+- Run: as E616.
+
+### E618 graph-editor (the editor in the browser: groups opened on request, edits by gesture, every command in one list)
+- Branch / parent: exp/616-graph-editor / E616, E617, E619
+- Question: with views and batches on the server, can the editor itself make the common edits one gesture each, keep the picture stable across edits, and stay calm on a dense graph, for every kind of graph the store keeps (pages, data, nets, flows, knowledge links, a large corpus)?
+- Change (`src/bin/ikam/studio/graph.js`, `graph.css`, built into the binary, no outside loads; opened from the studio for any `.graph`):
+  - Layout: boxes in columns by depth, at most `rows` to a column, wrapping into bands of `wrap` columns (fewer where the board is too narrow to show that many at the `readable` zoom) so a long chain reads in lines; groups as stacks with a count; positions kept across edits, a box moved by hand stays where it was put; a graph of at most `open_below` nodes opens fully by itself and any group closes again from a chip.
+  - Reading: a side panel with the fragment in its lens (grid for a table with cells edited in place, markup, code, spec, JSON, net, text, the first bytes of binary), its edges, its readers, and the groups it is in; find (/); a minimap only when the graph is bigger than the screen; on a graph of more than 300 drawn edges the edges fade and only those of the chosen box, and its lineage (walked through nodes, not groups; only one step of it where it reaches more than 40 boxes), are drawn strongly.
+  - Editing: add (N, double-click, or let go of a wire on the canvas: pick a name and it is wired), connect by dragging from a box's port, put a node on a wire, remove (Shift: and the edges that read it), remove and reconnect its readers, rename (F2), copy and paste, reorder inputs, undo and redo of every batch, every command searchable in one list (Tab, Ctrl+K). For a net, a wire drawn between a place and a transition adds an arc (or one more of its weight), and removing an arrow takes the arc away.
+- Checks: driven in jsdom against a real `ikam live --studio` on the demo (`build_demo.py`), with layout from WeasyPrint, through the page's own events: 46 checks, all passing. They cover a small graph shown open and a group closed and opened again; each lens (a table as a grid, a page in a frame, a spec, a picture); bad JSON refused and good JSON saved; text saved, undone and redone; a link drawn, an added node, a rename and a removal, with the changes since opening marked; find; a net drawn by its 8 arcs, a wire that adds an output arc, a wire between two places refused, an arc taken away, and a transition naming a missing place refused by the net check; a `flow` with its inputs reordered; the 20,000-node corpus shown as 20 volumes, one opened, a paragraph found by its label, lighting only its own 3 edges of 890 drawn, with the board still filled to its edges. Stills of each kind of graph found eleven faults, fixed here: a hidden message still shown, box text running over, a minimap with nothing to show, a long chain 50 columns wide, a dense graph lit all over, a net drawn by its storage order, a net fitted to the board at a zoom too small to read, the same lens named on every box of a net (a box names its lens only where the boxes' lenses differ), a long lens name written over the box's name, a paragraph's lineage walked through groups so that it lit most of the corpus (the walk now stops at a group, and only the edges it walked are lit), and going to a node leaving half the board empty (centring now stops where the graph's edge meets the board's).
+- Verdict: **kept as an option** (off with the studio).
+- Not measured: a person using it; timed editing tasks scored by the keystroke-level model (insert, rewire, group, find).
+- Not done: collapsing a selection into a subgraph; editing inside a nested graph (read only now); bundled edges for dense graphs; the image lens showing the picture.
+- Run: the demo as `experiments/graph-editor/README.md` says.
+
+### E619 studio-spec (kinds of graph and lenses for fragments as YAML, with a project's own over the defaults)
+- Branch / parent: exp/616-graph-editor / E615
+- Question: E615 knew three kinds of graph (`chain`, `net`, `graph`) in code. The owner wants behaviour as config options, not code, and the editor to work for every type of artifact and fragment. Can a kind of graph (how it is recognised, grouped, ordered, checked, written and drawn) and a lens (how a fragment is shown and edited) be declared in YAML, with a project adding its own without a build?
+- Change: `src/bin/ikam/studiospec.rs` reads `studio/studio.yaml` (built into the binary, a Build spec with `studio.*` keys) and then the project's `studio.yaml` at the root of its tree, or the file `--studio-spec` names, over it: a key it sets replaces the default's, a kind or lens it names is added, `off: true` drops one.
+  - `kind.NAME`: `rank`, `head`, `roles`, `every`, `split`, `check` (`draw`, `net`, `net_graph`, `none`), `write` (`render`, `graph`), `order` (the edge label of the input at position i, as `in/{i:03}`), `links` (`stored`, or `net` / `net_graph`: arrows from the net's arcs, with weights, instead of the edges that only keep its order).
+  - `lens.NAME`: `ext`, `role`, `kind`, `sniff`, `binary`, `view`, `edit`, `language`; the lowest rank whose conditions all hold wins.
+  - `view`: `fan`, `items`, `edges`, `summaries`, `head`, `readers`, `open_below`, `rows`, `wrap`, `readable` (the smallest zoom, in percent, at which a box's text still reads).
+  - Defaults: kinds `chain`, `net`, `net_graph`, `semantic_links`, `graph`; 16 lenses. The demo's project spec adds a `flow` kind and a lens for its steps.
+- Checks: `studiospec::tests` (3): the defaults read and tell the kinds apart; a project spec adds, changes and drops kinds and lenses; lenses follow extension, role and content. An unknown key, a bad value or `links` without two roles is refused with its name.
+- Verdict: **kept as an option** (read only when the studio is on).
+- Not done: the kinds and checks the plan names for embedders, logs, op graphs, claims and specs; a spec kind of its own (`kind: Studio`) instead of a Build spec's keys.
+- Run: `cargo test --release --bin ikam studiospec`.
+
+### E620 graph-parts (a kind describes a part of a graph, so one graph holds many types)
+- Branch / parent: exp/616-graph-editor / E619
+- Question: the owner: "What do you mean “graph kinds”?", "Graphs are mixed-type, though". In E616 to E619 a kind described a whole graph, so a graph holding a net, a chain and plain data had to be read as plain. Can a kind describe a part of a graph instead, with each part checked and written as its own kind says?
+- Change: a part is a label folder whose labels fit a kind (`roles`, `head`, `every` as before, read under the folder), kinds tried by `rank`, a folder taken whole and parts never nested; nodes in no part read as the fallback kind (the first with neither `head` nor `every`). The view, the node panel and the palette follow each node's part (its roles, input order and where its arrows come from). A batch runs the check of every part it changes: a net part must still read as a net, a chain part is drawn again, and a chain part that reads a node outside it (as `src/^LABEL`) is drawn again when that node changes; all parts are written in one commit, and two parts writing one path are refused. A graph that is one part behaves as before. The net fragment reader takes a part's nodes without a graph of their own.
+- Checks: `studiospec::tests::one_graph_holds_parts_of_many_kinds`; `graphed::tests::one_graph_holds_a_net_a_chain_and_plain_data` (a chain made inside a graph that holds a net and a table draws `out/total.txt`; a part's misfit and a net that would not read are refused, nothing changed).
+- Verdict: **kept as an option** (with the studio, off by default).
+- Not done: nested parts; marking a part by an explicit pin instead of its folder (an owner's choice in `docs/plans/2026-12-04-graph-editor.md`).
+- Run: `cargo test --release --bin ikam -- graphed studiospec`.
+
+### E621 semantic-links (every node and edge carries a meaning, named or not)
+- Branch / parent: exp/616-graph-editor / E620
+- Question: the owner: "everything should have some type of semantic link, even if it’s not explicitly called that in the graph". Can every node and edge of a mixed graph read as a semantic link, from YAML, without changing what is stored?
+- Change: every node is `part_of` its part; each kind names the relation its edge labels stand for (`relations`, e.g. a chain's `in=reads`, a net's `next=then`), how a net's arcs read (`arcs: [in=consumes, out=produced_by]`), which labels it owns (`own`), and what each fragment is (`types`, e.g. `place`, `operation`). An edge whose label its part does not own is a free link that keeps its own name. `studio.semantics` sorts relations into `bind` (`reads`, `consumes`, `produced_by`: the target is an input when the graph is computed) and `watch` (`evidence`, `depends`, `stated_in`, `describes`: the source goes stale when the target changes). The view's links and a node's edges carry `rel`, `flow` (`bind`, `watch`, `none`) and `own`; a node carries `type` and `semantics`. The editor shows them in a "Means" section and on each edge and reader.
+- Checks: `graphed::tests::one_graph_holds_a_net_a_chain_and_plain_data` (a net's arcs read as `consumes` and `produced_by`, a chain's input as `reads`, a free `evidence` link as `watch`; a place's `part_of`).
+- Verdict: **kept as an option**.
+- Not done: relations for the kinds the plan has not built (embedders, logs, op graphs).
+- Run: `cargo test --release --bin ikam graphed`.
+
+### E622 decompositions (many ways to break a mixed graph down, scored side by side and swapped in YAML)
+- Branch / parent: exp/616-graph-editor / E621
+- Question: the owner: "Semantics is essentially the compression mechanism. Most compression algorithms seem to have one fixed way of breaking things down, but we should have the option to do many and ad-hoc including re-evaluating or inventing new ones". Can a graph be broken down many ways at once, each scored, with a new way added in YAML?
+- Change: `src/bin/ikam/decompose.rs`. A decomposition is a list of rules (`studio.decompose.NAME.by`), each cutting the groups the ones before made: `whole`, `node`, `part`, `type`, `ext`, `folder[:N]`, `component[:REL|REL]` (nodes joined by those relations), `store` (as the store keeps a graph today: fragments one by one, node lists in chunks); `max` cuts a group over that many bytes, `cut: ir` splits fragments into line templates and cells first, `level` is zstd's. Each is scored on packed bytes, bytes repacked when one node changes (on average) and bytes unpacked to read one part. `choose.pick` names the one in use, or `auto` takes the best on `weights`. Every decomposition is unpacked and compared node by node (label, bytes, fragment) before it is reported. `GET /api/studio/decompose?path=G` answers the scores; the editor's "Compare ways to pack this graph" shows them. Ten defaults.
+- Results (made-up mixed graph of 18,000 nodes, 996 KB as they are; release, 4-core cloud container): `store` 1,431 KB in 17,241 groups, 4.0 KB repacked an edit, 11.8 KB to read a part; `parts` (each part alone, the single-type baseline) 108 KB, 26.0 KB, 0.5 KB; `types` 70 KB, 26.2 KB, 6.3 KB; `types_ir` 68 KB, 24.6 KB, 7.1 KB; `types_64k` 192 KB, 11.3 KB, 6.9 KB; `parts_types` 131 KB, 26.0 KB, 0.6 KB; `linked` 505 KB, 0.3 KB, 5.6 KB; `whole` 65 KB on all three. No one decomposition is best on all three scores.
+- Checks: `decompose::tests` (2): rules cut groups and every pack round-trips; scores are weighed and a pick is swapped by name. `flow::tests::bench_mixed` asserts the round trip of every decomposition but `store`.
+- Verdict: **kept as an option** (scores only: the store still keeps graphs as `store`).
+- Not done: storing a graph by the chosen decomposition (an owner's choice); scoring on real stores; decompositions invented from the scores.
+- Run: `cargo test --release --bin ikam decompose`; `cargo test --release --bin ikam bench_mixed -- --ignored --nocapture`.
+
+### E623 flow (a mixed graph run as one computation: steps, values along links, effects as data)
+- Branch / parent: exp/616-graph-editor / E622
+- Question: the owner: "A mixed-type graph should be able to be packed efficiently and made into an efficient computational graph in the monadic sense". Can a graph of many types lower to one computation whose steps compose, whose values flow along its semantic links, whose effects are returned as values, and which after an edit runs only what changed?
+- Change: `src/bin/ikam/flow.rs`. Each part is a step: a chain part is drawn, a net part fires its pure, uncoloured transitions (the first enabled by name, up to `fires`) until none is enabled, anything else is a value; nodes in no part are a value step by first folder. A `bind` link to another step's node makes that step an input and its value flows along it: a chain reading a net's place reads its tokens as a `token,count` table. The write check of E620 reads a net's place the same way, so a chain that reads one is checked on what it will read. Steps run in dependency order; steps on a cycle fail; a failure skips only its dependents. Effects are data: `fired`, `waits` (an enabled `cmd`, `agent` or `human` transition, said again on every run while it waits), `drew`, `stale` (a `watch` link whose target's value changed), `failed`, `skipped`. A step is kept when none of its nodes is in the pruned diff since the last run and its inputs hash the same; a chain is redrawn from its last drawing. `studio.flow` (`on` false, `fires` 10000, `memo` true). `GET /api/studio/flow?path=G` answers the plan, and with `on` the run (steps, counts, what chains' outputs and nets' places came to, effects). The editor's "Run the graph as one computation" shows it.
+- Results (the same 18,000-node graph, three runs): lowered in 12 to 18 ms to 203 steps and 15,000 watches; first run 0.51 to 0.64 s. After one edit to one table: every part run again on its own (the single-type baseline) 25.7, 33.4, 32.5 ms, nothing marked stale; the flow 5.9, 8.6, 8.0 ms, 2 steps ran, 201 kept, 55 claims and notes marked stale. About 4 times faster, and only the flow says what went stale.
+- Checks: `flow::tests` (3): a mixed graph lowers to steps that bind and watch (order, binds, watches); values flow along binds and only what changed runs again (a chain sums a table and a net's place after it fires; nothing changed keeps every step; a table edit runs the data and the chain, the net is kept, both claims go stale; a bad table fails the chain and skips the note); a net that never settles fails and the spec reads. `graphed::tests::one_graph_holds_a_net_a_chain_and_plain_data` (a chain reading a net's place is written and draws the place's token count). The demo's `mixed/q3.graph` in the editor (56 browser checks).
+- Verdict: **kept as an option** (off by default; the demo's project spec turns it on).
+- Not done: running a waiting `cmd` or `agent` transition (an effect for the owner to approve); other schedulers; colours in place tables.
+- Run: `cargo test --release --bin ikam flow`; `cargo test --release --bin ikam bench_mixed -- --ignored --nocapture`.
+### E740 graph-layouts (how much would other graph layouts save on ikam's own graphs, and where do the bytes go?)
+
+- Branch / parent: claude/project-thread-sz4yyd / main 8bee982
+- Question: ikam stores every graph as one prolly tree of sorted, content-chunked nodes (E011, E045), with no reverse index, and versions share whole chunks. The survey in `docs/research/graph-structures.md` names the other layouts worth having: dictionary-coded CSR, gap coding, reordering, k²-trees, a reverse index, delta layers. On ikam's own graphs, how big is each, how fast does it answer a node's out- and in-edges, and how do versions cost under each scheme? And of a compact graph's bytes, how many are labels and how many adjacency?
+- Change: none to the kernel. A probe, `examples/e740_graph_layouts.rs`, builds two graphs at 40 commits spread evenly over main's first-parent history and stores each version in every layout:
+  - `links`: the bench's repo-graph pattern (`imports`, markdown `links`, Rust `uses`) over `packages` and `docs`, the same matcher as `bench.rs`. Path labels; edited between versions.
+  - `objects`: `packages` at each commit ingested into one store (`put_content`, so containers unpack to derivations) and committed; every object in the store is a node (labels are ids), every link an edge (labels are entry names, `tree`, `parent`, argument names). Append-only.
+  - Layouts: an edge list (zstd 19); prolly (`put_graph`, unique chunks as encoded, and each chunk alone with zstd 3); CSR over a node dictionary (front-coded labels, or 32 raw bytes for 64-hex ids) with 4-byte targets; CSR with gap-coded varint targets, in label, BFS, in-degree and random node orders; that plus a reverse (CSC) copy; a k²-tree (k = 2, rank per word) plus the dictionary and an edge-label stream. Each part is compressed with zstd 3.
+  - Versions: a snapshot each; prolly with chunks shared across versions; delta layers (added and removed nodes and edges as lines, zstd 19) with no rollup and with a full layer every 8; and one zstd 19 long-window frame of every version as a lower bound.
+  - Every layout and every version is decoded back and checked equal. Queries: 10,000 random nodes' out-edges and 1,000 nodes' in-edges, the fastest of at least 3 runs and 200 ms, in memory.
+- Result (a 4-core cloud Xeon; two runs gave the same bytes):
+
+  | latest version | links (489 nodes, 802 edges, 3 edge labels) | objects (6,686 nodes, 44,265 edges, 25,690 edge labels) |
+  |---|---|---|
+  | prolly, chunks as encoded (today) | 15,621 B, 5 chunks | 1,420,934 B, 195 chunks |
+  | prolly, each chunk zstd 3 | 8,251 | 844,028 |
+  | edge list, zstd 19 | 4,574 | 479,066 |
+  | CSR, 4-byte targets | 4,906 | 467,637 |
+  | CSR, gap coded: label, BFS, in-degree, random order | 4,595; 4,752; 4,722; 6,095 | 461,446; 446,730; 452,142; 461,284 |
+  | gap-coded CSR + reverse, label order | 5,443 (+18%) | 567,963 (+23%) |
+  | k²-tree + labels: label, BFS order | 4,359; 4,537 | 477,292; 447,351 |
+  | of gap-coded CSR (label order): node labels, edge-label names, edge-label ids, adjacency | 77%, 1%, 2%, 20% | 46%, 31%, 16%, 7% |
+  | out-edges of a node, µs: prolly from the store, prolly cached, CSR, k²-tree | 27.5, 0.35, 0.045, 0.32 | 67.8, 0.82, 0.06, 1.26 (BFS order) |
+  | in-edges of a node, µs: prolly scan, CSR scan, CSC, k²-tree | 0.88, 0.81, 0.026, 0.26 | 79, 16.6, 0.041, 1.27 |
+
+  | 40 versions | links bytes | read the latest | objects bytes | read the latest |
+  |---|---|---|---|---|
+  | a snapshot each (gap-coded CSR) | 187,691 | | 9,187,219 | |
+  | prolly, chunks shared (today), as encoded; each chunk zstd 3 | 292,734; 158,299 | 0.33 ms | 17,800,898; 10,867,179 | 29 ms |
+  | new chunks a version, mean (chunks in the latest graph) | 3 (5) | | 68 (195) | |
+  | delta layers, no rollup | 32,508 | 2.6 ms | 1,012,252 | 27 ms |
+  | delta layers, a full layer every 8 | 56,636 | 0.67 ms | 2,287,268 | 26 ms |
+  | one zstd 19 long-window frame (no random access) | 12,340 | | 521,506 | |
+
+  The `objects` store held 40 commits, 526 trees, 1,310 derivations and 3,614 content objects; the other nodes are link targets stored inside them.
+- What it shows:
+  - Labels are the bytes: 77% on `links`, 93% on `objects`. Adjacency is 7 to 20%, so gap coding, reordering and k²-trees move totals by 3 to 5%.
+  - Today's layout is 3.1 to 3.4x gap-coded CSR for one version, 1.8x once each chunk is compressed: labels as text in every chunk, 8-byte target keys on every edge, ids as 64 hex characters.
+  - Delta layers are 9.0x (links) and 17.6x (objects) smaller than shared prolly chunks as encoded, and 4.9x and 10.7x smaller than compressed chunks. On the append-only, hash-labelled `objects` graph, new nodes land in about a third of all chunks each version, and shared prolly ends up larger than a snapshot of every version.
+  - A reverse copy costs 18 to 23% and answers in-edges 30x (links) to 400x (objects) faster than a scan.
+  - A decoded CSR answers out-edges 8 to 14x faster than ikam's cached chunks.
+  - BFS order shortens adjacency 22 to 34% but breaks front coding of path labels (dictionary +10% on `links`); on id labels it saves 3%. A random order costs 33% on `links`.
+- Limits: small graphs (at most 6,686 nodes); in memory; the prolly sizes are chunks one by one, without repack's groups or dictionaries; the delta layers are text lines, untuned, and read through string sets.
+- Verdict: **measurement**. No kernel change. Supports G2 (delta layers) and G4 (dictionary-coded ids) in `docs/research/graph-storage.md`; proposes G5 to G8 and E741 to E748 in `docs/research/graph-structures.md`.
+- Run: from `packages/kernel`, `cargo run --release --example e740_graph_layouts -- 40 8bee982` (versions, then the commit whose history is sampled; default HEAD). A full git history is needed: `git fetch --unshallow`. JSON lines on stdout, counts on stderr. The shared graph code is in `examples/graph_corpus/mod.rs` (E749 uses it too); after moving it there the run gave the same bytes.
+
+### E749 graph-fragments (what does storing each node and edge on its own cost, and which projections over those fragments do a chunk's jobs?)
+
+- Branch / parent: claude/project-thread-sz4yyd / main 8bee982
+- Question: a graph chunk today is one stored record holding many nodes in label order. It does several jobs at once: one record and one compression frame for many items, membership (a version's root lists its chunks), lookup by label, and sharing between versions. Suppose instead each node and each edge is its own fragment, and every chunk-like job is a projection from the fragments: an index, and the groups it makes. What does storing fragments on their own cost, and which index groups best for each job?
+- Change: none to the kernel. A probe, `examples/e749_graph_items.rs`, on E740's two graphs and 40 versions (the shared graph code is now `examples/graph_corpus/mod.rs`).
+  - Fragments: a node is `N` + its label (`H` + 32 raw bytes for a 64-hex id); an edge is `E` + its source's id + its target's id + its label. A fragment's id is its content id, so a node's id is computed from its label.
+  - Stores, each a fresh PackStore with one commit per version, then repack and compaction: `chunks` (today's `put_graph`); `layers` (E740's change layers as content, a full layer every 8); `items/flat` (each fragment its own content, a version one tree naming every fragment it holds); `items/fanout` (that tree split 256 ways by id); `items/delta` (membership as the fragments added and removed, the whole list every 8).
+  - Projections built from the fragments: adjacency both ways (rebuilt, updated per version, stored); index groupings, each group one zstd 3 frame as a chunk is: `whole`, `hash` (buckets of fragment ids), `label` (label order cut into groups of about 256, like today's chunks), `time` (the version a fragment first appeared in), `directory` (links: the file's directory; objects: the first two parts of the tree path); a Bloom filter per group; a coarser level (links: directories; objects: first version) and a finer one (path segments; edge-label name segments).
+  - Every store's latest version is read back and checked, and every incremental update is checked equal to a rebuild.
+- Result (a 4-core cloud Xeon):
+
+  | 40 versions, on disk after repack | links bytes | records | read the latest | repack | objects bytes | records | read the latest | repack |
+  |---|---|---|---|---|---|---|---|---|
+  | chunks (today) | 60,175 | 231 | 0.7 ms | 0.7 s | 2,776,971 | 8,175 | 112 ms | 46 s |
+  | layers | 36,985 | 123 | 1.0 ms | 0.7 s | 743,521 | 155 | 35 ms | 37 s |
+  | fragments, one tree a version | 529,345 | 3,055 | 23 ms | 8.6 s | 11,618,925 | 51,134 | 1.7 s | 247 s |
+  | fragments, 256 subtrees | 783,747 | 4,727 | 39 ms | 10.4 s | 16,679,594 | 78,351 | 0.9 s | 336 s |
+  | fragments, membership as deltas | 506,202 | 3,013 | 22 ms | 8.6 s | 8,841,598 | 51,089 | 1.5 s | 154 s |
+
+  | adjacency projection, latest version | links (802 edges) | objects (44,265 edges) |
+  |---|---|---|
+  | rebuild in memory; update per version (mean edges changed) | 0.11 ms; 0.008 ms (46) | 2.7 ms; 0.20 ms (1,103) |
+  | rebuild from fragment records; from layers | 24 ms; 1.7 ms | 1,612 ms; 74 ms |
+  | stored copy, out-edges; both ways (zstd 3) | 4,674; 5,608 B | 449,962; 530,873 B |
+  | out-edges, µs: chunks from the store; projection; projection then fetch each edge fragment | 64; 0.13; 50 | 972; 0.27; 195 |
+  | in-edges, µs: chunk scan; projection | 0.86; 0.12 | 69; 0.28 |
+
+  Index groupings. "All versions" is every distinct group once, each compressed alone, before ikam's pack compression (which brought label-order chunks to 2.78 MB on `objects`, against 14.2 MB here):
+
+  | index | links: groups | latest | all versions | new groups a version | transfer a version | out-edges | objects: groups | latest | all versions | new groups a version | transfer a version | out-edges |
+  |---|---|---|---|---|---|---|---|---|---|---|---|---|
+  | whole | 1 | 7,685 | 236,354 | 0.8 | 5,752 | 31 µs | 1 | 808,043 | 14,127,128 | 1 | 360,658 | 973 µs |
+  | hash | 5 | 12,360 | 358,732 | 3.9 | 8,699 | 28 µs | 199 | 3,153,919 | 54,460,947 | 185 | 1,392,394 | 221 µs |
+  | label (today) | 6 | 8,186 | 127,082 | 2.6 | 2,927 | 16 µs | 190 | 1,254,739 | 14,234,870 | 67 | 362,227 | 15 µs |
+  | time | 33 | 10,938 | 39,668 | 1 | 708 | 11 µs | 40 | 1,021,913 | 1,021,913 | 1 | 24,627 | 42 µs |
+  | directory | 73 | 11,949 | 76,827 | 4.1 | 1,506 | 10 µs | 78 (largest 39,197) | 718,091 | 10,572,703 | 9.2 | 269,357 | 474 µs |
+
+  Out-edges through a group decompress it each time (no cache). Reading the latest version in bulk into the projection took 0.9 to 2.1 ms (links) and 52 to 72 ms (objects) under every index. A Bloom filter per group (10 bits a key) costs 1.6 to 1.9 KB (links) and 64 KB (objects) and adds 0.2 to 80 µs a lookup over an exact index, from false hits.
+
+  | levels | links | objects |
+  |---|---|---|
+  | coarser: groups, edges between them; summary + reverse | 73 directories, 77; 1,068 + 732 B | 40 first versions, 784; 6,811 + 32,706 B |
+  | what depends on a group: summary; scan | 0.001; 0.86 µs | 0.001; 56 µs |
+  | in-edges pruned by group; full scan (share scanned) | 0.38; 0.76 µs (40%) | 12.6; 17.2 µs (67%) |
+  | finer: strings into segments; plain labels; segment coded; inverted index | 489 into 560; 3,559; 4,681; 1,172 B | 25,690 into 30,029; 106,332; 175,107; 108,574 B |
+  | strings holding a segment: index; scan | 0.001; 60 µs | 0.001; 2,648 µs |
+
+- What it shows:
+  - A chunk holds many nodes because a record costs about 84 bytes on its own (40 bytes of framing and a 44-byte sealed index entry), and a version names each record with a 32-byte id, against about 64 bytes of content per fragment. One fragment a record makes the store 4.2x (objects) to 8.8x (links) bigger than chunks and 14 to 16x bigger than layers; repack is 5 to 13x slower and reading the latest version 15 to 33x slower. Splitting membership 256 ways makes it worse; membership as deltas saves 4 to 24%.
+  - Identity and storage separate cleanly. A fragment keeps its own id, computed from its content, while a record holds many fragments. Layers already do this: fragments grouped by the version they changed in, ids computed on read. They are the smallest store here, and the projection rebuilds from them 14 to 22x faster than from one record per fragment.
+  - The grouping index decides which job a chunk does well. Grouping by time shares best: 3.2x (links) and 14x (objects) fewer bytes over 40 versions than label order, and 4 to 15x less to transfer a version, because old groups never change. Directory gives the fastest out-edges on `links` and the smallest latest version on `objects`, but there one directory holds 77% of the fragments, so it needs a size cap. Label order (today) is the fastest lookup on `objects`. Hash buckets lose everywhere: every version touches nearly every bucket. One whole-graph group is the smallest single version on `links` and the worst for versions.
+  - The adjacency projection is cheap to keep: an update per version costs 0.008 to 0.2 ms and matches a rebuild. It answers out-edges 500x (links) to 3,600x (objects) faster than chunks read from the store; fetching each edge fragment after the lookup costs 50 to 195 µs, so the projection should hold what queries need.
+  - A coarser level pays for dependency questions (a 1 to 7 KB summary answers "what depends on this group" without a scan) and prunes in-edge scans by 27 to 50%. A finer level pays for queries, not bytes: segment coding is 32 to 65% bigger than plain labels, while a segment query becomes a lookup.
+- Limits: small graphs, one machine. Groups are compressed one by one, without ikam's frames and dictionaries across them, so the "all versions" bytes are upper bounds. Time grouping follows the order fragments were written, which suits append-mostly graphs. The directory grouping of `objects` has no size cap. Lookups through groups have no cache.
+- Verdict: **measurement**. No kernel change. Proposes G9 and G10 and E751 and E752 in `docs/research/graph-structures.md`.
+- Run: from `packages/kernel`, `TMPDIR=/path/to/scratch cargo run --release --example e749_graph_items -- 40 8bee982 [GRAPH] [PART]` (GRAPH `links`, `objects` or `all`; PART `stores`, `index` or `all`). A full git history is needed. The stores on `objects` take about 15 minutes.
+
+### E750 graph-generators (do abstract fragments that generate graph structure beat plain coding on ikam's graphs?)
+
+- Branch / parent: claude/project-thread-sz4yyd / main 8bee982
+- Question: a fragment can be abstract: a rule, model or transform that generates concrete fragments, so repeated or self-similar structure is stored once. A survey (in `docs/research/graph-structures.md`, "Abstract fragments") found which generator families fit an exact, versioned, content-addressed store: grammars (Re-Pair, straight-line programs, graph grammars), model plus residual (MDL summaries with corrections, templates), and edits of a similar fragment. Fractal (IFS) and stochastic generators reproduce statistics, not data. On ikam's own graphs, which ones beat plain coding, within one version and across 40?
+- Change: none to the kernel. A probe, `examples/e750_graph_generators.rs`, on E740's two graphs. The adjacency is each node's out-edges as (target, label), sorted by label then target; labels are coded the same way under every scheme and reported apart.
+  - `plain`: gap-coded varints, zstd 3 (and 19).
+  - `grammar`: approximate Re-Pair (up to 1,000 pairs replaced a round; rules used once inlined after). A rule is an abstract fragment that expands to a run of edges; the residual is each node's rule sequence.
+  - `template`: each node's label sequence as a shared template (the model); its targets as the residual.
+  - `delta`: a node as an edit (positions dropped, edges added) of an earlier node, the base found by tree path (`objects`) or by a MinHash sketch of its edges (16 hashes in 4 bands); kept only where smaller.
+  - Across versions: every version's adjacency in one grammar, so rules are shared between versions, against each version coded alone and one zstd 19 long-window frame.
+  - Every coding is decoded back and checked.
+- Result:
+
+  | latest version, adjacency bytes (zstd 3) | links (489 nodes, 802 edges) | objects (6,686 nodes, 44,265 edges) |
+  |---|---|---|
+  | labels, the same under every scheme (not counted below) | 3,574 | 340,124 |
+  | plain; zstd 19 | 992; 945 | 145,146; 136,064 |
+  | grammar (rules, edges a rule) | 1,050 (52, 2.9) | 166,027 (2,436, 4.6) |
+  | template (templates, nodes sharing one) | 973 (34, 97%) | 124,384 (1,132, 84%) |
+  | edit of an earlier node, base by tree path (nodes coded as edits) | | 141,176 (3.5%) |
+  | edit of an earlier node, base by MinHash | 1,063 (30%) | 143,172 (3.0%) |
+  | out-edges of a node through the grammar | 0.015 µs | 0.032 µs |
+
+  | 40 versions, adjacency bytes | links | objects |
+  |---|---|---|
+  | each version coded alone, zstd 3 | 38,439 | 2,478,011 |
+  | one grammar over all versions (rules) | 5,199 (668) | 236,335 (24,464) |
+  | one zstd 19 long-window frame (no random access) | 3,123 | 145,622 |
+
+- What it shows:
+  - Within one version only templates win: 2% on `links` and 14% on `objects`. Grammar rules lose 6 to 14% to plain zstd, and edits of similar nodes save at most 3% (and lose on `links`). zstd already finds repeats: an LZ77 copy from earlier bytes is a generator too, and no grammar is smaller than the LZ77 parse. An explicit model pays only where it separates structure that zstd cannot, as a template separates labels from targets.
+  - Across versions, rules shared between versions cut adjacency 7.4x (links) and 10.5x (objects) against coding each version alone, and keep random access per node. One long-window frame over the whole history is 1.6 to 1.7x smaller still, but is read whole.
+  - On these graphs the strongest generator is the history itself: each version is a small edit of the one before, which is what layers store (E740, E749).
+  - Labels are 78% (links) and 70% (objects) of a version's bytes, and no adjacency generator touches them. On `objects` most labels are ids, and an id is computed from its content: a generator with no residual, which E749's fragments already use.
+  - Fractal (IFS) coding was not tried: it is lossy, slow to encode and unstable under edits, and ikam's graphs are not self-similar in its sense.
+- Limits: approximate Re-Pair, not locally consistent, so rule numbers change between separately coded versions; adjacency only, not content; small graphs; path and MinHash bases looked at up to 8 candidates.
+- Verdict: **measurement**. No kernel change. Proposes G11 and G12 and E753 and E754 in `docs/research/graph-structures.md`.
+- Run: from `packages/kernel`, `cargo run --release --example e750_graph_generators -- 40 8bee982`. A full git history is needed. About 10 seconds.
+### E690 web-ingest (techniques from Firecrawl Local, Firecrawl's Alexandria, alexandria.org and similar to build into ikam)
+- Branch / parent: claude/project-thread-b3v1ws / main (8bee982)
+- Question: the owner asked to look into "Firecrawl local, Alexandria, and similar", then said what for: "Not necessarily to use with ikam although maybe but to incorporate ideas from those into ikam". ikam can pin a link by content id in a load spec, but ships no downloader, web loader or crawler; `ikam live` searches an HTML page's text with its tags, scripts and menus; PDFs and Office files are searched as flat text in 12-line windows. Which of these tools' techniques should ikam take in as spec options, and how is each measured?
+- Change: none in the kernel. `docs/research/web-ingest.md`, reworked around eight techniques, each a spec key off by default: T1 main text as a choice of E112's text runs (`keep.main: none | tags | main | density | container | shared`), T2 boilerplate as runs reached from half or more of a site's pages (ikam's own, from its dedup), T3 markdown as a render over the page's skeleton and runs, T4 a polite crawler whose frontier, validators and content ids are store content (`crawl.*`, `crawl.recrawl: conditional`), T5 fetch safety after redirects (`fetch.private: false`, from Firecrawl Local), T6 PDF and Office structure as markdown (`keep.structure`), T7 heading passages (`search.rows.cut`) and roaring filter sets, T8 Alexandria's discover, inspect and run steps over stored `kind: Template` specs through `ikam spec find/show/run` and `ikam mcp`. Sources: Firecrawl Local's README, manifest and `main.rs` (crate `firecrawl-local` 0.1.1, AGPL-3.0); Firecrawl's self-host docs; Firecrawl's Alexandria (hosted, paid per call, no open release); alexandria.org (MIT, roaring postings); spider (MIT); Trafilatura, Crawl4AI, Jina Reader (Apache-2.0); Docling, MarkItDown (MIT); Stract, Marginalia, Mwmbl (AGPL-3.0); Common Crawl; the article extraction benchmark (MIT). Ideas from all of them; code only from MIT or Apache-2.0 ones.
+- Result: what ikam lacks is not a crawler but what to keep of a page: its main text, a markdown view and the crawl's own state, each of which E112's runs and content ids make cheap. The tools themselves are optional: Firecrawl Local as an outside fetcher behind `fetch.via` (a separate program, cloud off), Trafilatura as the quality bar. Eight planned or partly measured experiments: E691 main-text methods (part one measured, see E691), E692 the `web` loader, E693 a `north/web` corpus with main text and markdown as renders, E694 recrawl and boilerplate dedup with a `warc` loader, E695 a developer index over heading passages, E696 roaring filter sets (low priority), E697 documents with structure scored against `north/tables` and `north/multiformat`, E698 a source catalog of templates.
+- Verdict: **measured** (reading, no change).
+- Not measured: Firecrawl Local's speed and output outside Firecrawl's own benchmark, and whether it builds on Apple silicon; how Firecrawl's indexes are built; `rs_trafilatura`'s license and quality outside the benchmark's README; Common Crawl's terms of use.
+
+### E691 web-extract (main-text methods for web pages, part one)
+- Branch / parent: claude/project-thread-b3v1ws / main (8bee982)
+- Question: which way of picking a page's main text should ikam's `keep.main` offer first (E690, T1 and T2), and how far are simple rules from the best extractors?
+- Hypothesis: container scoring comes within a few F1 points of Trafilatura; tag rules alone cut real text; `shared` (drop blocks on half or more of a site's pages) removes most boilerplate with no rules about tags.
+- Change: none in the kernel. `packages/kernel/experiments/web-extract/web_extract.py`: methods `text`, `tags`, `main`, `density`, `container`, `shared` and `shared-text` as standard-library prototypes over one forgiving HTML parse; Trafilatura and Firecrawl Local (cloud off, no browser, the same bytes served on 127.0.0.1) as references when present; the article extraction benchmark's measure reimplemented (4-word shingles, per-page normalised, mean precision and recall, F1 of the means); a polite crawler (robots.txt with crawl-delay, a rate per host, same path prefix, HTML only, pages named by content hash, conditional requests on a second run); `sites.txt`, six public seeds.
+- Result: scorer check on the benchmark's own `output/trafilatura.json`: F1 0.9575, precision 0.9383, recall 0.9775 (its README: 0.958, 0.938, 0.978). The 181 benchmark pages, one core of a cloud machine: `text` F1 0.672 (precision 0.507, recall 0.994, 105 pages a second), `tags` 0.784 (0.736, 0.839, 112), `main` 0.836 (0.795, 0.882, 112), `density` 0.819 (0.844, 0.795, 113), `container` 0.877 (0.892, 0.863, 102), Trafilatura 2.4.0 0.960 (0.942, 0.978, 70); bootstrap SD of F1 0.005 to 0.023. Container scoring is the best simple rule, 8 points behind Trafilatura; tag rules alone lose 16% of the article (recall 0.84). Trying light variants of container scoring on the same pages moved F1 by at most 0.01 (not kept: tuned on the test set).
+- Verdict: **partial**. Part two needs a machine with open network: Firecrawl Local on the same pages, a crawl of the six seeds by the harness and by Firecrawl Local (speed, memory), and every method on the crawled pages (size, boilerplate share, agreement with Trafilatura and Firecrawl Local), which is where `shared` is measured.
+- Not measured: `shared` and `shared-text` (the benchmark has one page per site); Firecrawl Local's main-content quality; speed on another machine; `rs_trafilatura`.
+- Run: `python3 -I web_extract.py aeb AEB_DIR OUT [--firecrawl BIN]` with a clone of github.com/scrapinghub/article-extraction-benchmark as AEB_DIR and Trafilatura 2.4.0 in the interpreter's packages; `score AEB_DIR AEB_DIR/output/trafilatura.json` for the check.
+### E660 harbor-smoke (can an outside eval harness run ikam's behaviors, and at what cost a trial?)
+
+- Branch / parent: claude/project-thread-qp254b / main 8bee982
+- Question: the owner asked whether ikam should use an eval engine such as Harbor or RELAI, or build one, to improve its behaviors continuously (`docs/research/2026-12-03-eval-engines.md`). Only the storage bench has a fixed command, scores, gates and a keep rule; search, the MCP tools and an agent's goals each have a one-off harness. Harbor (the Terminal-Bench harness, Apache-2.0) runs tasks that are plain directories with a verifier that writes named metrics. Can it run an ikam behavior with no model and no change to ikam, and what does a trial cost next to the same work on the host?
+- Hypothesis: a Harbor task directory can install ikam, run a search, and score it against a scan of the original bytes (ikam's own gate for search), with the oracle agent at 1.0 and `nop` at 0.0; a trial costs seconds of container work around milliseconds of ikam's. (Source: Harbor's task and verifier docs; E359's MCP timings.)
+- Change: `experiments/eval-engine/` (new): `ikam-search/`, a task in Harbor's format (`instruction.md`, `task.toml` with no network, `environment/Dockerfile` on ubuntu:24.04 with the ikam binary and a corpus, `solution/solve.sh`: `ikam commit` then `ikam search Petri`, `tests/test.sh`: recall, precision and F1 against `grep -rli` into `reward.json`); `prepare.sh` fills the build context with a release binary and this repository's notes (`docs/research`, `docs/plans`: 36 files, 588 KB, 10 mention the word); `harbor_times.py` reads each trial's phase times; `host_run.py` runs the same solution and check on the host. No kernel change.
+- Result (Harbor 0.27.0 from PyPI, `HARBOR_TELEMETRY=0`, local Docker 29.9, 4-core cloud machine; release binary of main 8bee982):
+
+  | | trials | reward (recall, precision, F1) | environment setup | agent | verifier | after the verifier | trial total |
+  |---|---|---|---|---|---|---|---|
+  | `oracle`, image built in the run | 3 | 1.0, 1.0, 1.0 each | 5.6, 12.2, 5.6 s | 0.4 to 0.5 s | 0.45 to 0.55 s | | 17.7, 24.6, 17.7 s (job 62 s) |
+  | `oracle`, image cached | 3 | 1.0, 1.0, 1.0 each | 5.4 to 5.6 s | 0.42 to 0.46 s | 0.47 to 0.53 s | 10.8 s each | 17.5 to 17.8 s (job 55 s) |
+  | `nop` | 1 | 0.0, 0.0, 0.0 | 5.5 s | 0 | 0.55 s | 10.9 s | 17.2 s |
+  | the same commit and search on the host (`host_run.py`, 5 runs) | 5 | 1.0, 1.0 each | | | | | 47.5 ms median |
+
+  The 10.8 s after the verifier is collecting artifacts and stopping the container [inf: about 10 s of it is Docker's stop timeout for a process that ignores SIGTERM; not checked]. A job's results are 67 files, 484 KB for the three jobs (trial configs, logs, `result.json`, the verifier's output).
+- Verdict: **measured**; H1 of the research note confirmed. Harbor ran ikam's search behavior with no model and no change to ikam, and its reward file carried several named metrics. A trial costs about 17.5 s, of which ikam's work and the check are under 1 s: about 370 times the 47.5 ms the same work takes on the host. Harbor fits behaviors where an agent works for minutes (an agent using ikam's tools), not checks of milliseconds, which ikam should run itself from the same task directories.
+- Planned (from the research note; numbers from E660 up are left free for this work, E615 and E640 are taken):
+
+  | id | what | needs |
+  |---|---|---|
+  | E661 eval-spec | a YAML eval spec (suites: tasks, runner, metrics, gates, tolerances) and a `cli` runner that runs Harbor-format task directories on the host, outside the kernel, on its step layer: trials as recorded steps through the step cache (E441, E443), scores as pure derivations; the same rewards as Harbor on E660's task, at a small fraction of the time; a second run with nothing changed is all cache hits, a changed scorer reruns only scoring | nothing |
+  | E662 eval-facts | each trial's `reward.json`, spec lock and trajectory committed as facts to the findings graph (E401); stored bytes over 30 repeated runs against the raw files and zstd; replay exact | E661 |
+  | E663 retrieval-suites | OfficeQA Pro V2 and FinanceBench as eval specs (runner `retrieval`); the same recall@k and MRR as E501 and E640 | E661; the data on the Mac |
+  | E664 regression-watch | an `eval.net` run on each merge to main: replay the merges of PRs 161 to 213 and count regressions flagged against the ones found by hand, and false alarms under the two-run rule | E661, E662 |
+  | E665 agent-suite | Claude Code or Codex in Harbor with ikam's MCP tools against plain file tools, 10 to 20 search-and-edit tasks from business cases: correct answers, tokens, time | a model API key and spend: the owner's yes |
+  | E666 reflective-proposer | a GEPA-style proposer that reads the findings' hints and metric deltas and proposes spec edits, against the catalog proposer and random, scored by E400's kept per test-hour | build specs read by the bench (E510); an LLM: the owner's yes |
+  | E667 pareto-keep | a Pareto archive over the suites' metrics as an option beside the keep rule: how many E400, E401 and later candidates are non-dominated | E661 to E663 |
+
+- Run: from `packages/kernel`, `cargo build --release --bin ikam`; `experiments/eval-engine/prepare.sh target/release/ikam`; with Harbor installed (`uv tool install harbor==0.27.0`) and Docker running, `HARBOR_TELEMETRY=0 harbor run -p experiments/eval-engine/ikam-search -a oracle -k 3 -n 1 -o JOBS --job-name oracle -y` (and `-a nop -k 1`); `python3 -I experiments/eval-engine/harbor_times.py JOBS/oracle`; `python3 -I experiments/eval-engine/host_run.py target/release/ikam experiments/eval-engine/ikam-search/environment/corpus WORK 5`.

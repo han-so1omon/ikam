@@ -256,6 +256,15 @@ pub struct Live {
     /// render tool's draw does with an artifact's file changed since its
     /// last draw.
     pub render_hand_edits: crate::render::HandEdits,
+    /// `--studio` (E615, off): the editor for the project's artifacts,
+    /// fragments and graphs at `/studio`.
+    pub studio: bool,
+    /// `--studio-spec PATH` (E619): the path in the tree of the project's
+    /// studio spec (kinds of graph and lenses), `studio.yaml` by default.
+    pub studio_spec: String,
+    /// E616: graphs held for the studio's editor, and its spec, each kept
+    /// up to date by what changed.
+    pub studio_cache: crate::graphed::Cache,
     /// Desktop metadata files (`is_junk`) a WebDAV client wrote: kept in
     /// memory for the client, never stored.
     pub junk: BTreeMap<String, (Vec<u8>, SystemTime)>,
@@ -430,6 +439,9 @@ impl Live {
             view_specs: false,
             render_tools: false,
             render_hand_edits: crate::render::HandEdits::Replace,
+            studio: false,
+            studio_spec: crate::studiospec::PROJECT_SPEC.to_string(),
+            studio_cache: Default::default(),
             junk: BTreeMap::new(),
             locks: HashMap::new(),
         };
