@@ -1,4 +1,4 @@
-# Recursive self-improvement experiments (E700 to E715)
+# Recursive self-improvement experiments (E700 to E716)
 
 Background and references: `docs/research/self-improvement.md`. Results and
 plans: `docs/experiments/log.md`, E700 to E710.
@@ -35,6 +35,14 @@ plans: `docs/experiments/log.md`, E700 to E710.
 
   ```sh
   python3 -I e715_whole.py DIR > e715.json
+  ```
+
+- `e716_reads.py` (E716): where `ls`, `ls -r`, `stats`, `grep` and `fsck`
+  spend their time on ingested stores of several sizes: wall, user and system
+  time, and how many bytes reading every group member decodes.
+
+  ```sh
+  python3 -I e716_reads.py DIR corpus-s corpus corpus-l
   ```
 
 Every name and number in the generated graphs is made up; the business

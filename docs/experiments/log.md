@@ -12377,3 +12377,28 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   - Where the time goes: commands spend 2 ms (`db serve` to listening) to 33 s (ingest, nearly all repack); reading config, 0.04 to 0.16 ms of it, was never a visible part. E712 found that a process's first graph read looks up the store's derivations by reading the head of every stored object (2 ms at 337 objects, 63 ms at 16,131). Config now skips that; other commands still do it. Whether it is most of the 130–175 ms the read commands take here is not measured.
 - Verdict: no. ikam as a whole runs at the same speed with PR 219: commit, ingest, reads, mcp's start and db serve's start are within run-to-run noise of main, and a config change costs the same as at E713. What PR 219 adds is config in the graph, at no measured cost in time; a store with a config branch holds one more file, of 766 bytes for three objects, and a store without one is unchanged. Not measured: the owner's Mac.
 - Measure: as planned.
+
+### E716 read-cost (where do ikam's read commands spend their 130 to 175 ms?)
+- Branch / parent: claude/project-thread-7f9nzl (PR 219) / E715
+- Question: the owner, Dec 5, asked to find it: where do `ls -r`, `grep`, `stats` and `fsck` spend their time on an ingested store, and how does that grow with the store?
+- Change: none; a measurement (`packages/kernel/experiments/rsi/e716_reads.py`).
+- Result: `python3 -I packages/kernel/experiments/rsi/e716_reads.py DIR corpus-s corpus corpus-l` with PR 219's build (b505038, as E715), on three corpora from main (8bee982), each ingested (commit, repack, verify): S, `docs` and `packages/kernel/src` (186 files, 6.7 MB); M, E715's (439 files, 9.9 MB); L, M with `packages/kernel/experiments`, `skills`, `packages/compute` and the files under 64 KB in `tests/fixtures` (1,637 files, 17.4 MB). Median ms of 9 whole processes, user and system time in brackets; a 4-core cloud machine, page cache warm.
+
+  | | S | M | L |
+  |---|---|---|---|
+  | files; stored objects | 186; 243 | 439; 595 | 1,637; 2,816 |
+  | group members; groups; members per group (median) | 142; 33; 4 | 405; 77; 5 | 1,799; 144; 8 |
+  | bytes decoded to read every member once, per member byte | 2.9 | 3.5 | 7.9 |
+  | `ls` (top level) | 3.2 | 5.4 | 20.5 |
+  | `ls -r` | 73.8 (63.2 + 12.0) | 132.3 (109.4 + 19.7) | 933.7 (834.3 + 94.4) |
+  | `stats` | 67.9 (54.8 + 15.9) | 135.1 (108.3 + 23.8) | 907.3 (797.1 + 95.6) |
+  | `grep` | 86.5 (79.1 + 8.1) | 173.9 (155.6 + 23.2) | 1,037.2 (928.9 + 103.5) |
+  | `fsck` | 80.3 (62.5 + 15.3) | 165.8 (138.6 + 24.4) | 1,083.2 (969.8 + 103.9) |
+
+  - Where the instructions go (`valgrind --tool=callgrind --collect-systime=nsec`, store M): unpacking content (`Repo::read_content`, `rebuild`, `decode_plain`) is 97% of `ls -r`'s 1.09 G instructions, 96.5% of `stats`'s, 92% of `grep`'s and 93% of `fsck`'s. In `ls -r`: decompressing groups with the store's zstd dictionary 40%, decoding again the related base a group is compressed against 32% (142 calls), brotli 10.5%, zstd with a prefix 7%. Directory listings (`FsStore::ids_with_prefix`, finding each member's group and the dictionary) are 2.4% of instructions but 41% of system calls and 11% of system time; system time is 15–18% of wall.
+  - `ls -r` and `stats` unpack every file only to print or add up its length. 405 of the 439 files are group members: a 13-byte entry ("S", the group's prefix, start, length) that records the length; the other 34 are whole encodings.
+  - Why it grows faster than the store: repack packs small contents into groups of up to 64 KB (`GROUP_SIZE`, E151), and a member is read by decompressing its group from the start to the member's end, then checking the member's id. Reading every member of a group of m like-sized members decodes the group about (m + 1) / 2 times, and a group compressed against a related base ("M", "Q") decodes that base again for each member. More, smaller files put more members in each group: 2.9, 3.5 and 7.9 bytes decoded per member byte at S, M and L. From M to L files grow 3.7 times and bytes 1.8 times; `ls -r` grows 7.1 times. At L, the listings are 6.6% of `ls -r`'s 7.6 G instructions and 30% of its system time.
+  - Not it: E712's derivation lookup and opening the store. `ls` reads the store's root in 3 to 21 ms.
+  - Not measured: any change. Leads, each a trade-off and so an option: (1) lengths without unpacking, from a member's entry or from a size kept per content id (`ikam live` keeps one in `cache/sizes`; the CLI does not read it), trusting a recorded length where a read checks the content; (2) decoding each group and related base once per process and taking every member from it (all four commands), at the memory of the largest group; (3) a smaller `group_size` (E151), cheaper member reads against compression.
+- Verdict: found. The read commands spend 92–97% of their instructions decompressing content, and most of that is decompressing the same groups again: reading every member decodes 3.5 times the members' bytes at M and 7.9 at L, so the commands grow faster than the store (7.1 times from M to L for 3.7 times the files). `ls -r` and `stats` do it only to learn lengths that group entries record. Not measured: the owner's Mac.
+- Measure: as planned.
