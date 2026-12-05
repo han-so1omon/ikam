@@ -12350,3 +12350,30 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   - Tests: `tests/config.rs` 11, 1 new (a kept head reads as the store's locks; a head kept before the branch moved, a torn or changed file, other kinds, a moved default and a head without locks are not read, and the file goes when the head keeps no locks); `tests/spec.rs` 30, 1 new (a lock with its defaults left out locks to itself); the binary's `configcmd` tests 8, 1 new (a pack store keeps its head too), with the shipped defaults read the same from whole and sparse locks; the library's 112 pass and 1 ignored.
 - Verdict: yes on this machine. With every part still checked against its id, a reader has its settings from the store in 40–41 µs cold and 9–10 warm, against 48 and 12 for a spec file read and parsed unchecked, 42–43 and 11 for its whole lock in a file parsed unchecked, and 160–177 and 71–78 for a file checked on read. The margin over the unchecked spec file is about 7 µs cold and 2 warm (15–20%); over the unchecked lock file it is 1–2 µs. Most of the gain is in what the reader parses (only the keys an object sets) and in the schema hashed at build; two files instead of four is about 5 µs. Not measured: the owner's Mac.
 - Measure: as planned.
+
+### E715 whole-ikam-pr219 (does ikam as a whole run faster with E711 to E714?)
+- Branch / parent: claude/project-thread-7f9nzl (PR 219) / E714
+- Question: the owner, Dec 5, "Did ikam become more efficient as a whole because of it?" E711 to E714 made reading config fast. Does any command, end to end, run faster or slower on PR 219 than on main, and what do the head file and the sparse locks cost in store size and in a config change?
+- Change: none; a measurement. Outside `config.rs` and the readers, PR 219 changes one shared path: `Id::to_hex`, which names every object file of a store on disk, by table instead of `format!` per byte (E713). A store with no config branch is not opened by config, so its commands differ from main only there.
+- Result: `python3 -I packages/kernel/experiments/rsi/e715_whole.py DIR` with main (8bee982), E713 (62a5dc0) and PR 219's head (b505038) built in release. Corpus: main's own `docs`, `packages/kernel/src`, `examples` and `tests` (439 files, 9.9 MB). Each case is a whole process, the builds alternated, median ms with the quartiles in brackets; a 4-core cloud machine, page cache warm.
+
+  | | main | PR 219 |
+  |---|---|---|
+  | commit into a fresh store (15 runs) | 1,651 (1,458–1,718) | 1,458 (1,383–1,568) |
+  | ingest: commit, repack, verify (3 runs) | 1,341 + 31,788 + 284 | 1,314 + 31,716 + 214 |
+  | store after commit; after ingest | 572 files, 3,172,602 bytes; 598 files, 2,298,666 bytes | the same |
+  | `ls -r` (21 runs) | 137.7 (129.9–146.7) | 133.0 (125.5–138.4) |
+  | `grep` | 174.4 (163.3–182.6) | 175.7 (153.4–185.5) |
+  | `stats` | 132.2 (127.1–138.9) | 129.6 (126.7–137.1) |
+  | `fsck` | 165.4 (161.1–175.1) | 163.3 (156.2–167.1) |
+  | `mcp`, start to exit, no spec (21 runs) | 68.0 (65.6–70.0) | 68.2 (65.0–70.6) |
+  | `mcp --spec FILE` | 67.7 (61.4–71.1) | 68.4 (64.2–73.2) |
+  | `mcp`, its settings from the config branch | | 68.0 (64.3–82.4) |
+  | `db serve`, start to listening (15 runs) | 2.07 (1.94–2.46) | 2.36 (2.07–2.49); 2.33 with a config branch |
+
+  - A config change, E713 against PR 219 (three `config put` into a fresh store, 15 times each, alternated): 5.04 ms (4.73–5.48) against 5.06 (4.77–5.48). After the three, the store holds 18 files and 2,555 bytes against 19 and 3,034: the head file, 766 bytes, holds copies of the commit, tree and locks, and the sparse locks are smaller than E713's.
+  - Run to run, commit is noisy here: in two earlier runs of the same builds, PR 219 was 9% faster and then 5% slower (1,444 against 1,379 ms). Reads were 1–3% faster on PR 219 in each of three runs, inside the quartiles; it may be `to_hex`, and is not shown to be. An early config-change run, not alternated, gave E713 9.5 ms against 5.2; alternated, it did not hold.
+  - Not timed: `backup`. Its time follows how many snapshots its destination holds and whether it prunes (20 to 330 ms for one case), not its start. The mcp setting is `mcp.render.tools`, which adds no work at start; `mcp.rank.files` makes mcp's start take about 280 ms on either build, the setting's own work.
+  - Where the time goes: commands spend 2 ms (`db serve` to listening) to 33 s (ingest, nearly all repack); reading config, 0.04 to 0.16 ms of it, was never a visible part. E712 found that a process's first graph read looks up the store's derivations by reading the head of every stored object (2 ms at 337 objects, 63 ms at 16,131). Config now skips that; other commands still do it. Whether it is most of the 130–175 ms the read commands take here is not measured.
+- Verdict: no. ikam as a whole runs at the same speed with PR 219: commit, ingest, reads, mcp's start and db serve's start are within run-to-run noise of main, and a config change costs the same as at E713. What PR 219 adds is config in the graph, at no measured cost in time; a store with a config branch holds one more file, of 766 bytes for three objects, and a store without one is unchanged. Not measured: the owner's Mac.
+- Measure: as planned.

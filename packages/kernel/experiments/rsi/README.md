@@ -1,4 +1,4 @@
-# Recursive self-improvement experiments (E700 to E710)
+# Recursive self-improvement experiments (E700 to E715)
 
 Background and references: `docs/research/self-improvement.md`. Results and
 plans: `docs/experiments/log.md`, E700 to E710.
@@ -26,6 +26,15 @@ plans: `docs/experiments/log.md`, E700 to E710.
 
   ```sh
   python3 -I e700_invent.py 8820 run --spec e700.yaml > e700.json
+  ```
+
+- `e715_whole.py` (E715): main against PR 219 (E711 to E714) as a whole, on
+  one corpus, each case a whole process: commit, ingest, reads, mcp's start,
+  db serve's start, and what a config change costs. Its docstring says how to
+  build the binaries and the corpus.
+
+  ```sh
+  python3 -I e715_whole.py DIR > e715.json
   ```
 
 Every name and number in the generated graphs is made up; the business
