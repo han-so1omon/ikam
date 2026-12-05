@@ -13277,3 +13277,71 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   | E667 pareto-keep | a Pareto archive over the suites' metrics as an option beside the keep rule: how many E400, E401 and later candidates are non-dominated | E661 to E663 |
 
 - Run: from `packages/kernel`, `cargo build --release --bin ikam`; `experiments/eval-engine/prepare.sh target/release/ikam`; with Harbor installed (`uv tool install harbor==0.27.0`) and Docker running, `HARBOR_TELEMETRY=0 harbor run -p experiments/eval-engine/ikam-search -a oracle -k 3 -n 1 -o JOBS --job-name oracle -y` (and `-a nop -k 1`); `python3 -I experiments/eval-engine/harbor_times.py JOBS/oracle`; `python3 -I experiments/eval-engine/host_run.py target/release/ikam experiments/eval-engine/ikam-search/environment/corpus WORK 5`.
+
+### E780 watch-design (alerts on a database that stops working, and scheduled jobs, as Petri nets set by a spec)
+
+- Branch / parent: claude/project-thread-gfvmy5 / main ea6cdd8
+- Question: a collector's database under `ikam db serve --live` answered every read and write with HTTP 500 "Operation not permitted" for days (the operating system had stopped the server reading its disk) and nobody was told. The watcher that ran asked `GET /db/` with no password and counted 200 or 401 as up; a 401 is answered before the store is read. The owner asked for alerting on failed db writes "with ikam compute framework or something", and for the collectors to run "on the compute framework as well or Petri net framework on top of compute". What should checks, alert rules and jobs look like in ikam, configured as options and not coded in?
+- Change: `docs/plans/2026-12-05-watch.md`. Checks (`http`, `db-write`, `db-progress`, `pid`, `file-age`, `disk-free`, `job`, `command`), an alert rule per check (`fail_after`, `repeat`), jobs and notify channels, all in one `kind: Build` spec (E510) under `watch`. Alert state and job runs are two Petri nets (`alerts`: ok, failing, firing; `jobs`: ready, running, failed) whose firings carry the evidence, so a failed collector run is a place an alert fires on, and the history replays to the marking. The project's own checks and jobs stay in its repository.
+- Verdict: **design**. Built as E781 and E783, measured in E782 and E784.
+
+### E781 watch (`ikam watch SPEC`: health checks, alert net, channels)
+
+- Branch / parent: claude/project-thread-gfvmy5 / main ea6cdd8
+- Hypothesis: checks that read and write data, with a rule that fires after N failures in a row, see a database that answers but cannot read its disk, which a port check cannot; and keeping alert state as net firings costs little.
+- Change: `src/bin/ikam/watch.rs` and a `watch` subcommand: `ikam [--store DIR] watch SPEC [--once | status | history]`. Off by default: nothing runs unless started. The spec is locked (its id logged) and refused on an unknown key; group names (`watch.check.NAME`, `watch.job.NAME`, `watch.notify.NAME`) are read from the spec and their keys added before the lock, so types are checked as for any build spec. Probes use a small plain-HTTP client (no https: use a `command` check or channel with curl for that); `auth_env` names a variable holding `user:password`, never printed. State is kept in memory first, written once a tick: a store that fails delays the record, not the alert, and raises the watcher's own `watch-state` alert. A tick's notices go to a channel as one message. The watcher's store is a pack store in a folder of its own (one process holds it; a folder with another store is refused). `--once` runs every check once and exits 1 if one fires.
+- Result: 9 tests (`cargo test --bin ikam watch::`): spec keys and refusals; the alert rule (fires after `fail_after`, recovers, repeats); a 500 that a port check calls up; progress that stops; nets that replay to the marking; a failing job that alerts once and does not flap while it runs again; the watcher's own store failing and recovering; a restart that reads its state back and fails a job it left running; one message for a tick's notices; a squash that keeps every firing.
+- Verdict: **capability**, off by default.
+
+### E782 watch-cost (what the watcher's record and a write check's canary cost in bytes)
+
+- Branch / parent: claude/project-thread-gfvmy5 / main ea6cdd8
+- Question: how fast does the watcher's own record grow, and what does a `db-write` canary add to the store it watches?
+- Setup: the record: `cargo test --release --bin ikam watch::tests::e782 -- --ignored --nocapture`, seven simulated days with checks each minute, one job every 15 minutes and one hourly, a count that changes each run, and an hour-long outage a day that fires two checks (about 250 firings a day). The canary: `experiments/watch/canary.py`, 500 runs of `ikam watch SPEC --once` with one `db-write` check against `db serve --live`, then `ikam db squash` on the stopped store. Linux cloud, 4 CPUs, release build, one run each.
+- Result:
+
+  | | bytes |
+  |---|---|
+  | record, first day | 3.7 MB |
+  | record, seven days | 33.7 MB (about 5 MB a day) |
+  | record, seven days, after one squash (1.7 s, 1,726 firings kept) | 4.6 MB |
+  | canary, each, on a live store | 3,956 |
+  | canary, each, after `db squash` | 323 |
+
+  - A commit a tick in place of one a change saved about 5%: the bytes are in the appends (each firing or key written is an append that rewrites the log, its index and the key view), not the commits.
+  - Most of the record is earlier versions. `watch.squash_every` (off by default) drops them and compacts the packs while the watcher runs, as `db squash` does for a stopped server's databases.
+  - A canary a minute adds about 5.7 MB a day to a live store until it is squashed; one every five minutes about 1.1 MB. A `--once` run (start, write, read back, exit) took 7.3 ms median, 9.7 ms p95.
+- Verdict: **measured**. Added `watch.squash_every`.
+- Not measured: a year of firings (about 0.7 MB a day live after squashes, extrapolated), and a Mac's disk.
+
+### E783 watch-jobs (collectors as jobs on a Petri net)
+
+- Branch / parent: claude/project-thread-gfvmy5 / main ea6cdd8
+- Hypothesis: a scheduled program run as a net job makes a failed run a state, not a missing row, so one alert covers "the collector failed" and "the collector stopped running".
+- Change: part of E781. `watch.job.NAME` (`run`, `every`, `timeout`, `log`) on the `jobs` net: `start` and `retry` are `cmd` transitions, `succeed` and `fail` pure, and each run's exit, seconds and last output bytes are the firing's output. A `job` check fails while the last finished run failed (a run under way keeps the last verdict, so a job failing each run does not flap) or when no run succeeded within `stale_after`.
+- Result: in E784 a collector that could not write exited 2 each run and its `job` check fired within 5 s; it recovered 6 s after writes worked again.
+- Verdict: **capability**, off by default. A scheduler a project already uses (launchd, cron) can keep its jobs; a `job` check needs the watcher to run them.
+
+### E784 watch-detect (which checks see a database that stops working, and how fast)
+
+- Branch / parent: claude/project-thread-gfvmy5 / main ea6cdd8
+- Question: with checks every 2 s and `fail_after: 2`, which checks fire, and when, for each way a collector's database can stop working? Does the old port check see the failure that went unnoticed?
+- Setup: `experiments/watch/detect.py`. `db serve --live` as an unprivileged user, a toy collector job appending one row every 5 s (exit 2 on a failed append), and `ikam watch` with a file outbox. Phases: healthy 30 s; `quiet` (the collector runs and exits 0 but writes nothing) 45 s; `perms` (every file and folder of the store set to mode 000) 45 s; `eperm` (strace injects EPERM into the server's `pread64`, `pwrite64`, `fsync`, `fdatasync` and `openat`, so every read and write fails with "Operation not permitted", the error seen) 45 s; `killed` 20 s. Checks: `port` (the old one: `GET /db/`, no password, 200 or 401 is up), `reads` (an authenticated scan), `writes` (`db-write`), `progress` (`db-progress` on the collector's rows, `stale_after` 15 s), `alive` (`pid`), `collect` (`job`, `fail_after` 1). Linux cloud, 4 CPUs, release build, one run.
+- Result (seconds from the fault to the alert; recovery after it ended):
+
+  | check | healthy | quiet | perms | eperm | killed |
+  |---|---|---|---|---|---|
+  | port (the old check) | - | - | - | - | 3 |
+  | reads | - | - | - | 3, ok 2 after | 3 |
+  | writes | - | - | - | 3, ok 2 after | 3 |
+  | progress | - | 19, ok 1 after | - | 3, ok 2 after | 3 |
+  | alive | - | - | - | - | 3 |
+  | collect | - | - | - | 5, ok 6 after | 5 |
+
+  - Under `eperm` the server answered every read and write with `http 500: Operation not permitted (os error 1)`, and the old port check stayed green for all 45 s. Reads, writes and progress fired in 3 s, the collector's job in 5 s.
+  - `perms` changed nothing: on Linux a running server keeps the files it has open, so a permission change is not the failure seen.
+  - Only `progress` sees a collector that runs and writes nothing.
+  - No alert in the healthy phase. With the server killed, five checks fired at once; a tick's notices now go as one message per channel.
+  - A first run found two faults, both fixed: a `job` check recovered each time its failing job started again (it now keeps the last finished verdict), and a `pid` check counts a process that has exited but not been reaped as alive (launchd reaps; the harness now does).
+- Verdict: **measured**. Data-touching checks see the failure that a port check does not.
+- Run: from `packages/kernel`, as root on Linux with strace: `cargo build --release --bin ikam && python3 -I experiments/watch/detect.py target/release/ikam WORK`. About 5 minutes.

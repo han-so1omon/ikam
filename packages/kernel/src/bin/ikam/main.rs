@@ -41,6 +41,7 @@ mod text;
 mod tokens;
 mod ui;
 mod viewspec;
+mod watch;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -102,6 +103,11 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    one firing a call, history on REF (default
                                    net/NAME); human transitions are never fired
                                    (netcmd.rs, E401)
+  watch SPEC [--once | status | history]
+                                   health checks, alert rules and scheduled jobs
+                                   from a Build spec, kept as firings of two Petri
+                                   nets on the store; --once checks once and exits
+                                   1 if any check fires (watch.rs, E781)
   host --config FILE [PORT]        several separate projects in one process, each
                                    its own store, users and limits, chosen by Host
                                    name; crossing only through scoped shares (host.rs);
@@ -288,6 +294,15 @@ fn main() -> ExitCode {
     }
     if args.first().map(String::as_str) == Some("host") {
         return match host::host_cmd(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                say!("{msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.first().map(String::as_str) == Some("watch") {
+        return match watch::watch_cmd(&store_dir, &args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => {
                 say!("{msg}");
