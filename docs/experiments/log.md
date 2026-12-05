@@ -12508,3 +12508,27 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   - Not changed: what E719 says of kept lengths holds (keyed by content id, not checked against the bytes, the file only grows). `ikam live` already kept each length as it wrote a file.
 - Verdict: kept, under `read.sizes: kept` (on by default). The first `ls -r` and `stats` after an ingest or a commit take 64 to 98% less time, with the same output, at no cost to ingest or commit.
 - Measure: as planned.
+
+### E721 listed-short-ids (short tree ids looked up in memory)
+- Branch / parent: claude/project-thread-7f9nzl (PR 219) / E720
+- Question: the owner, Dec 5, "Find it": after E720, listing a store still takes several times longer after an `ingest` than after a `commit` of the same files (E720: 88.9 against 9.7 ms for the first `ls -r` at L). Why, and is there a clear fix?
+- Cause: the trees differ. `ingest` repacks, and repack stores a tree with each entry id cut to its first 8 bytes where that prefix is unique (`abbrev.rs`, E104 era); `commit` stores a tree as plain content. Reading a short tree (`Repo::expand`) looks each prefix up with `Repo::ids_with_prefix`, which scans that id's folder of the store (`objects/XX`, one `read_dir` per entry) and adds the ledger's derivation outputs, so it builds the ledger first: one pass reading the head of every stored object. On E716's L store (2,816 objects, 238 trees), one `ls -r` made 3,496 lookups (916 answered only by derivation outputs, group members among them); a throwaway timing build put about 19 ms in the ledger build and 37 to 41 ms in the folder scans, against 55 to 60 ms in all. `strace -c`: 7,506 folder reads and 6,847 file opens, against 0 folder reads and 487 opens on the committed store. `ls` at the top level reads one short tree, so it pays the ledger build alone (about 21 against 3 ms).
+- Change: the ledger keeps the ids it listed while being built in id order (`Ledger::seen`, a sorted `Vec` in place of a `HashSet`; `refresh_ledger` keeps it sorted), and `Ledger::listed_with_prefix` finds a prefix there and among the recorded outputs, in memory. `Repo::expand` (`src/abbrev.rs`) resolves a tree's short ids that way first; if no choice of candidates hashes to the tree's id (an object stored after the listing), it looks them up in the store as before. Every expansion is still checked against the tree's id, so a stale listing can cost a second try, never a wrong tree. Writing is unchanged (`abbreviate` still asks the store), so stores are the same bytes. No option: the output and the stored bytes are the same, and the listing takes less memory than the set it replaces. Test `short_ids_stored_after_the_listing_are_found_in_the_store` (`abbrev.rs`: an id stored after the listing is not in it, and its tree still expands).
+- Result: `python3 -I packages/kernel/experiments/rsi/e721_short.py DIR 5 corpus-s corpus corpus-l` on E716's corpora, each ingested into one new store and committed into another, the E720 build (before) against this change (after), 5 rounds, the builds' order alternated, warm; medians, ms:
+
+  | | S before | S after | M before | M after | L before | L after |
+  |---|---|---|---|---|---|---|
+  | `ls -r`, ingested | 5.0 | 4.5 | 9.1 | 5.6 | 56.5 | 27.3 |
+  | `ls`, ingested | 3.9 | 2.9 | 4.3 | 4.1 | 21.9 | 21.7 |
+  | `stats`, ingested | 6.5 | 6.9 | 11.9 | 8.0 | 65.4 | 37.2 |
+  | `ls -r`, committed | 2.4 | 2.1 | 2.5 | 2.5 | 5.9 | 5.8 |
+  | folder reads in one `ls -r`, ingested | 1,122 | 320 | 2,320 | 492 | 7,506 | 514 |
+  | files opened in it | 840 | 437 | 1,807 | 891 | 6,847 | 3,351 |
+
+  - Every output of the after build equals the before build's, in every round.
+  - `ls -r` on an ingested store takes 38% less time at M and 52% less at L, `stats` 33% and 43% less; at S the stores are small enough that both move within noise (10% less and 6% more). Folder reads fall 71 to 93%: what is left is the ledger's own pass over the store.
+  - Still slower than after a commit: `ls -r` at L takes 27.3 against 5.8 ms, and `ls` 21.7 against 3 ms. The rest is the ledger build, which reads every object's head (3,351 opens at L) because a short id may name a derivation output, and only the derivation records say which outputs exist.
+  - Probe, not this change: a build that never shortens tree ids (the `b'T' if abbreviate` arm of `encode_object_with` never taken), ingesting the same corpora, then `ls -r` with this change: 2.4, 3.0 and 6.3 ms at S, M and L, as fast as after a commit, with no folder read and 34, 43 and 251 opens, the same output; its trees take 8,909, 19,501 and 85,465 bytes against 3,936, 8,170 and 41,503 short (2.1 to 2.4 times; at L 44 KB more, about 1.3% of the 3.44 MB the store holds).
+  - Tests: the library's 115 and the binary's 187 pass (1 and 4 ignored stay ignored), the new one among them, and every integration suite; clippy reports nothing.
+- Verdict: cause found, and half of it removed. Kept: short tree ids are looked up in the ledger's listing in memory, so a listing after an ingest takes up to 52% less time, with the same output and stored bytes. The other half is the ledger build that any short id needs; trees that keep whole ids avoid it at about twice the tree bytes, which would be a storage-against-speed option for the owner to choose, not built here.
+- Measure: as planned; the whole-id probe is measured, not built.

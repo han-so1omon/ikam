@@ -1,4 +1,4 @@
-# Recursive self-improvement experiments (E700 to E720)
+# Recursive self-improvement experiments (E700 to E721)
 
 Background and references: `docs/research/self-improvement.md`. Results and
 plans: `docs/experiments/log.md`, E700 to E710.
@@ -89,6 +89,16 @@ plans: `docs/experiments/log.md`, E700 to E710.
 
   ```sh
   python3 -I e720_ingest.py DIR ROUNDS corpus-s corpus corpus-l > e720.json
+  ```
+
+- `e721_short.py` (E721): with the build before and after, `ls -r`, `ls` and
+  `stats` on an ingested store (whose trees keep short ids) and `ls -r` on a
+  committed one: time, whether the outputs match, and the calls that open a
+  file or read a folder; with a probe build, the same store with trees that
+  keep whole ids.
+
+  ```sh
+  python3 -I e721_short.py DIR ROUNDS corpus-s corpus corpus-l > e721.json
   ```
 
 Every name and number in the generated graphs is made up; the business
