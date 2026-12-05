@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Mutex;
 
-use ikam_kernel::artifacts::{self, Chain, JOIN, OP, OUT, SRC, Select, Step, WASM};
+use ikam_kernel::artifacts::{self, Chain, OUT, SRC, Select, Step};
 use ikam_kernel::spec::Loc;
 use ikam_kernel::{Arg, Edge, Edit, Id, Kind, Node, Target, node_key};
 
@@ -44,6 +44,9 @@ pub const OFF: &str = "the studio is off; start ikam live with --studio (E615)";
 
 const STYLE: &str = include_str!("studio/studio.css");
 const SCRIPT: &str = include_str!("studio/studio.js");
+/// E618: the graph editor, mounted by the studio in its Graph view.
+const GRAPH_STYLE: &str = include_str!("studio/graph.css");
+const GRAPH_SCRIPT: &str = include_str!("studio/graph.js");
 
 /// A fragment's text is sent whole up to this size, and named past it.
 const MAX_TEXT: usize = 256 * 1024;
@@ -67,8 +70,8 @@ pub fn page(open: &str, write: bool, render: bool) -> Response {
     ]);
     let html = format!(
         "<!doctype html><meta charset=utf-8><base href=\"/\"><meta name=viewport content=\"width=device-width,initial-scale=1\">\
-<title>Studio</title><style>{STYLE}</style><div id=app></div>\
-<script>const BOOT={};\n{SCRIPT}</script>",
+<title>Studio</title><style>{STYLE}\n{GRAPH_STYLE}</style><div id=app></div>\
+<script>const BOOT={};\n{GRAPH_SCRIPT}\n{SCRIPT}</script>",
         in_script(&boot.encode())
     );
     Response::new(200).body("text/html; charset=utf-8", html.into_bytes())
@@ -87,7 +90,8 @@ fn in_script(json: &str) -> String {
 /// `/api/studio/NAME`: `project` (the files and graphs), `graph` (one
 /// graph's nodes, edges and artifacts), `canvas` (a page marked for the
 /// canvas) and, with POST, `graph` (edit a node of a graph that is not a
-/// chain).
+/// chain); and the graph editor's `view`, `node`, `find`, `changes` and,
+/// with POST, `batch` (E616-E617, `graphed.rs`).
 pub fn api(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
     let mut l = live.lock().unwrap();
     if !l.studio {
@@ -104,6 +108,10 @@ pub fn api(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
             )
         }
         ("GET", "canvas") => canvas(&mut l, req),
+        ("GET", "view" | "node" | "find" | "changes" | "decompose" | "flow")
+        | ("POST", "batch") => {
+            return crate::graphed::api(&mut l, name, req);
+        }
         ("POST", "graph") => {
             if req.header("x-ikam").is_none() {
                 return Response::text(403, "missing X-Ikam header");
@@ -121,38 +129,17 @@ pub fn api(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
     }
 }
 
-fn s(x: &str) -> Json {
+pub(crate) fn s(x: &str) -> Json {
     Json::Str(x.to_string())
 }
 
-fn obj(fields: Vec<(&str, Json)>) -> Json {
+pub(crate) fn obj(fields: Vec<(&str, Json)>) -> Json {
     Json::Obj(
         fields
             .into_iter()
             .map(|(k, v)| (k.to_string(), v))
             .collect(),
     )
-}
-
-/// What kind of graph a node set is: `chain` (every label a render role),
-/// `net` (E446: a `net` head and `p/`, `t/` elements) or `graph`.
-pub fn kind_of(nodes: &[Node]) -> &'static str {
-    let roles = [SRC, OP, WASM, JOIN, OUT];
-    if !nodes.is_empty()
-        && nodes
-            .iter()
-            .all(|n| roles.iter().any(|r| n.label.starts_with(r)))
-    {
-        "chain"
-    } else if nodes.iter().any(|n| n.label == "net")
-        && nodes
-            .iter()
-            .all(|n| n.label == "net" || n.label.starts_with("p/") || n.label.starts_with("t/"))
-    {
-        "net"
-    } else {
-        "graph"
-    }
 }
 
 fn walk(
@@ -234,18 +221,19 @@ fn project(l: &mut Live) -> Result<Json, String> {
     let mut files = Vec::new();
     let mut graphs = Vec::new();
     let mut drawn_by: BTreeMap<String, String> = BTreeMap::new();
+    let reg = crate::graphed::registry(l)?;
     for (path, kind, id) in &all {
         if *kind != Kind::Graph {
             continue;
         }
         let nodes = l.repo.graph_nodes(id).map_err(|e| e.to_string())?;
-        let kind = kind_of(&nodes);
+        let k = reg.kind_of(nodes.iter().map(|n| n.label.as_str()));
         let mut fields = vec![
             ("path", s(path)),
-            ("kind", s(kind)),
+            ("kind", s(&k.name)),
             ("nodes", Json::Num(nodes.len() as f64)),
         ];
-        if kind == "chain"
+        if k.check == "draw"
             && let Ok((d, _)) = artifacts::draw(&mut l.repo, *id)
         {
             let pages: Vec<Json> = d
@@ -309,6 +297,36 @@ fn edges_of(n: &Node) -> Vec<&Edge> {
     e
 }
 
+/// Each source's file and part, by label, and the spec's path.
+pub(crate) type Origins = (BTreeMap<String, (String, String)>, Option<String>);
+
+/// The file and part each source of the chain drawn as `d` reads, by the
+/// Render spec at `spec`, and that spec's path. A spec that does not draw
+/// the same pages to the same paths is not this chain's: nothing then.
+pub(crate) fn origins(l: &mut Live, spec: &str, d: &artifacts::Drawn) -> Result<Origins, String> {
+    let mut origin: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let sp = norm(spec);
+    let text = match l.stat(&sp)? {
+        Some((Kind::File, id)) => String::from_utf8(l.read(&id)?.to_vec()).ok(),
+        _ => None,
+    };
+    let Some(c) = text.and_then(|t| Chain::parse(&t).ok()) else {
+        return Ok((origin, None));
+    };
+    let pair = [(sp.clone(), c)];
+    let Some((_, c)) = spec_for(&pair, d) else {
+        return Ok((origin, None));
+    };
+    for (name, step) in &c.steps {
+        if let Step::Source { from, select } = step
+            && let Loc::Path { path, rev: None } = &from.loc
+        {
+            origin.insert(format!("{SRC}{name}"), (path.clone(), select_text(select)));
+        }
+    }
+    Ok((origin, Some(sp)))
+}
+
 /// `GET /api/studio/graph?path=G[&spec=S]`: the graph at `G`, its nodes
 /// with their edges and text, and for a chain the pages it draws, which
 /// pages read each node and, with the chain's spec `S`, the file and part
@@ -323,34 +341,16 @@ fn graph(l: &mut Live, path: &str, spec: Option<&str>) -> Result<Json, String> {
         .iter()
         .map(|n| (node_key(&n.label), n.label.clone()))
         .collect();
-    let kind = kind_of(&nodes);
-    let drawn = (kind == "chain")
+    let reg = crate::graphed::registry(l)?;
+    let k = reg.kind_of(nodes.iter().map(|n| n.label.as_str())).clone();
+    let kind = k.name.as_str();
+    let drawn = (k.check == "draw")
         .then(|| artifacts::draw(&mut l.repo, root).ok().map(|(d, _)| d))
         .flatten();
-    // The spec's sources: the file and part each reads. A spec that does
-    // not draw the same pages to the same paths is not this chain's.
-    let mut origin: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let mut spec_used = None;
-    if let (Some(sp), Some(d)) = (spec, &drawn) {
-        let sp = norm(sp);
-        let text = match l.stat(&sp)? {
-            Some((Kind::File, id)) => String::from_utf8(l.read(&id)?.to_vec()).ok(),
-            _ => None,
-        };
-        if let Some(c) = text.and_then(|t| Chain::parse(&t).ok()) {
-            let pair = [(sp.clone(), c)];
-            if let Some((_, c)) = spec_for(&pair, d) {
-                for (name, step) in &c.steps {
-                    if let Step::Source { from, select } = step
-                        && let Loc::Path { path, rev: None } = &from.loc
-                    {
-                        origin.insert(format!("{SRC}{name}"), (path.clone(), select_text(select)));
-                    }
-                }
-                spec_used = Some(sp);
-            }
-        }
-    }
+    let (origin, spec_used) = match (spec, &drawn) {
+        (Some(sp), Some(d)) => origins(l, sp, d)?,
+        _ => (BTreeMap::new(), None),
+    };
     let mut out_nodes = Vec::new();
     for n in &nodes {
         let b = bytes_of(l, n);
@@ -399,7 +399,7 @@ fn graph(l: &mut Live, path: &str, spec: Option<&str>) -> Result<Json, String> {
             .map(|(name, (to, _))| obj(vec![("name", s(&name)), ("path", s(&to))]))
             .collect();
         fields.push(("pages", Json::Arr(pages)));
-    } else if kind == "chain" {
+    } else if k.check == "draw" {
         fields.push(("draws", Json::Bool(false)));
     }
     if let Some(sp) = spec_used {
@@ -781,10 +781,28 @@ fn edit_graph(l: &mut Live, body: &[u8]) -> Result<String, String> {
         return Err(format!("{path}: no graph there"));
     };
     let nodes = l.repo.graph_nodes(&root).map_err(|e| e.to_string())?;
-    let kind = kind_of(&nodes);
-    if kind == "chain" {
+    let reg = crate::graphed::registry(l)?;
+    // E620: a node in a chain, the whole graph or a part of it, is edited
+    // where it is drawn again.
+    let mut labels: Vec<&str> = nodes.iter().map(|n| n.label.as_str()).collect();
+    labels.sort_unstable();
+    let part = reg
+        .parts(&labels)
+        .into_iter()
+        .find(|p| label.starts_with(p.prefix.as_str()));
+    let k = part
+        .as_ref()
+        .map_or_else(|| reg.fallback(), |p| &reg.kinds[p.kind])
+        .clone();
+    if k.write == "render" {
         return Err(format!(
             "{path} is a render chain: edit it with render_edit, which draws it again"
+        ));
+    }
+    if let Some(p) = part.filter(|p| !p.prefix.is_empty() && k.check != "none") {
+        return Err(format!(
+            "{label} is in {}, a {}: edit it in the graph editor, which checks the part",
+            p.prefix, k.name
         ));
     }
     let current = nodes.iter().find(|n| n.label == label);
@@ -842,11 +860,14 @@ fn edit_graph(l: &mut Live, body: &[u8]) -> Result<String, String> {
         );
     }
     let new = l.repo.graph_edit(&root, edits).map_err(|e| e.to_string())?;
-    if kind == "net" {
-        l.repo.net_fragments(&new).map_err(|e| {
-            format!("{label}: the net would not read after this edit ({e}); nothing changed")
-        })?;
-    }
+    let reads = match k.check.as_str() {
+        "net" => l.repo.net_fragments(&new).map(|_| ()),
+        "net_graph" => l.repo.net_at(&new).map(|_| ()),
+        _ => Ok(()),
+    };
+    reads.map_err(|e| {
+        format!("{label}: the net would not read after this edit ({e}); nothing changed")
+    })?;
     if new == root {
         return Ok(format!("{label}: nothing changed"));
     }
@@ -911,19 +932,6 @@ mod tests {
         assert!(html.contains("<!--ikam head--><p><!--ikam r=0-->One</p><!--ikam b=0--><div><p><!--ikam r=1-->Two</p></div><!--ikam e=0-->"));
         // Without a doctype the head goes first.
         assert!(annotate(b"<p>x</p>", &[], &[]).starts_with("<meta "));
-    }
-
-    #[test]
-    fn kinds_of_graph() {
-        let n = |l: &str| Node {
-            label: l.into(),
-            target: Target::None,
-            edges: vec![],
-        };
-        assert_eq!(kind_of(&[n("src/a"), n("out/b")]), "chain");
-        assert_eq!(kind_of(&[n("net"), n("p/a"), n("t/b")]), "net");
-        assert_eq!(kind_of(&[n("net"), n("x")]), "graph");
-        assert_eq!(kind_of(&[]), "graph");
     }
 
     fn live(name: &str, on: bool) -> Mutex<Live> {

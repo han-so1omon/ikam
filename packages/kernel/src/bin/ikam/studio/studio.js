@@ -18,7 +18,7 @@
     fileText: '', fileEtag: '', page: '', view: 'canvas', device: 'desktop',
     canvas: null, sel: null, hover: null, ltab: 'project', rtab: 'inspect', find: '',
     undo: [], redo: [], busy: '', pending: 0, check: null, tokens: null, tokenSrc: 0,
-    dataSrc: '', srcOf: '', error: '', committing: false, gsel: '',
+    dataSrc: '', srcOf: '', error: '', committing: false, gsel: '', ged: null,
     lastPage: new Map(), // the page last shown of each chain, to come back to it
   };
   // The canvas: the frame, its marks and what the pointer is over.
@@ -305,7 +305,7 @@
     const g = graphInfo(path);
     S.kind = g ? g.kind : 'file';
     try {
-      if (S.kind === 'file') await loadFile(); else await loadModel();
+      if (S.kind === 'file') await loadFile(); else if (wholeGraph(path)) await loadModel();
       if (S.kind === 'chain') S.page = page && pages().some((p) => p.name === page) ? page : (pages()[0] || {}).name || '';
       if (canvasable()) S.view = 'canvas';
       else if (S.kind !== 'file') S.view = 'graph';
@@ -316,10 +316,14 @@
     syncUrl();
     if (!quiet) renderAll();
   }
+  // E618: a graph past this many nodes is never sent whole; only the graph
+  // editor opens it, a screen at a time.
+  const WHOLE = 3000;
+  function wholeGraph(path) { const g = graphInfo(path); return !g || g.kind === 'chain' || (g.nodes || 0) <= WHOLE; }
   async function reload() {
     try {
       await loadProject();
-      if (S.kind === 'file') await loadFile(); else await loadModel();
+      if (S.kind === 'file') await loadFile(); else if (wholeGraph(S.open)) await loadModel();
       if (S.view === 'canvas' && canvasable()) { await loadCanvas(true); await refreshThumbs(); }
     } catch (e) { S.error = e.message || String(e); }
     await refreshPending();
@@ -345,6 +349,7 @@
   let toastEl = null, toastTimer = 0;
 
   function renderAll(keepStage) {
+    app.classList.toggle('wide', S.view === 'graph' && !!S.open && !S.error);
     renderTop();
     renderLeft();
     if (!(keepStage && S.view === 'canvas' && C.holder && stage.contains(C.holder))) renderStage();
@@ -374,7 +379,7 @@
       ['canvas', 'Canvas', 'canvas', canvasable()],
       ['graph', 'Graph', 'graph', S.kind && S.kind !== 'file'],
       ['data', 'Data', 'table', tableSources().length > 0],
-      ['source', 'Source', 'code', !!S.open],
+      ['source', 'Source', 'code', !!S.open && (S.kind === 'file' || !!S.model)],
     ];
     const crumbs = [h('span', null, 'project')];
     if (S.open) crumbs.push(' / ', h('b', null, S.open));
@@ -438,7 +443,7 @@
   // ---------- left: the project and the layers of what is open ----------
   function renderLeft() {
     const tabs = [['project', 'Project']];
-    if (S.kind && S.kind !== 'file') tabs.push(['layers', 'Layers']);
+    if (S.kind && S.kind !== 'file' && S.model) tabs.push(['layers', 'Layers']);
     if (!tabs.some((t) => t[0] === S.ltab)) S.ltab = 'project';
     const find = h('input', { placeholder: 'Find a page, file or fragment', value: S.find, 'aria-label': 'Find' });
     find.addEventListener('input', () => { S.find = find.value; renderList(body); });
@@ -518,6 +523,7 @@
         h('span', { class: 'chip bad' }, h('span', { class: 'dot' }), 'Could not open ' + S.open), h('p', { class: 'mono', style: { whiteSpace: 'pre-wrap' } }, S.error))));
       return;
     }
+    stage.classList.toggle('ge-stage', S.view === 'graph');
     if (S.view === 'canvas') return stageCanvas();
     if (S.view === 'graph') return stageGraph();
     if (S.view === 'data') return stageData();
@@ -1236,98 +1242,33 @@
   }
 
   // ---------- graph view ----------
-  function layout(model) {
-    const lines = new Map();
-    const vid = (label) => lines.get(label) || label;
-    if (model.kind === 'chain') for (const n of model.nodes) { const m = /^src\/(.+)_t\d{4,}$/.exec(n.label); if (m) lines.set(n.label, 'lines:' + m[1]); }
-    const vis = new Map();
-    for (const n of model.nodes) {
-      const id = vid(n.label);
-      if (!vis.has(id)) vis.set(id, { id, label: n.label, members: [], ins: new Set(), outs: new Set() });
-      vis.get(id).members.push(n.label);
-    }
-    for (const n of model.nodes) for (const e of n.edges || []) if (e.to && vis.has(vid(e.to))) {
-      const a = vid(e.to), b = vid(n.label);
-      if (a === b) continue;
-      vis.get(b).ins.add(a); vis.get(a).outs.add(b);
-    }
-    const depth = new Map(), state = new Map();
-    const d = (id) => {
-      if (depth.has(id)) return depth.get(id);
-      if (state.get(id) === 1) return 0;
-      state.set(id, 1);
-      let v = 0;
-      for (const i of vis.get(id).ins) v = Math.max(v, d(i) + 1);
-      state.set(id, 2); depth.set(id, v);
-      return v;
-    };
-    for (const id of vis.keys()) d(id);
-    const cols = [];
-    for (const [id, v] of vis) { const k = depth.get(id); (cols[k] = cols[k] || []).push(v); }
-    const pos = new Map();
-    const W = 200, H = 46, GX = 70, GY = 16;
-    cols.forEach((col, x) => col.forEach((v, y) => pos.set(v.id, y)));
-    for (let pass = 0; pass < 3; pass++) {
-      cols.forEach((col) => {
-        col.sort((a, b) => bary(a) - bary(b));
-        col.forEach((v, y) => pos.set(v.id, y));
-      });
-    }
-    function bary(v) {
-      const ns = [...v.ins, ...v.outs].map((i) => pos.get(i)).filter((x) => x != null);
-      return ns.length ? ns.reduce((a, b) => a + b, 0) / ns.length : pos.get(v.id);
-    }
-    const tallest = Math.max(1, ...cols.map((c) => (c ? c.length : 0)));
-    const boxes = new Map();
-    cols.forEach((col, x) => {
-      const off = (tallest - col.length) * (H + GY) / 2;
-      col.forEach((v, y) => boxes.set(v.id, { v, x: 20 + x * (W + GX), y: 20 + off + y * (H + GY), w: W, h: H }));
-    });
-    return { boxes, width: 40 + cols.length * (W + GX) - GX, height: 40 + tallest * (H + GY) - GY };
-  }
-  function lineage(boxes, id) {
-    const up = new Set([id]), down = new Set([id]);
-    const walk = (set, dir) => { const q = [id]; while (q.length) { const x = q.pop(); const b = boxes.get(x); if (!b) continue; for (const y of b.v[dir]) if (!set.has(y)) { set.add(y); q.push(y); } } };
-    walk(up, 'ins'); walk(down, 'outs');
-    return new Set([...up, ...down]);
-  }
+  // E618: the Graph view is the graph editor (graph.js): any kind of graph,
+  // any size, every fragment by its lens. It is kept while the same graph
+  // stays open, so switching views does not lose where you were.
   function stageGraph() {
-    if (!S.model) return stage.replaceChildren(h('div', { class: 'empty' }, 'No graph is open.'));
-    const L = layout(S.model);
-    const lab = selLabel();
-    let selId = '';
-    for (const [id, b] of L.boxes) if (b.v.members.includes(lab)) selId = id;
-    const lit = selId ? lineage(L.boxes, selId) : null;
-    const svg = h('svg', { width: L.width, height: L.height, viewBox: '0 0 ' + L.width + ' ' + L.height, role: 'img', 'aria-label': 'Graph of ' + S.open });
-    for (const [id, b] of L.boxes) for (const i of b.v.ins) {
-      const a = L.boxes.get(i);
-      if (!a) continue;
-      const x1 = a.x + a.w, y1 = a.y + a.h / 2, x2 = b.x, y2 = b.y + b.h / 2, mx = (x1 + x2) / 2;
-      const on = lit && lit.has(id) && lit.has(i);
-      svg.append(h('path', { class: 'gedge' + (on ? ' lit' : lit ? ' dim' : ''), d: x2 > x1 ? 'M' + x1 + ' ' + y1 + ' C' + mx + ' ' + y1 + ' ' + mx + ' ' + y2 + ' ' + x2 + ' ' + y2 : 'M' + (a.x + a.w / 2) + ' ' + a.y + ' C' + (a.x + a.w / 2) + ' ' + (a.y - 40) + ' ' + (b.x + b.w / 2) + ' ' + (b.y - 40) + ' ' + (b.x + b.w / 2) + ' ' + b.y }));
+    const g = graphInfo(S.open);
+    if (S.ged && S.ged.path === S.open) {
+      stage.replaceChildren(S.ged.host);
+      S.ged.api.paint();
+      return;
     }
-    const COL = { src: '#2f6fde', op: '#7c4ddb', join: '#6b7280', out: '#148a5b', wasm: '#c2620c' };
-    for (const [id, b] of L.boxes) {
-      const many = b.v.members.length > 1;
-      const n = nodeOf(b.v.label);
-      const r = role(b.v.label);
-      const name = many ? id.slice(6) + ' text' : bare(b.v.label);
-      const sub = many ? count(b.v.members.length, 'line') : r === 'op' ? first(n && n.text) : r === 'out' ? first(n && n.text) : n && n.file ? n.file : r === 'join' ? count((n.edges || []).length, 'input') : n && n.size != null ? fmtSize(n.size) : '';
-      const g = h('g', { class: 'gnode' + (id === selId ? ' sel' : lit ? (lit.has(id) ? ' lit' : ' dim') : ''), transform: 'translate(' + b.x + ' ' + b.y + ')',
-        onclick: () => selectNode(many ? b.v.members[0] : b.v.label) },
-      h('rect', { width: b.w, height: b.h, rx: 9 }),
-      h('rect', { x: 0, y: 0, width: 4, height: b.h, rx: 2, style: { fill: COL[r] || COL.join, stroke: 'none' } }),
-      h('text', { x: 14, y: 19 }, short(name, 26)),
-      h('text', { x: 14, y: 35, class: 'k' }, short(sub, 30)),
-      h('title', null, b.v.label));
-      svg.append(g);
-    }
-    const head = h('div', { class: 'pages' }, h('span', { class: 'ptab on' }, icon('graph'), S.open),
-      h('span', { class: 'chip' }, S.kind === 'chain' ? 'render chain' : S.kind === 'net' ? 'net' : 'graph'),
-      h('span', { class: 'chip' }, count(S.model.nodes.length, 'node')),
-      S.kind !== 'chain' && chainWritable() ? h('button', { class: 'btn small', onclick: () => { S.sel = { type: 'node', label: '', adding: true }; renderRight(); } }, icon('plus'), 'Add node') : null,
-      h('span', { class: 'devlabel' }, 'Inputs on the left, what reads them on the right'));
-    stage.replaceChildren(head, h('div', { class: 'graphwrap' }, svg));
+    const host = h('div', { class: 'ge-host', style: { height: '100%' } });
+    stage.replaceChildren(host);
+    const api = window.IkamGraph.mount(host, {
+      path: S.open, write: chainWritable(), spec: g && g.spec,
+      onSelect: (label) => { S.sel = { type: 'node', label }; },
+      onChange: () => afterGraphEdit(),
+    });
+    S.ged = { path: S.open, host, api };
+  }
+  async function afterGraphEdit() {
+    try {
+      if (S.model) await loadModel();
+      S.canvas = null;
+      await refreshPending();
+    } catch (e) { /* shown by the editor */ }
+    renderTop();
+    if (S.ltab === 'layers') renderLeft();
   }
 
   // ---------- data view ----------
@@ -1706,6 +1647,7 @@
 
   // ---------- keys ----------
   function onKey(e) {
+    if (S.view === 'graph' && S.open) return; // the graph editor has its own keys
     const t = e.target;
     const typing = t && (t.localName === 'input' || t.localName === 'textarea' || t.localName === 'select' || t.isContentEditable);
     const mod = e.ctrlKey || e.metaKey;

@@ -19,8 +19,11 @@ mod dav;
 mod dbsearch;
 mod dbserve;
 mod dbviews;
+mod decompose;
 mod diskguard;
 mod explorer;
+mod flow;
+mod graphed;
 mod host;
 mod http;
 mod json;
@@ -33,6 +36,7 @@ mod searchspec;
 mod serve;
 mod servespec;
 mod studio;
+mod studiospec;
 mod text;
 mod tokens;
 mod ui;
@@ -130,8 +134,8 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
        [--max-body BYTES] [--max-store BYTES] [--max-conns N] [--gc-every N]
        [--deferred-sync] [--no-object-templates] [--passage-index] [--keep-on-hangup]
        [--rank-files] [--file-vectors PREFIX] [--edit-journal] [--view-specs]
-       [--render-tools] [--render-hand-edits MODE] [--studio] [--auth-fails N/m]
-       [--spec FILE]
+       [--render-tools] [--render-hand-edits MODE] [--studio] [--studio-spec PATH]
+       [--auth-fails N/m] [--spec FILE]
                                    run REF (default main) as a live filesystem:
                                    WebDAV at http://127.0.0.1:PORT/dav/ (mount it
                                    in Finder: Go > Connect to Server), a web page
@@ -189,7 +193,11 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    drawn live at device widths, words edited in
                                    place and traced to their source, colours and
                                    sizes as knobs, any graph as a diagram (E615,
-                                   off; chain edits need --render-tools).
+                                   off; chain edits need --render-tools); its
+                                   graph editor groups, searches and batch-edits
+                                   graphs of any size (E616-E618), and its kinds
+                                   of graph and lenses come from studio.yaml in
+                                   the tree or --studio-spec PATH (E619).
                                    --auth-fails N/m (needs IKAM_AUTH) lets each
                                    user name fail its password N times, then once
                                    each minute/N; past that it waits (429), the
@@ -1339,6 +1347,7 @@ fn live_cmd(
     let before = args.len();
     args.retain(|a| a != "--studio");
     let studio = args.len() != before;
+    let studio_spec = take_flag(&mut args, "--studio-spec");
     let rank = mcp::RankFlags::take(&mut args)?;
     let before = args.len();
     args.retain(|a| a != "--public");
@@ -1395,6 +1404,9 @@ fn live_cmd(
     l.render_tools = render_tools;
     l.render_hand_edits = hand_edits;
     l.studio = studio;
+    if let Some(p) = studio_spec {
+        l.studio_spec = p;
+    }
     if llm && !ask::key_available() {
         say!("--llm: ANTHROPIC_API_KEY is not set; questions will show sources only");
     }

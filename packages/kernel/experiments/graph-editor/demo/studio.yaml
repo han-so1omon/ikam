@@ -1,0 +1,28 @@
+# The demo project's own studio spec (E619): it adds a kind of graph and a
+# lens to the studio's defaults, with no code. A `flow` is a graph of steps
+# reading data, with each step's inputs in order (a0, a1, ...). It also
+# turns on running a graph as one computation (E623), off by default.
+apiVersion: ikam/v1
+kind: Build
+metadata:
+  name: studio
+spec:
+  studio:
+    kind:
+      flow:
+        rank: 15
+        roles: [step/, data/]
+        every: true
+        split: ["/"]
+        check: none
+        write: graph
+        order: "a{i}"
+    lens:
+      step:
+        rank: 35
+        role: [step/]
+        view: code
+        edit: code
+        language: step
+    flow:
+      on: true
