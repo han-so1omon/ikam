@@ -50,6 +50,7 @@ fn main() {
         lazy_checkpoint: true,
         ref_log: false,
         filters: true,
+        later_log: false,
     };
     let before = du(&dir);
     let cold = std::env::args().nth(2);

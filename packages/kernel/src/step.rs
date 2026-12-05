@@ -328,6 +328,9 @@ pub(crate) fn within(args: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
     };
     // Unset bounds never pass on their own.
     let (mut max_ulp, mut max_abs, mut max_rel) = (0u64, -1.0f64, -1.0f64);
+    // E670: `skip=N` (unset: 0) compares the first N bytes exactly, a
+    // header such as a tensor's shape, and reads the rest as f64 values.
+    let mut skip = 0usize;
     let spec = std::str::from_utf8(spec).map_err(|_| Error::Exec("within-f64: spec".into()))?;
     for part in spec.split_whitespace() {
         let bad = || Error::Exec(format!("within-f64: {part}"));
@@ -336,12 +339,17 @@ pub(crate) fn within(args: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
             "ulp" => max_ulp = v.parse().map_err(|_| bad())?,
             "abs" => max_abs = v.parse().map_err(|_| bad())?,
             "rel" => max_rel = v.parse().map_err(|_| bad())?,
+            "skip" => skip = v.parse().map_err(|_| bad())?,
             _ => return Err(bad()),
         }
     }
     if first == now {
         return Ok(b"same\n".to_vec());
     }
+    if first.len() < skip || now.len() < skip || first[..skip] != now[..skip] {
+        return Ok(format!("outside header {skip}\n").into_bytes());
+    }
+    let (first, now) = (&first[skip..], &now[skip..]);
     if first.len() != now.len() || first.len() % 8 != 0 {
         return Ok(format!("outside length {} {}\n", first.len(), now.len()).into_bytes());
     }

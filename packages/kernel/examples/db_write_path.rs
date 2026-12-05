@@ -55,6 +55,7 @@ fn main() {
         lazy_checkpoint: true,
         ref_log: false,
         filters: true,
+        later_log: false,
     };
     let mut repo = Repo::new(PackStore::open_with(&dir, opts).unwrap());
     repo.plain_db_events = true;

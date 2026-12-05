@@ -185,6 +185,15 @@ pub struct Run {
     pub props: Vec<(String, String)>,
 }
 
+impl Run {
+    /// The value of a note filed with the record
+    /// (`Repo::step_put_noted`, E680), if there is one.
+    pub fn note(&self, name: &str) -> Option<&str> {
+        let p = self.props.iter().find(|(k, _)| k.strip_prefix("note.") == Some(name))?;
+        Some(&p.1)
+    }
+}
+
 /// The step a rerun's output is judged by (see [`Run`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Check {

@@ -63,9 +63,58 @@ pub trait Store {
         Err(Error::Exec("this store cannot delete refs".into()))
     }
     /// Make every object written so far durable without moving a ref
-    /// (E268). A store that writes at once has nothing to do.
+    /// (E268), and every ref moved with [`Store::set_refs_later`] (E677).
+    /// A store that writes at once has nothing to do.
     fn sync(&mut self) -> Result<(), Error> {
         Ok(())
+    }
+    /// Move several refs, each a compare-and-swap as in `set_ref` (E671).
+    /// Each ref moves atomically and every expected value is checked before
+    /// any moves; the batch as a whole is not atomic. A store that syncs a
+    /// ref move makes the objects and the batch's refs durable with as few
+    /// syncs as it can instead of one round each. Names must be distinct.
+    /// The default moves them one at a time.
+    fn set_refs(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
+        for (name, expected, _) in refs {
+            if self.get_ref(name)? != *expected {
+                return Err(Error::RefConflict(name.clone()));
+            }
+        }
+        for (name, expected, new) in refs {
+            self.set_ref(name, *expected, *new)?;
+        }
+        Ok(())
+    }
+    /// Move refs as [`Store::set_refs`] does, for refs whose loss in a
+    /// crash costs only work done again, as the step cache's (E677). A
+    /// store that keeps a ref after the objects it reaches, in order,
+    /// without a sync (the pack store's ref log: records in one file, read
+    /// back up to the first bad one) moves them at once and makes them
+    /// durable at its next sync, ref move or close: a crash before then
+    /// loses them, never a ref ahead of what it names. The pack store with
+    /// ref files keeps them in memory until then and writes them as files
+    /// after the objects (E684). Every other store keeps the default, which
+    /// is `set_refs`, durable at once.
+    fn set_refs_later(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
+        self.set_refs(refs)
+    }
+    /// Whether refs moved with [`Store::set_refs_later`] wait for the next
+    /// [`Store::sync`] (true) or are durable at once (false, the default).
+    /// A caller that wants them durable now moves them later and syncs
+    /// (E678): on the pack store a record each and one sync, or with ref
+    /// files alone (E684) a file each and one round of syncs.
+    fn later_refs_wait(&self) -> bool {
+        false
+    }
+    /// Hold object writes until the next ref move, as
+    /// `FsStore::open_deferred` does (E674), so a step batch's objects
+    /// share its refs' round of syncs; `false` makes what still waits
+    /// durable and writes each object durably again. Returns whether
+    /// writes were held already. A store whose writes wait for a ref move
+    /// anyway, or that never syncs, keeps the default, which does nothing.
+    fn hold_writes(&mut self, hold: bool) -> Result<bool, Error> {
+        let _ = hold;
+        Ok(false)
     }
 }
 
@@ -142,6 +191,18 @@ impl<S: Store> Store for SharedStore<S> {
     }
     fn delete_ref(&mut self, name: &str, expected: Id) -> Result<(), Error> {
         self.w().delete_ref(name, expected)
+    }
+    fn set_refs(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
+        self.w().set_refs(refs)
+    }
+    fn set_refs_later(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
+        self.w().set_refs_later(refs)
+    }
+    fn later_refs_wait(&self) -> bool {
+        self.r().later_refs_wait()
+    }
+    fn hold_writes(&mut self, hold: bool) -> Result<bool, Error> {
+        self.w().hold_writes(hold)
     }
 }
 
@@ -459,6 +520,42 @@ fn push_to_disk(file: &fs::File) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Make the data of several files just written durable with as few syncs
+/// as the system allows (E671): one syncfs of `root`'s filesystem on Linux;
+/// on Apple systems a plain fsync each and one full flush of the drive's
+/// cache; elsewhere a full sync each.
+pub(crate) fn sync_files(root: &std::path::Path, files: &[&fs::File]) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        if files.is_empty() {
+            return Ok(());
+        }
+        let dir = fs::File::open(root)?;
+        // SAFETY: syncfs on an open descriptor held for the call.
+        if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let _ = root;
+        let Some((last, rest)) = files.split_last() else {
+            return Ok(());
+        };
+        for f in rest {
+            push_to_disk(f)?;
+        }
+        last.sync_all() // F_FULLFSYNC: the drive's cache, the rest included
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    {
+        let _ = root;
+        files.iter().try_for_each(|f| f.sync_all())
+    }
+}
+
 /// The smallest id starting with `prefix`.
 fn prefix_start(prefix: &[u8]) -> [u8; 32] {
     let mut start = [0u8; 32];
@@ -506,6 +603,17 @@ impl FsStore {
         name: &str,
         f: impl FnOnce(&Self, &mut fs::File, &std::path::Path, &std::path::Path) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        let (mut file, lock, path) = self.take_ref_lock(name)?;
+        let result = f(self, &mut file, &lock, &path);
+        if result.is_err() {
+            let _ = fs::remove_file(&lock);
+        }
+        result
+    }
+
+    /// The lock file for ref `name`, locked and empty, with its path and the
+    /// ref's own path.
+    fn take_ref_lock(&self, name: &str) -> Result<(fs::File, PathBuf, PathBuf), Error> {
         let path = self.root.join("refs").join(name);
         fs::create_dir_all(path.parent().unwrap())?;
         let lock = path.with_file_name(format!(
@@ -513,7 +621,7 @@ impl FsStore {
             path.file_name().unwrap().to_string_lossy()
         ));
         let conflict = || Error::RefConflict(name.into());
-        let mut file = fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
@@ -532,11 +640,7 @@ impl FsStore {
             }
         }
         file.set_len(0)?;
-        let result = f(self, &mut file, &lock, &path);
-        if result.is_err() {
-            let _ = fs::remove_file(&lock);
-        }
-        result
+        Ok((file, lock, path))
     }
 }
 
@@ -717,6 +821,57 @@ impl Store for FsStore {
             fs::remove_file(lock)?;
             Ok(())
         })
+    }
+
+    /// E671: one sync for the objects, every ref's lock taken, checked and
+    /// written, one round of syncs for all of them (`sync_files`), then
+    /// each renamed into place.
+    fn set_refs(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
+        for (name, _, _) in refs {
+            check_ref_name(name)?;
+        }
+        if refs.len() < 2 {
+            return (refs.iter()).try_for_each(|(n, e, new)| self.set_ref(n, *e, *new));
+        }
+        self.sync()?; // E227: what the refs name is durable before they move
+        let mut held: Vec<(fs::File, PathBuf, PathBuf)> = Vec::with_capacity(refs.len());
+        let mut moved = 0;
+        let result = (|| {
+            for (name, expected, new) in refs {
+                held.push(self.take_ref_lock(name)?);
+                if self.get_ref(name)? != *expected {
+                    return Err(Error::RefConflict(name.clone()));
+                }
+                let file = &mut held.last_mut().unwrap().0;
+                file.write_all(format!("{new}\n").as_bytes())?;
+            }
+            let files: Vec<&fs::File> = held.iter().map(|(f, _, _)| f).collect();
+            sync_files(&self.root, &files)?;
+            for (_, lock, path) in &held {
+                fs::rename(lock, path)?;
+                moved += 1;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            for (_, lock, _) in &held[moved..] {
+                let _ = fs::remove_file(lock);
+            }
+        }
+        result
+    }
+
+    /// E674: as `open_deferred` while held; released, what waits is made
+    /// durable first.
+    fn hold_writes(&mut self, hold: bool) -> Result<bool, Error> {
+        let held = self.pending.is_some();
+        if hold && !held {
+            self.pending = Some(BTreeMap::new());
+        } else if !hold && held {
+            self.sync()?;
+            self.pending = None;
+        }
+        Ok(held)
     }
 
     fn refs(&self) -> Result<Vec<(String, Id)>, Error> {

@@ -230,6 +230,10 @@ impl<S: Store> Repo<S> {
     /// reconstructible and keeps its provenance; claims are kept while both
     /// endpoints are live. Returns the number of objects deleted.
     pub fn gc(&mut self) -> Result<usize, Error> {
+        // E671: an open step batch's refs first, so what they name is live.
+        self.flush_step_batch()?;
+        // E673: what gc drops may be a kept lookup's record.
+        self.step_kept.lock().unwrap().clear();
         let (mut objects, files) = self.reachable()?;
         let (mut content, mut records) = self.closure(files, |_| true)?;
         // Recorded steps (E441) of live content are kept, with their inputs.

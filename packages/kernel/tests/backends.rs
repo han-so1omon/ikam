@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use ikam_kernel::backends::PackStore;
-use ikam_kernel::{Event, FsStore, Id, Repo, Store};
+use ikam_kernel::{Error, Event, FsStore, Id, Repo, Store};
 
 fn id(n: u8) -> Id {
     Id::from_bytes([n; 32])
@@ -50,6 +50,29 @@ fn contract<S: Store>(open: &dyn Fn(&Path) -> S) {
         s.set_ref("heads/main", Some(id(1)), id(2)).unwrap();
         assert!(s.set_ref("bad/.name", None, id(1)).is_err());
         assert_eq!(s.refs().unwrap(), vec![("heads/main".to_string(), id(2))]);
+        // E671: several refs at once. Every expectation is checked before
+        // any ref moves, so a stale one moves none.
+        let batch = |refs: &[(&str, Option<Id>, Id)]| -> Vec<(String, Option<Id>, Id)> {
+            refs.iter().map(|(n, e, new)| (n.to_string(), *e, *new)).collect()
+        };
+        let stale = batch(&[("steps/a", None, id(1)), ("heads/main", None, id(1))]);
+        assert!(matches!(s.set_refs(&stale), Err(Error::RefConflict(_))));
+        assert_eq!(s.get_ref("steps/a").unwrap(), None);
+        assert!(s.set_refs(&batch(&[("steps/a", None, id(1)), ("bad/.name", None, id(1))])).is_err());
+        assert_eq!(s.get_ref("steps/a").unwrap(), None);
+        s.set_refs(&batch(&[
+            ("steps/a", None, id(1)),
+            ("steps/b/x", None, id(2)),
+            ("heads/main", Some(id(2)), id(1)),
+        ]))
+        .unwrap();
+        s.set_refs(&batch(&[("heads/main", Some(id(1)), id(2))])).unwrap();
+        s.set_refs(&[]).unwrap();
+        assert_eq!(s.get_ref("steps/a").unwrap(), Some(id(1)));
+        assert_eq!(s.get_ref("steps/b/x").unwrap(), Some(id(2)));
+        let mut refs = s.refs().unwrap();
+        refs.sort();
+        assert_eq!(refs.len(), 3);
         // Written after the last ref move: must still survive a clean close.
         assert!(s.write(id(4), b"four").unwrap());
     }
@@ -62,6 +85,8 @@ fn contract<S: Store>(open: &dyn Fn(&Path) -> S) {
     ids.sort();
     assert_eq!(ids, vec![id(1), id(2), id(4)]);
     assert_eq!(s.get_ref("heads/main").unwrap(), Some(id(2)));
+    assert_eq!(s.get_ref("steps/a").unwrap(), Some(id(1)));
+    assert_eq!(s.get_ref("steps/b/x").unwrap(), Some(id(2)));
 }
 
 /// A repository over the store: files and a database round trip byte-exact,
@@ -511,6 +536,411 @@ fn pack_store_ref_log() {
     assert_eq!(s.refs().unwrap(), vec![("heads/old".to_string(), id(3))]);
 }
 
+/// E676: the store's own mode wins, and a move from ref files to the log
+/// is durable before it is marked, so no crash loses a ref.
+#[test]
+fn pack_store_moves_its_refs_to_the_log_once() {
+    use ikam_kernel::backends::PackOptions;
+    let log = PackOptions {
+        ref_log: true,
+        lazy_checkpoint: true,
+        filters: true,
+        later_log: false,
+    };
+    let files = PackOptions {
+        ref_log: false,
+        ..log
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    {
+        let mut s = PackStore::open_with(p, files).unwrap();
+        for i in 1..=3 {
+            s.write(id(i), format!("object {i}").as_bytes()).unwrap();
+        }
+        s.set_ref("heads/a", None, id(1)).unwrap();
+        s.set_ref("steps/g/pinned", None, id(2)).unwrap();
+        assert!(!s.ref_log());
+    }
+    // Opened with the log: the files' refs are records, then the marker.
+    {
+        let mut s = PackStore::open_with(p, log).unwrap();
+        assert!(s.ref_log());
+        assert!(p.join("REFLOG").exists());
+        assert_eq!(s.get_ref("steps/g/pinned").unwrap(), Some(id(2)));
+        s.set_ref("heads/a", Some(id(1)), id(3)).unwrap();
+    }
+    // As after a kill: no snapshot. The records carry every ref.
+    std::fs::remove_file(p.join("refs.snap")).unwrap();
+    {
+        // Opened without the log, the store's mode wins: no stale ref file.
+        let s = PackStore::open_with(p, files).unwrap();
+        assert!(s.ref_log());
+        assert_eq!(
+            s.refs().unwrap(),
+            vec![
+                ("heads/a".to_string(), id(3)),
+                ("steps/g/pinned".to_string(), id(2))
+            ]
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(p.join("refs/heads/a")).unwrap().trim(),
+        id(1).to_hex(),
+        "the ref files are left as they were"
+    );
+
+    // A move cut short before its marker: the files stay in charge, and if
+    // they moved since, their values win over the records the move left.
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    {
+        let mut s = PackStore::open_with(p, files).unwrap();
+        s.write(id(1), b"one").unwrap();
+        s.write(id(2), b"two").unwrap();
+        s.set_ref("heads/a", None, id(1)).unwrap();
+    }
+    drop(PackStore::open_with(p, log).unwrap());
+    std::fs::remove_file(p.join("REFLOG")).unwrap();
+    std::fs::remove_file(p.join("refs.snap")).unwrap();
+    {
+        let mut s = PackStore::open_with(p, files).unwrap();
+        assert!(!s.ref_log());
+        s.set_ref("heads/a", Some(id(1)), id(2)).unwrap();
+    }
+    {
+        let s = PackStore::open_with(p, log).unwrap();
+        assert_eq!(s.get_ref("heads/a").unwrap(), Some(id(2)));
+    }
+    std::fs::remove_file(p.join("refs.snap")).unwrap();
+    let s = PackStore::open(p).unwrap();
+    assert!(s.ref_log());
+    assert_eq!(s.get_ref("heads/a").unwrap(), Some(id(2)));
+    drop(s);
+
+    // A new store opened with the log is marked at once.
+    let dir = tempfile::tempdir().unwrap();
+    drop(PackStore::open_with(dir.path(), log).unwrap());
+    let s = PackStore::open(dir.path()).unwrap();
+    assert!(s.ref_log());
+}
+
+/// A copy of a store's folder as a kill would leave it now: what its
+/// handles wrote out, not what they hold in memory.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dest = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &dest);
+        } else {
+            std::fs::copy(e.path(), dest).unwrap();
+        }
+    }
+}
+
+/// E677: `set_refs_later` on the ref log moves refs at once and makes them
+/// durable at the store's next sync, durable ref move or close: a kill
+/// before then loses them with the objects they name, never a ref ahead
+/// of its objects. With ref files it is `set_refs`, durable at once.
+#[test]
+fn pack_store_set_refs_later() {
+    use ikam_kernel::backends::PackOptions;
+    let log = PackOptions {
+        ref_log: true,
+        lazy_checkpoint: true,
+        filters: true,
+        later_log: false,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = PackStore::open_with(dir.path(), log).unwrap();
+    s.write(id(1), b"one").unwrap();
+    s.set_ref("heads/main", None, id(1)).unwrap();
+    s.write(id(2), b"two").unwrap();
+    s.set_refs_later(&[("steps/a/pinned".into(), None, id(2))])
+        .unwrap();
+    assert_eq!(s.get_ref("steps/a/pinned").unwrap(), Some(id(2)));
+    assert!(matches!(
+        s.set_refs_later(&[("steps/a/pinned".into(), None, id(1))]),
+        Err(Error::RefConflict(_))
+    ));
+    // As after a kill now: only what was written out.
+    let killed = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), killed.path());
+    {
+        let k = PackStore::open_with(killed.path(), log).unwrap();
+        assert_eq!(k.get_ref("heads/main").unwrap(), Some(id(1)));
+        assert_eq!(k.get_ref("steps/a/pinned").unwrap(), None);
+        assert!(!k.has(&id(2)));
+    }
+    // The next sync makes it durable.
+    s.sync().unwrap();
+    let killed = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), killed.path());
+    {
+        let k = PackStore::open_with(killed.path(), log).unwrap();
+        assert_eq!(k.get_ref("steps/a/pinned").unwrap(), Some(id(2)));
+        assert_eq!(k.read(&id(2)).unwrap(), b"two");
+    }
+    // So does a durable ref move after it, and a close.
+    s.write(id(3), b"three").unwrap();
+    s.set_refs_later(&[("steps/b/pinned".into(), None, id(3))])
+        .unwrap();
+    s.set_ref("heads/main", Some(id(1)), id(2)).unwrap();
+    let killed = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), killed.path());
+    {
+        let k = PackStore::open_with(killed.path(), log).unwrap();
+        assert_eq!(k.get_ref("steps/b/pinned").unwrap(), Some(id(3)));
+        assert_eq!(k.read(&id(3)).unwrap(), b"three");
+    }
+    s.set_refs_later(&[("steps/c/pinned".into(), None, id(1))])
+        .unwrap();
+    drop(s);
+    let s = PackStore::open_with(dir.path(), log).unwrap();
+    assert_eq!(s.get_ref("steps/c/pinned").unwrap(), Some(id(1)));
+    drop(s);
+
+    // With ref files (E684), they wait in memory until the next sync.
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = PackStore::open(dir.path()).unwrap();
+    s.write(id(4), b"four").unwrap();
+    s.set_refs_later(&[("steps/d/pinned".into(), None, id(4))])
+        .unwrap();
+    assert_eq!(s.get_ref("steps/d/pinned").unwrap(), Some(id(4)));
+    s.sync().unwrap();
+    let killed = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), killed.path());
+    let k = PackStore::open(killed.path()).unwrap();
+    assert_eq!(k.get_ref("steps/d/pinned").unwrap(), Some(id(4)));
+    assert_eq!(k.read(&id(4)).unwrap(), b"four");
+}
+
+/// E678: with ref files and the later log, refs moved with `set_refs_later`
+/// are records in the pack, not files: durable at the next sync, durable
+/// ref move or close; a kill before then loses them with the objects they
+/// name. The store's mode wins; a later ref stays a record when moved
+/// durably; compaction keeps them, and so does a move to the ref log,
+/// where each outranks a file of its name.
+#[test]
+fn pack_store_later_log() {
+    use ikam_kernel::backends::PackOptions;
+    let files = PackOptions {
+        lazy_checkpoint: true,
+        filters: true,
+        ref_log: false,
+        later_log: false,
+    };
+    let later = PackOptions { later_log: true, ..files };
+    let dir = tempfile::tempdir().unwrap();
+    // A step ref kept as a file before the later log.
+    let mut s = PackStore::open_with(dir.path(), files).unwrap();
+    s.write(id(9), b"nine").unwrap();
+    s.set_ref("steps/x/pinned", None, id(9)).unwrap();
+    drop(s);
+    let mut s = PackStore::open_with(dir.path(), later).unwrap();
+    assert!(s.later_log() && !s.ref_log());
+    s.write(id(1), b"one").unwrap();
+    s.set_ref("heads/main", None, id(1)).unwrap();
+    s.write(id(2), b"two").unwrap();
+    s.set_refs_later(&[
+        ("steps/a/pinned".into(), None, id(2)),
+        ("steps/x/pinned".into(), Some(id(9)), id(1)),
+    ])
+    .unwrap();
+    assert!(!dir.path().join("refs/steps/a").exists(), "no file, no folder");
+    assert_eq!(s.get_ref("steps/a/pinned").unwrap(), Some(id(2)));
+    assert_eq!(s.get_ref("steps/x/pinned").unwrap(), Some(id(1)), "outranks its file");
+    assert!(matches!(
+        s.set_refs_later(&[("steps/a/pinned".into(), None, id(1))]),
+        Err(Error::RefConflict(_))
+    ));
+    let names = |s: &PackStore| -> Vec<(String, Id)> { s.refs().unwrap() };
+    let want = vec![
+        ("heads/main".to_string(), id(1)),
+        ("steps/a/pinned".to_string(), id(2)),
+        ("steps/x/pinned".to_string(), id(1)),
+    ];
+    assert_eq!(names(&s), want);
+    // A kill now loses them and what they name, never a ref ahead of it.
+    let killed = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), killed.path());
+    {
+        let k = PackStore::open_with(killed.path(), later).unwrap();
+        assert_eq!(k.get_ref("heads/main").unwrap(), Some(id(1)));
+        assert_eq!(k.get_ref("steps/a/pinned").unwrap(), None);
+        assert_eq!(k.get_ref("steps/x/pinned").unwrap(), Some(id(9)), "its file");
+        assert!(!k.has(&id(2)));
+    }
+    // The next sync makes them durable, and the store's mode wins.
+    s.sync().unwrap();
+    let killed = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), killed.path());
+    {
+        let k = PackStore::open_with(killed.path(), files).unwrap();
+        assert!(k.later_log(), "the store's mode wins");
+        assert_eq!(names(&k), want);
+        assert_eq!(k.read(&id(2)).unwrap(), b"two");
+    }
+    // A durable move of a later ref is a record and a sync, at once; so is
+    // a batch with a ref file in it.
+    s.write(id(3), b"three").unwrap();
+    s.set_ref("steps/a/pinned", Some(id(2)), id(3)).unwrap();
+    s.set_refs(&[
+        ("steps/x/pinned".into(), Some(id(1)), id(3)),
+        ("heads/next".into(), None, id(2)),
+    ])
+    .unwrap();
+    assert!(!dir.path().join("refs/steps/a").exists());
+    let killed = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), killed.path());
+    {
+        let k = PackStore::open_with(killed.path(), later).unwrap();
+        assert_eq!(k.get_ref("steps/a/pinned").unwrap(), Some(id(3)));
+        assert_eq!(k.get_ref("steps/x/pinned").unwrap(), Some(id(3)));
+        assert_eq!(k.get_ref("heads/next").unwrap(), Some(id(2)));
+        assert_eq!(k.read(&id(3)).unwrap(), b"three");
+    }
+    assert!(s.later_refs_wait());
+    // Compaction keeps them; without the snapshot, open replays from the
+    // marker.
+    s.compact().unwrap();
+    drop(s);
+    let want = vec![
+        ("heads/main".to_string(), id(1)),
+        ("heads/next".to_string(), id(2)),
+        ("steps/a/pinned".to_string(), id(3)),
+        ("steps/x/pinned".to_string(), id(3)),
+    ];
+    let s = PackStore::open_with(dir.path(), later).unwrap();
+    assert_eq!(names(&s), want);
+    drop(s);
+    std::fs::remove_file(dir.path().join("later.snap")).unwrap();
+    let s = PackStore::open_with(dir.path(), later).unwrap();
+    assert_eq!(names(&s), want);
+    drop(s);
+    // A move to the ref log takes them along, each over its file.
+    let log = PackOptions { ref_log: true, ..later };
+    let s = PackStore::open_with(dir.path(), log).unwrap();
+    assert!(s.ref_log() && !s.later_log());
+    assert_eq!(names(&s), want);
+    drop(s);
+    std::fs::remove_file(dir.path().join("refs.snap")).unwrap();
+    let s = PackStore::open_with(dir.path(), files).unwrap();
+    assert!(s.ref_log());
+    assert_eq!(names(&s), want, "replayed in full");
+}
+
+/// E684: with ref files and no later log, refs moved with
+/// `set_refs_later` wait in memory, where lookups and listings find them,
+/// and are written as files, after what they name, at the next sync,
+/// durable ref move or close, or once `WAITING_REFS` wait. A kill before
+/// then loses them, never a ref ahead of its object.
+#[test]
+fn pack_store_waiting_ref_files() {
+    use ikam_kernel::backends::{PackOptions, WAITING_REFS};
+    let files = PackOptions {
+        lazy_checkpoint: true,
+        filters: true,
+        ref_log: false,
+        later_log: false,
+    };
+    let names = |s: &PackStore| s.refs().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = PackStore::open_with(dir.path(), files).unwrap();
+    assert!(!s.later_log() && s.later_refs_wait());
+    s.write(id(1), b"one").unwrap();
+    s.set_ref("heads/main", None, id(1)).unwrap();
+    s.write(id(4), b"four").unwrap();
+    s.set_refs_later(&[
+        ("steps/d/pinned".into(), None, id(4)),
+        ("steps/e/pinned".into(), None, id(1)),
+    ])
+    .unwrap();
+    assert!(!dir.path().join("refs/steps").exists(), "no file, no folder yet");
+    assert_eq!(s.get_ref("steps/d/pinned").unwrap(), Some(id(4)));
+    let want = vec![
+        ("heads/main".to_string(), id(1)),
+        ("steps/d/pinned".to_string(), id(4)),
+        ("steps/e/pinned".to_string(), id(1)),
+    ];
+    assert_eq!(names(&s), want);
+    assert!(matches!(
+        s.set_refs_later(&[("steps/d/pinned".into(), None, id(1))]),
+        Err(Error::RefConflict(_))
+    ));
+    // A kill now loses them and what they name, never a ref ahead of it.
+    let killed = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), killed.path());
+    {
+        let k = PackStore::open_with(killed.path(), files).unwrap();
+        assert_eq!(k.get_ref("heads/main").unwrap(), Some(id(1)));
+        assert_eq!(k.get_ref("steps/d/pinned").unwrap(), None);
+        assert!(!k.has(&id(4)));
+    }
+    // The next sync writes them as files, after the objects.
+    s.sync().unwrap();
+    assert!(dir.path().join("refs/steps/d/pinned").exists());
+    let killed = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), killed.path());
+    {
+        let k = PackStore::open_with(killed.path(), files).unwrap();
+        assert_eq!(names(&k), want);
+        assert_eq!(k.read(&id(4)).unwrap(), b"four");
+    }
+    // A durable move writes those waiting with it; a durable batch may
+    // move one that waits.
+    s.write(id(5), b"five").unwrap();
+    s.set_refs_later(&[("steps/f/pinned".into(), None, id(5))]).unwrap();
+    s.set_ref("heads/next", None, id(5)).unwrap();
+    assert!(dir.path().join("refs/steps/f/pinned").exists());
+    s.write(id(6), b"six").unwrap();
+    s.set_refs_later(&[("steps/g/pinned".into(), None, id(6))]).unwrap();
+    s.set_refs(&[
+        ("steps/g/pinned".into(), Some(id(6)), id(5)),
+        ("heads/other".into(), None, id(6)),
+    ])
+    .unwrap();
+    let killed = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), killed.path());
+    {
+        let k = PackStore::open_with(killed.path(), files).unwrap();
+        assert_eq!(k.get_ref("steps/f/pinned").unwrap(), Some(id(5)));
+        assert_eq!(k.get_ref("steps/g/pinned").unwrap(), Some(id(5)));
+        assert_eq!(k.get_ref("heads/other").unwrap(), Some(id(6)));
+        assert_eq!(k.read(&id(6)).unwrap(), b"six");
+    }
+    // Close writes them too.
+    s.write(id(7), b"seven").unwrap();
+    s.set_refs_later(&[("steps/h/pinned".into(), None, id(7))]).unwrap();
+    drop(s);
+    let s = PackStore::open_with(dir.path(), files).unwrap();
+    assert_eq!(s.get_ref("steps/h/pinned").unwrap(), Some(id(7)));
+    assert_eq!(s.read(&id(7)).unwrap(), b"seven");
+    drop(s);
+    // So many waiting are written without a sync.
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = PackStore::open_with(dir.path(), files).unwrap();
+    s.write(id(8), b"eight").unwrap();
+    let many: Vec<(String, Option<Id>, Id)> =
+        (0..WAITING_REFS).map(|i| (format!("steps/{i:05}/pinned"), None, id(8))).collect();
+    s.set_refs_later(&many[..WAITING_REFS - 1]).unwrap();
+    assert!(!dir.path().join("refs/steps").exists());
+    s.set_refs_later(&many[WAITING_REFS - 1..]).unwrap();
+    assert!(dir.path().join("refs/steps/00000/pinned").exists());
+    assert_eq!(names(&s).len(), WAITING_REFS);
+    // With none allowed to wait, each call's refs are written at once.
+    s.set_waiting_refs(0);
+    s.write(id(9), b"nine").unwrap();
+    s.set_refs_later(&[("steps/i/pinned".into(), None, id(9))]).unwrap();
+    let killed = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), killed.path());
+    let k = PackStore::open_with(killed.path(), files).unwrap();
+    assert_eq!(k.get_ref("steps/i/pinned").unwrap(), Some(id(9)));
+    assert_eq!(k.read(&id(9)).unwrap(), b"nine");
+}
+
 /// E175: with filters, every stored id is found and no other, through a
 /// lazy checkpoint's filter; a damaged filter is rebuilt, never trusted.
 /// (Sealed packs' filters are tested in the crate, at a smaller scale.)
@@ -525,6 +955,7 @@ fn pack_store_filters() {
         filters: true,
         lazy_checkpoint: true,
         ref_log: true,
+        later_log: false,
     };
     all(&|p| PackStore::open_with(p, f).unwrap());
     all(&|p| PackStore::open_with(p, all_on).unwrap());
@@ -584,6 +1015,7 @@ fn pack_store_compact() {
             ref_log: true,
             lazy_checkpoint: true,
             filters: true,
+            later_log: false,
         },
     ] {
         let dir = tempfile::tempdir().unwrap();

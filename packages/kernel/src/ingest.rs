@@ -66,17 +66,53 @@ impl<S: Store> Repo<S> {
         out
     }
 
+    /// `put_content` of the bytes `write` appends (E674). They are written
+    /// after the blob tag into a buffer this thread keeps between calls and
+    /// hashed where they lie, so a value is encoded once and not copied
+    /// again to be hashed, and a value already stored costs no allocation.
+    pub fn put_content_written(&mut self, write: impl FnOnce(&mut Vec<u8>)) -> Result<Put, Error> {
+        crate::id::with_written(write, |id, bytes| {
+            if self.has_content(&id)? {
+                return Ok(Put { id, form: Form::Existing });
+            }
+            let began = self.begin_memo();
+            let out = self.put_content_id(id, bytes, 0, &[]);
+            self.end_memo(began);
+            out
+        })
+    }
+
     pub(crate) fn put_content_with(
         &mut self,
         bytes: &[u8],
         depth: usize,
         hints: &[Derivation],
     ) -> Result<Put, Error> {
-        let id = Id::of_content(bytes);
+        self.put_content_id(Id::of_content(bytes), bytes, depth, hints)
+    }
+
+    /// `put_content_with` of `bytes`, whose id (`Id::of_content`) the
+    /// caller has just computed from them.
+    fn put_content_id(
+        &mut self,
+        id: Id,
+        bytes: &[u8],
+        depth: usize,
+        hints: &[Derivation],
+    ) -> Result<Put, Error> {
         if self.has_content(&id)? {
             return Ok(Put {
                 id,
                 form: Form::Existing,
+            });
+        }
+        // E680: as it is, and kept out of the write-time indexes (the
+        // slice index and sketches), which cost more than the copy.
+        if self.raw_hot_writes {
+            self.write(id, &[&b"B"[..], bytes].concat())?;
+            return Ok(Put {
+                id,
+                form: Form::Blob,
             });
         }
         let plain = self.encode_plain(bytes);

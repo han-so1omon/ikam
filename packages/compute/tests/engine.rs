@@ -249,6 +249,92 @@ fn planned_programs_match_the_interpreter_bit_for_bit() {
     assert!(plan.set("u", &[1.0]).is_err());
 }
 
+/// Products summed several at a time (E682) keep each dot product's index
+/// order and roundings: the interpreter and a planned program give the
+/// bits of a one-at-a-time sum, with NaN, infinities, signed zeros and
+/// subnormals, for every block of columns and the rows of a last column.
+#[test]
+fn matmul_sums_in_index_order_bit_for_bit() {
+    let special = [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.0,
+        0.0,
+        f64::MIN_POSITIVE / 8.0,
+        -f64::MIN_POSITIVE / 3.0,
+        1e308,
+        -1e308,
+        1.0 / 3.0,
+    ];
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |i: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        if seed.is_multiple_of(11) {
+            special[i % special.len()]
+        } else {
+            (seed >> 11) as f64 / (1u64 << 53) as f64 * 200.0 - 100.0
+        }
+    };
+    for (n, k, m) in [(1, 1, 1), (3, 0, 9), (7, 5, 1), (6, 3, 2), (2, 5, 7), (3, 7, 8), (5, 9, 12), (4, 9, 16), (5, 13, 17), (9, 11, 30), (2, 31, 39)] {
+        let x: Vec<f64> = (0..n * k).map(&mut next).collect();
+        let y: Vec<f64> = (0..k * m).map(&mut next).collect();
+        let mut want = vec![0.0; n * m];
+        for r in 0..n {
+            for c in 0..m {
+                let mut s = 0.0;
+                for i in 0..k {
+                    s += x[r * k + i] * y[i * m + c];
+                }
+                want[r * m + c] = ikam_compute::pinned::canon(s);
+            }
+        }
+        let want = t(&[n, m], &want);
+        let mut g = Graph::new();
+        let (a, b) = (g.input("a"), g.input("b"));
+        let p = g.push(Op::MatMul, &[a, b]);
+        g.outputs = vec![p];
+        let env: Env = [("a".to_string(), t(&[n, k], &x)), ("b".to_string(), t(&[k, m], &y))].into();
+        let got = eval(&g, &env).unwrap();
+        assert!(got[0].bits_eq(&want), "interpreter {n}x{k} by {k}x{m}");
+        let shapes: BTreeMap<String, Vec<usize>> = [("a".to_string(), vec![n, k]), ("b".to_string(), vec![k, m])].into();
+        let mut plan = Plan::new(&g, &shapes).unwrap();
+        plan.set("a", &x).unwrap();
+        plan.set("b", &y).unwrap();
+        plan.run();
+        assert!(plan.output_tensor(0).bits_eq(&want), "plan {n}x{k} by {k}x{m}");
+    }
+}
+
+/// The tiled transpose (E683) moves every element where the plain loop
+/// does, for shapes on, inside and across its 16 by 16 tiles.
+#[test]
+fn transpose_moves_every_element() {
+    for (r, c) in [(1, 1), (1, 37), (37, 1), (3, 17), (16, 16), (17, 16), (31, 33), (48, 5), (128, 128), (0, 4)] {
+        let x: Vec<f64> = (0..r * c).map(|i| i as f64 + 0.5).collect();
+        let mut want = vec![0.0; r * c];
+        for i in 0..r {
+            for j in 0..c {
+                want[j * r + i] = x[i * c + j];
+            }
+        }
+        let want = t(&[c, r], &want);
+        let mut g = Graph::new();
+        let a = g.input("a");
+        let p = g.push(Op::Transpose, &[a]);
+        g.outputs = vec![p];
+        let env: Env = [("a".to_string(), t(&[r, c], &x))].into();
+        assert!(eval(&g, &env).unwrap()[0].bits_eq(&want), "interpreter {r}x{c}");
+        let shapes: BTreeMap<String, Vec<usize>> = [("a".to_string(), vec![r, c])].into();
+        let mut plan = Plan::new(&g, &shapes).unwrap();
+        plan.set("a", &x).unwrap();
+        plan.run();
+        assert!(plan.output_tensor(0).bits_eq(&want), "plan {r}x{c}");
+    }
+}
+
 /// A planar rod of length `len` clamped at the base, `n` segments with
 /// angles `phi`, bending stiffness `ei`, an end moment `m` and a vertical
 /// end load `p`. The clamp sits half a segment before the first segment's

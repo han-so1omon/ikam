@@ -38,6 +38,47 @@ values for the rest. `Keep::Cut` keeps only the outputs and the values on
 a cut between input dependence sets. With `check`, everything is computed
 again and compared with the exact trace.
 
+Records on kernel steps (E670; the default since E671): `steps::eval_steps`
+keeps a stored evaluation's provenance as the kernel's recorded steps
+(E428, E441) instead of the memo's database: one step an op, its function the op's
+encoding and its arguments the inputs' ids, under the step cache's ref
+for the key (platform and salt included); a `Within` node's step names a
+`within-f64` check step, so `Repo::rerun` gives the kernel's own verdict
+and `Repo::lineage` walks a value back to the inputs.
+`steps::eval_graph_steps` records a whole graph as one step, and
+`steps::check_steps_bounded` is `memo::check_bounded` on steps.
+`steps::Records` picks steps (the default) or the memo, from code or from
+a build spec's `compute.records` (`steps` or `memo`),
+`compute.steps.platform`, `compute.steps.salt`, `compute.steps.batch`,
+`compute.steps.plain_writes`, `compute.steps.sync_later`, `compute.steps.check_threads`,
+`compute.steps.check_min_work`, `compute.steps.check_parts`,
+`compute.steps.check_parts_percent`, `compute.steps.check_parts_price`,
+`compute.steps.check_parts_raw`, `compute.steps.raw_values`,
+`compute.steps.op_prices` and `compute.steps.known_bytes` keys. A run's step refs and objects are
+written with one round of syncs (E671, E674), step values skip the
+content planner's search (E672), a repo handle keeps its step lookups
+(E673), each value is hashed where it is encoded (E674), and a whole
+graph's output list is kept by its id, so an exact rerun reads no content
+(E675), and on the pack store's ref log a run's step refs wait for the
+store's next sync, so a crash costs only work done again (E677); on a pack
+store with ref files (`db serve --packs`) step refs are records in its
+packs too, in place of a ref file each (E678); a per-node check runs
+its heavy nodes on more cores, each from the inputs its step recorded
+(E679); a whole graph's first run also files the values at a few cuts,
+stored as they are, so its check runs the graph in parts on more cores
+(E680); and a whole graph's inputs and outputs, once hashed, are kept with
+their ids for the store handle that hashed them, so a value that matches
+one bit for bit is compared, not hashed again (E681). The pinned product
+runs 16, 8 or 4 columns at once, each dot product still summed in index
+order, and the same bits come out about five times faster (E682); step
+values are stored as they are and a per-node check reads the ones it runs
+nodes from without their hash, comparing each with the value it computes;
+a check prices `tanh`, `exp` and the like by what they cost, and a whole
+graph's parts are cut so the costliest is as cheap as it can be (E683).
+On a pack store with ref files alone, step refs wait in memory and are
+written as files at the store's next sync (E684). E671 to E684 measure
+each against the memo.
+
 ```
 cargo test
 cargo run --release --example engine_numbers
@@ -45,4 +86,5 @@ cargo run --release --example e439_paths
 cargo run --release --example float_bounds
 cargo run --release --example e457_incremental
 cargo run --release --example e458_traced
+cargo run --release --example e670_steps
 ```
