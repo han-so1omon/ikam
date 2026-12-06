@@ -13277,3 +13277,44 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   | E667 pareto-keep | a Pareto archive over the suites' metrics as an option beside the keep rule: how many E400, E401 and later candidates are non-dominated | E661 to E663 |
 
 - Run: from `packages/kernel`, `cargo build --release --bin ikam`; `experiments/eval-engine/prepare.sh target/release/ikam`; with Harbor installed (`uv tool install harbor==0.27.0`) and Docker running, `HARBOR_TELEMETRY=0 harbor run -p experiments/eval-engine/ikam-search -a oracle -k 3 -n 1 -o JOBS --job-name oracle -y` (and `-a nop -k 1`); `python3 -I experiments/eval-engine/harbor_times.py JOBS/oracle`; `python3 -I experiments/eval-engine/host_run.py target/release/ikam experiments/eval-engine/ikam-search/environment/corpus WORK 5`.
+
+### E860 mcpfs-survey (what mcpfs and tools like it do, and what `ikam mcp` should take from them)
+
+- Branch / parent: claude/project-thread-q6r8yg / main ea6cdd8
+- Question: the owner asked to "Look into mcpfs and similar". OpenAI released mcpfs on Dec 1, 2026: MCP servers mounted as a read-only filesystem (Linux FUSE, or virtio-fs into a VM), resources and skills as files, tools as Bash commands. Other projects share the name, and many tools show agents files instead of tools, or files over MCP. What does each do, how, and which parts fit ikam's MCP server, I/O bindings and fragment graph?
+- Change: none in the kernel. `docs/research/mcpfs.md` (sources and mapping), `docs/plans/2026-12-06-mcpfs.md` (design, E862 to E868). Read: openai/mcpfs at 48b359f (README and the discovery, naming and budget code); airshelf/mcpfs, jeswin/mcpfs, PyPI `mcp-fs`, AnyEvent-MCP `mcp-fs`; the official filesystem server, mark3labs' server, fs-mcp, chuk-mcp-vfs; Turso AgentFS (spec v0.4), SurrealDB's filesystem view, AGFS, drive9, Airstore, Vercel just-bash and its bash-versus-SQL test, LangChain deepagents backends, mcp2cli, Anthropic's code-execution post; arXiv 2604.13536 (YoloFS), 2410.11843 (LSFS), 2508.00031, 2607.26637, 2512.05470, 2403.16971.
+- Result:
+  - mcpfs fits `ikam mcp` as it is: both protocol eras, skills through `resources/directory/read`, text tool results printed verbatim. Under it, every ikam tool becomes a command and ikam's skills become files, but no project file appears as a file: ikam lists no resources except skills. That is the one gap that matters, and the borrow that closes it is ikam's files at a commit as resources (`ikam://COMMIT/PATH`), which also gives any MCP client plain-file reads at a version.
+  - mcpfs reads the whole catalog at mount time, cuts calls off after 5 s and has no write path; ikam's working tree, explicit `commit`, `expect` and drafts already cover what YoloFS, deepagents and fs-mcp add for staged writes.
+  - Worth taking, each as a spec key off by default: the tree as resources (E862), a tool allow-list and annotations (E864), a call log in the store after AgentFS (E865), graphs and View results as directories after SurrealDB and Airstore (E866), structured tool output (E867).
+  - A third repository named mcpfs offers only a Windows executable download under another project's description; not used.
+- Verdict: **measured** (reading, no change).
+- Planned:
+
+  | id | what | needs |
+  |---|---|---|
+  | E862 tree-resources | `mcp.resources.tree: off \| head`, `mcp.resources.prefix`, `mcp.resources.max`: a commit's files as resources, the `ikam://{rev}/{+path}` template, commit-pinned reads with a long `ttlMs`, `work` with 0; byte-exact against `read` | a build of ikam |
+  | E863 mcpfs-mount | `ikam mcp --skills` under mcpfs over the `cases` fixtures: tools and skills, then E862's files with `cat` and `grep -r`; per-call overhead against direct JSON-RPC; which calls pass mcpfs's 5 s | the owner's yes to build and run mcpfs and ikam here |
+  | E864 tool-allow | `mcp.tools.allow` and tool annotations; `tools/list` bytes against today's | a build of ikam |
+  | E865 call-log | `mcp.log.calls: off \| ref`: each call as a record under `log/mcp/SESSION`; bytes against the commits it explains, time per call | a build of ikam |
+  | E866 graph-dirs | graph nodes and edges, and a View spec's result, as resource directories; E740's `links` graph read back equal | E862 |
+  | E867 structured-output | `mcp.output.structured`: `structuredContent` and `outputSchema` for list, status, history, diff, search; bytes against text | a build of ikam |
+  | E868 vm-mount | a commit served into a QEMU guest through mcpfs-virtiofs, read-only | E862, QEMU, the owner's yes |
+
+### E861 mcpfs-fit (how much of an ikam tree one mcpfs mount could hold)
+
+- Branch / parent: claude/project-thread-q6r8yg / E860
+- Question: mcpfs lists every resource when it mounts and fails the mount past 262,144 projected nodes or a 64 MiB catalog budget. If `ikam mcp` listed a commit's files as resources (E862), how many files would one mount hold, and does a project fit?
+- Hypothesis: one project at one commit fits with room to spare; a store of many projects or versions does not, so E862 lists one commit, or a prefix, and leaves the rest to the template (source: mcpfs `vfs/src/tree.rs`, `vfs/src/catalog_budget.rs` at 48b359f).
+- Change: `packages/kernel/experiments/mcpfs-fit/fit.py` (standard library): mcpfs's node rule ((components + 1) per path, twice on a named mount; matches its own unit test's numbers) and its byte charges (decoded `resources/list` page, entry, path key, tree nodes and child names) applied to a list of paths as `ikam://REV/PATH`. Two sizes are guesses (mcpfs's `Entry` 96 or 160 bytes, `Node` 64 or 128). Nothing is built or run.
+- Result (two runs, identical output):
+
+  | tree | files | mean depth | nodes (share of 262,144) | catalog bytes, low to high guess (share of 64 MiB) | bytes a file | most files a mount holds | binding limit |
+  |---|---|---|---|---|---|---|---|
+  | this repository at main ea6cdd8 | 2,618 | 5.43 | 24,690 (9.4%) | 5.75 to 6.10 MB (8.6 to 9.1%) | 2,195 to 2,331 | 26,180 | nodes |
+  | `tests/fixtures/cases` without PNGs | 815 | 2.14 | 5,003 (1.9%) | 1.69 to 1.80 MB (2.5 to 2.7%) | 2,079 to 2,213 | 30,155 to 31,785 | bytes |
+  | `packages/kernel/fixtures` | 243 | 2.0 | 1,460 (0.6%) | 0.49 to 0.52 MB (0.7 to 0.8%) | 2,010 to 2,139 | 31,347 to 33,291 | bytes |
+
+  With `uri` and `name` only (no `mimeType`, no `size`): 1,694 to 2,015 bytes a file, 35,045 to 39,609 files on the shallow trees, no change on the deep one (nodes bind). Most of a file's charge is mcpfs's allowance for a decoded JSON object (about 1.3 KB for four fields), not the strings. A named (multi-server) mount doubles the nodes: this repository then uses 18.8%.
+- Verdict: **measured** (an estimate from source); H1 of `docs/research/mcpfs.md` supported. A project's tree fits one mount at 1 to 10% of either limit; about 26,000 to 33,000 files is the ceiling for one listing, so E862 defaults `mcp.resources.max` to 20,000 and lists one commit. Dropping `mimeType` and `size` gains at most 18% and loses file sizes before open, so it is not worth it. E863 checks these numbers against a real mount.
+- Run: see `packages/kernel/experiments/mcpfs-fit/README.md`.
