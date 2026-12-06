@@ -1,0 +1,30 @@
+# E831: the narrower smoothing (0.005 of OT's train spread) with the
+# sealed report's κ and constant reference set on the validation rows
+# (E830's decision.calibrate: val), so a gain that only corrects the
+# level's drift does not count. Hourly ETTh1 (CC BY-ND 4.0,
+# github.com/zhouhaoyi/ETDataset), fetched at lock time and checked
+# against its pin; not in this repository.
+apiVersion: ikam/v1
+kind: Load
+spec:
+  use: template:local:etth1.yaml
+  source.etth1.from: file:url:https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTh1.csv#id=4524af285372d6e26c7781753eb729366ea274ad2d77ff3549810dfa90a37eba
+  source.etth1.every: 1
+  hypotheses.lags: 24
+  hypotheses.seasonal: [24]
+  hypotheses.periods: [24]
+  hypotheses.harmonics: 2
+  hypotheses.pairs: all
+  hypotheses.finish: refine
+  hypotheses.max_terms: 6
+  judge.reference_lags: 24
+  split.skip: 49
+  hypotheses.repeats: 3
+  decision.kind: quantile
+  decision.over: 1
+  decision.under: 9
+  decision.loop: decision
+  decision.fit: decision
+  hypotheses.claims: ["analyst: OT: expr: OT@1 + OT@2 + OT@24 + HULL@1"]
+  decision.smooth: 0.005
+  decision.calibrate: val

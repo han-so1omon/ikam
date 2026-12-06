@@ -1,6 +1,6 @@
 # Hypotheses from the graph: propose, infer, judge (E810 and up)
 
-Status: E810 built and measured on claude/project-thread-68gxne, then improved in rounds against bars set beforehand (E815, E820 to E827; results in `docs/experiments/log.md`, where the bars stand at the end of E824) (`ikam_compute::hypo`, the example `e810_hypotheses`, specs in `packages/compute/examples/e810/`). Everything marked planned is not built. Reading: `docs/research/hypotheses.md`.
+Status: E810 built and measured on claude/project-thread-68gxne, then improved in rounds against bars set beforehand (E815, E820 to E827; results in `docs/experiments/log.md`, where the bars stand at the end of E824) (`ikam_compute::hypo`, the example `e810_hypotheses`, specs in `packages/compute/examples/e810/`). Then reframed around decisions (E828 to E831): a hypothesis is judged by the outcome or decision it supports, fitted on the data the graph holds, stored with its decision as one graph. Everything marked planned is not built. Reading: `docs/research/hypotheses.md`.
 
 ## Why
 
@@ -10,6 +10,7 @@ The owner asked:
 - "maybe they are straightforward to express, or maybe they are abstract like a neural network or connectionist system"
 - "It's basically like an inference engine, right?", then "And self improvement", then "And better at inferring and judging"
 - Earlier, for every mechanism of this kind: "These things should be config options not coded into the system", specs in YAML, and "Those self improvement mechanisms should be configurable options using ikam self-configuration".
+- Then, after E827: "May need to refactor how you're thinking about hypotheses". "It would be how well it suits an outcome or decision, which could be fit to a data set we have sensors or historical data over". "And it would be graph-native". "Like how a neural network is essentially a hypothesis over some predicted data". "Keep in mind that ikam can be read and manipulated by an ai system, so that interaction is perhaps more complex".
 
 ## The shape: propose, infer, judge
 
@@ -39,6 +40,35 @@ One target series, a form, and columns built from series in the graph:
 - **net**: a one-layer tanh net over the columns, its width editable.
 
 Stored as a graph object: `hypothesis` (its description in text), `model` (the op graph), `theta`, `score`, one `series/<name>` node per series it reads (that series' content, so the same bytes are shared with the data and with every other hypothesis that reads them), `parent` (the hypothesis it was edited from). Kept champions are commits on `hypotheses/<data>/<target>/<seed>`, one lineage per search: versions with history and lineage, like Petri nets and files.
+
+## Decisions and outcomes (E828)
+
+A hypothesis is for something. Until E828 every hypothesis was judged by its squared error, which is right only when the prediction itself is what is used. Usually a prediction sets a level (stock, reserve, capacity, a headroom) or decides whether to act (an alarm, a check, a call), and what matters is the cost of what is done with it. So each hypothesis now serves a decision, and every judge scores the decision's cost on outcomes the graph holds (sensor readings, history):
+
+| `decision.kind` | action | cost per row | best action |
+|---|---|---|---|
+| `error` (default) | the prediction | squared error | the mean (E810's judge, unchanged) |
+| `quantile` | a level | `under` per unit short, `over` per unit above | the outcome's `under / (under + over)` quantile (the newsvendor; Gneiting 2011) |
+| `alarm` | act or not | `act` to act; `miss` for an event met without acting | act when the event's chance is above `act / miss` (the cost-loss model) |
+
+An alarm's event is its outcome above `decision.level`, a quantile of the outcome's train rows; with `decision.event: rise` the outcome is the target's rise from its last value, so the event keeps its meaning on a series whose level drifts (E829).
+
+How a hypothesis is fitted for its decision is a key too, `decision.fit`:
+
+- `error`: least squares, then κ set on the train rows: a level's offset is the residuals' quantile, an alarm's cutoff the one with the least train cost (predict, then optimize);
+- `decision`: the decision's own loss, smoothed where it has a kink so the Newton-CG solver can use it: the pinball loss for a level (started from least squares), and for an alarm the event's log loss weighted by the costs, whose minimum acts exactly when the event's chance is above `act / miss` (decision-focused learning: Donti, Amos and Kolter 2017; Elmachtoub and Grigas). Under this fit the residual screen ranks candidates against the loss's gradient at the baseline instead of its residual (a score test), and the refine finish uses the same loss with a BIC for it.
+
+And what the loop keeps by, `decision.loop`: `decision` (validation cost, the default) or `error` (squared error, as before E828; the champion's κ is then set on train afterwards). Value is reported as Richardson's relative value against the best constant action on train: 1 for perfect foresight, 0 for no better than the constant, below 0 for worse.
+
+A series whose distribution drifts (ETTh1's oil temperature averages 17.3 °C over the train rows and about 7 °C after them) leaves a κ and a constant set on the train rows wrong by the sealed rows. `decision.calibrate: val` sets both on the validation rows, the latest before the sealed ones, for the sealed report only; the loop, its searches and the corrected p are unchanged (E830).
+
+**Graph-native.** The model, its action and the action's cost are one op graph (`hypo::decision_graph`: inputs `x`, `theta`, `kappa`, outcome `y`, `base`; outputs prediction, action, cost), run by the same evaluator as every other ikam graph. A stored hypothesis (`hypo::put_with`) adds to E810's nodes: `decision` (that graph), `rule` (the decision as text), `kappa`, `by` (who wrote it) and an `outcome` edge to the target's series node, pinned by content id. `hypo::rejudge` recomputes its costs from those nodes alone, so anyone, or any agent, can check a stored verdict, and a later write to a series cannot change the outcomes an existing hypothesis was judged on.
+
+**A learned model is a hypothesis.** The net form is already one (a model graph over columns, fitted to the decision). The same holds for any model graph ikam can run: an embedder or a candle model loaded from the store would be a `form` whose model graph is read rather than built (planned, not built).
+
+**Hypotheses written by people and agents.** `hypotheses.claims` states hypotheses in a spec, `author: target: form: column + column` (for example `analyst: h1: expr: h1@1 + x5@1 + x6@1`). Each is fitted and judged exactly as the loop's champion is, on the same rows, stored with its author in `by` under `claims/<data>/<target>/<seed>/<i>`, and compared with the champion by Diebold-Mariano both ways. An agent that reads ikam (MCP, the mounted filesystem of E860 and up) writes the same text. What it cannot write is the outcome a stored hypothesis is judged on, or the sealed rows. Two things stay open (`docs/research/hypotheses.md`): an agent that acts on its own hypothesis can change the data it is later judged on (performative prediction), and which series an agent may write at all is a permission question, not a statistical one.
+
+**Candidates from the graph's links.** `hypotheses.candidates: linked` restricts the series the loop screens to those the target links to in the graph (loader key `links`, pairs `a b`); `all` (the default) screens every series.
 
 ## Where the series come from
 
@@ -76,9 +106,15 @@ Every setting is a key in the spec (`packages/compute/examples/e810/*.yaml`), ch
 | `judge.wrap` | `test` | where a shifted series wraps: `anywhere` in 10 to 90% of rows, or inside the sealed rows, which surrogate searches never read |
 | `judge.statistic`, `judge.folds` | `val`, 5 | what the corrected p compares: validation skill, or blocked cross-validated skill over train and validation rows (both are reported; E825) |
 | `judge.reference_lags` | 0 | two references on the sealed rows: ridge on every series at lags 1..N, and on the target's own lags 1..N (E824) |
-| `planted.*` | off | generate data with known answers instead of loading; `planted.effect` scales every effect, `planted.season` plants a cycle shared by a target and an unlinked series |
+| `planted.*` | off | generate data with known answers instead of loading; `planted.effect` scales every effect, `planted.season` plants a cycle shared by a target and an unlinked series, `planted.spread` plants h1, whose mean follows x5 and whose spread follows x6 (E828) |
+| `decision.kind` | `error` | what a prediction is for: itself, a `quantile` level (`decision.over`, `decision.under`, 1 and 1), or an `alarm` (`decision.act`, `decision.miss`, 1 and 5; `decision.level` 0.9, a quantile of the outcome's train rows; `decision.event`, `level` or `rise`) (E828, E829) |
+| `decision.fit`, `decision.smooth` | `error`, 0.05 | least squares then κ on train, or the decision's own loss smoothed over a kink of this width, in the target's train spreads (E828; keep it well below the one-step residual, E831) |
+| `decision.loop` | `decision` | what the loop keeps by: decision cost, or squared error with κ set after (E828) |
+| `decision.calibrate` | `train` | the rows on which the sealed report sets κ and the best constant action: `train`, or `val`, the latest before the sealed rows (E830) |
+| `hypotheses.claims` | `[]` | stated hypotheses, `author: target: form: column + column`, judged beside the champion (E828) |
+| `hypotheses.candidates` | `all` | `linked`: only series the target links to in the graph (E828) |
 
-Settings that measured best on planted data (E825): `pairs: all`, `finish: refine`, `statistic: val`, 19 surrogates. On hourly data add the day's calendar columns and the same hour a day earlier to the baseline (E821, E824).
+Settings that measured best on planted data (E825): `pairs: all`, `finish: refine`, `statistic: val`, 19 surrogates. On hourly data add the day's calendar columns and the same hour a day earlier to the baseline (E821, E824). For a decision, fit to it (`decision.fit: decision`, E828), with `decision.smooth` a small fraction of the target's one-step residual (E831); on a series that drifts set κ on the latest rows (`decision.calibrate: val`, E830).
 
 The baseline is the target's own lags. A hypothesis's skill is 1 minus its squared error over the baseline's.
 
@@ -136,3 +172,7 @@ Today the settings are a YAML spec read from a file and locked (the build specs 
 | E825 | the corrected p on cross-validated skill | measured: no gain, more null passes; not adopted |
 | E826 | 39 surrogate searches | measured: one more confirmation at twice the time; not adopted |
 | E827 | planted effects twice as large | measured: a1 and b1 confirmed in 20 of 20, as many as the true model |
+| E828 | hypotheses judged by the decision they support (a level, an alarm), fitted to it, stored with it as one graph; stated claims judged beside the loop's | measured: fitted to a level, the loop found the spread driver in 20 of 20 datasets and confirmed it in 15 (true model 18), squared error in 0; keeping by cost alone added nothing; right claim confirmed 18 of 20, wrong claim at most 1; 360 of 360 stored verdicts re-judged from the graph alone |
+| E829 | E828's decisions on hourly ETTh1 (a level for OT; an alarm on a rise, since OT drifts about 10 °C) | measured: the decision loop confirmed loads in 2 of 3 seeds, but over a weaker baseline of its own; no alarm beat never acting |
+| E830 | κ and the best constant set on the validation rows (`decision.calibrate: val`) | measured: E829's load confirmations vanish (a drift correction); alarms closer to never acting, not past it |
+| E831 | a decision fit's kink smoothed over 0.005 of the target's spread | measured: the smoothing was the gap to least squares; loads then pass both checks in 3 of 3 seeds with κ set on train and in none with κ set on recent rows: on ETTh1 no load adds confirmed value for the level |

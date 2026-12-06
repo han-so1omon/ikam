@@ -91,7 +91,16 @@ drivers, and a sealed test window. Options measured in rounds after
 E810 (E815, E820 to E827): a screen over products of two series, a
 refine finish that sets lags and transforms by train loss and drops
 columns by BIC, calendar columns in the baseline, and two ridge
-references on real data. See `docs/plans/2026-12-06-hypotheses.md`.
+references on real data. Since E828 each hypothesis serves a decision
+named in the spec (the prediction itself, a level with over and under
+costs, or an alarm with act and miss costs), is fitted and judged by
+that decision's cost, and is stored with its model, action and cost as
+one op graph and the outcomes it is judged on pinned, so `hypo::rejudge`
+recomputes its verdict from the graph alone. Stated claims, a person's
+or an agent's, are judged beside the loop's champion. On hourly
+ETTh1, once a level's offset is set on the latest rows before the
+sealed ones (`decision.calibrate: val`), no load adds confirmed value
+(E829 to E831). See `docs/plans/2026-12-06-hypotheses.md`.
 
 ```
 cargo test
@@ -103,4 +112,5 @@ cargo run --release --example e458_traced
 cargo run --release --example e670_steps
 cargo run --release --example e810_hypotheses -- examples/e810/planted-ladder-fixed.yaml
 cargo run --release --example e810_hypotheses -- examples/e810/e825-planted-pairs-refine-cv.yaml
+cargo run --release --example e810_hypotheses -- examples/e810/e828-planted-quantile-decision.yaml
 ```
