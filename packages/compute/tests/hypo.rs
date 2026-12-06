@@ -12,10 +12,18 @@
 //! search keeps to the candidates it is given, and a rise is a change.
 //! Recent rows (E833): under a half-life a fit follows a link that
 //! changed late in its rows, and a level's offset the latest spread.
+//! Stored models (E835): a net of two layers fits what a line cannot, a
+//! model stored in the graph and read back is fitted and judged as a
+//! hypothesis on another dataset's few rows (better than a net fitted on
+//! them alone, and a wrong model is not), a large penalty keeps a tuned
+//! model where it was stored, and a hypothesis using a stored model is
+//! judged again from its graph alone.
 
 use std::collections::BTreeMap;
 
-use ikam_compute::hypo::{Choose, Decide, Decision, Extra, Finish, Fit, Pairs, self, Config, Data, Feature, Form, Fx, Hypothesis, Keep, Propose, Rng};
+use std::sync::Arc;
+
+use ikam_compute::hypo::{Choose, Decide, Decision, Extra, Finish, Fit, Learned, Pairs, self, Config, Data, Feature, Form, Fx, Hypothesis, Keep, Propose, Rng, Scale, Use};
 use ikam_kernel::{MemStore, Object, Repo, Target};
 
 fn gauss(r: &mut Rng) -> f64 {
@@ -35,7 +43,7 @@ fn data(n: usize, k: f64, f: fn(f64) -> f64, seed: u64) -> Data {
 }
 
 fn hyp(form: Form, features: Vec<Feature>) -> Hypothesis {
-    Hypothesis { target: "y".into(), form, features, l2: 0.0 }
+    Hypothesis { target: "y".into(), form, features, l2: 0.0, learned: None }
 }
 
 #[test]
@@ -69,7 +77,7 @@ fn net_fits_what_a_line_cannot() {
     let d = data(1500, 1.0, |v| v * v - 1.0, 3);
     let cols = vec![Feature::new("y", 1, Fx::Id), Feature::new("x", 2, Fx::Id)];
     let mut val = BTreeMap::new();
-    for form in [Form::Expr, Form::Net { hidden: 8 }] {
+    for form in [Form::Expr, Form::Net { hidden: 8, layers: 1 }] {
         let h = hyp(form, cols.clone());
         let (x, y, _) = h.design(&d, 3..1000);
         let theta = hypo::fit(&h, &x, &y, 7, 200).unwrap();
@@ -265,7 +273,7 @@ fn texts_parse_back() {
     for t in ["x@2", "tanh(x@2)", "x@2*z@1", "square(x@1)*y@3"] {
         assert_eq!(Feature::parse(t).map(|f| f.to_string()).as_deref(), Some(t));
     }
-    let h = Hypothesis { l2: 0.01, ..hyp(Form::Net { hidden: 8 }, vec![Feature::new("y", 1, Fx::Id), Feature::parse("x@2*z@1").unwrap()]) };
+    let h = Hypothesis { l2: 0.01, ..hyp(Form::Net { hidden: 8, layers: 1 }, vec![Feature::new("y", 1, Fx::Id), Feature::parse("x@2*z@1").unwrap()]) };
     assert_eq!(Hypothesis::parse(&h.describe()).unwrap().describe(), h.describe());
     for dc in [
         Decide::default(),
@@ -350,4 +358,133 @@ fn recent_rows_weigh_more_under_a_halflife() {
     let (t_all, _) = hypo::fit_decide(&h, &d, 1..2000, &fitd(0.0), 0, 50).unwrap();
     let (t_late, _) = hypo::fit_decide(&h, &d, 1..2000, &fitd(50.0), 0, 50).unwrap();
     assert!(t_late[1] > t_all[1] + 1.0, "{t_all:?} {t_late:?}");
+}
+
+#[test]
+fn deeper_net_fits_what_a_line_cannot() {
+    assert_eq!(Form::parse("net8x2"), Some(Form::Net { hidden: 8, layers: 2 }));
+    assert_eq!(Form::parse("net8"), Some(Form::Net { hidden: 8, layers: 1 }));
+    assert_eq!(Form::parse("stored.tune"), Some(Form::Stored(Use::Tune)));
+    assert_eq!(Form::Net { hidden: 8, layers: 2 }.name(), "net8x2");
+    assert!(Form::parse("net8x0").is_none());
+    let d = data(1500, 1.0, |v| v * v - 1.0, 3);
+    let cols = vec![Feature::new("y", 1, Fx::Id), Feature::new("x", 2, Fx::Id)];
+    let deep = hyp(Form::Net { hidden: 4, layers: 2 }, cols.clone());
+    assert_eq!(deep.params(), 3 * 4 + (16 + 4) + 4 + 1);
+    let mut val = BTreeMap::new();
+    for h in [hyp(Form::Expr, cols), deep] {
+        let (x, y, _) = h.design(&d, 3..1000);
+        let theta = hypo::fit(&h, &x, &y, 7, 200).unwrap();
+        let (x, _, b) = h.design(&d, 1000..1500);
+        let loss = hypo::losses(&d, "y", 1000..1500, &hypo::predict(&h, &theta, &x, &b).unwrap());
+        val.insert(h.form.name(), loss.iter().sum::<f64>() / 500.0);
+    }
+    assert!(val["net4x2"] < 0.5 * val["expr"], "{val:?}");
+}
+
+/// Mean squared error of `h` fitted on `fit` and run on `test`.
+fn fitted_mse(h: &Hypothesis, d: &Data, fit: std::ops::Range<usize>, test: std::ops::Range<usize>) -> (Vec<f64>, f64) {
+    let (x, y, _) = h.design(d, fit);
+    let theta = hypo::fit(h, &x, &y, 7, 200).unwrap();
+    let (x, _, b) = h.design(d, test.clone());
+    let loss = hypo::losses(d, "y", test.clone(), &hypo::predict(h, &theta, &x, &b).unwrap());
+    let n = loss.len() as f64;
+    (theta, loss.iter().sum::<f64>() / n)
+}
+
+#[test]
+fn stored_model_is_a_hypothesis_on_few_rows() {
+    // A net fitted on one dataset's many rows, stored, and read back.
+    let cols = vec![Feature::new("y", 1, Fx::Id), Feature::new("x", 2, Fx::Id)];
+    let src = hyp(Form::Net { hidden: 8, layers: 1 }, cols.clone());
+    let mut repo = Repo::new(MemStore::default());
+    let mut stored = |d: &Data| {
+        let (x, y, _) = src.design(d, 3..1500);
+        let theta = hypo::fit(&src, &x, &y, 7, 200).unwrap();
+        let id = hypo::put(&mut repo, &src, &theta, "", &BTreeMap::new(), None).unwrap();
+        (id, theta)
+    };
+    let (right_id, right_theta) = stored(&data(1500, 1.0, |v| v * v - 1.0, 21));
+    // A wrong model: the same columns, fitted where x does nothing.
+    let (wrong_id, _) = stored(&data(1500, 0.0, |v| v, 23));
+    let right = Arc::new(Learned::get(&repo, &right_id, "right").unwrap());
+    let wrong = Arc::new(Learned::get(&repo, &wrong_id, "wrong").unwrap());
+    assert_eq!((right.theta.clone(), right.hyp.describe()), (right_theta, src.describe()));
+    // Another dataset of the same process, with 97 rows to fit on.
+    let d = data(600, 1.0, |v| v * v - 1.0, 22);
+    let (fit, test) = (3..100, 100..600);
+    let use_ = |m: &Arc<Learned>, u: Use| Hypothesis { learned: Some(m.clone()), ..hyp(Form::Stored(u), cols.clone()) };
+    let (theta, frozen) = fitted_mse(&use_(&right, Use::Frozen), &d, fit.clone(), test.clone());
+    assert!((theta[0] - 1.0).abs() < 0.15 && theta[1].abs() < 0.15, "{theta:?}");
+    let (_, head) = fitted_mse(&use_(&right, Use::Head), &d, fit.clone(), test.clone());
+    let (_, tune) = fitted_mse(&Hypothesis { l2: 1e-3, ..use_(&right, Use::Tune) }, &d, fit.clone(), test.clone());
+    let (_, scratch) = fitted_mse(&src, &d, fit.clone(), test.clone());
+    let (_, line) = fitted_mse(&hyp(Form::Expr, cols.clone()), &d, fit.clone(), test.clone());
+    let (_, bad) = fitted_mse(&use_(&wrong, Use::Frozen), &d, fit.clone(), test.clone());
+    for (name, v) in [("frozen", frozen), ("head", head), ("tune", tune)] {
+        assert!(v < 0.8 * scratch && v < 0.5 * line, "{name} {v} scratch {scratch} line {line}");
+    }
+    eprintln!("frozen {frozen:.4} head {head:.4} tune {tune:.4} scratch {scratch:.4} line {line:.4} wrong {bad:.4}");
+    assert!(bad > 2.0 * frozen, "wrong {bad} frozen {frozen}");
+    // A large penalty keeps a tuned model where it was stored.
+    let pinned = Hypothesis { l2: 1e6, ..use_(&right, Use::Tune) };
+    let (theta, _) = fitted_mse(&pinned, &d, fit.clone(), test.clone());
+    let prior = pinned.prior().unwrap();
+    assert!(theta.iter().zip(&prior).all(|(a, b)| (a - b).abs() < 1e-3), "tuned away from the stored model");
+    // A claim names the model; stored with its decision, it is judged
+    // again from its graph alone, the model read back through it.
+    let models = BTreeMap::from([("right".to_string(), right.clone())]);
+    let (_, c) = Hypothesis::claim_with("agent: y: stored.right.head: x@1", 0.0, &[], &models).unwrap();
+    assert_eq!(c.features.iter().map(|f| f.to_string()).collect::<Vec<_>>(), ["y@1", "x@2", "x@1"]);
+    assert_eq!(c.params(), 1 + 4);
+    let dc = Decide { decision: Decision::Quantile { over: 1.0, under: 9.0 }, fit: Fit::Decision, ..Decide::default() };
+    let (theta, kappa) = hypo::fit_decide(&c, &d, fit.clone(), &dc, 0, 50).unwrap();
+    let want = hypo::costs(&c, &theta, kappa, &d, test.clone(), &dc).unwrap();
+    let mut ids = BTreeMap::new();
+    for (k, v) in &d {
+        ids.insert(k.clone(), repo.put_content(&ikam_compute::Tensor::vector(v.clone()).encode()).unwrap().id);
+    }
+    let g = hypo::put_with(&mut repo, &c, &theta, "", &ids, None, Some(&Extra { decide: &dc, kappa, by: "agent" })).unwrap();
+    let s = hypo::get(&repo, &g).unwrap();
+    assert_eq!(s.hyp.learned.as_ref().map(|m| m.name.as_str()), Some("right"));
+    assert_eq!(s.hyp.describe(), c.describe());
+    assert_eq!(hypo::rejudge(&repo, &g, test).unwrap(), want);
+}
+
+#[test]
+fn stored_model_carries_its_units() {
+    // A net fitted on series standardized one way, kept in the series'
+    // own units, then read in units standardized another way, predicts
+    // the same values in the series' own units.
+    let raw = data(800, 1.0, |v| v * v - 1.0, 31);
+    let scale = |rows: std::ops::Range<usize>| -> Scale {
+        raw.iter()
+            .map(|(k, v)| {
+                let n = rows.len() as f64;
+                let m = v[rows.clone()].iter().sum::<f64>() / n;
+                let s = (v[rows.clone()].iter().map(|x| (x - m).powi(2)).sum::<f64>() / n).sqrt();
+                (k.clone(), (m, s))
+            })
+            .collect()
+    };
+    let std = |s: &Scale| -> Data { raw.iter().map(|(k, v)| (k.clone(), v.iter().map(|x| (x - s[k].0) / s[k].1).collect())).collect() };
+    let (a, b) = (scale(3..800), scale(3..60));
+    let (da, db) = (std(&a), std(&b));
+    let cols = vec![Feature::new("y", 1, Fx::Id), Feature::new("x", 2, Fx::Id)];
+    for form in [Form::Net { hidden: 4, layers: 1 }, Form::System] {
+        let h = hyp(form, cols.clone());
+        let (x, y, _) = h.design(&da, 3..800);
+        let theta = hypo::fit(&h, &x, &y, 7, 100).unwrap();
+        let own = Learned::new("m", &h, &theta, None).in_units(&a, &Scale::new()).unwrap();
+        let there = Arc::new(own.in_units(&Scale::new(), &b).unwrap());
+        let frozen = Hypothesis { learned: Some(there), ..hyp(Form::Stored(Use::Frozen), cols.clone()) };
+        let (xa, _, ba) = h.design(&da, 100..200);
+        let (xb, _, bb) = frozen.design(&db, 100..200);
+        let pa = hypo::predict(&h, &theta, &xa, &ba).unwrap();
+        let pb = hypo::predict(&frozen, &frozen.prior().unwrap(), &xb, &bb).unwrap();
+        let (ya, yb) = (a["y"], b["y"]);
+        for (p, q) in pa.iter().zip(&pb) {
+            assert!((p * ya.1 + ya.0 - (q * yb.1 + yb.0)).abs() < 1e-9, "{form:?} {p} {q}");
+        }
+    }
 }

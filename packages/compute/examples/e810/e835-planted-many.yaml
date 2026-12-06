@@ -1,0 +1,54 @@
+# E835 (many rows): a model kept in ikam, fitted and judged as a hypothesis. Before
+# any search, a net is fitted to each planted target on another draw of
+# the same process (planted-99, 90% of its rows) and stored in the
+# graph; on each of ten other draws, with 60% of the rows to fit
+# on, claims use the stored model as read back from the graph: frozen
+# (a M + b), with a linear head over its columns, or tuned from where it
+# was stored, each penalized toward the stored model. Beside them: the
+# same net fitted on the few rows alone, and a wrong stored model (one
+# fitted to another target) frozen and with a head over the target's
+# own lags. Each claim keeps the penalty, of five, whose fit costs least
+# on the validation rows. The decision is E828's level, 9 per unit
+# short and 1 over, in condition C.
+apiVersion: ikam/v1
+kind: Build
+spec:
+  use: template:local:planted.yaml
+  planted.seeds: 10
+  hypotheses.targets: [a1, b1, c1]
+  judge.wrap: test
+  hypotheses.pairs: all
+  hypotheses.finish: refine
+  split.train: 0.6
+  split.val: 0.2
+  decision.kind: quantile
+  decision.over: 1
+  decision.under: 9
+  decision.loop: decision
+  decision.fit: decision
+  models.train: 0.9
+  claims.l2: [0.0001, 0.001, 0.01, 0.1, 1]
+  models.iters: 200
+  models.fit:
+    - "a1net <- planted-99: a1: net8: a1@1 + a1@2 + x1@2"
+    - "b1net <- planted-99: b1: net8: b1@1 + b1@2 + x2@1 + x3@1"
+    - "c1net <- planted-99: c1: net8: c1@1 + c1@2 + x4@1"
+  hypotheses.claims:
+    - "stored: a1: stored.a1net.frozen:"
+    - "stored: a1: stored.a1net.head:"
+    - "stored: a1: stored.a1net.tune:"
+    - "scratch: a1: net8: a1@1 + a1@2 + x1@2"
+    - "wrong: a1: stored.c1net.frozen:"
+    - "wrong: a1: stored.c1net.head: a1@1 + a1@2"
+    - "stored: b1: stored.b1net.frozen:"
+    - "stored: b1: stored.b1net.head:"
+    - "stored: b1: stored.b1net.tune:"
+    - "scratch: b1: net8: b1@1 + b1@2 + x2@1 + x3@1"
+    - "wrong: b1: stored.a1net.frozen:"
+    - "wrong: b1: stored.a1net.head: b1@1 + b1@2"
+    - "stored: c1: stored.c1net.frozen:"
+    - "stored: c1: stored.c1net.head:"
+    - "stored: c1: stored.c1net.tune:"
+    - "scratch: c1: net8: c1@1 + c1@2 + x4@1"
+    - "wrong: c1: stored.b1net.frozen:"
+    - "wrong: c1: stored.b1net.head: c1@1 + c1@2"
