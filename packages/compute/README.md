@@ -103,7 +103,13 @@ sealed ones (`decision.calibrate: val`), no load adds confirmed value
 (E829 to E831); weighting every fit toward recent rows
 (`decision.halflife`) does part of that recalibration and adds nothing
 to it, and on ETTh2 fitting to the level cuts its cost by a fifth
-(E833). See `docs/plans/2026-12-06-hypotheses.md`.
+(E833). A fitted model can be kept in the graph (`models.fit`,
+`hypo::Learned`, in the raw series' units) and read back as a
+hypothesis's form (`stored.<model>.<frozen|head|tune>`), penalized
+toward the stored model: on few rows it reaches the true model's
+skill where a net fitted from scratch does not, and the judge rejects
+a stored model of the wrong target (E835). See
+`docs/plans/2026-12-06-hypotheses.md`.
 
 ```
 cargo test

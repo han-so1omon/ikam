@@ -1,0 +1,60 @@
+# E835 (many rows): a model kept in ikam, fitted and judged as a hypothesis, on the
+# two ETT transformers (hourly ETTh1 and ETTh2, CC BY-ND 4.0,
+# github.com/zhouhaoyi/ETDataset; fetched at lock time, checked against
+# their pins, not in this repository). Before any search a net is fitted
+# to each transformer's OT on its rows before the sealed ones and kept
+# in the graph in the series' own units; on the other transformer, with
+# 60% of the rows to fit on (about 14 months), claims use it as read
+# back from the graph: frozen, with a linear head, or tuned from where
+# it was stored. Beside them: the same net fitted on those rows alone,
+# a two-layer net, and a linear expression on the same columns. Each
+# claim keeps the penalty, of five, whose fit costs least on the
+# validation rows. The decision is E829's level, 9 per degree short and
+# 1 over, in condition C, every row alike. The loop runs without
+# surrogate searches: the claims are stated before the run, and the
+# loop's champion is only a yardstick here.
+apiVersion: ikam/v1
+kind: Load
+spec:
+  use: template:local:etth1.yaml
+  source.etth1.from: file:url:https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTh1.csv#id=4524af285372d6e26c7781753eb729366ea274ad2d77ff3549810dfa90a37eba
+  source.etth1.every: 1
+  source.etth2.from: file:url:https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTh2.csv#id=22984776f96be0aff05f8a983b845ffa6c11f45375112b1f00db0b4dd0a2c22e
+  source.etth2.as: series-csv
+  source.etth2.skip: [date]
+  source.etth2.at: etth2
+  source.etth2.every: 1
+  judge.surrogates: 0
+  hypotheses.lags: 24
+  hypotheses.seasonal: [24]
+  hypotheses.periods: [24]
+  hypotheses.harmonics: 2
+  hypotheses.pairs: all
+  hypotheses.finish: refine
+  hypotheses.max_terms: 6
+  judge.reference_lags: 24
+  split.skip: 49
+  split.train: 0.6
+  split.val: 0.2
+  hypotheses.repeats: 3
+  decision.kind: quantile
+  decision.over: 1
+  decision.under: 9
+  decision.loop: decision
+  decision.fit: decision
+  decision.smooth: 0.005
+  models.iters: 100
+  claims.l2: [0.0001, 0.001, 0.01, 0.1, 1]
+  models.fit:
+    - "h1net <- etth1: OT: net8: OT@1 + OT@2 + OT@24 + HUFL@1 + MUFL@1"
+    - "h2net <- etth2: OT: net8: OT@1 + OT@2 + OT@24 + HUFL@1 + MUFL@1"
+  hypotheses.claims:
+    - "stored: OT: stored.h1net.frozen:"
+    - "stored: OT: stored.h1net.head:"
+    - "stored: OT: stored.h1net.tune:"
+    - "stored: OT: stored.h2net.frozen:"
+    - "stored: OT: stored.h2net.head:"
+    - "stored: OT: stored.h2net.tune:"
+    - "scratch: OT: net8: OT@1 + OT@2 + OT@24 + HUFL@1 + MUFL@1"
+    - "deep: OT: net8x2: OT@1 + OT@2 + OT@24 + HUFL@1 + MUFL@1"
+    - "linear: OT: expr: OT@1 + OT@2 + OT@24 + HUFL@1 + MUFL@1"
