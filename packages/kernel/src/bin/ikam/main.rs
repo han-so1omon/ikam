@@ -27,6 +27,7 @@ mod graphed;
 mod host;
 mod http;
 mod json;
+mod linked;
 mod live;
 mod mcp;
 mod mcpspec;

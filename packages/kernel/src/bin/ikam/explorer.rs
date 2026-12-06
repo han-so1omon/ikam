@@ -109,7 +109,7 @@ dl.facts dt{color:var(--muted)}dl.facts dd{margin:0;text-align:right;font-varian
 .stat{flex:1 1 200px;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
 .stat .l{font-size:12px;color:var(--muted);margin:0 0 2px}
 .stat .v{font-size:17px;font-weight:620;font-variant-numeric:tabular-nums;line-height:1.3}
-.split{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:20px;align-items:start}
+.split{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:20px;align-items:start}.split.wide{grid-template-columns:minmax(0,1fr)}
 @media(max-width:900px){.split{grid-template-columns:1fr}}
 .tabs{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}
 .view{padding:12px}
@@ -814,10 +814,12 @@ pub fn run(p: &Project, role: Role, name: &str, req: &Request) -> Response {
     let run = gather(&mut l, r, name);
     let project_name = page.title.clone().unwrap_or_else(|| title(p).to_string());
     let tabs: Vec<(String, String)> = r.picture.iter().chain(&r.views).cloned().collect();
+    // E910: the tab of linked views comes after the others.
+    let linked = r.linked.as_ref();
     let chosen: usize = req
         .param("tab")
         .and_then(|t| t.parse().ok())
-        .filter(|t| *t < tabs.len())
+        .filter(|t| *t < tabs.len() + usize::from(linked.is_some()))
         .unwrap_or(0);
     // `frame=N` opens the replay at step N (the last by default).
     let frame: Option<usize> = req.param("frame").and_then(|f| f.parse().ok());
@@ -849,7 +851,38 @@ pub fn run(p: &Project, role: Role, name: &str, req: &Request) -> Response {
             let url = format!("{}?tab={i}", run_url(p, name));
             main += &btn(&url, label, if i == chosen { "on" } else { "" });
         }
+        if let Some((label, _)) = linked {
+            let i = tabs.len();
+            let url = format!("{}?tab={i}", run_url(p, name));
+            main += &btn(&url, label, if i == chosen { "on" } else { "" });
+        }
         main += "</div>";
+    }
+    if let Some((_, views)) = linked.filter(|_| chosen == tabs.len() && l.view_specs) {
+        let views: Vec<(String, String)> = views
+            .iter()
+            .map(|(label, v)| (label.clone(), format!("{}/{v}", run.dir)))
+            .collect();
+        let clauses = match viewspec::clauses_from(&req.query) {
+            Ok(c) => c,
+            Err(e) => {
+                main += &format!("<div class=notice>{}</div>", esc(&e));
+                Vec::new()
+            }
+        };
+        main += &format!(
+            "<div class=\"panel view\">{}</div>",
+            crate::linked::grid(
+                &mut l,
+                &format!("/p/{}/", p.name),
+                &views,
+                &auto(),
+                frame,
+                &clauses,
+                "Drag across a chart to pick a stretch of it, or click a legend entry; the other views show what lies in it.",
+            )
+        );
+    } else if !tabs.is_empty() && l.view_specs {
         let path = format!("{}/{}", run.dir, tabs[chosen].1);
         let drawn = match read_text(&mut l, &path) {
             Some(t) => viewspec::draw(&mut l, &t, &auto(), frame),
@@ -948,7 +981,13 @@ pub fn run(p: &Project, role: Role, name: &str, req: &Request) -> Response {
         "",
     ));
     side += &format!("<div class=btns>{}</div></div>", btns.join(""));
-    body += &format!("<div class=split><div>{main}</div><div>{side}</div></div>");
+    // E910: linked views take the page's width, what made the run under them.
+    let split = if linked.is_some() && chosen == tabs.len() {
+        "\"split wide\""
+    } else {
+        "split"
+    };
+    body += &format!("<div class={split}><div>{main}</div><div>{side}</div></div>");
     shell(
         &format!("{} · {project_name}", run.label),
         &[

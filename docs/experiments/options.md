@@ -475,7 +475,7 @@ is the guide.
 | `compute.steps.op_prices` | `tanh=90 exp=51 ln=42 sin=35 cos=35 sqrt=13` | what an element of an op's output costs a check, in multiply-adds of a product, for the ops dearer than reading and writing it; a per-node check runs a node on a thread of its own and a whole graph's first run plans its parts by these costs; ops not named cost the elements they read or write | as `pinned` arithmetic took against its 128 by 128 product on a 4-core Xeon: `tanh` over 16,384 elements 215 us, the product 306 us; the matrix stage's per-node checks on `MemStore` 1,133 and 1,115 us with these prices, 1,277 and 1,241 us with every op priced by its bytes (30 repetitions, interleaved); its whole-graph checks 770 and 870 us against 780 and 899; the rod and mixed workloads unchanged (E683) |
 | `Repo::step_keep` | 65,536 | memory: each kept lookup holds its ref name and decoded record; 0 keeps none | exact reruns per node 12 to 25x faster than the memo on `MemStore` (E673, E674) |
 
-## The explorer's project pages (E900 to E907)
+## The explorer's project pages (E900 to E907, E910)
 
 `ikam host` shows a project's runs and source only when its config names a Project spec; the spec, kept in the project's own tree, says how. Pictures and views also need `view-specs NAME` (E560).
 
@@ -489,3 +489,6 @@ is the guide.
 | `color.domain` in a View | none: colours by order of appearance | each listed value (or a layer's legend name) keeps its palette colour on every drawing, unlisted values follow; the legend follows the list | one colour per category across a gallery (E905) |
 | the explorer's theme switch | the system's | light or dark kept in the browser (`ikam-theme` in localStorage), set before the page draws | (E904) |
 | `?runs=table` on a project page | cards | one table to compare the runs: verdict, facts, the spec keys that differ between runs | (E907) |
+| `select.NAME.as`, `select.NAME.field` in a View | none | the view writes selection NAME: `interval-x` a drag across a numeric x, `point` a click on a legend entry (the color field's values); its own clause is drawn | (E910) |
+| `filter.NAME.rule`, `.field`, `.data`, `.mode` in a View | none (with a key set: `crossfilter`, every source with the field, `filter`) | the view reads selection NAME: its sources' rows filtered by the clauses its rule takes (crossfilter leaves its own out; intersect; union); `highlight` keeps the rows left out, greyed; the axes keep every row | a brush redraws 2 linked views in 6 to 8 ms, 0.3 ms from the cache (E910) |
+| `runs.linked` in a Project spec | none | a run page tab drawing the named tabs side by side, full width, sharing their selections; selections kept in the page's address | (E910) |

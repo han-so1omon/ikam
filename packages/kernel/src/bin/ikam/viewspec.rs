@@ -104,6 +104,14 @@ const MARKS: &[&str] = &["line", "point", "bar", "area", "table"];
 const SCALE_TYPES: &[&str] = &["quantitative", "nominal", "ordinal"];
 const AGGREGATES: &[&str] = &["none", "sum", "mean", "count", "min", "max"];
 const LOADERS: &[&str] = &["csv", "tsv", "jsonl", "output"];
+/// E910: how a view writes a selection, how it reads one, and what reading
+/// does to rows outside it.
+const SELECT_AS: &[&str] = &["interval-x", "point"];
+const RULES: &[&str] = &["crossfilter", "intersect", "union"];
+const FILTER_MODES: &[&str] = &["filter", "highlight"];
+/// E910: clauses one request may carry, and values one point clause may name.
+const MAX_CLAUSES: usize = 64;
+const MAX_PICKED: usize = 1000;
 
 /// The keys of a `View`. `*` stands for one name; a trailing `*` for the
 /// rest of the key.
@@ -254,6 +262,36 @@ const VIEW_KEYS: &[(&str, T, &str)] = &[
         "replay.over",
         T::Word(&["field", "versions"]),
         "field (default with replay.field) or versions: the data file's commits",
+    ),
+    (
+        "select.*.as",
+        T::Word(SELECT_AS),
+        "E910: how this view writes the selection NAME: interval-x (a drag across a numeric x) or point (a click on a legend entry)",
+    ),
+    (
+        "select.*.field",
+        T::Text,
+        "the field the selection names (default: x.field for interval-x, color.field for point)",
+    ),
+    (
+        "filter.*.rule",
+        T::Word(RULES),
+        "E910: how this view reads selection NAME: crossfilter (every clause but its own, default), intersect (every clause) or union (any clause)",
+    ),
+    (
+        "filter.*.field",
+        T::Text,
+        "this view's field the clauses test (default: the field each clause names)",
+    ),
+    (
+        "filter.*.data",
+        T::Texts,
+        "the sources filtered (default: every source with the field)",
+    ),
+    (
+        "filter.*.mode",
+        T::Word(FILTER_MODES),
+        "filter (default): rows outside the selection leave; highlight: they stay, greyed; the axes stay either way",
     ),
 ];
 
@@ -2156,6 +2194,190 @@ pub struct Drawn {
     /// Each output source's dataflow: (source, stream or batch, segments
     /// folded for this drawing, segments in its log).
     pub flows: Vec<(String, String, usize, usize)>,
+    /// Drawn from more than the tree (a draft, a share, the commits).
+    pub outside: bool,
+}
+
+/// E910: what one view's brush or click chose: a clause of the selection
+/// `selection`, written by the view `client` (its path on the page).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clause {
+    pub selection: String,
+    pub client: String,
+    pub field: String,
+    pub pick: Pick,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pick {
+    /// Numbers from the first to the second, both kept.
+    Range(f64, f64),
+    /// Rows whose value is one of these.
+    Values(Vec<String>),
+}
+
+impl Pick {
+    fn holds(&self, c: &Cell) -> bool {
+        match (self, c) {
+            (Pick::Range(lo, hi), Cell::Num(n)) => lo <= n && n <= hi,
+            (Pick::Range(..), _) => false,
+            (Pick::Values(vs), c) => {
+                let l = c.label();
+                vs.contains(&l)
+            }
+        }
+    }
+}
+
+impl Clause {
+    /// The clause as the page sends it (`sel.SELECTION.CLIENT=` this).
+    pub fn json(&self) -> String {
+        let pick = match &self.pick {
+            Pick::Range(a, b) => ("range", Json::Arr(vec![Json::Num(*a), Json::Num(*b)])),
+            Pick::Values(vs) => (
+                "in",
+                Json::Arr(vs.iter().map(|v| Json::Str(v.clone())).collect()),
+            ),
+        };
+        Json::Obj(vec![
+            ("field".into(), Json::Str(self.field.clone())),
+            (pick.0.into(), pick.1),
+        ])
+        .encode()
+    }
+
+    fn canon(&self) -> String {
+        format!(
+            "{}\t{}\t{}\t{}",
+            self.selection,
+            self.client,
+            self.field,
+            self.json()
+        )
+    }
+}
+
+/// E910: the selections a page holds, sent with each request (the server
+/// keeps none), and which view on the page is being drawn.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Selection {
+    pub client: String,
+    pub clauses: Vec<Clause>,
+}
+
+fn selection_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 64
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// E910: the clauses of a query: each `sel.SELECTION.CLIENT=JSON`, the JSON
+/// `{"field": F, "range": [A, B]}` or `{"field": F, "in": [V, ...]}`.
+/// Other pairs are left alone.
+pub fn clauses_from(query: &str) -> Result<Vec<Clause>, String> {
+    let mut out: Vec<Clause> = Vec::new();
+    for kv in query.split('&') {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        let k = crate::http::decode(k, true);
+        let Some(rest) = k.strip_prefix("sel.") else {
+            continue;
+        };
+        let Some((selection, client)) = rest.split_once('.') else {
+            return Err(format!("{k}: give sel.SELECTION.VIEW"));
+        };
+        if !selection_name(selection) || client.is_empty() || client.len() > 512 {
+            return Err(format!("{k}: not a selection and a view"));
+        }
+        let what = format!("sel.{selection}");
+        let j = json::parse(&crate::http::decode(v, true)).map_err(|e| format!("{what}: {e}"))?;
+        let field = j
+            .get("field")
+            .and_then(|f| f.as_str())
+            .filter(|f| !f.is_empty())
+            .ok_or_else(|| format!("{what}: give a field"))?
+            .to_string();
+        let pick = match (j.get("range"), j.get("in")) {
+            (Some(r), None) => match r.as_arr() {
+                [Json::Num(a), Json::Num(b)] if a.is_finite() && b.is_finite() => {
+                    Pick::Range(a.min(*b), a.max(*b))
+                }
+                _ => return Err(format!("{what}: range is two numbers")),
+            },
+            (None, Some(vs)) => {
+                let vs: Vec<String> = vs
+                    .as_arr()
+                    .iter()
+                    .map(|v| match v {
+                        Json::Str(s) => Some(s.clone()),
+                        Json::Num(n) => Some(plain(*n)),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| format!("{what}: in is a list of values"))?;
+                if vs.is_empty() || vs.len() > MAX_PICKED {
+                    return Err(format!("{what}: in names 1 to {MAX_PICKED} values"));
+                }
+                Pick::Values(vs)
+            }
+            _ => return Err(format!("{what}: give range or in")),
+        };
+        out.retain(|c| !(c.selection == selection && c.client == client));
+        out.push(Clause {
+            selection: selection.to_string(),
+            client: client.to_string(),
+            field,
+            pick,
+        });
+        if out.len() > MAX_CLAUSES {
+            return Err(format!("more than {MAX_CLAUSES} selection clauses"));
+        }
+    }
+    Ok(out)
+}
+
+/// E910: a selection this view writes.
+#[derive(Clone, Debug)]
+struct Select {
+    name: String,
+    how: String,
+    field: String,
+    /// This view's own clause, drawn as its brush or its picked entries.
+    own: Option<Clause>,
+}
+
+/// E910: the names a view's keys give under `prefix` (`select.`, `filter.`).
+fn names_under(e: &BTreeMap<String, Value>, prefix: &str) -> BTreeSet<String> {
+    e.keys()
+        .filter_map(|k| {
+            k.strip_prefix(prefix)?
+                .split_once('.')
+                .map(|(n, _)| n.to_string())
+        })
+        .collect()
+}
+
+/// E910: the selections a View spec reads (`filter.*`) and writes
+/// (`select.*`), for a page to know which views a change reaches.
+pub fn selections_of(text: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    match Spec::parse(text) {
+        Ok(s) if s.kind == SpecKind::View => (
+            names_under(&s.entries, "filter."),
+            names_under(&s.entries, "select."),
+        ),
+        _ => (BTreeSet::new(), BTreeSet::new()),
+    }
+}
+
+/// E910: does this view read `selection` with a rule that takes in its own
+/// clause (intersect or union)?
+pub fn reads_own(text: &str, selection: &str) -> bool {
+    Spec::parse(text).is_ok_and(|s| {
+        s.entries
+            .get(&format!("filter.{selection}.rule"))
+            .and_then(text_of)
+            .is_some_and(|r| r != "crossfilter")
+    })
 }
 
 struct Prepared {
@@ -2174,6 +2396,13 @@ struct Prepared {
     knobs: Vec<Knob>,
     flows: Vec<(String, String, usize, usize)>,
     key: Id,
+    /// E910: each source a highlight filtered, as it was before (drawn
+    /// greyed under the rows kept), and the selections this view writes.
+    context: BTreeMap<String, Table>,
+    selects: Vec<Select>,
+    /// An input was read through a share, a draft or the commits: the
+    /// drawing is not named by the tree alone.
+    outside: bool,
 }
 
 /// `set`: key=value pairs (a page's sliders) laid over the spec's entries.
@@ -2203,6 +2432,7 @@ fn prepare(
     text: &str,
     set: &[(String, String)],
     frame: Option<usize>,
+    sel: &Selection,
 ) -> Result<Prepared, String> {
     let mut spec = Spec::parse(text).map_err(|e| e.to_string())?;
     if spec.kind != SpecKind::View {
@@ -2360,6 +2590,121 @@ fn prepare(
                 .collect();
         }
     }
+    // E910: each selection this view reads, compiled into a filter on its
+    // sources: the clauses its rule takes (crossfilter leaves out the
+    // view's own), every one held (intersect, crossfilter) or any (union),
+    // over the frame's rows; the axes keep every row (`all`).
+    let mut context: BTreeMap<String, Table> = BTreeMap::new();
+    let mut sel_canon = String::new();
+    for n in names_under(&e, "filter.") {
+        let g = |k: &str| e.get(&format!("filter.{n}.{k}"));
+        let rule = g("rule")
+            .and_then(text_of)
+            .unwrap_or_else(|| "crossfilter".into());
+        let highlight = g("mode").and_then(text_of).as_deref() == Some("highlight");
+        let field = g("field").and_then(text_of);
+        let data: Option<Vec<String>> = g("data").map(texts_of);
+        for d in data.iter().flatten() {
+            if !tables.contains_key(d) {
+                return Err(format!("filter.{n}.data: no source {d}"));
+            }
+        }
+        let clauses: Vec<&Clause> = sel
+            .clauses
+            .iter()
+            .filter(|c| c.selection == n && !(rule == "crossfilter" && c.client == sel.client))
+            .collect();
+        if clauses.is_empty() {
+            continue;
+        }
+        writeln!(
+            sel_canon,
+            "filter {n} {rule} {highlight} {field:?} {data:?}"
+        )
+        .unwrap();
+        for c in &clauses {
+            writeln!(sel_canon, "{}", c.canon()).unwrap();
+        }
+        let named = data.is_some() || field.is_some();
+        let targets: Vec<String> = data.unwrap_or_else(|| tables.keys().cloned().collect());
+        let mut any = false;
+        for t in targets {
+            let table = &tables[&t];
+            let mut tests: Vec<(usize, &Clause)> = Vec::new();
+            for c in &clauses {
+                let f = field.as_deref().unwrap_or(&c.field);
+                match table.columns.iter().position(|col| col == f) {
+                    Some(i) => tests.push((i, *c)),
+                    None if named => {
+                        return Err(format!("filter.{n}: source {t} has no field {f}"));
+                    }
+                    None => {}
+                }
+            }
+            if tests.is_empty() {
+                continue;
+            }
+            any = true;
+            if highlight {
+                context.entry(t.clone()).or_insert_with(|| table.clone());
+            }
+            let union = rule == "union";
+            let keep = |row: &Vec<Cell>| {
+                let hit =
+                    |(i, c): &(usize, &Clause)| c.pick.holds(row.get(*i).unwrap_or(&Cell::Empty));
+                if union {
+                    tests.iter().any(hit)
+                } else {
+                    tests.iter().all(hit)
+                }
+            };
+            let mut kept = table.clone();
+            kept.rows.retain(keep);
+            tables.insert(t, kept);
+        }
+        if !any && named {
+            return Err(format!("filter.{n}: no source to filter"));
+        }
+    }
+    let mut selects = Vec::new();
+    for n in names_under(&e, "select.") {
+        let g = |k: &str| e.get(&format!("select.{n}.{k}")).and_then(text_of);
+        let how = g("as").ok_or_else(|| format!("select.{n}: give as: interval-x or point"))?;
+        let main = &layers[0];
+        let field = match how.as_str() {
+            "point" => {
+                let c = main.color.clone().ok_or_else(|| {
+                    format!("select.{n}: point picks the color field's values; give color.field")
+                })?;
+                if let Some(f) = g("field").filter(|f| *f != c) {
+                    return Err(format!(
+                        "select.{n}: point picks the color field's values ({c}), not {f}"
+                    ));
+                }
+                c
+            }
+            _ => g("field")
+                .or_else(|| main.x.clone())
+                .ok_or_else(|| format!("select.{n}: give field"))?,
+        };
+        if main.mark == Mark::Table {
+            return Err(format!("select.{n}: a table writes no selection yet"));
+        }
+        let own = sel
+            .clauses
+            .iter()
+            .find(|c| c.selection == n && c.client == sel.client)
+            .cloned();
+        if let Some(c) = &own {
+            writeln!(sel_canon, "own {}", c.canon()).unwrap();
+        }
+        selects.push(Select {
+            name: n,
+            how,
+            field,
+            own,
+        });
+    }
     let mut knobs = Vec::new();
     let knob_names: BTreeSet<String> = e
         .keys()
@@ -2417,6 +2762,13 @@ fn prepare(
     for (n, id) in &ids {
         writeln!(canon, "{n}={id}").unwrap();
     }
+    if !sel_canon.is_empty() {
+        write!(canon, "E910\n{sel_canon}").unwrap();
+    }
+    // Drawn from more than the tree: a draft, a share, or the commits.
+    let outside = DRAFT.with(|d| d.borrow().is_some())
+        || ids.iter().any(|(n, _)| n.contains("share:"))
+        || over == "versions";
     let num = |k: &str, d: f64| match e.get(k) {
         Some(Value::Num(x)) if *x >= 40.0 && *x <= 8000.0 => *x,
         _ => d,
@@ -2442,6 +2794,9 @@ fn prepare(
             .collect(),
         key: Id::of(canon.as_bytes()),
         spec,
+        context,
+        selects,
+        outside,
     })
 }
 
@@ -2457,7 +2812,20 @@ pub fn draw(
     set: &[(String, String)],
     frame: Option<usize>,
 ) -> Result<Drawn, String> {
-    let p = prepare(live, text, set, frame)?;
+    draw_with(live, text, set, frame, &Selection::default())
+}
+
+/// E910: `draw` with a page's selections, as the view `sel.client` on it:
+/// the clauses its `filter.*` keys read filter its rows, and its own
+/// clauses of the selections it writes are drawn (a brush, picked entries).
+pub fn draw_with(
+    live: &mut Live,
+    text: &str,
+    set: &[(String, String)],
+    frame: Option<usize>,
+    sel: &Selection,
+) -> Result<Drawn, String> {
+    let p = prepare(live, text, set, frame, sel)?;
     let svg = if p.layers[0].mark == Mark::Table {
         table_svg(&p)?
     } else {
@@ -2471,6 +2839,7 @@ pub fn draw(
         frame: p.frame,
         knobs: p.knobs,
         flows: p.flows,
+        outside: p.outside,
     })
 }
 
@@ -2535,6 +2904,7 @@ fn scheme_css(p: &Prepared, slots: &[usize]) -> String {
         ("im", "fill", "m", "color.muted"),
         ("ig", "stroke", "g", "color.grid"),
         ("ia", "stroke", "a", "color.axis"),
+        ("ix", "fill", "x", "color.axis"),
     ] {
         write!(
             rules,
@@ -2600,6 +2970,29 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
             every.extend(series(l, i, t, numeric_x, many)?);
         }
     }
+    // E910: the color value each of the main layer's series is drawn for,
+    // which a point selection picks.
+    let picks: BTreeMap<String, String> = every
+        .iter()
+        .chain(&shown)
+        .filter(|s| s.layer == 0)
+        .filter_map(|s| s.value.clone().map(|v| (s.name.clone(), v)))
+        .collect();
+    let point = p.selects.iter().find(|s| s.how == "point");
+    let picked = |name: &str| -> bool {
+        let Some(Select {
+            own:
+                Some(Clause {
+                    pick: Pick::Values(vs),
+                    ..
+                }),
+            ..
+        }) = point
+        else {
+            return true;
+        };
+        picks.get(name).is_none_or(|v| vs.contains(v))
+    };
     // Series names, in order, for colors and the legend.
     let mut found: Vec<(String, Option<String>)> = Vec::new();
     for s in every.iter().chain(&shown) {
@@ -2789,6 +3182,20 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
             .unwrap();
         }
         for (x, y, n) in &legend_items {
+            // E910: with a point selection, an entry of the main layer is
+            // a toggle; those not picked are dimmed.
+            let pick = point.zip(picks.get(*n));
+            if let Some((sel, v)) = pick {
+                write!(
+                    out,
+                    "<g class=\"ikam-pick\" data-ikam-sel=\"{}\" data-ikam-field=\"{}\" data-ikam-value=\"{}\" style=\"cursor:pointer\"{}>",
+                    esc(&sel.name),
+                    esc(&sel.field),
+                    esc(v),
+                    if picked(n) { "" } else { " opacity=\"0.35\"" }
+                )
+                .unwrap();
+            }
             write!(
                 out,
                 "<rect x=\"{}\" y=\"{}\" width=\"12\" height=\"12\" rx=\"2\" fill=\"{}\"{}/><text x=\"{}\" y=\"{}\" fill=\"{text_c}\"{kt}>{}</text>",
@@ -2801,6 +3208,9 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
                 esc(n)
             )
             .unwrap();
+            if pick.is_some() {
+                out.push_str("</g>");
+            }
         }
     }
     // Grid and axes.
@@ -2905,6 +3315,56 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         d.n("point.size"),
         d.n("bar.gap").clamp(0.0, 0.9),
     );
+    // E910: rows a highlight left out, greyed under the rows it kept.
+    if !p.context.is_empty() {
+        let (kx, ka) = (role(p, "ix"), role(p, "ia"));
+        out.push_str("<g opacity=\"0.45\">");
+        for (i, l) in p.layers.iter().enumerate() {
+            let Some(t) = p.context.get(&l.data) else {
+                continue;
+            };
+            for s in series(l, i, t, numeric_x, many)? {
+                match l.mark {
+                    Mark::Line | Mark::Area => {
+                        if s.pts.is_empty() {
+                            continue;
+                        }
+                        let mut path = String::new();
+                        for (j, (x, y)) in s.pts.iter().enumerate() {
+                            write!(
+                                path,
+                                "{}{},{}",
+                                if j == 0 { "M" } else { "L" },
+                                f(sx(x)),
+                                f(sy(*y))
+                            )
+                            .unwrap();
+                        }
+                        write!(
+                            out,
+                            "<path d=\"{path}\" fill=\"none\" stroke=\"{axis_c}\"{ka} stroke-width=\"{}\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>",
+                            f(lw)
+                        )
+                        .unwrap();
+                    }
+                    Mark::Point | Mark::Bar => {
+                        for (x, y) in &s.pts {
+                            write!(
+                                out,
+                                "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{axis_c}\"{kx}/>",
+                                f(sx(x)),
+                                f(sy(*y)),
+                                f(pr)
+                            )
+                            .unwrap();
+                        }
+                    }
+                    Mark::Table => {}
+                }
+            }
+        }
+        out.push_str("</g>");
+    }
     // Bars of one x share the band, one slot per bar series.
     let bar_series: Vec<&Series> = shown
         .iter()
@@ -2912,10 +3372,15 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         .collect();
     for s in &shown {
         let c = esc(&color_of(&s.name));
-        let (kf, ks) = (
+        let (mut kf, mut ks) = (
             role(p, &format!("f{}", slot_of(&s.name))),
             role(p, &format!("s{}", slot_of(&s.name))),
         );
+        // E910: a series a point selection did not pick is dimmed.
+        if s.layer == 0 && !picked(&s.name) {
+            kf.push_str(" opacity=\"0.25\"");
+            ks.push_str(" opacity=\"0.25\"");
+        }
         match p.layers[s.layer].mark {
             Mark::Line | Mark::Area => {
                 if s.pts.is_empty() {
@@ -2991,7 +3456,61 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
             Mark::Table => {}
         }
     }
-    out.push_str("</g></svg>");
+    out.push_str("</g>");
+    // E910: an interval selection's area over the plot, with the scale a
+    // page needs to turn a drag into data (`data-ikam-px` pixels to
+    // `data-ikam-dx` values), and this view's own brush.
+    for sel in p.selects.iter().filter(|s| s.how == "interval-x") {
+        let Some(a) = &xaxis else {
+            return Err(format!(
+                "select.{}: interval-x needs numbers across (a quantitative x)",
+                sel.name
+            ));
+        };
+        write!(
+            out,
+            "<g class=\"ikam-select\" data-ikam-sel=\"{}\" data-ikam-as=\"interval-x\" data-ikam-field=\"{}\" \
+data-ikam-px=\"{} {}\" data-ikam-dx=\"{} {}\" data-ikam-py=\"{} {}\">",
+            esc(&sel.name),
+            esc(&sel.field),
+            f(left),
+            f(left + pw),
+            plain(a.lo),
+            plain(a.hi),
+            f(top),
+            f(top + ph)
+        )
+        .unwrap();
+        if let Some(Clause {
+            pick: Pick::Range(lo, hi),
+            ..
+        }) = &sel.own
+        {
+            let (x0, x1) = (
+                sx(&X::Num(*lo)).clamp(left, left + pw),
+                sx(&X::Num(*hi)).clamp(left, left + pw),
+            );
+            write!(
+                out,
+                "<rect class=\"ikam-brush\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{text_c}\"{kt} fill-opacity=\"0.08\" stroke=\"{axis_c}\"{ka} stroke-dasharray=\"4 3\"/>",
+                f(x0),
+                f(top),
+                f((x1 - x0).max(1.0)),
+                f(ph)
+            )
+            .unwrap();
+        }
+        write!(
+            out,
+            "<rect class=\"ikam-area\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"transparent\" style=\"cursor:crosshair\"/></g>",
+            f(left),
+            f(top),
+            f(pw),
+            f(ph)
+        )
+        .unwrap();
+    }
+    out.push_str("</svg>");
     Ok(out)
 }
 
@@ -3119,7 +3638,7 @@ pub fn vega_lite(
     set: &[(String, String)],
     frame: Option<usize>,
 ) -> Result<String, String> {
-    let p = prepare(live, text, set, frame)?;
+    let p = prepare(live, text, set, frame, &Selection::default())?;
     if p.layers[0].mark == Mark::Table {
         return Err("a table has no Vega-Lite form; draw it as SVG".into());
     }
@@ -4414,5 +4933,249 @@ mod tests {
         let e = draw(&mut l, &VIEW.replace("mark: line", "mark: pie"), &[], None).unwrap_err();
         assert!(e.contains("pie is not one of"), "{e}");
         assert!(is_view(VIEW.as_bytes()) && !is_view(b"apiVersion: ikam/v1\nkind: Build\n"));
+    }
+
+    /// E910: a page's selections, as the view `client` on it.
+    fn on_page(client: &str, query: &str) -> Selection {
+        Selection {
+            client: client.into(),
+            clauses: clauses_from(query).unwrap(),
+        }
+    }
+
+    /// Every group the drawing opens, it closes.
+    fn svg_parses(svg: &str) -> bool {
+        svg.starts_with("<svg")
+            && svg.ends_with("</svg>")
+            && count(svg, "<g ") + count(svg, "<g>") == count(svg, "</g>")
+    }
+
+    const BRUSH: &str = "  select:\n    along: {as: interval-x}\n";
+
+    fn reading(how: &str) -> String {
+        format!("{VIEW}  filter:\n    along: {{{how}}}\n")
+    }
+
+    /// E910: clauses come from `sel.SELECTION.VIEW=JSON` pairs; a newer
+    /// clause of the same selection and view replaces the older.
+    #[test]
+    fn selection_clauses_parse_from_the_query() {
+        let q = "path=a&sel.along.v%2Fa.yaml=%7B%22field%22%3A%22deflection%22%2C%22range%22%3A%5B3.5%2C1%5D%7D\
+&sel.pick.v/b.yaml={\"field\":\"sample\",\"in\":[\"a\",2]}\
+&sel.along.v/a.yaml={\"field\":\"deflection\",\"range\":[0,2]}&set.style.scheme=auto";
+        let c = clauses_from(q).unwrap();
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert_eq!(
+            (c[0].selection.as_str(), c[0].client.as_str(), &c[0].pick),
+            (
+                "pick",
+                "v/b.yaml",
+                &Pick::Values(vec!["a".into(), "2".into()])
+            )
+        );
+        assert_eq!(
+            (c[1].selection.as_str(), c[1].client.as_str(), &c[1].pick),
+            ("along", "v/a.yaml", &Pick::Range(0.0, 2.0))
+        );
+        // A range is kept low to high, and the JSON goes back as it came.
+        let r = clauses_from("sel.along.v={\"field\":\"x\",\"range\":[3.5,1]}").unwrap();
+        assert_eq!(r[0].pick, Pick::Range(1.0, 3.5));
+        assert_eq!(
+            clauses_from(&format!("sel.along.v={}", r[0].json())).unwrap(),
+            r
+        );
+        for (bad, why) in [
+            (
+                "sel.along={\"field\":\"x\",\"range\":[1,2]}",
+                "sel.SELECTION.VIEW",
+            ),
+            (
+                "sel.a%20b.v={\"field\":\"x\",\"range\":[1,2]}",
+                "not a selection",
+            ),
+            ("sel.along.v={\"field\":\"x\",\"range\":[1]}", "two numbers"),
+            ("sel.along.v={\"field\":\"x\"}", "range or in"),
+            ("sel.along.v={\"range\":[1,2]}", "give a field"),
+            ("sel.along.v={\"field\":\"x\",\"in\":[]}", "1 to"),
+            (
+                "sel.along.v={\"field\":\"x\",\"in\":[null]}",
+                "list of values",
+            ),
+            ("sel.along.v=not json", "sel.along"),
+        ] {
+            let e = clauses_from(bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        let many: Vec<String> = (0..=MAX_CLAUSES)
+            .map(|i| format!("sel.along.v{i}={{\"field\":\"x\",\"range\":[1,2]}}"))
+            .collect();
+        assert!(
+            clauses_from(&many.join("&"))
+                .unwrap_err()
+                .contains("more than")
+        );
+    }
+
+    /// E910: a view that reads a selection is drawn with only the rows its
+    /// clauses hold; the view that wrote one draws its scale and its brush;
+    /// a view that names no selection is drawn as before, to the byte.
+    #[test]
+    fn a_brush_filters_the_views_that_read_it() {
+        let mut l = live("linked", &[("data/curves.tsv", CURVES)]);
+        let q = "sel.along.v/w.yaml={\"field\":\"deflection\",\"range\":[1,3.5]}";
+        let reader = reading("rule: crossfilter");
+        let plain = draw(&mut l, &reader, &[], None).unwrap();
+        assert_eq!(points(&plain.svg), vec![4, 4]);
+        let d = draw_with(&mut l, &reader, &[], None, &on_page("v/r.yaml", q)).unwrap();
+        assert_eq!(points(&d.svg), vec![2, 2]);
+        assert_ne!(d.key, plain.key);
+        let same = draw_with(&mut l, &reader, &[], None, &Selection::default()).unwrap();
+        assert_eq!((same.svg, same.key), (plain.svg.clone(), plain.key));
+        // A clause of a selection it does not read changes nothing.
+        let other = "sel.other.v/w.yaml={\"field\":\"deflection\",\"range\":[1,3.5]}";
+        let d = draw_with(&mut l, &reader, &[], None, &on_page("v/r.yaml", other)).unwrap();
+        assert_eq!(d.key, plain.key);
+        let none = draw(&mut l, VIEW, &[], None).unwrap();
+        let with = draw_with(&mut l, VIEW, &[], None, &on_page("v/x.yaml", q)).unwrap();
+        assert_eq!((none.svg, none.key), (with.svg, with.key));
+        assert!(
+            !plain.svg.contains("ikam-"),
+            "no selection markup when none is named"
+        );
+
+        // The writer: its area, with the scale a page turns a drag into
+        // data with, and its own brush; another view's is not drawn on it.
+        let writer = format!("{VIEW}{BRUSH}");
+        let w = draw_with(&mut l, &writer, &[], None, &on_page("v/w.yaml", q)).unwrap();
+        assert_eq!(count(&w.svg, "class=\"ikam-select\""), 1);
+        assert!(
+            w.svg.contains(
+                "data-ikam-sel=\"along\" data-ikam-as=\"interval-x\" data-ikam-field=\"deflection\""
+            ),
+            "{}",
+            w.svg
+        );
+        assert!(w.svg.contains("data-ikam-dx=\"0 "), "the x axis' own range");
+        assert_eq!(count(&w.svg, "class=\"ikam-brush\""), 1);
+        assert_eq!(count(&w.svg, "class=\"ikam-area\""), 1);
+        assert_eq!(points(&w.svg), vec![4, 4]);
+        let o = draw_with(&mut l, &writer, &[], None, &on_page("v/o.yaml", q)).unwrap();
+        assert_eq!(count(&o.svg, "ikam-brush"), 0);
+        assert!(svg_parses(&w.svg));
+
+        // Crossfilter leaves the writer's own clause out; intersect and
+        // union take it in.
+        let both = format!("{writer}  filter:\n    along: {{rule: crossfilter}}\n");
+        let d = draw_with(&mut l, &both, &[], None, &on_page("v/w.yaml", q)).unwrap();
+        assert_eq!(points(&d.svg), vec![4, 4]);
+        let inter = both.replace("crossfilter", "intersect");
+        let d = draw_with(&mut l, &inter, &[], None, &on_page("v/w.yaml", q)).unwrap();
+        assert_eq!(points(&d.svg), vec![2, 2]);
+        assert!(!reads_own(&both, "along") && reads_own(&inter, "along"));
+        let along = BTreeSet::from(["along".to_string()]);
+        assert_eq!(selections_of(&both), (along.clone(), along.clone()));
+        assert_eq!(selections_of(VIEW), (BTreeSet::new(), BTreeSet::new()));
+
+        // Union: rows any clause holds; intersect: rows every clause holds.
+        let two = "sel.along.v/a.yaml={\"field\":\"deflection\",\"range\":[0,0.5]}\
+&sel.along.v/b.yaml={\"field\":\"deflection\",\"range\":[4,5]}";
+        let u = draw_with(
+            &mut l,
+            &reading("rule: union"),
+            &[],
+            None,
+            &on_page("v/r.yaml", two),
+        )
+        .unwrap();
+        assert_eq!(points(&u.svg), vec![2, 2]);
+        let i = draw_with(
+            &mut l,
+            &reading("rule: intersect"),
+            &[],
+            None,
+            &on_page("v/r.yaml", two),
+        );
+        assert_eq!(points(&i.unwrap().svg), Vec::<usize>::new());
+    }
+
+    /// E910: a highlight keeps every row in view, the ones its clauses do
+    /// not hold greyed under the ones they do.
+    #[test]
+    fn a_highlight_greys_the_rows_left_out() {
+        let mut l = live("highlight", &[("data/curves.tsv", CURVES)]);
+        let q = "sel.along.v/w.yaml={\"field\":\"deflection\",\"range\":[1,3.5]}";
+        let h = reading("mode: highlight, data: [run]");
+        let d = draw_with(&mut l, &h, &[], None, &on_page("v/r.yaml", q)).unwrap();
+        assert_eq!(
+            points(&d.svg),
+            vec![4, 4, 2, 2],
+            "the context first, then the kept rows"
+        );
+        assert_eq!(count(&d.svg, "<g opacity=\"0.45\">"), 1);
+        assert!(svg_parses(&d.svg));
+        let plain = draw(&mut l, &h, &[], None).unwrap();
+        assert_eq!(count(&plain.svg, "<g opacity=\"0.45\">"), 0);
+        // Named sources and fields are checked.
+        let e = draw_with(
+            &mut l,
+            &reading("data: [nope]"),
+            &[],
+            None,
+            &on_page("v/r.yaml", q),
+        )
+        .unwrap_err();
+        assert!(e.contains("no source nope"), "{e}");
+        let e = draw_with(
+            &mut l,
+            &reading("field: nope"),
+            &[],
+            None,
+            &on_page("v/r.yaml", q),
+        )
+        .unwrap_err();
+        assert!(e.contains("has no field nope"), "{e}");
+        let e = draw(&mut l, &reading("mode: fade"), &[], None).unwrap_err();
+        assert!(e.contains("filter.along.mode"), "{e}");
+    }
+
+    /// E910: a point selection makes the legend's entries toggles; a pick
+    /// dims the series it leaves out, and filters the views that read it.
+    #[test]
+    fn a_legend_pick_dims_and_filters() {
+        let mut l = live("pick", &[("data/curves.tsv", CURVES)]);
+        let picker = format!("{VIEW}  select:\n    which: {{as: point}}\n");
+        let d = draw(&mut l, &picker, &[], None).unwrap();
+        assert_eq!(count(&d.svg, "class=\"ikam-pick\""), 2);
+        assert!(
+            d.svg.contains(
+                "data-ikam-sel=\"which\" data-ikam-field=\"sample\" data-ikam-value=\"a\""
+            )
+        );
+        assert_eq!(count(&d.svg, "opacity=\"0.25\""), 0);
+        let q = "sel.which.v/p.yaml={\"field\":\"sample\",\"in\":[\"a\"]}";
+        let d = draw_with(&mut l, &picker, &[], None, &on_page("v/p.yaml", q)).unwrap();
+        assert_eq!(count(&d.svg, "opacity=\"0.35\""), 1, "the entry not picked");
+        assert!(
+            count(&d.svg, "opacity=\"0.25\"") >= 1,
+            "the series not picked"
+        );
+        assert_eq!(points(&d.svg), vec![4, 4]);
+        let reader = format!("{VIEW}  filter:\n    which: {{rule: crossfilter}}\n");
+        let r = draw_with(&mut l, &reader, &[], None, &on_page("v/r.yaml", q)).unwrap();
+        assert_eq!(points(&r.svg), vec![4]);
+        // A point picks the color field's values.
+        let no_color = picker.replace("  color: {field: sample}\n", "");
+        let e = draw(&mut l, &no_color, &[], None).unwrap_err();
+        assert!(e.contains("give color.field"), "{e}");
+        let e = draw(
+            &mut l,
+            &picker.replace("as: point", "as: point, field: load"),
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert!(e.contains("not load"), "{e}");
+        let e = draw(&mut l, &picker.replace("as: point", "as: lasso"), &[], None).unwrap_err();
+        assert!(e.contains("select.which.as"), "{e}");
     }
 }

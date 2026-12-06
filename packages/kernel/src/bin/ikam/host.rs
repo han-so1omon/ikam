@@ -1607,6 +1607,25 @@ impl Host {
                     _ => return Ok(None),
                 }
             }
+            // E910: the views a page of linked views draws, each by its path.
+            ("GET" | "HEAD", "/views" | "/linked") => {
+                let mut l = p.live.lock().unwrap();
+                if !l.view_specs {
+                    return Ok(None);
+                }
+                let mut texts = Vec::new();
+                for path in req.params("path").iter().take(crate::linked::MAX_VIEWS) {
+                    if let Ok(Some((Kind::File, id))) = l.stat(&live::norm(path))
+                        && let Some(t) = l
+                            .read(&id)
+                            .ok()
+                            .and_then(|b| String::from_utf8(b.to_vec()).ok())
+                    {
+                        texts.push(t);
+                    }
+                }
+                texts
+            }
             ("POST", "/api/view") => {
                 if !p.live.lock().unwrap().view_specs {
                     return Ok(None);
@@ -3758,6 +3777,188 @@ mod tests {
         assert_eq!(h.body_limit("explorer.example", "/p/a/dav/x"), None);
         assert_eq!(h.body_limit("explorer.example", "/"), Some(0));
         assert_eq!(h.body_limit("c.example-host", "/dav/x"), Some(1024));
+        done(dirs);
+    }
+
+    #[test]
+    fn a_run_page_links_its_views_and_redraws_only_those_a_brush_reaches() {
+        // E910 (off unless a view names a selection): `runs.linked` draws
+        // tabs side by side; a drag on one asks `views` for the others.
+        let (h, dirs) = host_with(
+            "linkedviews",
+            "explorer explorer.example\nview-specs a\nproject-page a\n",
+        );
+        let ex = "explorer.example";
+        let ar = Some(("a-reader", "pw"));
+        let text = |r: Response| {
+            let kind = r
+                .headers
+                .iter()
+                .find(|(k, _)| k == "Content-Type")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            (
+                r.status,
+                kind,
+                String::from_utf8_lossy(&r.body).into_owned(),
+            )
+        };
+        let get = |path: &str| text(h.handle(req("GET", ex, ar, path, b"")));
+        let page = "apiVersion: ikam/v1\nkind: Project\nspec:\n  runs:\n    from: runs\n    \
+             picture: Shape=views/shape.yaml\n    views: [Numbers=views/numbers.yaml, Plain=views/plain.yaml]\n    \
+             linked: [Together=Shape, Numbers, Plain]\n";
+        let view = |extra: &str| {
+            format!(
+                "apiVersion: ikam/v1\nkind: View\nspec:\n  title: Shape\n  source:\n    s:\n      \
+                 from: file:runs/one/data/shape.tsv\n  mark: line\n  x: {{field: x}}\n  \
+                 y: {{field: y}}\n{extra}"
+            )
+        };
+        let shape = b"step\tx\ty\n1\t0\t0\n2\t1\t1\n3\t2\t1\n4\t3\t0\n";
+        let shape_view = view("  select:\n    along: {as: interval-x}\n");
+        let numbers_view = view("  filter:\n    along: {mode: highlight}\n");
+        let plain_view = view("");
+        put_files(
+            &h,
+            "a",
+            &[
+                ("project.yaml", page.as_bytes()),
+                ("runs/one/data/shape.tsv", shape),
+                ("runs/one/views/shape.yaml", shape_view.as_bytes()),
+                ("runs/one/views/numbers.yaml", numbers_view.as_bytes()),
+                ("runs/one/views/plain.yaml", plain_view.as_bytes()),
+            ],
+        );
+        let (st, _, one) = get("/projects/a/runs/one");
+        assert_eq!(st, 200, "{one}");
+        assert!(
+            one.contains("<a class=\"btn \" href=\"/projects/a/runs/one?tab=3\">Together</a>"),
+            "{one}"
+        );
+        let (st, _, tab) = get("/projects/a/runs/one?tab=3");
+        assert_eq!(st, 200, "{tab}");
+        assert!(
+            tab.contains("class=linked") && tab.contains("const LINK="),
+            "{tab}"
+        );
+        for (i, v) in ["shape", "numbers", "plain"].iter().enumerate() {
+            assert!(
+                tab.contains(&format!("id=lv-{i} data-path=\"runs/one/views/{v}.yaml\"")),
+                "{v}"
+            );
+        }
+        assert!(tab.contains("\"base\":\"/p/a/\""), "{tab}");
+        assert_eq!(tab.matches("class=\"ikam-select\"").count(), 1);
+        assert!(tab.contains("id=lclear disabled"));
+        // The page's selections come from its address, and are drawn.
+        let clause = "sel.along.runs%2Fone%2Fviews%2Fshape.yaml=%7B%22field%22%3A%22x%22%2C%22range%22%3A%5B0.5%2C2.5%5D%7D";
+        let (st, _, brushed) = get(&format!("/projects/a/runs/one?tab=3&{clause}"));
+        assert_eq!(st, 200);
+        assert_eq!(brushed.matches("class=\"ikam-brush\"").count(), 1);
+        assert_eq!(
+            brushed.matches("<g opacity=\"0.45\">").count(),
+            1,
+            "numbers greys"
+        );
+        assert!(!brushed.contains("id=lclear disabled"));
+        // The brush asks for the views it reaches: numbers reads `along`;
+        // shape wrote it and plain names no selection.
+        let paths = "path=runs/one/views/shape.yaml&path=runs/one/views/numbers.yaml&path=runs/one/views/plain.yaml";
+        let ask = format!(
+            "/p/a/views?{paths}&set.style.scheme=auto&{clause}&changed=along&by=runs/one/views/shape.yaml"
+        );
+        let counts = |body: &str| {
+            let done = body
+                .split("event: ikam-done\ndata: ")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{body}"));
+            let j = crate::json::parse(done.trim()).unwrap();
+            let n = |k: &str| match j.get(k) {
+                Some(crate::json::Json::Num(n)) => *n as usize,
+                other => panic!("{k}: {other:?}"),
+            };
+            (n("drawn"), n("cached"), n("skipped"))
+        };
+        let (st, kind, first) = get(&ask);
+        assert_eq!(st, 200, "{first}");
+        assert!(kind.starts_with("text/event-stream"), "{kind}");
+        assert!(
+            first.contains(
+                "event: datastar-patch-elements\ndata: selector #lv-1\ndata: mode inner\n"
+            )
+        );
+        assert!(!first.contains("#lv-0") && !first.contains("#lv-2"));
+        assert!(first.contains("data: elements <svg"), "{first}");
+        let (drawn, cached, skipped) = counts(&first);
+        assert_eq!((drawn + cached, skipped), (1, 2));
+        // The same brush again is taken from the cache, the same drawing.
+        let (_, _, again) = get(&ask);
+        assert_eq!(counts(&again), (0, 1, 2));
+        let patch = |b: &str| b.split("event: ikam-done").next().unwrap().to_string();
+        assert_eq!(patch(&first), patch(&again));
+        // As a cold draw of the view with the page's clauses.
+        {
+            let mut l = h.projects["a"].live.lock().unwrap();
+            let sel = viewspec::Selection {
+                client: "runs/one/views/numbers.yaml".into(),
+                clauses: viewspec::clauses_from(clause).unwrap(),
+            };
+            let auto = [("style.scheme".to_string(), "auto".to_string())];
+            let cold = viewspec::draw_with(&mut l, &numbers_view, &auto, None, &sel).unwrap();
+            assert!(patch(&first).contains(&cold.svg.replace('\n', "\ndata: elements ")));
+        }
+        // Without a change named, every view; with own=1, its writer too.
+        let (_, _, all) = get(&format!(
+            "/p/a/views?{paths}&set.style.scheme=auto&{clause}"
+        ));
+        assert!(all.contains("#lv-0") && all.contains("#lv-1") && all.contains("#lv-2"));
+        assert_eq!(counts(&all).2, 0);
+        let (_, _, own) = get(&format!("{ask}&own=1"));
+        assert!(own.contains("#lv-0") && own.contains("#lv-1") && !own.contains("#lv-2"));
+        // A clause that cannot be read, or no views, is refused.
+        assert_eq!(
+            get("/p/a/views?path=runs/one/views/shape.yaml&sel.along.x={").0,
+            422
+        );
+        assert_eq!(get("/p/a/views").0, 422);
+        let many: Vec<String> = (0..=crate::linked::MAX_VIEWS)
+            .map(|_| "path=runs/one/views/plain.yaml".to_string())
+            .collect();
+        assert_eq!(get(&format!("/p/a/views?{}", many.join("&"))).0, 422);
+        // A missing view says so in its place; the others are drawn.
+        let (st, _, gone) =
+            get("/p/a/views?path=runs/one/views/nope.yaml&path=runs/one/views/plain.yaml");
+        assert_eq!(st, 200);
+        assert!(
+            gone.contains("selector #lv-0") && gone.contains("no file runs/one/views/nope.yaml")
+        );
+        // The project's own page of linked views.
+        let (st, _, lp) = get(&format!("/p/a/linked?{paths}&{clause}"));
+        assert_eq!(st, 200, "{lp}");
+        assert!(lp.contains("class=linked") && lp.contains("\"base\":\"\""));
+        // A linked tab must name tabs the run has.
+        put_files(
+            &h,
+            "a",
+            &[(
+                "project.yaml",
+                page.replace("Numbers, Plain]", "Numbers, Nope]").as_bytes(),
+            )],
+        );
+        let (_, _, broken) = get("/projects/a");
+        assert!(
+            broken.contains("runs.linked: no tab \\\"Nope\\\"")
+                || broken.contains("runs.linked: no tab &quot;Nope&quot;"),
+            "{broken}"
+        );
+        done(dirs);
+        // Views off: no `views`.
+        let (h, dirs) = host_with(
+            "linkedviews-off",
+            "explorer explorer.example\nproject-page a\n",
+        );
+        let r = h.handle(req("GET", ex, ar, "/p/a/views?path=x.yaml", b""));
+        assert_eq!(r.status, 404);
         done(dirs);
     }
 
