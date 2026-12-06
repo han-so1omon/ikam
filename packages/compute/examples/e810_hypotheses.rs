@@ -24,13 +24,23 @@
 //! rows (a list: the validation rows pick one), and with κ set on train
 //! each run also reports the sealed costs with κ set on the validation
 //! rows (`val_cal`), since the search does not depend on it.
+//!
+//! E835: `models.fit` fits models before any search, each on the rows
+//! of a named dataset before its sealed ones, and stores them in the
+//! graph; a claim then uses one, read back from the store, as its form
+//! (`stored.<model>.<frozen|head|tune>`), so a model kept in ikam is
+//! fitted and judged as a hypothesis like any other. A claim on a model
+//! fitted on the dataset being run is skipped (it would not be a
+//! transfer). `hypotheses.net.layers` gives the loop's nets more than
+//! one layer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use ikam_compute::Tensor;
-use ikam_compute::hypo::{self, Choose, Config, Data, Decide, Decision, Feature, Finish, Fit, Form, Found, Fx, Hypothesis, Keep, Pairs, Propose, Rng};
+use ikam_compute::hypo::{self, Choose, Config, Data, Decide, Decision, Feature, Finish, Fit, Form, Found, Fx, Hypothesis, Keep, Learned, Pairs, Propose, Rng, Scale};
 use ikam_kernel::spec::{self, Fetch, Key, Loader, Origin, Source, Ty, Value};
 use ikam_kernel::{Arg, Edge, Error, Id, Kind, MemStore, Node, Object, Repo, Store, Target, TreeEntry, node_key};
 
@@ -44,6 +54,10 @@ const fn key828(name: &'static str, ty: Ty, default: &'static str, doc: &'static
 
 const fn key833(name: &'static str, ty: Ty, default: &'static str, doc: &'static str) -> Key {
     Key { name, ty, default, doc, since: "E833" }
+}
+
+const fn key835(name: &'static str, ty: Ty, default: &'static str, doc: &'static str) -> Key {
+    Key { name, ty, default, doc, since: "E835" }
 }
 
 const FORMS: &[&str] = &["expr", "system", "net"];
@@ -121,6 +135,21 @@ const KEYS: &[Key] = &[
     key828("decision.smooth", Ty::Float, "0.05", "width of the smoothing of a decision fit's kink, in train spreads"),
     key833("decision.halflife", Ty::List(&Ty::Float), "[0]", "half-life in rows weighting every fit, and κ set on the train rows, toward the latest train rows (0: every row alike; κ set again on the validation rows weights them alike); with more than one, the one whose baseline costs least on the validation rows"),
     key828("hypotheses.claims", Ty::List(&Ty::Str), "[]", "stated hypotheses, 'author: target: form: column + column', each fitted and judged beside the loop's champion for its target"),
+    key835("hypotheses.net.layers", Ty::Int, "1", "tanh layers in a net the loop starts"),
+    key835(
+        "models.fit",
+        Ty::List(&Ty::Str),
+        "[]",
+        "models fitted by least squares and stored in the graph before any search, 'name <- dataset: target: form: column + column' (a dataset of the spec, or planted-N), each then usable by a claim as stored.<name>.<frozen|head|tune>",
+    ),
+    key835("models.train", Ty::Float, "0", "share of a model's dataset's rows it is fitted on (0: split.train plus split.val, every row before the sealed ones)"),
+    key835("models.iters", Ty::Int, "100", "Newton-CG steps for a model's fit, when it is a net"),
+    key835(
+        "claims.l2",
+        Ty::List(&Ty::Float),
+        "[]",
+        "penalties tried for each claim, the one whose fit costs least on the validation rows kept (for a stored model it pulls toward the model as stored); [] is hypotheses.l2",
+    ),
     key828("hypotheses.candidates", Ty::Word(&["all", "linked"]), "all", "series the loop may add: every other series, or those linked to the target in the data's graph"),
 ];
 
@@ -167,11 +196,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         out
     };
     let lock_id = lock.id.to_string();
+    let (models, model_data) = fit_models(&mut repo, &p, &cfg, &datasets)?;
     for (name, data, targets, links) in datasets {
         let ids = store_series(&mut repo, &data)?;
         for (target, rep) in targets.iter().flat_map(|t| (0..int(&p, "hypotheses.repeats")).map(move |r| (t, r))) {
             let cfg = Config { seed: cfg.seed + rep as u64, ..cfg.clone() };
-            let line = run(&mut repo, &name, &data, &ids, &links, &lock_id, target, &cfg, &p)?;
+            let line = run(&mut repo, &name, &data, &ids, &links, &lock_id, target, &cfg, &p, &models, &model_data)?;
             let kind = target.trim_end_matches(char::is_numeric).to_string();
             let s = sums.entry(kind).or_default();
             s[0] += 1;
@@ -229,13 +259,14 @@ fn list(p: &BTreeMap<String, Value>, k: &str) -> Vec<String> {
 
 fn config(p: &BTreeMap<String, Value>) -> Config {
     let hidden = int(p, "hypotheses.net.hidden");
+    let layers = int(p, "hypotheses.net.layers").max(1);
     Config {
         forms: list(p, "hypotheses.forms")
             .iter()
             .map(|f| match f.as_str() {
                 "expr" => Form::Expr,
                 "system" => Form::System,
-                _ => Form::Net { hidden },
+                _ => Form::Net { hidden, layers },
             })
             .collect(),
         lags: int(p, "hypotheses.lags"),
@@ -381,6 +412,83 @@ fn read_series<S: Store>(repo: &Repo<S>, graph: Id) -> Result<Data, Error> {
 
 fn store_series<S: Store>(repo: &mut Repo<S>, d: &Data) -> Result<BTreeMap<String, Id>, Error> {
     d.iter().map(|(k, v)| Ok((k.clone(), repo.put_content(&Tensor::vector(v.clone()).encode())?.id))).collect()
+}
+
+fn mean(v: &[f64]) -> f64 {
+    v.iter().sum::<f64>() / v.len() as f64
+}
+
+/// A claim's judgement: its costs and skills on the validation and
+/// sealed rows, and the sealed comparisons with the champion.
+struct Judged {
+    val_skill: f64,
+    test_skill: f64,
+    dm_p: f64,
+    value: f64,
+    champ_over: f64,
+    over_champ: f64,
+    val_cost: f64,
+    test_cost: Vec<f64>,
+}
+
+/// Stored models by name, read back from the graph, and the dataset
+/// each was fitted on.
+type Models = BTreeMap<String, Arc<Learned>>;
+
+/// The models `models.fit` names (E835), in order, so a later one may
+/// use an earlier: each fitted by least squares on its dataset's first
+/// `models.train` share of rows after the first usable row (every
+/// series standardized by those rows, with the calendar columns) and
+/// stored with put_with; then put in the series' own units (the
+/// standardization made constants of its graph), stored as a model of
+/// its own linked to the fit, committed as `models/<name>`, and read
+/// back from its graph.
+fn fit_models<S: Store>(
+    repo: &mut Repo<S>,
+    p: &BTreeMap<String, Value>,
+    cfg: &Config,
+    datasets: &[(String, Data, Vec<String>, Links)],
+) -> Result<(Models, BTreeMap<String, String>), Box<dyn std::error::Error>> {
+    let (mut models, mut from) = (Models::new(), BTreeMap::new());
+    let share = match num(p, "models.train") {
+        s if s > 0.0 => s,
+        _ => num(p, "split.train") + num(p, "split.val"),
+    };
+    for line in list(p, "models.fit") {
+        let (name, rest) = line.split_once("<-").ok_or_else(|| Error::Spec(format!("models.fit: {line}")))?;
+        let (set, claim) = rest.split_once(':').ok_or_else(|| Error::Spec(format!("models.fit: {line}")))?;
+        let (name, set) = (name.trim().to_string(), set.trim().to_string());
+        let raw = match set.strip_prefix("planted-").and_then(|n| n.parse::<u64>().ok()) {
+            Some(seed) => planted(p, seed).1,
+            None => datasets.iter().find(|d| d.0 == set).map(|d| d.1.clone()).ok_or_else(|| Error::Spec(format!("models.fit: no dataset {set}")))?,
+        };
+        let text = format!("{name}:{claim}");
+        let bad = || Error::Spec(format!("models.fit: {line}"));
+        let (_, h) = Hypothesis::claim_with(&text, cfg.l2, &cfg.known, &models).ok_or_else(bad)?;
+        let n = raw[&h.target].len();
+        let start = (cfg.reach() + 1).max(int(p, "split.skip")).max(h.lag_max() + 1);
+        let rows = start..start + ((n - start) as f64 * share) as usize;
+        let units = scales(&with_calendar(&raw, p), rows.clone());
+        let d = standardize(&with_calendar(&raw, p), rows.clone());
+        // A model that uses an earlier one reads it in these rows' units.
+        let here: Models = models.iter().map(|(k, m)| Ok((k.clone(), Arc::new(m.in_units(&Scale::new(), &units)?)))).collect::<Result<_, Error2>>()?;
+        let (_, h) = Hypothesis::claim_with(&text, cfg.l2, &cfg.known, &here).ok_or_else(bad)?;
+        let (x, y, _) = h.design(&d, rows.clone());
+        let theta = hypo::fit(&h, &x, &y, cfg.seed, int(p, "models.iters"))?;
+        let pred = hypo::predict(&h, &theta, &x, &vec![0.0; rows.len()])?;
+        let mse = pred.iter().zip(&y.data).map(|(a, b)| (a - b).powi(2)).sum::<f64>() / rows.len() as f64;
+        let ids = store_series(repo, &d)?;
+        let fitted = hypo::put_with(repo, &h, &theta, &format!("train_mse: {mse}\nrows: {}..{}\n", rows.start, rows.end), &ids, None, None)?;
+        let own = Learned::new(&name, &h, &theta, Some(fitted)).in_units(&units, &Scale::new())?.put(repo)?;
+        let id = own.id.expect("a put model has an id");
+        let tree = repo.put(&Object::tree(vec![TreeEntry { name: "model".into(), kind: Kind::Graph, id }])?)?;
+        repo.commit(&format!("models/{name}"), tree, &h.describe())?;
+        let m = Learned::get(repo, &id, &name)?;
+        eprintln!("model {name} from {set}: {} params, rows {}..{}, train mse {mse:.5}", h.params(), rows.start, rows.end);
+        models.insert(name.clone(), Arc::new(m));
+        from.insert(name, set);
+    }
+    Ok((models, from))
 }
 
 /// A planted dataset: drivers x1..x6 and nulls n1, n2 are AR(1) with
@@ -536,16 +644,27 @@ fn oracle(target: &str, cfg: &Config) -> Option<Hypothesis> {
         f.by = c.get(1).map(|(s, l)| (s.to_string(), *l));
         features.push(f);
     }
-    Some(Hypothesis { target: target.into(), form, features, l2: cfg.l2 })
+    Some(Hypothesis { target: target.into(), form, features, l2: cfg.l2, learned: None })
 }
 
-/// Every series standardized by its own train rows' mean and spread.
-fn standardize(d: &Data, train: std::ops::Range<usize>) -> Data {
+/// Each series' mean and spread over `train`.
+fn scales(d: &Data, train: std::ops::Range<usize>) -> Scale {
     d.iter()
         .map(|(k, v)| {
             let n = train.len() as f64;
             let m = v[train.clone()].iter().sum::<f64>() / n;
             let sd = (v[train.clone()].iter().map(|x| (x - m).powi(2)).sum::<f64>() / n).sqrt().max(1e-12);
+            (k.clone(), (m, sd))
+        })
+        .collect()
+}
+
+/// Every series standardized by its own train rows' mean and spread.
+fn standardize(d: &Data, train: std::ops::Range<usize>) -> Data {
+    let s = scales(d, train);
+    d.iter()
+        .map(|(k, v)| {
+            let (m, sd) = s[k];
             (k.clone(), v.iter().map(|x| (x - m) / sd).collect())
         })
         .collect()
@@ -598,6 +717,8 @@ fn run<S: Store>(
     target: &str,
     cfg: &Config,
     p: &BTreeMap<String, Value>,
+    models: &Models,
+    model_data: &BTreeMap<String, String>,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let n = raw[target].len();
     let start = (cfg.reach() + 1).max(int(p, "split.skip")).max(int(p, "judge.reference_lags") + 1);
@@ -605,6 +726,9 @@ fn run<S: Store>(
     let va_end = tr_end + ((n - start) as f64 * num(p, "split.val")) as usize;
     let (train, val, test) = (start..tr_end, tr_end..va_end, va_end..n);
     let d = standardize(&with_calendar(raw, p), train.clone());
+    // The stored models in this data's units (E835).
+    let units = scales(&with_calendar(raw, p), train.clone());
+    let models: Models = models.iter().map(|(k, m)| Ok((k.clone(), Arc::new(m.in_units(&Scale::new(), &units)?)))).collect::<Result<_, Error2>>()?;
     // The decision every hypothesis serves (E828), and whether the loop
     // itself judges by it or by squared error (the champion is then used
     // for the decision as found: least squares, κ set on train).
@@ -701,12 +825,19 @@ fn run<S: Store>(
     // Stated claims (a person's or an agent's), fitted and judged as the
     // loop's champion is, on the same rows (E828).
     let mut claims = Vec::new();
+    let mut l2s: Vec<f64> = list(p, "claims.l2").iter().map(|s| s.parse().expect("claims.l2")).collect();
+    if l2s.is_empty() {
+        l2s.push(cfg.l2);
+    }
     for text in list(p, "hypotheses.claims") {
-        let Some((by, h)) = Hypothesis::claim(&text, cfg.l2, &cfg.known) else {
+        let Some((by, h)) = Hypothesis::claim_with(&text, cfg.l2, &cfg.known, &models) else {
             eprintln!("claim not read: {text}");
             continue;
         };
         if h.target != target {
+            continue;
+        }
+        if h.learned.as_ref().is_some_and(|m| model_data.get(&m.name).is_some_and(|s| s == name)) {
             continue;
         }
         let reads = |s: &str| d.contains_key(s);
@@ -714,11 +845,30 @@ fn run<S: Store>(
             eprintln!("claim reads a series or lag the data do not have: {text}");
             continue;
         }
-        let (theta, k) = hypo::fit_decide(&h, &d, train.clone(), &dc, cfg.seed, cfg.net_iters)?;
-        let k = if recal { kap(&h, &theta, k)? } else { k };
-        let vc = hypo::costs(&h, &theta, k, &d, val.clone(), &dc)?;
+        // The penalty whose fit costs least on the validation rows (E835).
+        let mut best: Option<(Hypothesis, Vec<f64>, f64, Vec<f64>)> = None;
+        for l2 in &l2s {
+            let h = Hypothesis { l2: *l2, ..h.clone() };
+            let (theta, k) = hypo::fit_decide(&h, &d, train.clone(), &dc, cfg.seed, cfg.net_iters)?;
+            let k = if recal { kap(&h, &theta, k)? } else { k };
+            let vc = hypo::costs(&h, &theta, k, &d, val.clone(), &dc)?;
+            if best.as_ref().is_none_or(|b| mean(&vc) < mean(&b.3)) {
+                best = Some((h, theta, k, vc));
+            }
+        }
+        let (h, theta, k, vc) = best.expect("at least one penalty");
         let (ts, tp, tc) = sealed(&h, &theta, k)?;
-        claims.push((by, h, theta, k, hypo::skill(&vc, &base_val), ts, tp, hypo::value(&tc, &clim, &perfect), hypo::dm(&ch_cost, &tc).1, hypo::dm(&tc, &ch_cost).1));
+        let judged = Judged {
+            val_skill: hypo::skill(&vc, &base_val),
+            test_skill: ts,
+            dm_p: tp,
+            value: hypo::value(&tc, &clim, &perfect),
+            champ_over: hypo::dm(&ch_cost, &tc).1,
+            over_champ: hypo::dm(&tc, &ch_cost).1,
+            val_cost: mean(&vc),
+            test_cost: tc,
+        };
+        claims.push((by, h, theta, k, judged));
     }
     // Stored with what makes each judgeable from the graph alone when
     // there is a decision or a claim: the judged series (standardized,
@@ -737,15 +887,29 @@ fn run<S: Store>(
         false
     };
     let mut claim_json = Vec::new();
-    for (i, (by, h, theta, k, vs, ts, tp, v, co, oc)) in claims.iter().enumerate() {
+    for (i, (by, h, theta, k, j)) in claims.iter().enumerate() {
         let e = hypo::Extra { decide: &dc, kappa: *k, by };
-        let id = hypo::put_with(repo, h, theta, &format!("val_skill: {vs}\n"), &view, None, Some(&e))?;
+        let id = hypo::put_with(repo, h, theta, &format!("val_skill: {}\n", j.val_skill), &view, None, Some(&e))?;
         let tree = repo.put(&Object::tree(vec![TreeEntry { name: "hypothesis".into(), kind: Kind::Graph, id }])?)?;
         repo.commit(&format!("claims/{name}/{target}/{}/{i}", cfg.seed), tree, &h.describe())?;
+        // Judged again from its stored graph alone (a stored model read
+        // back through its `learned` node).
+        let again = hypo::rejudge(repo, &id, test.clone())? == j.test_cost;
+        let model = h.learned.as_ref().map_or(String::new(), |m| format!(",\"model\":\"{}\"", m.name));
         claim_json.push(format!(
-            "{{\"by\":\"{by}\",\"form\":\"{}\",\"columns\":\"{}\",\"val_skill\":{vs:.5},\"test_skill\":{ts:.5},\"dm_p\":{tp:.4},\"value\":{v:.5},\"champ_over_claim_p\":{co:.4},\"claim_over_champ_p\":{oc:.4}}}",
+            "{{\"by\":\"{by}\",\"form\":\"{}\"{model},\"columns\":\"{}\",\"params\":{},\"l2\":{},\"val_cost\":{:.5},\"test_cost\":{:.5},\"val_skill\":{:.5},\"test_skill\":{:.5},\"dm_p\":{:.4},\"value\":{:.5},\"champ_over_claim_p\":{:.4},\"claim_over_champ_p\":{:.4},\"rejudged\":{again}}}",
             h.form.name(),
             h.features.iter().map(Feature::to_string).collect::<Vec<_>>().join(" + "),
+            h.params(),
+            h.l2,
+            j.val_cost,
+            mean(&j.test_cost),
+            j.val_skill,
+            j.test_skill,
+            j.dm_p,
+            j.value,
+            j.champ_over,
+            j.over_champ,
         ));
     }
     let alpha = num(p, "judge.alpha");
@@ -769,7 +933,6 @@ fn run<S: Store>(
     };
     let found_true: Vec<&str> =
         truth(target).iter().filter(|(s, _)| uses(&ch.hyp, &[(s, 0)], false)).map(|(s, _)| *s).collect();
-    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
     let mut nulls_sorted = nulls.clone();
     nulls_sorted.sort_by(f64::total_cmp);
     // With κ set on train, the same champion and baseline with κ set on
@@ -912,6 +1075,7 @@ fn reference(
         form: Form::Expr,
         features: (1..=cfg.own).map(|l| Feature::new(target, l, Fx::Id)).collect(),
         l2: cfg.l2,
+        learned: None,
     };
     let plain_loss = fitted(&plain, test.clone())?.1;
     let champ_plain = hypo::skill(cl, &plain_loss);
@@ -927,7 +1091,7 @@ fn reference(
     let ridge = |features: Vec<Feature>| -> Result<Ref, Error2> {
         let mut best: Option<(f64, Vec<f64>, usize)> = None;
         for l2 in [1e-4, 1e-3, 1e-2, 1e-1, 1.0] {
-            let h = Hypothesis { target: target.into(), form: Form::Expr, features: features.clone(), l2 };
+            let h = Hypothesis { target: target.into(), form: Form::Expr, features: features.clone(), l2, learned: None };
             let (v, t) = fitted(&h, val.clone())?;
             let loss: f64 = v.iter().sum();
             if best.as_ref().is_none_or(|b| loss < b.0) {

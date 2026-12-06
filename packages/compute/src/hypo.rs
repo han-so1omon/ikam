@@ -41,6 +41,20 @@
 //! than new ones; [`Decide::halflife`] weights every fit, κ and train
 //! criterion toward the latest rows ([`recent`]), and the refine finish's
 //! BIC counts the effective rows ([`effective_rows`]).
+//!
+//! Models kept in the graph (E835). A fitted hypothesis is a model, and
+//! [`Learned`] keeps one in the store as its own graph object (model
+//! graph, parameters, the hypothesis that made it and the fit it came
+//! from), in the units of the raw series: [`Learned::in_units`] bakes the
+//! affine maps between two standardizations into the graph, so a model
+//! fitted on one dataset reads another's columns exactly. [`Form::Stored`]
+//! makes such a model a hypothesis's form: `frozen` fits only a gain and
+//! offset on its output, `head` adds a linear term over the claim's own
+//! columns, and `tune` also refits the model's parameters, each with its
+//! penalty pulling toward the stored model rather than toward zero
+//! (L2-SP), so the stored model is the prior and few rows only move it.
+//! A deeper [`Form::Net`] (`layers` > 1) stacks tanh layers. The judge is
+//! unchanged: a stored model is fitted, judged and stored like any claim.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -152,8 +166,42 @@ pub enum Form {
     Expr,
     /// The target's change as a weighted sum of the columns.
     System,
-    /// The target as a tanh layer of `hidden` units over the columns.
-    Net { hidden: usize },
+    /// The target as `layers` tanh layers of `hidden` units over the
+    /// columns (E835: more than one).
+    Net { hidden: usize, layers: usize },
+    /// The target through a model stored in the graph (E835): the
+    /// hypothesis's [`Learned`] model, used as [`Use`] says.
+    Stored(Use),
+}
+
+/// How a hypothesis uses a stored model `M` (E835). Each is fitted and
+/// judged like any other form; the penalty pulls the parameters toward
+/// the stored model as stored (`a = 1`, no head, `M`'s own parameters),
+/// not toward zero, so with few rows the stored model is what is kept
+/// (L2-SP, Li et al. 2018).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    /// `a M + b`: the stored model's parameters fixed.
+    Frozen,
+    /// `a M + w . x`: fixed, with a linear head over every column.
+    Head,
+    /// `a M + w . x` with `M`'s parameters fitted too, from where they
+    /// were stored.
+    Tune,
+}
+
+impl Use {
+    pub fn name(self) -> &'static str {
+        match self {
+            Use::Frozen => "frozen",
+            Use::Head => "head",
+            Use::Tune => "tune",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Use> {
+        [Use::Frozen, Use::Head, Use::Tune].into_iter().find(|u| u.name() == s)
+    }
 }
 
 impl Form {
@@ -161,18 +209,154 @@ impl Form {
         match self {
             Form::Expr => "expr".into(),
             Form::System => "system".into(),
-            Form::Net { hidden } => format!("net{hidden}"),
+            Form::Net { hidden, layers: 1 } => format!("net{hidden}"),
+            Form::Net { hidden, layers } => format!("net{hidden}x{layers}"),
+            Form::Stored(u) => format!("stored.{}", u.name()),
         }
     }
 
-    /// A form from its name (`expr`, `system`, `net4`).
+    /// A form from its name (`expr`, `system`, `net4`, `net8x2`,
+    /// `stored.head`).
     pub fn parse(s: &str) -> Option<Form> {
         match s {
             "expr" => Some(Form::Expr),
             "system" => Some(Form::System),
-            _ => s.strip_prefix("net")?.parse().ok().filter(|h| *h > 0).map(|hidden| Form::Net { hidden }),
+            _ => {
+                if let Some(u) = s.strip_prefix("stored.") {
+                    return Use::parse(u).map(Form::Stored);
+                }
+                let n = s.strip_prefix("net")?;
+                let (h, l) = n.split_once('x').unwrap_or((n, "1"));
+                let (hidden, layers) = (h.parse().ok()?, l.parse().ok()?);
+                (hidden > 0 && layers > 0).then_some(Form::Net { hidden, layers })
+            }
         }
     }
+}
+
+/// Each series' mean and spread: the units a fit's columns are in
+/// (a series not named is in its own units, mean 0 and spread 1).
+pub type Scale = BTreeMap<String, (f64, f64)>;
+
+/// A model kept in the graph, read back to be used by another
+/// hypothesis (E835): its op graph (inputs `x` and `theta`), its
+/// parameters, the columns its `x` holds (a column of ones last) and the
+/// graph it was read from.
+#[derive(Clone, Debug)]
+pub struct Learned {
+    /// What a spec or a claim calls it.
+    pub name: String,
+    /// The stored graph it was read from (`None`: not stored yet).
+    pub id: Option<Id>,
+    /// The stored model it was made from, in other units.
+    pub source: Option<Id>,
+    /// The hypothesis it was fitted as (target, form, columns).
+    pub hyp: Hypothesis,
+    pub theta: Vec<f64>,
+    pub model: Graph,
+}
+
+impl Learned {
+    /// A fitted hypothesis as a model another hypothesis can use.
+    pub fn new(name: &str, hyp: &Hypothesis, theta: &[f64], id: Option<Id>) -> Learned {
+        Learned { name: name.into(), id, source: None, hyp: hyp.clone(), theta: theta.to_vec(), model: hyp.model() }
+    }
+
+    /// The same model reading and predicting in units `to`, when it was
+    /// fitted in units `from`: each plain column (a lagged series, no
+    /// transform or product) moved by its series' two scales, and the
+    /// output, the target or its change, moved back. Both moves are
+    /// constants of its graph, so the result runs alone. A column with a
+    /// transform or a product is passed as it is. With `from` a fit's
+    /// scale and `to` empty, a model in the series' own units.
+    pub fn in_units(&self, from: &Scale, to: &Scale) -> Result<Learned, Error> {
+        let unit = (0.0, 1.0);
+        let at = |s: &Scale, k: &str| s.get(k).copied().unwrap_or(unit);
+        let ps = self.hyp.features.len() + 1;
+        let mut a = vec![0.0; ps * ps];
+        for (j, f) in self.hyp.features.iter().enumerate() {
+            let (gain, shift) = if f.fx == Fx::Id && f.by.is_none() {
+                let ((mf, sf), (mt, st)) = (at(from, &f.series), at(to, &f.series));
+                (st / sf, (mt - mf) / sf)
+            } else {
+                (1.0, 0.0)
+            };
+            a[j * ps + j] = gain;
+            a[(ps - 1) * ps + j] = shift;
+        }
+        a[ps * ps - 1] = 1.0;
+        let ((mf, sf), (mt, st)) = (at(from, &self.hyp.target), at(to, &self.hyp.target));
+        let (gain, shift) = if self.system() { (sf / st, 0.0) } else { (sf / st, (mf - mt) / st) };
+        let mut g = Graph::new();
+        let x = g.input("x");
+        let th = g.input("theta");
+        let a = g.konst(Tensor { shape: vec![ps, ps], data: a });
+        let xa = g.push(Op::MatMul, &[x, a]);
+        let out = g.inline(&self.model, &BTreeMap::from([("x".to_string(), xa), ("theta".to_string(), th)]))?[0];
+        let gv = g.scalar(gain);
+        let out = g.mul(out, gv);
+        let sv = g.scalar(shift);
+        g.outputs = vec![g.add(out, sv)];
+        Ok(Learned { name: self.name.clone(), id: None, source: self.id.or(self.source), hyp: self.hyp.clone(), theta: self.theta.clone(), model: g })
+    }
+
+    /// Store the model as a graph of its own: its `hypothesis` text,
+    /// `model` graph and `theta`, and the stored model it was made from
+    /// (`source`). Returns it with its id.
+    pub fn put<S: Store>(&self, repo: &mut Repo<S>) -> Result<Learned, Error> {
+        let mut nodes = vec![
+            Node { label: "model".into(), target: Target::Object(self.model.put(repo)?), edges: vec![] },
+            Node { label: "theta".into(), target: Target::Content(Arg::Whole(repo.put_content(&Tensor::vector(self.theta.clone()).encode())?.id)), edges: vec![] },
+        ];
+        if let Some(s) = self.source {
+            nodes.push(Node { label: "source".into(), target: Target::Object(s), edges: vec![] });
+        }
+        let edges: Vec<Edge> = nodes.iter().map(|n| Edge { to: node_key(&n.label), label: n.label.clone() }).collect();
+        nodes.push(Node { label: "hypothesis".into(), target: Target::Content(Arg::Whole(repo.put_content(self.hyp.describe().as_bytes())?.id)), edges });
+        Ok(Learned { id: Some(repo.put_graph(nodes)?), ..self.clone() })
+    }
+
+    /// The model of a hypothesis graph stored by [`put`] or
+    /// [`put_with`]: its `model`, `theta` and `hypothesis` nodes (and, for
+    /// a hypothesis that itself uses a stored model, that model's graph).
+    pub fn get<S: Store>(repo: &Repo<S>, id: &Id, name: &str) -> Result<Learned, Error> {
+        let nodes = repo.graph_nodes(id)?;
+        let find = |label: &str| nodes.iter().find(|n| n.label == label).map(|n| &n.target);
+        let content = |label: &str| -> Result<Vec<u8>, Error> {
+            match find(label) {
+                Some(Target::Content(Arg::Whole(c))) => Ok(repo.read_content(c)?),
+                _ => Err(Error::Decode("a model node is missing")),
+            }
+        };
+        let text = String::from_utf8(content("hypothesis")?).map_err(|_| Error::Decode("not text"))?;
+        let mut hyp = Hypothesis::parse(&text).ok_or(Error::Decode("hypothesis text"))?;
+        hyp.learned = learned_node(repo, &nodes, &text)?;
+        let model = match find("model") {
+            Some(Target::Object(g)) => Graph::load(repo, g)?,
+            _ => return Err(Error::Decode("no model graph")),
+        };
+        let source = match find("source") {
+            Some(Target::Object(s)) => Some(*s),
+            _ => None,
+        };
+        Ok(Learned { name: name.into(), id: Some(*id), source, hyp, theta: Tensor::decode(&content("theta")?)?.data, model })
+    }
+
+    /// Whether it predicts the target's change (a system), so a
+    /// hypothesis using it adds the last value back.
+    pub fn system(&self) -> bool {
+        self.hyp.system()
+    }
+}
+
+/// The stored model a hypothesis's `learned` node names, read with the
+/// name its text gives.
+fn learned_node<S: Store>(repo: &Repo<S>, nodes: &[Node], text: &str) -> Result<Option<std::sync::Arc<Learned>>, Error> {
+    let Some(Target::Object(lid)) = nodes.iter().find(|n| n.label == "learned").map(|n| &n.target) else {
+        return Ok(None);
+    };
+    let name = text.lines().find_map(|l| l.strip_prefix("learned:")).map_or("", str::trim);
+    Ok(Some(std::sync::Arc::new(Learned::get(repo, lid, name)?)))
 }
 
 /// What a hypothesis's prediction is for, and what using it costs once
@@ -343,25 +527,64 @@ pub struct Hypothesis {
     pub form: Form,
     pub features: Vec<Feature>,
     pub l2: f64,
+    /// The stored model a [`Form::Stored`] hypothesis uses: its columns
+    /// are this model's first, then the head's.
+    pub learned: Option<std::sync::Arc<Learned>>,
 }
 
 impl Hypothesis {
     /// Parameters: a weight per column and the intercept; for a net, the
-    /// hidden layer's weights (columns and intercept by units), the output
-    /// weights and the output's intercept.
+    /// first hidden layer's weights (columns and intercept by units), each
+    /// further layer's weights and intercepts, the output weights and the
+    /// output's intercept; for a stored model, the scale `a` and the
+    /// intercept (frozen), or `a` and a weight per column (head), after
+    /// the model's own parameters (tune).
     pub fn params(&self) -> usize {
         let p = self.features.len() + 1;
         match self.form {
-            Form::Net { hidden } => p * hidden + hidden + 1,
+            Form::Net { hidden, layers } => p * hidden + (layers - 1) * (hidden * hidden + hidden) + hidden + 1,
+            Form::Stored(Use::Frozen) => 2,
+            Form::Stored(Use::Head) => 1 + p,
+            Form::Stored(Use::Tune) => self.learned.as_ref().map_or(0, |m| m.theta.len()) + 1 + p,
             _ => p,
         }
+    }
+
+    /// Whether the fitted quantity is the target's change (a system, or a
+    /// stored model of one).
+    pub fn system(&self) -> bool {
+        match self.form {
+            Form::System => true,
+            Form::Stored(_) => self.learned.as_ref().is_some_and(|m| m.system()),
+            _ => false,
+        }
+    }
+
+    /// Where the penalty pulls the parameters and the fit starts, when
+    /// not zero: for a stored model, the model as stored (`a = 1`, the
+    /// intercept and head 0, and under tune its own parameters).
+    pub fn prior(&self) -> Option<Vec<f64>> {
+        let Form::Stored(u) = self.form else { return None };
+        let k = self.params();
+        let mut c = vec![0.0; k];
+        let off = match u {
+            Use::Tune => {
+                let m = self.learned.as_ref()?;
+                c[..m.theta.len()].copy_from_slice(&m.theta);
+                m.theta.len()
+            }
+            _ => 0,
+        };
+        c[off] = 1.0;
+        Some(c)
     }
 
     /// The text that names the hypothesis (stored as its `hypothesis` node).
     pub fn describe(&self) -> String {
         let cols: Vec<String> = self.features.iter().map(|f| f.to_string()).collect();
+        let learned = self.learned.as_ref().map_or(String::new(), |m| format!("learned: {}\n", m.name));
         format!(
-            "target: {}\nform: {}\nfeatures: [{}]\nl2: {}\n",
+            "target: {}\nform: {}\nfeatures: [{}]\nl2: {}\n{learned}",
             self.target,
             self.form.name(),
             cols.join(", "),
@@ -379,17 +602,74 @@ impl Hypothesis {
         let x = g.input("x");
         let th = g.input("theta");
         let out = match self.form {
-            Form::Net { hidden } => {
+            Form::Net { hidden, layers } => {
                 let w1 = g.slice(th, 0, p * hidden);
                 let w1 = g.push(Op::Reshape { shape: vec![p, hidden] }, &[w1]);
                 let h = g.push(Op::MatMul, &[x, w1]);
-                let h = g.unary(Op::Tanh, h);
-                let w2 = g.slice(th, p * hidden, hidden);
+                let mut h = g.unary(Op::Tanh, h);
+                let mut off = p * hidden;
+                if layers > 1 {
+                    // A further layer's intercepts reach every row through
+                    // x's column of ones: ones (rows by 1) times b (1 by
+                    // units).
+                    let mut e = vec![0.0; p];
+                    e[p - 1] = 1.0;
+                    let last = g.konst(Tensor { shape: vec![p, 1], data: e });
+                    let ones = g.push(Op::MatMul, &[x, last]);
+                    for _ in 1..layers {
+                        let w = g.slice(th, off, hidden * hidden);
+                        let w = g.push(Op::Reshape { shape: vec![hidden, hidden] }, &[w]);
+                        let b = g.slice(th, off + hidden * hidden, hidden);
+                        let b = g.push(Op::Reshape { shape: vec![1, hidden] }, &[b]);
+                        let z = g.push(Op::MatMul, &[h, w]);
+                        let bz = g.push(Op::MatMul, &[ones, b]);
+                        let z = g.add(z, bz);
+                        h = g.unary(Op::Tanh, z);
+                        off += hidden * hidden + hidden;
+                    }
+                }
+                let w2 = g.slice(th, off, hidden);
                 let w2 = g.push(Op::Reshape { shape: vec![hidden, 1] }, &[w2]);
-                let b = g.slice(th, p * hidden + hidden, 1);
+                let b = g.slice(th, off + hidden, 1);
                 let b = g.push(Op::Reshape { shape: vec![] }, &[b]);
                 let o = g.push(Op::MatMul, &[h, w2]);
                 g.add(o, b)
+            }
+            Form::Stored(u) => {
+                let m = self.learned.as_ref().expect("a stored form names its model");
+                // The stored model reads its own columns, the first of
+                // x's, and the ones column: x times a selection.
+                let ps = m.hyp.features.len() + 1;
+                let mut sel = vec![0.0; p * ps];
+                for i in 0..ps - 1 {
+                    sel[i * ps + i] = 1.0;
+                }
+                sel[(p - 1) * ps + ps - 1] = 1.0;
+                let sel = g.konst(Tensor { shape: vec![p, ps], data: sel });
+                let xs = g.push(Op::MatMul, &[x, sel]);
+                let (tm, off) = match u {
+                    Use::Tune => (g.slice(th, 0, m.theta.len()), m.theta.len()),
+                    _ => (g.konst(Tensor::vector(m.theta.clone())), 0),
+                };
+                let mo = g
+                    .inline(&m.model, &BTreeMap::from([("x".to_string(), xs), ("theta".to_string(), tm)]))
+                    .expect("a stored model reads x and theta")[0];
+                let a = g.slice(th, off, 1);
+                let a = g.push(Op::Reshape { shape: vec![] }, &[a]);
+                let am = g.mul(mo, a);
+                match u {
+                    Use::Frozen => {
+                        let b = g.slice(th, off + 1, 1);
+                        let b = g.push(Op::Reshape { shape: vec![] }, &[b]);
+                        g.add(am, b)
+                    }
+                    _ => {
+                        let w = g.slice(th, off + 1, p);
+                        let w = g.push(Op::Reshape { shape: vec![p, 1] }, &[w]);
+                        let hx = g.push(Op::MatMul, &[x, w]);
+                        g.add(am, hx)
+                    }
+                }
             }
             _ => {
                 let w = g.push(Op::Reshape { shape: vec![p, 1] }, &[th]);
@@ -412,7 +692,7 @@ impl Hypothesis {
         for t in rows {
             x.extend(self.features.iter().map(|f| f.value(d, t)));
             x.push(1.0);
-            let b = if self.form == Form::System { tgt[t - 1] } else { 0.0 };
+            let b = if self.system() { tgt[t - 1] } else { 0.0 };
             y.push(tgt[t] - b);
             base.push(b);
         }
@@ -429,7 +709,13 @@ impl Hypothesis {
         let kv: BTreeMap<&str, &str> = text.lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim(), v.trim())).collect();
         let cols = kv.get("features")?.trim_start_matches('[').trim_end_matches(']');
         let features = if cols.trim().is_empty() { Some(vec![]) } else { cols.split(", ").map(Feature::parse).collect() }?;
-        Some(Hypothesis { target: kv.get("target")?.to_string(), form: Form::parse(kv.get("form")?)?, features, l2: kv.get("l2")?.parse().ok()? })
+        Some(Hypothesis {
+            target: kv.get("target")?.to_string(),
+            form: Form::parse(kv.get("form")?)?,
+            features,
+            l2: kv.get("l2")?.parse().ok()?,
+            learned: None,
+        })
     }
 
     /// A stated claim, written `author: target: form: column + column
@@ -437,13 +723,34 @@ impl Hypothesis {
     /// every hypothesis carries: who wrote it, and the hypothesis. A
     /// claim is fitted and judged as the loop's own are.
     pub fn claim(text: &str, l2: f64, known: &[String]) -> Option<(String, Hypothesis)> {
+        Hypothesis::claim_with(text, l2, known, &BTreeMap::new())
+    }
+
+    /// [`Hypothesis::claim`], where a claim may also use a stored model
+    /// by name (E835): `analyst: y: stored.ynet.head: x@24`, its form
+    /// `stored.<model>.<frozen|head|tune>` and its columns, which may be
+    /// none, the head's beyond the model's own.
+    pub fn claim_with(text: &str, l2: f64, known: &[String], models: &BTreeMap<String, std::sync::Arc<Learned>>) -> Option<(String, Hypothesis)> {
         let mut parts = text.splitn(4, ':');
         let by = parts.next()?.trim().to_string();
         let target = parts.next()?.trim();
-        let form = Form::parse(parts.next()?.trim())?;
-        let mut features: Vec<Feature> = parts.next()?.split(" + ").map(Feature::parse).collect::<Option<_>>()?;
-        features.extend(known.iter().map(|k| Feature::new(k, 0, Fx::Id)).filter(|k| !features.contains(k)).collect::<Vec<_>>());
-        Some((by, Hypothesis { target: target.into(), form, features, l2 }))
+        let form_text = parts.next()?.trim();
+        let cols = parts.next()?.trim();
+        let mut features: Vec<Feature> = if cols.is_empty() { vec![] } else { cols.split(" + ").map(Feature::parse).collect::<Option<_>>()? };
+        let (form, learned) = match form_text.strip_prefix("stored.").and_then(|r| r.rsplit_once('.')) {
+            Some((name, u)) => {
+                let m = models.get(name)?.clone();
+                let mut own = m.hyp.features.clone();
+                own.extend(features.into_iter().filter(|f| !m.hyp.features.contains(f)));
+                features = own;
+                (Form::Stored(Use::parse(u)?), Some(m))
+            }
+            None => (Form::parse(form_text)?, None),
+        };
+        if form != Form::Stored(Use::Frozen) {
+            features.extend(known.iter().map(|k| Feature::new(k, 0, Fx::Id)).filter(|k| !features.contains(k)).collect::<Vec<_>>());
+        }
+        Some((by, Hypothesis { target: target.into(), form, features, l2, learned }))
     }
 }
 
@@ -473,10 +780,7 @@ pub fn fit_w(h: &Hypothesis, x: &Tensor, y: &Tensor, w: Option<&[f64]>, seed: u6
     let s = g.sum(r2);
     let inv = g.scalar(1.0 / n as f64);
     let mse = g.mul(s, inv);
-    let t2 = g.mul(th, th);
-    let t2 = g.sum(t2);
-    let l2 = g.scalar(h.l2);
-    let pen = g.mul(t2, l2);
+    let pen = penalty(&mut g, th, h);
     let e: V = g.add(mse, pen);
     let mut shapes = BTreeMap::from([
         ("x".to_string(), x.shape.clone()),
@@ -490,9 +794,35 @@ pub fn fit_w(h: &Hypothesis, x: &Tensor, y: &Tensor, w: Option<&[f64]>, seed: u6
     }
     let m = Minimizer::new(&g, e, "theta", &shapes)?;
     let net = matches!(h.form, Form::Net { .. });
-    let x0 = if net { seeded(k, seed, 0.5 / (x.shape[1] as f64).sqrt()) } else { vec![0.0; k] };
-    let opt = Options { tol: 1e-9, max_iter: if net { net_iters } else { 50 }, budget: true, ..Options::default() };
+    let x0 = match h.prior() {
+        Some(c) => c,
+        None if net => seeded(k, seed, 0.5 / (x.shape[1] as f64).sqrt()),
+        None => vec![0.0; k],
+    };
+    let opt = Options { tol: 1e-9, max_iter: if nonlinear(h) { net_iters } else { 50 }, budget: true, ..Options::default() };
     Ok(m.minimize(&env, Tensor::vector(x0), &opt)?.0.data)
+}
+
+/// Whether the fit is not linear in the parameters (a net, or a stored
+/// model being tuned): it gets the net's step budget.
+fn nonlinear(h: &Hypothesis) -> bool {
+    matches!(h.form, Form::Net { .. } | Form::Stored(Use::Tune))
+}
+
+/// `l2` times the squared distance of the parameters from the
+/// hypothesis's [`Hypothesis::prior`], or from zero.
+fn penalty(g: &mut Graph, th: V, h: &Hypothesis) -> V {
+    let d = match h.prior() {
+        Some(c) => {
+            let c = g.konst(Tensor::vector(c));
+            g.sub(th, c)
+        }
+        None => th,
+    };
+    let t2 = g.mul(d, d);
+    let t2 = g.sum(t2);
+    let l2 = g.scalar(h.l2);
+    g.mul(t2, l2)
 }
 
 /// Predictions of the target (the base added back) for `x`.
@@ -651,10 +981,7 @@ fn fit_smooth(
     let s = g.sum(per);
     let inv = g.scalar(1.0 / n as f64);
     let mean = g.mul(s, inv);
-    let t2 = g.mul(th, th);
-    let t2 = g.sum(t2);
-    let l2 = g.scalar(h.l2);
-    let pen = g.mul(t2, l2);
+    let pen = penalty(&mut g, th, h);
     let e: V = g.add(mean, pen);
     let mut shapes = BTreeMap::from([
         ("x".to_string(), x.shape.clone()),
@@ -675,12 +1002,13 @@ fn fit_smooth(
         env.insert("w".to_string(), Tensor { shape: vec![n, 1], data: w.to_vec() });
     }
     let net = matches!(h.form, Form::Net { .. });
-    let x0 = match (alarm, net) {
-        (true, true) => seeded(k, seed, 0.5 / (x.shape[1] as f64).sqrt()),
-        (true, false) => vec![0.0; k],
+    let x0 = match (alarm, net, h.prior()) {
+        (true, _, Some(c)) => c,
+        (true, true, None) => seeded(k, seed, 0.5 / (x.shape[1] as f64).sqrt()),
+        (true, false, None) => vec![0.0; k],
         _ => start.to_vec(),
     };
-    let opt = Options { tol: 1e-9, max_iter: if net { net_iters } else { 50 }, budget: true, ..Options::default() };
+    let opt = Options { tol: 1e-9, max_iter: if nonlinear(h) { net_iters } else { 50 }, budget: true, ..Options::default() };
     Ok(m.minimize(&env, Tensor::vector(x0), &opt)?.0.data)
 }
 
@@ -1032,6 +1360,17 @@ pub fn put_with<S: Store>(
     if let Some(p) = parent {
         nodes.push(Node { label: "parent".into(), target: Target::Object(p), edges: vec![] });
     }
+    // A hypothesis using a stored model names that model's graph (E835),
+    // storing it first when it is new (a stored model put in this data's
+    // units); its own model graph holds the model inline, so it runs
+    // alone.
+    if let Some(m) = &h.learned {
+        let id = match m.id {
+            Some(id) => id,
+            None => m.put(repo)?.id.expect("a put model has an id"),
+        };
+        nodes.push(Node { label: "learned".into(), target: Target::Object(id), edges: vec![] });
+    }
     if let Some(e) = extra {
         nodes.push(Node { label: "decision".into(), target: Target::Object(decision_graph(h, e.decide)?.put(repo)?), edges: vec![] });
         nodes.push(Node { label: "rule".into(), target: content(repo, e.decide.describe().as_bytes())?, edges: vec![] });
@@ -1072,7 +1411,9 @@ pub fn get<S: Store>(repo: &Repo<S>, id: &Id) -> Result<Stored, Error> {
         }
     };
     let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| Error::Decode("not text"));
-    let hyp = Hypothesis::parse(&utf8(text("hypothesis")?)?).ok_or(Error::Decode("hypothesis text"))?;
+    let hyp_text = utf8(text("hypothesis")?)?;
+    let mut hyp = Hypothesis::parse(&hyp_text).ok_or(Error::Decode("hypothesis text"))?;
+    hyp.learned = learned_node(repo, &nodes, &hyp_text)?;
     let decide = Decide::parse(&utf8(text("rule")?)?).ok_or(Error::Decode("decision rule"))?;
     let decision = match nodes.iter().find(|n| n.label == "decision").map(|n| &n.target) {
         Some(Target::Object(g)) => Graph::load(repo, g)?,
@@ -1274,7 +1615,7 @@ impl Found {
 pub fn baseline(target: &str, cfg: &Config) -> Hypothesis {
     let features =
         own_lags(cfg).map(|l| Feature::new(target, l, Fx::Id)).chain(cfg.known.iter().map(|k| Feature::new(k, 0, Fx::Id))).collect();
-    Hypothesis { target: target.into(), form: Form::Expr, features, l2: cfg.l2 }
+    Hypothesis { target: target.into(), form: Form::Expr, features, l2: cfg.l2, learned: None }
 }
 
 /// Lagged series ranked by |correlation| with the baseline's residual on
@@ -1448,8 +1789,8 @@ fn edit(h: &Hypothesis, kind: &str, pool: &[Feature], all: &[Feature], cfg: &Con
             e.features.push(f);
         }
         "width" => {
-            let Form::Net { hidden } = h.form else { return None };
-            e.form = Form::Net { hidden: if r.unit() < 0.5 { (hidden / 2).max(1) } else { hidden * 2 } };
+            let Form::Net { hidden, layers } = h.form else { return None };
+            e.form = Form::Net { hidden: if r.unit() < 0.5 { (hidden / 2).max(1) } else { hidden * 2 }, layers };
         }
         _ => return None,
     }
@@ -1476,7 +1817,7 @@ fn start(target: &str, form: Form, cfg: &Config) -> Hypothesis {
     };
     features.extend(cfg.seasonal.iter().map(|l| Feature::new(target, *l, Fx::Id)));
     features.extend(cfg.known.iter().map(|k| Feature::new(k, 0, Fx::Id)));
-    Hypothesis { target: target.into(), form, features, l2: cfg.l2 }
+    Hypothesis { target: target.into(), form, features, l2: cfg.l2, learned: None }
 }
 
 /// Validation costs of a fitted hypothesis under its decision.
