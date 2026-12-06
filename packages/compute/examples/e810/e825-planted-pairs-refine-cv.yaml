@@ -1,0 +1,15 @@
+# E825: E823's settings (every pair screened, the refine finish) with the
+# search-corrected p computed on blocked cross-validated skill over the
+# train and validation rows instead of validation skill alone. The run
+# reports both p values from the same surrogate searches.
+apiVersion: ikam/v1
+kind: Build
+spec:
+  use: template:local:planted.yaml
+  hypotheses.keep: ladder
+  hypotheses.propose: fixed
+  judge.wrap: test
+  hypotheses.pairs: all
+  hypotheses.finish: refine
+  judge.statistic: cv
+  judge.folds: 5

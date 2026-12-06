@@ -1,0 +1,9 @@
+# E810: the planted calibration with keep: ladder, propose: fixed, and
+# surrogates that wrap only inside the sealed rows.
+apiVersion: ikam/v1
+kind: Build
+spec:
+  use: template:local:planted.yaml
+  hypotheses.keep: ladder
+  hypotheses.propose: fixed
+  judge.wrap: test

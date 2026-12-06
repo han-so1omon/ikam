@@ -1,0 +1,11 @@
+# E815 with E823: pair screen, simplest champion, then the refine finish.
+apiVersion: ikam/v1
+kind: Build
+spec:
+  use: template:local:planted.yaml
+  hypotheses.keep: ladder
+  hypotheses.propose: fixed
+  judge.wrap: test
+  hypotheses.pairs: all
+  hypotheses.choose: simplest
+  hypotheses.finish: refine

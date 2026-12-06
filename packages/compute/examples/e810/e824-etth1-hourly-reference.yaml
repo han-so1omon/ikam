@@ -1,0 +1,12 @@
+# E824: E810's hourly ETTh1 loop as it was, now also compared on the sealed
+# rows with a standard reference: ridge over all seven series at lags
+# 1..24, its penalty picked on the validation rows, and the same ridge on
+# OT's own lags 1..24 alone.
+apiVersion: ikam/v1
+kind: Load
+spec:
+  use: template:local:etth1.yaml
+  source.etth1.from: file:url:https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTh1.csv#id=4524af285372d6e26c7781753eb729366ea274ad2d77ff3549810dfa90a37eba
+  source.etth1.every: 1
+  judge.reference_lags: 24
+  split.skip: 49

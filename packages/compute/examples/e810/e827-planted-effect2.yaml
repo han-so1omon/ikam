@@ -1,0 +1,15 @@
+# E827: E825's settings on planted data whose effects are twice as large
+# (planted.effect 2), to tell a loop that misses structure from data that
+# do not single it out (E823's ceiling).
+apiVersion: ikam/v1
+kind: Build
+spec:
+  use: template:local:planted.yaml
+  planted.effect: 2.0
+  hypotheses.keep: ladder
+  hypotheses.propose: fixed
+  judge.wrap: test
+  hypotheses.pairs: all
+  hypotheses.finish: refine
+  judge.statistic: cv
+  judge.folds: 5

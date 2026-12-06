@@ -1,0 +1,10 @@
+# E820: the planted calibration (ladder, fixed, wrap in the sealed rows) with
+# products of every pair of lagged series screened against the residual.
+apiVersion: ikam/v1
+kind: Build
+spec:
+  use: template:local:planted.yaml
+  hypotheses.keep: ladder
+  hypotheses.propose: fixed
+  judge.wrap: test
+  hypotheses.pairs: all

@@ -1,0 +1,12 @@
+# E823: E820's pair screen (every pair) with the refine finish: the final
+# champion's lags and transforms set by train loss, columns dropped by
+# train BIC, kept unless validation finds it worse.
+apiVersion: ikam/v1
+kind: Build
+spec:
+  use: template:local:planted.yaml
+  hypotheses.keep: ladder
+  hypotheses.propose: fixed
+  judge.wrap: test
+  hypotheses.pairs: all
+  hypotheses.finish: refine

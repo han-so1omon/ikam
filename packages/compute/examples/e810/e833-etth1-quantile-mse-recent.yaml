@@ -1,0 +1,32 @@
+# E833: E829's level for the oil temperature (OT) of hourly ETTh1
+# (CC BY-ND 4.0, github.com/zhouhaoyi/ETDataset; fetched at lock time,
+# checked against its pin, not in this repository), an hour ahead, 9 per
+# degree short and 1 per degree over, with every fit and κ weighted
+# toward the latest of its rows: the half-life (in hours) is the one in
+# the list whose baseline costs least on the validation rows. The sealed
+# report gives κ set on train and on the validation rows.
+# Condition A: the loop keeps by squared error and fits by least
+# squares; only the sealed report is in decision cost.
+apiVersion: ikam/v1
+kind: Load
+spec:
+  use: template:local:etth1.yaml
+  source.etth1.from: file:url:https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTh1.csv#id=4524af285372d6e26c7781753eb729366ea274ad2d77ff3549810dfa90a37eba
+  source.etth1.every: 1
+  hypotheses.lags: 24
+  hypotheses.seasonal: [24]
+  hypotheses.periods: [24]
+  hypotheses.harmonics: 2
+  hypotheses.pairs: all
+  hypotheses.finish: refine
+  hypotheses.max_terms: 6
+  judge.reference_lags: 24
+  split.skip: 49
+  hypotheses.repeats: 3
+  decision.kind: quantile
+  decision.over: 1
+  decision.under: 9
+  decision.loop: error
+  decision.fit: error
+  decision.halflife: [0, 168, 720, 2160, 8760]
+  hypotheses.claims: ["analyst: OT: expr: OT@1 + OT@2 + OT@24 + HULL@1"]

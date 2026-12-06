@@ -1,0 +1,24 @@
+# E828: a hypothesis is judged by the decision it supports. Target h1's
+# spread moves with x6 and its mean with x5 (planted.spread); n1 and n2
+# have no driver. The decision is an alarm raised ahead of each step:
+# raising it costs 1, missing an exceedance of the target's train 0.9
+# quantile costs 5 (the cost-loss model). Two stated claims are judged
+# beside the loop's champion: a right one on h1, a wrong one on n1.
+# Condition A: the loop keeps by squared error and fits by least
+# squares, as before E828; only the sealed report is in decision cost.
+apiVersion: ikam/v1
+kind: Build
+spec:
+  use: template:local:planted.yaml
+  planted.spread: 0.5
+  hypotheses.targets: [h1, n1, n2]
+  judge.wrap: test
+  hypotheses.pairs: all
+  hypotheses.finish: refine
+  decision.kind: alarm
+  decision.act: 1
+  decision.miss: 5
+  decision.level: 0.9
+  decision.loop: error
+  decision.fit: error
+  hypotheses.claims: ["analyst: h1: expr: h1@1 + x5@1 + x6@1", "agent: n1: expr: n1@1 + x6@1"]
