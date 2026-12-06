@@ -13278,6 +13278,32 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 
 - Run: from `packages/kernel`, `cargo build --release --bin ikam`; `experiments/eval-engine/prepare.sh target/release/ikam`; with Harbor installed (`uv tool install harbor==0.27.0`) and Docker running, `HARBOR_TELEMETRY=0 harbor run -p experiments/eval-engine/ikam-search -a oracle -k 3 -n 1 -o JOBS --job-name oracle -y` (and `-a nop -k 1`); `python3 -I experiments/eval-engine/harbor_times.py JOBS/oracle`; `python3 -I experiments/eval-engine/host_run.py target/release/ikam experiments/eval-engine/ikam-search/environment/corpus WORK 5`.
 
+### E890 view-shapes (a view that draws a shape: points joined in their own order, at one scale, and a Play button)
+
+- Branch / parent: claude/project-thread-yw2ynz / main ea6cdd8 (E560 view specs)
+- Question: E560's views draw series against x: a line's points are sorted left to right and each axis is stretched to the plot. A simulation's state is often a shape (a rod's centerline, an outline traced by arc length), which doubles back in x and is only read right at equal scale; and a replay is read as motion, where E560 gives only a slider. Can a View draw a shape and play a run with two keys and a button, as options, so a project that writes TSV and view specs needs no code of its own?
+- Hypothesis: an `order.field` that sets the join order (and turns off the x sort), an `aspect: equal` that widens one axis about its centre to the other's units per pixel, and a Play button that steps the replay slider through its frames are enough; nothing changes for a view without them.
+- Change (`viewspec.rs`, `ui.rs`; behind `--view-specs` as E560):
+  - `order.field` and `layer.*.order.field`: rows are joined in the field's numeric order (rows without a number last, in their own order), and lines and areas are not sorted by x. Vega-Lite gets the same `order` encoding.
+  - `aspect: free | equal` (default free): with equal, both axes take the larger of the two units per pixel and are widened about their centres, ticks inside the new bounds; done twice, since the new y tick labels move the plot's left edge.
+  - The view page's replay slider has a Play button: it draws each frame from the current one to the last (restarting from the first when at the end), one drawing at a time, at least 100 ms apart, and reads Pause while playing.
+- Checks: `draws_a_shape_in_order_and_to_scale` (a circle traced by angle: joined in order from its rightmost point and closed, the same pixel span across and up with `aspect: equal`, a different drawing when free, joined left to right with no order field, and the `order` encoding in Vega-Lite); `view_specs_over_http` (a view with a replay has the slider and the Play button, one without has neither). `cargo test --release --bin ikam view`: 34 pass. Clippy `-D warnings` clean. Drawn end to end through `ikam host` from a folder of four simulation runs (E891): every shape view drew at one scale, and its replay played to the last frame in a browser-less check of each frame's SVG.
+- Verdict: **kept as an option** (keys absent: drawings unchanged; the button only shows with a replay).
+- Not measured: draw time of a shape with many thousand points per frame; Play in a real browser over a slow link (each frame is a full SVG fetch; frames are not prefetched); an `order.field` that is text (sorted as missing).
+- Run: `cargo test --release --bin ikam view`.
+
+### E891 explorer-own-projects (serve folders of your own beside the explorer demos)
+
+- Branch / parent: claude/project-thread-yw2ynz / E440 explorer, E890
+- Question: E440's `scripts/explorer-demo.sh` builds its demo stores from this repository; a folder of results made elsewhere (runs written as TSV and view specs) can only be served by editing the script or the host config by hand. Can the script take such folders as a setting, keep them current on each run, and draw their views, without letting a folder's own file change anything but its own project page?
+- Change (`scripts/explorer-demo.sh` only):
+  - `PROJECTS="NAME=DIR ..."`: each pair is checked (NAME a-z, 0-9, -; not a demo's name; DIR exists) and DIR is committed to `stores/NAME` on every run, so new results show as a new version.
+  - The host config gets `view-specs NAME` for each, and from `DIR/explorer.conf` only `title`, `about` and `link` lines naming NAME (users, hosts, shares and other projects' lines are left out).
+  - A check per `DIR/views/*.yaml`: `/p/NAME/view?path=...&as=svg` answers an SVG.
+- Result (cloud, release): with one folder of four runs and five view specs each, 56 of 56 checks passed (the 36 demo checks and 20 view checks); the project page shows the folder's title, about and links by group; a second run with changed results committed a new version and the views drew the new data.
+- Verdict: **kept** (nothing changes when `PROJECTS` is unset).
+- Not measured: a folder of many thousand files (commit time each run); folders that share names with later demos.
+- Run: `ROOT=DIR PROJECTS="name=/path/to/folder" bash packages/kernel/scripts/explorer-demo.sh` (add `SERVE=1` to leave the host running).
 ### E790 messaging-design (messages, with alerts as one kind, kept in ikam and shown in the editor)
 
 - Branch / parent: claude/project-thread-9t2jau / main ea6cdd8
@@ -13794,3 +13820,95 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
   | E839 stored-forms | the loop proposes stored models as forms (frozen, head, tune) beside its own, so the corrected p covers choosing one | nothing |
 
 - Run: from `packages/compute`, `cargo run --release --example e810_hypotheses -- examples/e810/SPEC.yaml` with SPEC one of `e835-planted-few`, `e835-planted-many`, `e835-ett-few`, `e835-ett-many`, `e835-etth2-deep` (these runs ran the last one seed a process). Unit tests: `cargo test --release --test hypo` (18 pass).
+
+### E900 project-page (a project's runs as a gallery and its source, from a Project spec)
+
+- Branch / parent: claude/run-gallery / main 05b1f00, E890 and E891 (claude/project-thread-yw2ynz)
+- Question: E891 serves a folder of runs beside the demos, but its project page is a list of links: to see a run you open its views one at a time, nothing says how each run turned out, and nothing says whether a run still matches the spec it was made from. The owner asked for a gallery of runs, a page per run, and the runs and their source as one project. Can a project say in YAML how its runs show and where its source is, with no code of its own?
+- Hypothesis: one `kind: Project` spec, read where it is shown, can name the runs' folder and, by path inside each run, its picture, its views, a table of results, the row that is its verdict and how verdicts are toned, the rows shown as facts, the spec it kept and where that spec lives now; plus the folders that are its source and a mirror.
+- Change (off unless the host config says `project-page NAME`):
+  - `spec.rs`: `kind: Project`, read where it is shown and not locked, as View, Design and Output.
+  - `projectspec.rs`: the keys `title`, `about`; `runs.from`, `runs.heading`, `runs.label` (a key of the run's kept spec), `runs.picture`, `runs.views` (`Label=path` lists), `runs.table`, `runs.verdict`, `runs.tones` (`word=good|warn|bad|neutral`, first match wins, case ignored), `runs.facts` (`Label=row`), `runs.spec`, `runs.source` (`{name}` is the run's folder); `source.heading`, `source.about`, `source.paths`, `source.mirror` (http or https only). Unknown keys, paths that leave the tree and `runs.*` keys without `runs.from` are refused.
+  - `host.rs`: `project-page NAME [PATH]` (PATH default `project.yaml`, inside the project's tree).
+  - `explorer.rs`: the project page reads the spec: a card per folder in `runs.from`, sorted, with its picture drawn by the project's own view route, its label, its verdict as a toned badge, its facts, and a "spec changed since" badge when the spec at `runs.source` now differs from the one the run kept (kind, uses and keys; layout, comments and metadata ignored); then the source folders and files as chips and the mirror. Pictures need `view-specs NAME`; without it the page says which line turns them on. A spec that does not read is named on the page in place of the gallery. The projects list takes the spec's title and counts the runs.
+  - `scripts/explorer-demo.sh` and `explorer-demo.py`: a folder with a `project.yaml` gets `project-page NAME`; a folder that is a git checkout is served as git keeps it (tracked files and new files not ignored) plus the runs folder its `project.yaml` names, so build output stays out; a check per run page (200, one drawing).
+- Checks: `a_project_page_shows_its_runs_and_where_each_came_from` (list title and run count; cards, badges by tone, drift on one card only, facts, picture URL that answers an SVG, source chips with a missing path left out, mirror; run pages and tabs; 404 for a missing run, an empty name, a name with a slash and another project's user; an empty runs folder; an unreadable spec named on the page; pictures off without `view-specs`; the config line's default, a path, and refusals); `projectspec` tests (every key, refusals, table rows). The explorer's earlier test now expects counts beside its link groups.
+- Result (cloud, release): a private project of four simulation runs and its source, served by `explorer-demo.sh` with the other demos: 45 of 45 checks, including the gallery with no notice and each run page drawn; editing a run's spec through the project's files marked that card and named the changed key on its run page.
+- Verdict: **kept as an option** (nothing changes without `project-page`).
+- Not measured: a project with hundreds of runs (each card reads its table and spec, and each picture is a full drawing per page view); a browser on a phone.
+- Run: `cargo test --release --bin ikam project_page projectspec`; `ROOT=DIR PROJECTS="name=/path/to/checkout" SERVE=1 bash packages/kernel/scripts/explorer-demo.sh`.
+
+### E901 run-page (one run: its views as tabs with Play, and the spec it was made from)
+
+- Branch / parent: claude/run-gallery / E900
+- Question: a run is several views and a spec. Can one page show its numbers, let you switch views and play the replay, and say beside them what made the run and whether that has changed?
+- Change (`explorer.rs`, `/projects/NAME/runs/RUN[?tab=N][&frame=F]`, with `project-page` on):
+  - The run's facts as tiles; the picture and `runs.views` as tabs; the chosen view drawn on the server, so the page reads without scripts; with a replay, a Play button and a slider that redraw frames through the project's view route, and `frame=F` to open at a step (the last by default).
+  - Beside it, "Made from": whether `runs.source` is the same spec now, has changed (up to eight changed keys as `key: was → now`, then a count), or is missing; the kept spec's metadata annotations (such as which spec and commit made it); the kept spec as text; Edit the spec for the write and owner roles, View for readers; and the run's files.
+- Checks: in `a_project_page_shows_its_runs_and_where_each_came_from`: Play only on a view with a replay, the tab marked, `frame=0` opening at the first step, the same and changed states, the changed key listed, and the Edit or View button by role.
+- Verdict: **kept as an option** (with E900).
+- Not measured: Play over a slow link (each frame is a full SVG fetch, nothing prefetched).
+
+### E902 explorer-look (one look for the explorer's pages)
+
+- Branch / parent: claude/run-gallery / E440, E900
+- Question: the owner found the explorer "not very friendly" and asked that it be good "like from Claude design". What would a plain, calm look for its pages be, without a framework or scripts?
+- Change: `explorer.rs` `STYLE`: colour, type and spacing tokens with a dark set under `prefers-color-scheme`; a header with the breadcrumbs; cards, badges, tabs, stat tiles, panels and chips; a two-column grid that becomes one column on a narrow screen; a Search button beside the search field; link groups with counts. `viewspec.rs`: in a view with several layers the main layer is no longer called by its internal name `main` in the legend: where its colour field names the series nothing is added, else it goes by the new `label` key, else by its y title (on for every view).
+- Checks: the stills below; the explorer tests; `a_main_layer_goes_by_its_label_or_y_title_in_a_legend`; the other view tests unchanged.
+- Result: stills of the projects list, the gallery, run pages (a step of the replay, tabs, a results table) and the changed-spec state, drawn from the served HTML without a browser (scripts not run).
+- Verdict: **kept**; the owner judges the look.
+- Not measured: the dark set and phone widths in a browser.
+
+### E903 explorer-practice (what others write about galleries, dark modes and chart colours)
+
+- Branch / parent: claude/run-gallery / E902
+- Question: the owner asked that the explorer follow the best practice people write about on the web, in blogs and on GitHub, and that it have a dark mode. What do design systems, dark-mode write-ups, chart style guides and experiment trackers agree on, and which of it fits the explorer?
+- Method: read, not run. Four reading passes, each on the pages themselves: dark-mode practice (Figma's dark mode write-up, GitLab's dark-mode rollout notes, LogRocket's dark-mode practices, Primer's colour overview, Radix's scale guide); theme switches and SVG in dark pages (Chrome's dark-mode toggle guide, brandur.org's dark-mode notes, the "avoid flickering" note on dev.to, ctrl.blog on SVG and dark mode, MDN on `prefers-color-scheme`, WebKit bug 199134); chart colours (data.europa.eu's dark-mode and categorical colour guides, Datawrapper's colours for data vis style guides, Datadog's consistent colour palette, Elastic EUI's chart theming); galleries and run lists (Simple Thread on cards, PatternFly's card view, GNOME's grid views, Baymard on dashboard cards, Databricks on MLflow's experiments page, Aim's UI overview, Toptal on empty states). Two pages could not be read (Apple's HIG page and Adobe Spectrum returned no content).
+- Findings (where several sources agree):
+  - A theme switch has three states: the system's (nothing stored), light and dark. Two states is "by far the most common" mistake (brandur.org). Keep the choice in the browser, set it on the root in a small blocking script before the page draws so it does not flash, keep `color-scheme` right for form controls and scroll bars, and let the page read with scripts off.
+  - Dark is its own set of colours, not an inversion: surfaces a few steps apart rather than black, lighter for raised surfaces, muted rather than saturated accents, borders by shade, and role-named tokens shared by both sets (Figma, Primer, GitLab, Radix).
+  - An SVG in an `<img>` cannot see the page's switch: an embedded `prefers-color-scheme` follows the system in Firefox and Chromium (Safari not confirmed), never a page toggle. Drawing it into the page (inline) is the way a toggle reaches it.
+  - Charts take a dark palette of their own, not the light one inverted (EUI, data.europa.eu, Datawrapper); grid, axis and text each get their own grey; grey is for context ("the most important color", Datawrapper); a category that recurs keeps its colour everywhere (Datadog, Datawrapper); at most about seven categories, red used sparingly.
+  - Contrast: 4.5:1 for text, 3:1 for graphics and controls (WCAG 1.4.3, 1.4.11), in both sets; a visible focus ring.
+  - Galleries: one subject per card, the same placement and type on every card, a picture used the same way on each; a grid or table switch where people compare details (GNOME, MLflow); compare runs by the parameters that differ between them (Aim) with everything about one run on its page; empty states say what, why and what next.
+- Applied: E904 (three-state theme; views drawn for both schemes, inline), E905 (a fixed colour per category, grey for context), E906 (contrast fixes, focus rings), E907 (a table to compare runs). Not applied, as ideas: pinning a baseline run, filtering runs, a colour-blind check of each design.
+- Verdict: **kept** as the reasoning for E904 to E907.
+
+### E904 explorer-dark (a dark mode for the explorer and the views it draws)
+
+- Branch / parent: claude/run-gallery / E902, E903
+- Question: E902 had a dark set under `prefers-color-scheme`, but no switch, white boxes behind every picture, and pictures that stayed light. Can the page and its pictures follow one switch (system, light, dark) with no flash, and can a view's dark colours be configuration rather than code?
+- Change:
+  - `viewspec.rs`: design tokens `scheme` (`light`, the default and the drawing as before; `dark`; `auto`) and dark twins `dark.color.background`, `dark.color.text`, `dark.color.muted`, `dark.color.grid`, `dark.color.axis`, `dark.palette`, checked as colours are. `dark` draws with the twins. `auto` draws the light colours as attributes (so a reader without CSS sees the light drawing) and gives each colour a role class (`ib`, `it`, `im`, `ig`, `ia`, `f0`, `s0`, ...) and the drawing an id and a `<style>`: each role reads a custom property with its light colour as the fallback, and the dark values are set when the page root says `data-theme="dark"`, or when the system is dark and the root does not say light. Standing alone (opened, or in an `<img>`) the drawing follows the system. A design or a view's `style.*` sets any of it.
+  - `explorer.rs`: a switch in the header (system, light, dark; icon buttons with labels, `aria-pressed`, hidden without scripts, kept in step across tabs by the `storage` event); the choice in `localStorage` as `ikam-theme`, set on the root by a blocking script in the head; `<meta name=color-scheme>`; the dark tokens written once (a macro) and used both under the system query and under `data-theme="dark"`; pictures sit on the surface colour, not white. The explorer draws every view with `style.scheme: auto`: the cards' pictures are drawn into the page (they were `<img>`, which a switch cannot reach), as is the run page's view, and Play fetches each frame with `set.style.scheme=auto`.
+- Checks: `a_scheme_draws_light_dark_or_both` (light unchanged and without classes; dark colours; auto's attributes, classes, id, both rules and the dark values; a dark palette set by the view; a bad dark colour refused; an unknown scheme refused); the project page test (two inline pictures with the auto style, the switch and its script, Play's URL).
+- Result (cloud, release): the private four-run project of E900 in the demo, 45 of 45 checks; stills of the gallery and a run page in light and dark (WeasyPrint lays out the page's own theme rules but not a drawing's custom properties, so for the dark stills only, the capture script resolves each drawing's style as a browser would for the chosen theme).
+- Verdict: **kept**. The default view drawing is unchanged (`scheme: light`); the explorer's pages draw with `auto`.
+- Not measured: the switch in each browser (Safari's handling of a system change while a page is open); pages with very many drawings (each carries its own small style).
+
+### E905 fixed-category-colours (a value keeps its colour on every drawing)
+
+- Branch / parent: claude/run-gallery / E902, E903
+- Question: colours went by order of appearance, so in a gallery the same category took a different colour card to card wherever a run lacked an earlier category. Can a view say which colour each value gets?
+- Change: View key `color.domain`: the colour field's values in colour order (a layer without a colour field goes by its legend name): each takes the palette colour at its place in the list on every drawing, whatever else the drawing has; values not listed follow, in order. The legend follows the same order, and the Vega-Lite form gets the order as its colour scale's domain. With a design's palette in the same order, a project names its categories' colours in its own YAML, light and dark, grey for context included.
+- Checks: `a_color_domain_keeps_each_values_color_on_every_drawing` (without a domain a value's colour moves between two drawings; with one it stays; the legend in domain order; unlisted values after it; a layer by its label; the Vega-Lite domain).
+- Result: in the private project's gallery, each of six categories has one colour on all four cards (it had moved on two of them).
+- Verdict: **kept as an option** (no change without `color.domain`).
+
+### E906 explorer-contrast (text and graphics contrast, focus)
+
+- Branch / parent: claude/run-gallery / E902, E903
+- Question: do the explorer's and the views' colours meet 4.5:1 for text and 3:1 for graphics in both sets?
+- Measured (WCAG relative luminance): ink and muted text pass in both sets; the faint text (file kinds, sub-labels, spec comments) did not: light #98948b was 3.0 on white and 2.8 on the page, dark #76736c 3.6 on the surface. Status badges pass in both. The views' default light palette on white: amber #e9a03b is 2.2 and teal #2a9d8f 3.3; the others pass 3:1. The new dark palette is 6.0 to 9.2 on the dark surface; dark grid 1.3 (as light's grid, kept faint on purpose), dark axis 3.0, dark muted text 6.6.
+- Change: faint text #6f6b63 light (4.6 or more on every light surface), #949088 dark (4.5 or more on every dark one); a focus ring on every focusable element (`:focus-visible`, the accent colour, 2px). The default light palette is left as it is (changing it changes every existing drawing); a design that needs 3:1 for each colour sets its own palette (as the private project's design does).
+- Verdict: **kept**; the default palette's amber is noted, not changed.
+
+### E907 runs-table (the runs as one table to compare)
+
+- Branch / parent: claude/run-gallery / E900, E903
+- Question: cards are good for seeing runs, poor for comparing them. Can the gallery switch to a table that compares runs the way experiment trackers do?
+- Change (`explorer.rs`, with `project-page` on): a Cards and Table switch beside the runs' heading (`?runs=table`). The table: a row per run with its label (linked to its page), its verdict badge, its facts, then the keys of its kept spec whose values differ between the runs (the label key aside; "not set" where a run lacks one), then whether its spec has changed since. Scrolls sideways when it does not fit, with the run's name kept in view (a sticky first column); a fact's closing parenthetical, such as "(limit 1.50%)", is kept whole and quieter, so a narrow column breaks before it; a long spec key may break after a dot.
+- Checks: in `a_project_page_shows_its_runs_and_where_each_came_from`: the switch marks the page shown; the table's rows, facts (a parenthetical kept whole), verdicts and spec states; keys that are the same in every run, and the label key, are not columns.
+- Result: the private project's four runs give 13 columns (3 facts, 7 spec keys); at 1280 wide all but the last two fit, and the run names stay in view while it scrolls.
+- Verdict: **kept as an option** (with E900).
+- Not measured: many runs (no sorting or paging yet).
