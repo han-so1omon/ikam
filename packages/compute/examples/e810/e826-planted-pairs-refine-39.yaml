@@ -1,0 +1,15 @@
+# E826: E825's settings with 39 surrogate searches instead of 19, so the
+# corrected p can reach 0.025 and one surrogate search as good as the
+# real one no longer rules a discovery out at 0.05.
+apiVersion: ikam/v1
+kind: Build
+spec:
+  use: template:local:planted.yaml
+  hypotheses.keep: ladder
+  hypotheses.propose: fixed
+  judge.wrap: test
+  hypotheses.pairs: all
+  hypotheses.finish: refine
+  judge.statistic: cv
+  judge.folds: 5
+  judge.surrogates: 39

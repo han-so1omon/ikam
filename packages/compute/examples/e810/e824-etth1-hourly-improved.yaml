@@ -1,0 +1,21 @@
+# E824: hourly ETTh1 with the improved loop. The baseline is OT's last two
+# hours, the same hour a day before and the daily calendar columns (sine
+# and cosine, two harmonics; E821): chosen among own-history baselines by
+# validation skill alone. Then a day of lags for the loads, every pair
+# screened (E820), the refine finish (E823), up to six columns; compared
+# on the sealed rows with the same two references.
+apiVersion: ikam/v1
+kind: Load
+spec:
+  use: template:local:etth1.yaml
+  source.etth1.from: file:url:https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTh1.csv#id=4524af285372d6e26c7781753eb729366ea274ad2d77ff3549810dfa90a37eba
+  source.etth1.every: 1
+  hypotheses.lags: 24
+  hypotheses.seasonal: [24]
+  hypotheses.periods: [24]
+  hypotheses.harmonics: 2
+  hypotheses.pairs: all
+  hypotheses.finish: refine
+  hypotheses.max_terms: 6
+  judge.reference_lags: 24
+  split.skip: 49

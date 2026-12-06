@@ -45,6 +45,7 @@ pub mod dynamics;
 pub mod bounds;
 pub mod eval;
 pub mod grad;
+pub mod hypo;
 pub mod incr;
 pub mod ir;
 pub mod memo;

@@ -13425,3 +13425,324 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   |---|---|---|
   | E870 tree-views | `tree.views`: versions, drafts, View results, graphs and the call log as read-only `@` directories, one projection for WebDAV and MCP; head walk unchanged within 5%, byte-exact against `ikam cat` | E862 for the MCP side |
   | E871 native-mount | `ikam mount DIR`: the live tree through FUSE on Linux, optional dependency off by default; walk, full read, `grep -r`, write and commit against WebDAV and against mcpfs over E862 | a FUSE crate behind a feature; the owner's word before anything on the Mac |
+
+### E810 hypotheses (propose, infer, judge: hypotheses built from a graph's series, and how honestly they are judged)
+- Branch / parent: claude/project-thread-68gxne / main (ea6cdd8)
+- Question: the owner asked for hypotheses "constructed based on the data in the ikam graphs themselves", that "could be equations, systems, etc", or "abstract like a neural network", and "self-improving", with the improvement as configurable options. Can ikam propose such hypotheses from the series a graph holds, fit and run them with its own compute graph, refine them in a loop, and tell real structure from what the search manufactures? Plan: `docs/plans/2026-12-06-hypotheses.md`; reading: `docs/research/hypotheses.md`.
+- Hypothesis: (H1) a loop that keeps its best candidates on a reused validation window reports skill on series with no link to the target in most searches (Dwork et al. 2015, Blum and Hardt 2015); (H2) rerunning the whole search on surrogate data with the drivers shifted corrects this to about the nominal 5% (White 2000, Hansen 2005, Theiler et al. 1992); (H3) the loop finds planted structure of three kinds and the sealed window agrees; (H4) the Ladder keep rule overfits validation less than keeping any lower loss; (H5) an adaptive proposer finds as much with the same trials; (H6) on real data the honest judges disagree with the naive one.
+- Change: `packages/compute/src/hypo.rs` (new, `pub mod hypo`): a hypothesis is a target, a form and columns (`series@lag`, a transform `id|tanh|square|cube`, optionally times another lagged series); forms `expr` (linear in the columns), `system` (the target's change on its own state's powers and the columns, a discrete SINDy library), `net` (one tanh layer, width editable); each is an ikam-compute op graph fitted by Newton-CG on squared error plus ridge, nets seeded; `put` stores one as a graph object (`hypothesis` text, `model`, `theta`, `score`, `series/<name>` per series read, `parent`); `search` screens lagged series by correlation with the own-lag baseline's training residual (after PCMCI's conditioning on the target's past), starts one champion per form, edits (add, drop, lag, transform, product, width) under `keep: best|ladder` and `propose: fixed|adapt` (a count bandit over edit kinds that skips kinds that do not apply). `examples/e810_hypotheses.rs`: every setting a key of a locked spec (`hypotheses.*`, `split.*`, `judge.*`, `planted.*`), a `series-csv` loader that puts one graph node per column, planted data, the corrected p over `judge.surrogates` whole searches on shifted drivers (`judge.wrap: anywhere|test`, where a shifted series wraps), the sealed test window with Diebold-Mariano (HLN factor, Newey-West variance), each trial stored with its parent and each kept champion committed on `hypotheses/<data>/<target>/<seed>`. Specs in `examples/e810/`; `tests/hypo.rs` (5 tests: coefficients recovered, a system's levels, a net beating a line, a planted driver found, a stored hypothesis's parts). No kernel change.
+- Setup: windows in time order, 60% train, 20% validation (the loop's score), 20% sealed (read once, after the loop); every series standardized by its training rows. Skill = 1 - squared error / that of the target's own two lags. Budget per search: 3 starts, 8 rounds of 6 edits (51 fitted trials at most), at most 4 columns beyond the target's own. Planted data: 20 datasets of 1,500 rows; drivers x1..x6 and nulls n1, n2 AR(1) with phi 0.9; a1 = 0.5 a1@1 + 0.25 x1@2 + e; b1 = 0.5 b1@1 + 0.25 x2@1 x3@1 + e; c1 = c1@1 + 0.2 (c1@1 - c1@1^3) + 0.15 x4@1 + 0.2 e (a forced double well); n1, n2 have no driver. ETTh1 (oil temperature OT of an electricity transformer and six load series, 17,420 hourly rows, CC BY-ND 4.0, downloaded at lock time and checked against its pin, not in the repository), hourly and as daily means, 5 loop seeds each. A discovery: corrected p at most 0.05 against 19 surrogate searches; confirmed: also sealed DM p at most 0.05 with positive test skill. 4-core cloud machine, release build, four runs at once.
+- Result, planted, 20 datasets (searches: 20 per driven target, 40 null):
+
+  | settings | null: val skill > 0 | null: corrected p <= 0.05 | null: sealed p <= 0.05 | a1 (lag): driver found, exact lag | a1: corrected, confirmed | b1 (product): driver found | c1 (double well): confirmed, system form | val - test skill, null / a1 | test gain per validation gain over rounds, null / a1 / c1 |
+  |---|---|---|---|---|---|---|---|---|---|
+  | keep best, propose fixed | 40 | 4 | 0 | 20, 15 | 17, 6 | 1 | 20, 12 | 0.033 / 0.020 | -1.70 / 0.73 / 0.91 |
+  | keep ladder, propose fixed | 36 | 2 | 1 | 20, 12 | 19, 10 | 0 | 20, 17 | 0.018 / 0.011 | -0.64 / 0.91 / 0.94 |
+  | ladder, fixed, wrap in sealed rows | 36 | 2 | 1 | 20, 12 | 19, 10 | 0 | 20, 17 | 0.018 / 0.011 | -0.64 / 0.91 / 0.94 |
+  | keep ladder, propose adapt | 36 | 4 | 0 | 20, 10 | 19, 12 | 3 | 20, 11 | 0.018 / 0.016 | -0.66 / 0.81 / 0.91 |
+
+  The naive champion's validation skill on null targets averaged 0.010 to 0.013 (up to 0.045). Planted a1's skill is about 5%: the sealed window of 300 rows confirmed it in 10 to 13 of 20 searches, the corrected p in 17 to 19. A search costs 0.2 to 0.55 s (4 to 11 ms a trial at 895 training rows); a run of 100 searches with 19 surrogates each 9 to 15 minutes. A first adaptive run drew edit kinds that did not apply until a slot gave up (42 to 44 trials a search against 49 to 51); kinds that did not apply are now skipped within a slot, which leaves the fixed proposer's draws unchanged (its outputs are identical, checked on one dataset), and the table's adaptive row is the rerun.
+- Result, ETTh1 OT, 5 loop seeds, `judge.wrap: test` (`anywhere` in brackets):
+
+  | | searches with val skill > 0 | corrected p <= 0.05 | sealed p <= 0.05 | both | val skill | test skill | surrogate searches' median val skill |
+  |---|---|---|---|---|---|---|---|
+  | daily (725 rows) | 2 | 0 (0) | 0 | 0 | 0 to 0.014 | -0.001 to 0.003 | 0.000 to 0.014 (0.033 to 0.046) |
+  | hourly (17,420 rows) | 5 | 3 (2) | 3 | 1 (0) | 0.020 to 0.060 | 0.006 to 0.031 | 0.017 to 0.021 (0.014 to 0.020) |
+
+  Hourly champions were all expressions, three of five with the high useful load (HUFL) at lag 1 or 6. The one that passed both judges is the simplest: OT's last two hours and HUFL an hour earlier, test skill 0.031 (DM p below 0.001), no surrogate search as good on validation. The two with the highest validation skill (0.058 and 0.060, with four and three columns beyond OT's own) had test skill 0.006 and 0.027 and did not pass the sealed check; two others passed the sealed check (0.014, 0.019) but not the corrected p, so their gain over OT's own past is no larger than shifted loads give [inf: loads share OT's daily cycle, which shifted loads still carry at another phase; E821]. A search costs 3.4 to 11 s at 10,447 training rows. Daily: no search beat OT's own two days after correction, and three of five kept the baseline itself. With shifted series wrapping anywhere, a surrogate's jump falls inside the training or validation rows, and on daily OT (trending, seasonal) the surrogate searches found 3 to 5% validation skill against 0 to 1.4% with the jump in the sealed rows; on planted stationary data the placement changed the p of 37 of 100 searches and the verdict of one.
+- Storage: a search's 49 to 51 trials as hypothesis graphs (with the parents' links and the kept champions' commits) added 23 to 49 KB to the store, against 45 to 67 KB for the same graphs each in its own store: 23 to 51% shared, median 40% (model graphs of the same shape stored once; series referenced by content id, not copied).
+- Verdict: **measured**. H1 confirmed: the loop's own score called 34 to 40 of 40 null targets real. H2 confirmed: corrected p at most 0.05 on 2 to 4 of 40 null targets in each setting (4 of 40 is within chance of a 5% rate, P = 0.14), and 0 null targets passed both judges. H3 confirmed for a lag and a forced nonlinear system (the system form was the champion in 11 to 17 of 20), refuted for a pure product: the screen ranks single series, and a product of two independent drivers has no correlation with either, so the loop found b1's drivers in at most 3 of 20 searches. H4 confirmed: the ladder halved the validation-to-test gap on null targets (0.033 to 0.018) and on a1 (0.020 to 0.011), and the share of validation gains that held on the sealed window rose from 0.73 to 0.91 on a1; on null targets every setting's validation gains made the sealed window worse (-0.64 to -1.70), which is the overfitting signature. H5 inconclusive at 20 datasets: the adaptive proposer found b1's product in 3 searches against 0 and confirmed a1 in 12 against 10, at 4 null discoveries against 2. H6 confirmed: on hourly OT the naive judge backed 5 of 5 searches, the corrected p 3, the sealed window 3, both 1; on daily OT none. `judge.wrap: test` is the default from this entry on.
+- Not measured: phase-randomized surrogates; more than one target per search family (a false discovery rate across targets); series from collectors or decomposed documents (the collectors' data is on the owner's Mac); the improvement of the judge or of the fits themselves (planned below); search costs on another machine.
+- Planned:
+
+  | id | what | needs |
+  |---|---|---|
+  | E811 phase-surrogates | multivariate phase-randomized surrogates (Prichard and Theiler) beside shifts: false positives and power, with a shared seasonal cycle planted | nothing |
+  | E812 warm-fits | each edit's fit starts from its parent's parameters: time per trial at the same champions | nothing |
+  | E813 many-targets | every series a target at once, Benjamini-Hochberg over the corrected p | nothing |
+  | E814 graph-series | series views over a collector's graph (events per source per hour) and numbers in decomposed documents, as inputs to E810's loop | the collectors' data on the Mac: the owner's yes |
+  | E815 simple-champion | a champion picked by loss against complexity (PySR's score) and a net pruned toward an expression (KAN) | nothing |
+  | E816 proposer-priors | the proposer starts from which series and transforms were kept on other data | E813 |
+  | E817 process-hypotheses | Petri nets fitted to event logs as hypotheses, judged on held-out traces | E814 |
+  | E818 sequential-judge | the judge stops drawing surrogates once p is clearly above alpha, scored by E810's planted calibration | nothing |
+  | E819 improve-object | the loop's keys as a `kind: Improve` config object with score, split and sealed window fixed | E711 and E701 merged |
+  | E820 pair-screen | a screen over products of two lagged series, for b1-like structure | reading on interaction screening first |
+  | E821 seasonal-baseline | a baseline with time-of-day and day-of-week columns, so hourly drivers are judged beyond the daily cycle | nothing |
+
+- Run: from `packages/compute`, `cargo run --release --example e810_hypotheses -- examples/e810/SPEC.yaml` with SPEC one of `planted-best-fixed`, `planted-ladder-fixed`, `planted-ladder-fixed-wrap-test`, `planted-ladder-adapt`, `etth1-daily`, `etth1-daily-anywhere`, `etth1-hourly`, `etth1-hourly-anywhere` (the ETTh1 specs download the CSV with curl); one JSON line per search and a summary line per kind of target. `cargo test --release --test hypo`.
+
+### E820 pair-screen (a screen over products, so pure interactions are proposed)
+- Branch / parent: claude/project-thread-68gxne / E810 (a76c326a)
+- Question: E810's screen ranks single lagged series against the own-lag baseline's residual, and a product of two independent drivers is uncorrelated with either, so the loop found b1 = 0.5 b1@1 + 0.25 x2@1 x3@1 in 0 to 3 of 20 searches. Does screening products find it, at what cost in false finds?
+- Hypothesis: ranking products of two lagged series by their correlation with the residual puts x2@1 x3@1 in the pool and the loop then finds it in most searches, with null targets unchanged. Fan, Kong, Li and Lv (arXiv 1605.08933) screen by corr(X^2, Y^2) first, to avoid every pair; at b1's effect size that screen may be too weak.
+- Change: `hypotheses.pairs: none|all|square` (default none), `hypotheses.pair_keep` (products kept, 4), `hypotheses.pair_pre` (columns kept by the squared screen before pairing, 8); an added product keeps its own transform. New measures for every planted run from here on: `recovered` (every true column at its true lags, any transform; b1's as one product), `exact` (also no column beyond the target's own and no transform), and the oracle: the true model fitted on train and judged on the sealed rows the same way (`oracle_test`), the most any search could confirm there.
+- Setup: E810's planted data and settings (`keep: ladder`, `propose: fixed`, `judge.wrap: test`, 19 surrogate searches); 20 searches each on a1, b1, c1, 40 on n1, n2. Both checks: corrected p at most 0.05 and the sealed check.
+- Result:
+
+  | settings | a1: recovered, exact, both (oracle) | b1: recovered, exact, both (oracle) | c1: recovered, exact, both (oracle) | null: corrected, both |
+  |---|---|---|---|---|
+  | E810 (no pairs) | 12, 9, 10 (15) | 0, 0, 0 (12) | 18, 8, 20 (20) | 2, 0 |
+  | pairs: square | 12, 7, 13 (15) | 3, 1, 3 (12) | 18, 5, 20 (20) | 2, 0 |
+  | pairs: all | 12, 7, 11 (15) | 15, 8, 8 (12) | 17, 4, 19 (20) | 1, 0 |
+
+  Screening every pair costs about 0.02 s a search (15 candidates, 105 products, 895 rows); searches took 0.27 to 0.31 s against 0.30 to 0.40 s.
+- Verdict: **measured**. Confirmed for `all`: the product was recovered in 15 of 20 searches (from 0) and confirmed by both checks in 8, against 12 for the oracle; null targets unchanged (corrected 1 of 40, both 0). Refuted for `square` at this size: the squared screen found b1 in 3 of 20. Extra columns grew (c1 exact 8 to 4): E823.
+- Not measured: products of three series; screening cost with many series (pairs grow with the square of the candidates; 144 candidates on hourly ETTh1 make 10,296 products).
+
+### E822 own-past-screen (condition each candidate on its own past before screening)
+- Branch / parent: claude/project-thread-68gxne / E810
+- Question: E810 picked x1 at the wrong lag in 8 of 20 a1 searches (x1 is AR(1) with phi 0.9, so its neighbouring lags are nearly the same column). PCMCI's momentary conditional independence test (Runge et al. 2019) conditions a candidate on its own parents, which singles out the lag. Does conditioning each candidate on its own previous values before screening put the right lag first?
+- Hypothesis: a1's exact lag is recovered more often, nulls unchanged.
+- Change: `hypotheses.screen_past: N` (default 0): each lagged candidate is replaced, for ranking only, by its residual on its own N earlier values over the train rows.
+- Setup: as E820, without pairs, `screen_past: 1`. One more row of reach moves the windows by one row (later runs fix them with `split.skip`).
+- Result: a1 recovered 10 of 20 (12 without), exact 4 (9), both checks 12 (oracle 14 on these windows); b1 0; c1 recovered 17, both 20; null corrected 1 of 40, both 0.
+- Verdict: **refuted**. The screen ranks against the own-lag baseline's residual, which is not prewhitened the same way, so x1@3's innovation correlates with the residual through x1@2 and the wrong lag still ranks high. Lag choice moved to E823, which sets lags by the fit itself.
+
+### E823 refine-finish (set the champion's lags and transforms by train loss, drop columns by BIC)
+- Branch / parent: claude/project-thread-68gxne / E810
+- Question: champions carried neighbouring lags, transforms that a linear term would do, and extra columns (c1 exact 8 of 20 with 18 recovered; 4 with pairs). Does a finishing pass that refits the champion's structure on the train rows fix this without costing the sealed check?
+- Hypothesis: after the rounds, one coordinate pass over each free column's lag, its product partner's lag and its transform (keeping a change when train squared error falls), then backward elimination while the train BIC falls, raises `exact` on all three planted targets; the pass is kept only if validation loss is no worse by more than the paired standard error.
+- Change: `hypotheses.finish: none|refine` (default none), `hypo::refine`. New measure `ceiling`: the same refine applied to the true model; exact if the truth survives it, so the share of datasets in which the train rows single out the truth at all.
+- Setup: as E820, with and without `pairs: all`.
+- Result:
+
+  | settings | a1: recovered, exact, both (oracle) | b1: recovered, exact, both (oracle) | c1: recovered, exact, both (oracle) | null: corrected, both |
+  |---|---|---|---|---|
+  | refine | 16, 13, 10 (15) | 0, 0, 0 (12) | 19, 15, 20 (20) | 2, 0 |
+  | pairs all + refine | 14, 9, 10 (15) | 17, 10, 10 (12) | 20, 15, 20 (20) | 1, 0 |
+
+  Ceiling (truth survives refine): a1 14 of 20, b1 14, c1 20. The loss favours a neighbouring lag in 6 of 20 a1 datasets: for one, x1@3 had train squared error 571.1 against 573.2 for the true x1@2.
+- Verdict: **measured**. Confirmed for structure: c1 exact 4 to 15 (with pairs), b1 recovered 15 to 17, a1 12 to 14 (16 without pairs); confirmations unchanged (a1 10, b1 8 to 10, c1 20); nulls unchanged. a1's lag is limited by the data, not the loop: with 895 train rows and an effect of 0.25 on unit noise the truth itself loses its lag in 6 of 20 datasets (E827 doubles the effect).
+- Not measured: a bagged inclusion probability for each column (Ensemble-SINDy, arXiv 2111.10992) in place of the BIC.
+
+### E815 simple-champion (the simplest champion within a standard error of the best)
+- Branch / parent: claude/project-thread-68gxne / E810
+- Question: some champions were nets or systems holding the true columns, with weaker sealed skill than the expression with the same columns. Does preferring the fewest parameters among champions no worse than the best (the one-standard-error rule, Breiman et al. 1984), with each net and system also offered as an expression, raise confirmations?
+- Hypothesis: more expression champions, fewer columns, and both checks up on a1 and b1.
+- Change: `hypotheses.choose: best|simplest` (default best).
+- Setup: as E820 with `pairs: all`, with and without `finish: refine`.
+- Result: with `simplest`, expression champions on a1 18 of 20 (11 with `best`), b1 18 (9), null targets 36 of 40 (21). a1 recovered 10 (12 with best), both 10 (11); b1 recovered 14 (15), both 6 (8); with refine as well: a1 16, both 9; b1 18, both 8; c1 20, both 20; null corrected 2, both 0.
+- Verdict: **refuted** for confirmations: simpler champions were within a standard error on validation but lost sealed skill (b1 both 8 to 6). The option stays, off by default.
+
+### E821 seasonal-baseline (calendar columns, and a planted shared-cycle null)
+- Branch / parent: claude/project-thread-68gxne / E810
+- Question: a series that only shares the target's cycle predicts it, and a driver found that way is false. E810 inferred that circular shifts keep each series' cycle, so the corrected p already discounts it. Is that so on planted data, and do calendar columns in the baseline stop the loop proposing such a series?
+- Hypothesis: with a planted cycle shared by target s1 and series n3 (s1 = 0.5 s1@1 + sin(2 pi t / 24) + e; n3 = the same sine + AR(1) noise), the sealed check alone confirms n3 in some searches; the corrected p and both checks stay at the nominal rate; calendar columns stop n3 entering the champion.
+- Change: `hypotheses.periods` (calendar columns: sine and cosine of each period and `hypotheses.harmonics` harmonics, known ahead, in the baseline and every hypothesis, never screened or shifted), `hypotheses.seasonal` (further own lags in the baseline), `planted.season` (the shared-cycle null), and `hypotheses.targets` now selects planted targets.
+- Setup: 40 planted datasets with `planted.season: 24`, target s1 only, E825's settings (pairs all, refine; both p values reported); with and without `periods: [24]`, two harmonics.
+- Result: without calendar columns n3 entered the champion in 28 of 40 searches and the sealed check alone confirmed 7 of 40; the corrected p 1 of 40 (validation statistic) and 0 (cross-validated); both checks 0. With calendar columns n3 entered 5 of 40, sealed 0, corrected 3 (validation) and 1 (cross-validated), both 0.
+- Verdict: **measured**, confirmed: whole-search surrogates with shifted series carry the cycle at another phase and match a cycle-only driver, so no false discovery got past both checks either way; calendar columns keep the cycle out of the champions and are what to use when the cycle is a known calendar.
+- Not measured: day-of-week and other calendars on real data beyond ETTh1's daily cycle (E824).
+
+### E825 cv-statistic (the corrected p on cross-validated skill)
+- Branch / parent: claude/project-thread-68gxne / E823
+- Question: in E823 the loop's champion was the true model, and passed the sealed check, in searches where the corrected p was 0.15 to 0.65: validation skill over 298 rows is noisy, and the surrogate searches' best validation skill sometimes matched it. Does a statistic over more rows separate them better?
+- Hypothesis: the champion's blocked cross-validated skill over train and validation rows (5 contiguous blocks, each predicted by the champion's structure and the baseline's refitted on the other rows less the search's reach either side; Bergmeir, Hyndman and Koo 2018; h-block per Racine 2000), computed the same way on every surrogate search, raises corrected and confirmed discoveries on a1 and b1 with nulls at the nominal rate.
+- Change: `hypo::cv_skill`; `judge.statistic: val|cv` (default val) and `judge.folds` (5; 0 skips it); every run reports both p values from the same surrogate searches (`p_val`, `p_cv`).
+- Setup: as E823 with pairs all and refine; the same surrogate searches give both p values.
+- Result: corrected p at most 0.05, validation / cross-validated statistic: a1 16 / 17, b1 19 / 18, c1 20 / 20, null 1 / 5 of 40. Both checks: a1 10 / 11 (oracle 15), b1 10 / 10 (12), c1 20 / 20 (20), null 0 / 0. On the shared-cycle nulls (E821) 1 / 0 and 3 / 1 of 40. Searches with the statistic cost 1.5 to 3 times as long (10 more fits each).
+- Verdict: **refuted**. One more a1 confirmation is within noise, and the cross-validated statistic passed 5 of 40 null targets (P = 0.05 at a 5% rate; 6 of 120 with the shared-cycle nulls). The validation statistic stays the default.
+
+### E826 more-surrogates (39 surrogate searches)
+- Branch / parent: claude/project-thread-68gxne / E825
+- Question: with 19 surrogates the corrected p's floor is 0.05, so a single surrogate search as good as the real one rules a discovery out. Does 39 (floor 0.025, one match allowed at 0.05) recover the confirmations E825 lost?
+- Hypothesis: both checks rise on a1 and b1, nulls stay near 2 of 40.
+- Change: none beyond `judge.surrogates: 39` in a spec.
+- Setup: as E825.
+- Result: the real searches are the same (same champion in all 100), so only the p values move. Corrected p at most 0.05 (validation statistic), 19 / 39 surrogates: a1 16 / 17, b1 19 / 19, c1 20 / 20, null 1 / 2 of 40. Both checks: a1 10 / 11 (oracle 15), b1 10 / 10 (oracle 12), c1 20 / 20, null 0 / 0. The 100 searches took 9 min 22 s against 18 min 42 s. Of the 6 a1 datasets where the oracle passed the sealed check and the loop did not pass both, 5 failed the sealed check: the champion was not the truth (x1 at lag 1, a tanh of x1@2, the system form's own powers, or an extra column), and the one that failed only the corrected p (0.10) passed with 39.
+- Verdict: **refuted**. The corrected p is not what holds a1 and b1 below the oracle; the sealed check is, because the champion differs from the truth. 19 surrogates stay the default; 39 is a spec key for anyone who needs p below 0.05.
+
+### E827 effect-size (twice the planted effects)
+- Branch / parent: claude/project-thread-68gxne / E825
+- Question: E823's ceiling says the train rows single out a1's and b1's true lags in only 14 of 20 datasets at E810's effect sizes. Is the loop's shortfall on structure the data's, so that it closes when effects are larger?
+- Hypothesis: with `planted.effect: 2` (a1 0.5 x1@2, b1 0.5 x2@1 x3@1, c1 0.3 x4@1) recovered structure and both checks reach the oracle's counts.
+- Setup: as E825, `planted.effect: 2`.
+- Result:
+
+  | target | recovered | exact | corrected (val) | both | oracle | ceiling |
+  |---|---|---|---|---|---|---|
+  | a1 | 20 | 14 | 20 | 20 | 20 | 18 |
+  | b1 | 20 | 7 | 20 | 20 | 20 | 18 |
+  | c1 | 17 | 14 | 18 | 18 | 20 | 20 |
+  | null (40) | 0 | 0 | 1 | 0 | 0 | 0 |
+
+  The 2 c1 misses: a net with c1's own two lags won (validation skill 0.21 to 0.26 against the oracle's sealed 0.57 to 0.59) and neither the system nor the expression search reached x4 (only the drivers' effects are doubled; the double well is as in E810). A third holds x4@1 only inside products, so it is confirmed but not recovered.
+- Verdict: **measured**, confirmed for a1 and b1: at twice the effect the loop recovers and confirms both in every dataset, as many as the true model. Their shortfall at E810's effects is the data's (one train window of 895 rows); b1's extra columns survive the BIC (exact 7 of 20). Refuted for c1 at this size: 2 searches stuck in a net that left out the driver.
+- Not measured: why the system form missed x4 in those 2 datasets.
+
+### E824 etth-reference (hourly ETTh1 against standard references; the final settings once on ETTh2)
+- Branch / parent: claude/project-thread-68gxne / E810
+- Question: E810's hourly ETTh1 loop found OT's last two hours plus a load an hour earlier, with sealed skill 0.031. Is that good? Against what would someone use instead, and does the improved loop do better on a transformer it was never tuned on?
+- Hypothesis: (H1) the loop's champion matches a ridge regression on every series at lags 1 to 24 on the sealed rows, with a few columns instead of 168; (H2) with the improved settings it passes both checks in at least 4 of 5 seeds; (H3) the settings fixed on ETTh1 hold on ETTh2.
+- Change: `judge.reference_lags: N` reports two references on the sealed rows, each ridge fitted on train with its penalty picked on validation from a fixed grid: every series at lags 1..N (the standard autoregression with inputs) and the target's own lags 1..N alone; plus each one's and the champion's skill against the plain own-lag yardstick (OT's last two hours), and Diebold-Mariano p values both ways. `split.skip` fixes the windows across settings (49 rows here).
+- Setup: ETTh1 hourly as E810, windows fixed by `split.skip: 49` (10,422 train, 3,474 validation, 3,475 sealed rows); 5 loop seeds. E810's settings, and the improved settings: a day of lags for the loads, every pair screened, the refine finish, up to 6 columns, and a baseline of OT's last two hours, the same hour a day earlier and daily calendar columns with two harmonics, chosen among own-history baselines by validation skill alone (OT@1,2 0; with calendar columns 0.034; OT@1,2,24 0.016; OT@1..24 0.037; OT@1,2,24 with calendar columns 0.046). ETTh2: the improved settings, run once.
+- Result, ETTh1 hourly, OT, 5 seeds (skill on the sealed rows over OT's last two hours; references fixed across seeds):
+
+  | settings | corrected | sealed | both | champion columns | champion skill | all series, ridge (columns) | own lags, ridge (columns) | own ridge better than champion, DM p |
+  |---|---|---|---|---|---|---|---|---|
+  | E810's | 3 | 4 | 2 | 3 to 6 | 0.006 to 0.032 | -0.068 (168) | 0.036 (24) | 0.006, 0.012, 0.025, 0.40, 0.30 |
+  | improved | 0 | 0 | 0 | 8 to 10 | 0.040 to 0.046 | -0.035 (172) | 0.051 (28) | 0.13, 0.11, 0.007, 0.010, 0.13 |
+
+  Both checks under E810's settings: seeds 4 (OT@1, OT@2, MUFL@6, square(MUFL@6)·HULL@1, MUFL@1; 0.032) and 5 (OT@1, OT@2, HUFL@1; 0.031). Under the improved settings the baseline alone (OT@1, OT@2, OT@24 and the daily calendar columns) scores about 0.046 on the sealed rows, as on validation; the loads the loop adds gain 0.0003 to 0.006 on validation and lose 0.0003 to 0.007 on the sealed rows, with corrected p 0.25 to 0.70. The champion beats the all-series ridge in every seed (DM p below 0.001). A seed (its search and 19 surrogate searches) took about 2 minutes with E810's settings and about 6 with the improved ones, with other runs sharing 4 cores.
+- Result, ETTh2 hourly, OT, the improved settings run once (seeds 3 to 5 ran as separate processes with the same settings, to finish sooner; seed 3 also ran in the sequential run, which was then stopped, and matched in every field but stored bytes and time): every champion is a net (16 or 32 hidden units) on the baseline's own seven columns, with no load. Skill on the sealed rows over the baseline 0.19 to 0.23 (DM p below 0.0001), over OT's last two hours 0.37 to 0.40, against 0.261 for the ridge on OT's last day and the calendar (28 columns) and 0.253 for the ridge on every series (172); the champion beats both in every seed (DM p below 0.0001). Corrected p 0.20 to 0.80, because the surrogate searches found nets as good: a net on OT's own columns does not read the shifted series. Corrected 0, sealed 5, both 0. A seed took 6 to 20 minutes.
+- Verdict: **measured**. H1 confirmed: with 3 to 10 columns the champion beats a ridge on every series' last day (168 to 172 columns) in every seed; that ridge overfits the 10,422 train rows. H2 refuted: both checks passed in 2 of 5 seeds with E810's baseline and in none with the improved one. What E810 found on hourly ETTh1 (OT's last two hours and a load an hour before) is real against OT's last two hours, but OT's value a day earlier and the daily cycle predict more (0.046 against 0.032) and leave the loads nothing confirmed; a ridge on OT's last day and the calendar does 0.004 to 0.011 better than the loop's champions, significantly in 2 of 5 seeds. H3: the settings carried over to a transformer no setting was tuned on, where the champion beat both references by 0.11 to 0.15 in every seed; it found no driver there either, and the corrected p rightly said so, since it asks whether the other series help, not whether OT's own history is nonlinear. A judge for that second question needs surrogates of the target itself (phase-randomized, Theiler et al. 1992), which E811 would add.
+- Not measured: weekly calendar columns; the loads' own forecasts as known-ahead inputs (in ETT the loads are measured, not forecast); a longer train window.
+
+Bars set before the rounds, where they stand:
+
+| bar | target | after the rounds (E825 settings) | at twice the effect (E827) |
+|---|---|---|---|
+| B1 null false finds | n1, n2 both at most 2 of 40, corrected at most 4; shared cycle both at most 2 of 40 | met: both 0, corrected 1; shared cycle both 0 | met: both 0, corrected 1 |
+| B2 structure | a1 at least 18 of 20, b1 at least 16, c1 at least 18 | b1 17 and c1 20 met; a1 14 to 16 not met (the true model keeps its lag in 14) | a1 20, b1 20, c1 17 |
+| B3 confirmations | at least 90% of the oracle's | c1 20 of 20 met; a1 10 to 11 of 15, b1 10 of 12 not met | a1 20 of 20, b1 20 of 20, c1 18 of 20: met |
+| B4 real data | ETTh1 both in at least 4 of 5 seeds, within 0.01 of the ridge with far fewer columns | ridge comparison met; both checks not met (2 of 5, then 0); on ETTh2 the champion beat both references in 5 of 5, no driver | |
+
+The rounds stopped on the rule set with the bars: two rounds in a row (E815; then E825 and E826) moved no bar. What is left is the data's on planted a1 and b1 at E810's sizes (E823's ceiling, E827), and on ETTh1 the loads may simply add little beyond OT's own daily pattern.
+- Run: from `packages/compute`, `cargo run --release --example e810_hypotheses -- examples/e810/SPEC.yaml` with SPEC one of `e820-planted-pairs-all`, `e820-planted-pairs-square`, `e822-planted-mci`, `e823-planted-refine`, `e823-planted-pairs-refine`, `e815-planted-pairs-simplest`, `e815-planted-pairs-simplest-refine`, `e821-planted-season`, `e821-planted-season-calendar`, `e825-planted-pairs-refine-cv`, `e826-planted-pairs-refine-39`, `e827-planted-effect2`, `e824-etth1-hourly-reference`, `e824-etth1-hourly-improved`, `e824-etth2-hourly-final`. Every spec reads only what it names; the ETT files are fetched by URL and checked by content id. Unit tests: `cargo test --release --test hypo` (7 pass).
+
+### E828 decisions (a hypothesis judged by the decision it supports, fitted to it, stored with it as one graph)
+- Branch / parent: claude/project-thread-68gxne / E823 (13359ba8)
+- Question: the owner asked to "refactor how you're thinking about hypotheses": "It would be how well it suits an outcome or decision, which could be fit to a data set we have sensors or historical data over", "graph-native", "Like how a neural network is essentially a hypothesis over some predicted data", and "Keep in mind that ikam can be read and manipulated by an ai system". Until E828 every hypothesis was judged by its squared error, which is right only when the prediction itself is what gets used. Can a hypothesis be judged by the cost of the decision it supports (a level, an alarm), fitted to that decision, and stored with the decision and the outcomes it is judged on as one graph that anyone, or any agent, can judge again? And can a person's or an agent's stated hypothesis be judged the same way? Plan: `docs/plans/2026-12-06-hypotheses.md`, "Decisions and outcomes"; reading: `docs/research/hypotheses.md` (Gneiting 2011; Ben Bouallègue, Pinson and Friederichs 2015; decision-focused learning; performative prediction).
+- Hypothesis: (H9) on a planted target whose spread, not its mean, follows a driver, a loop judged by a level's cost finds that driver and a loop judged by squared error does not, with null targets at the nominal rate; (H10) with the loop keeping by the decision's cost, fitting each hypothesis to the decision's own loss (not least squares with κ set afterwards) raises value on the sealed rows; (H11) a right stated claim is confirmed by the sealed rows and a wrong one is not; a stored verdict recomputed from the stored graph alone matches the one reported.
+- Change: `packages/compute/src/hypo.rs`: `Decision` (`error`; `quantile` with costs `over` and `under`, best at the `under / (under + over)` quantile; `alarm` with costs `act` and `miss` for an event above `level`, best acting when the event's chance is above `act / miss`), `Fit` (`error`: least squares, then κ, a level's offset or an alarm's cutoff, set on the train rows; `decision`: the decision's own loss smoothed over a kink of width `decision.smooth` in the target's train spreads, a pinball loss for a level and a cost-weighted log loss for an alarm), `Decide`; `decision_graph` builds model, action and cost as one op graph; `fit_decide`, `costs`, `constant_costs`, `perfect_costs`, `value` (Richardson's relative value: 1 for perfect foresight, 0 for the best constant action on the train rows); under a decision fit the residual screen ranks against the loss's gradient at the baseline (a score test) and the refine finish uses that loss with a BIC for it; `put_with` stores `decision`, `rule`, `kappa`, `by` (the author) and an `outcome` edge to the target's series pinned by content id; `rejudge` recomputes the costs from the stored graph alone; `Hypothesis::claim` reads `author: target: form: column + column`. `examples/e810_hypotheses.rs`: keys `decision.kind`, `decision.over`, `decision.under`, `decision.act`, `decision.miss`, `decision.level`, `decision.fit`, `decision.loop` (what the loop keeps by: decision cost or squared error), `decision.smooth`, `hypotheses.claims` (each fitted and judged as the champion is, stored under `claims/<data>/<target>/<seed>/<i>`, compared with the champion by Diebold-Mariano both ways), `hypotheses.candidates: all|linked` (only series the target links to; loader key `links`) and `planted.spread`. With the defaults (`decision.kind: error`) every reported field matches E823's except the lock id and stored bytes, which depend on the key list (checked on smoke specs). `tests/hypo.rs`: 7 new tests, 14 in all.
+- Setup: E823's settings (pairs all, refine finish, ladder keep, 19 surrogate searches, shifts wrapping in the sealed rows), 20 planted datasets of 1,500 rows with `planted.spread: 0.5`: h1 = 0.5 h1@1 + 0.3 x5@1 + exp(0.5 x6@1) e, so x5 moves h1's mean and x6 its spread (x6 is AR(1) with phi 0.9, so h1's spread ranges about tenfold); n1 and n2 have no driver. Two decisions about h1 one step ahead: a level costing 9 per unit short and 1 per unit over (best at h1's conditional 0.9 quantile), and an alarm costing 1 to raise and 5 for a missed exceedance of h1's train 0.9 quantile. Three conditions: A keeps and fits by squared error, κ set on train afterwards (the loop as in E823); B keeps by the decision's validation cost, fits by least squares; C keeps by cost and fits to the decision. Every judge scores the decision's cost: skill against the baseline (h1's own two lags, fitted the condition's way), the corrected p, the sealed Diebold-Mariano test; value against the best constant action. Oracle: the true columns (h1@1, h1@2, x5@1, x6@1) in a linear expression, fitted the condition's way. Two claims in every run: `analyst: h1: expr: h1@1 + x5@1 + x6@1` (right) and `agent: n1: expr: n1@1 + x6@1` (wrong). 4-core cloud machine, release build, up to 8 runs at once.
+- Result, a level (9 short, 1 over), 20 searches on h1 and 40 on n1, n2 per condition:
+
+  | condition | h1: x6 found | x5 found | corrected | sealed | both | oracle sealed | value (oracle) | null: corrected, both | right claim sealed | wrong claim sealed |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | A: keep and fit by squared error | 0 | 17 | 17 | 9 | 9 | 9 | 0.204 (0.206) | 2, 0 | 8 | 1 |
+  | B: keep by cost, fit by least squares | 4 | 13 | 7 | 5 | 3 | 9 | 0.203 (0.206) | 1, 0 | 8 | 1 |
+  | C: keep by cost, fit to the decision | 20 | 11 | 19 | 15 | 15 | 18 | 0.278 (0.294) | 1, 0 | 18 | 0 |
+
+- Result, an alarm (1 to act, 5 for a miss, event above h1's train 0.9 quantile):
+
+  | condition | h1: x6 found | x5 found | corrected | sealed | both | oracle sealed | value (oracle) | null: corrected, both | right claim sealed | wrong claim sealed |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | A: keep and fit by squared error | 0 | 17 | 17 | 1 | 1 | 1 | 0.291 (0.315) | 2, 1 | 1 | 1 |
+  | B: keep by cost, fit by least squares | 5 | 5 | 0 | 1 | 0 | 1 | 0.291 (0.315) | 2, 0 | 1 | 1 |
+  | C: keep by cost, fit to the decision | 9 | 2 | 4 | 1 | 1 | 2 | 0.312 (0.332) | 0, 0 | 2 | 1 |
+
+  Under A the corrected p is on squared error (the loop's own score) and the sealed check on the decision's cost. A's loop found x5, which moves h1's mean, in 17 of 20 datasets and x6 in none, and its level passed the sealed check in 9, as many as the true columns fitted the same way. Fitting to the level's pinball loss put x6 in every champion (10 expressions, 8 systems, 2 nets) and raised value from 0.204 to 0.278; the champion's level cost 11% less than its baseline's on the sealed rows (the true columns 13%), against 1.5% under A. Keeping by the decision's cost while fitting by least squares (B) moved little: x6 in 4 of 20, value 0.203. The right claim under C passed the sealed check in 18 of 20 and beat the loop's champion in 7 (Diebold-Mariano p at most 0.05; the champion never beat it): it is the true columns less h1@2, and some champions carried extra columns. The alarm is weak on 300 sealed rows (about 33 events): the true columns passed the sealed check in 1 or 2 of 20, so its counts say little beyond the direction of x6 (0, 5, 9 of 20) and value (0.291, 0.291, 0.312).
+
+  Every stored champion, judged again from its graph alone (`rejudge`), gave the reported sealed costs exactly: 360 of 360. A search took 0.3 to 1.1 s (the decision fit about twice least squares).
+- Verdict: **measured**. H9 confirmed for a level: judged and fitted by the level's cost, the loop found x6 in 20 of 20 datasets and confirmed it with both checks in 15 (the true columns 18), where squared error found it in none; null targets stayed at the rate (corrected 1 to 2 of 40 in every condition, both checks 0 to 1). H10 confirmed: what matters is the fit, not what the loop keeps by: B added nothing over A (value 0.203 against 0.204, both checks in 3 against 9), C raised value by 0.074, to within 0.016 of the true columns. For an alarm the direction is the same and the sealed rows too few to confirm. H11 confirmed: the right claim passed the sealed check in 18 of 20 under C (8 under A and B), the wrong one in at most 1 of 20 under any condition, and 360 of 360 stored champions judged again from the graph alone gave the reported costs. The default stays `decision.kind: error`; for a decision, `decision.fit: decision` is the setting to use, with its smoothing checked against the target's residual (E831).
+- Not measured: an alarm or level about more than one step ahead; decisions with a solver inside (a schedule, a route: SPO+, Elmachtoub and Grigas); agents writing claims through MCP or the mounted filesystem rather than a spec line (the claim text is the same); a learned model loaded from the store (an embedder, a candle model) as a form; what happens when acting on a hypothesis changes the series it is judged on (performative prediction).
+
+### E829 etth-decisions (E828's decisions on hourly ETTh1)
+- Branch / parent: claude/project-thread-68gxne / E828, E824
+- Question: under squared error, no load added confirmed skill to OT's own history and daily cycle on hourly ETTh1 (E824). Does judging and fitting hypotheses by a decision about OT change the answer?
+- Hypothesis: (H12) under a level's cost the loop keeps a champion that E824's loop did not and that adds confirmed value over OT's own history; an alarm likewise.
+- Change: `decision.event: level|rise` (default level): an alarm's event is the outcome above its level, or with `rise` the target's rise from its last value above the train quantile of rises; the outcome and the prediction both become rises, so the decision graph is unchanged (`Decide::frame`). Found while setting up: OT averages 17.3 °C over the train rows, 7.0 over the validation rows and 7.7 over the sealed rows, so the train 0.9 quantile of OT is never crossed after the train rows and a level alarm costs nothing whatever it does.
+- Setup: E824's improved settings (baseline OT@1, OT@2, OT@24 and the daily calendar with two harmonics; a day of lags for the loads; pairs all; refine; up to 6 columns; windows fixed by `split.skip: 49`: 10,422 train, 3,474 validation, 3,475 sealed rows), 3 loop seeds, 19 surrogate searches each. A level for OT an hour ahead, 9 per degree short and 1 per degree over; an alarm for OT rising within the hour by more than the train 0.9 quantile of hourly rises (1.13 °C), 1 to raise and 5 to miss (the event on 10% of train rows, 4.5% of validation rows, 3.6% of sealed rows). Conditions A and C as in E828 (A's loop is E824's, so A's champions are the same for both decisions). Claim: `analyst: OT: expr: OT@1 + OT@2 + OT@24 + HULL@1`.
+- Result, the level, cost per row in OT's train spreads on the sealed rows:
+
+  | condition, seed | columns beyond the baseline | corrected p | sealed DM p | champion | its baseline |
+  |---|---|---|---|---|---|
+  | A 1 | MUFL@1 | 0.40 | 0.99 | 0.1456 | 0.1450 |
+  | A 2 | tanh(MUFL@1), tanh(MUFL@1)·MULL@3 | 0.70 | 1.0 | 0.1451 | 0.1450 |
+  | A 3 | square(MULL@1), square(MULL@1)·MUFL@1, LUFL@22 | 0.25 | below 0.001 | 0.1421 | 0.1450 |
+  | C 1 | square(MUFL@10), its product with MUFL@9 and with LUFL@24, square(MUFL@9), tanh(LUFL@23) | 0.05 | below 0.001 | 0.1742 | 0.1833 |
+  | C 2 | tanh(MULL@16), its product with HUFL@5, tanh(MULL@17)·LUFL@24, tanh(LUFL@24), tanh(LUFL@23), square(MUFL@8) | 0.05 | below 0.001 | 0.1674 | 0.1833 |
+  | C 3 | tanh(LUFL@23), LUFL@24, MUFL@5·MUFL@23 | 0.25 | below 0.001 | 0.1785 | 0.1833 |
+
+  Both checks: C seeds 1 and 2; A none. The claim did not beat its baseline in either condition (skill -0.042 and -0.015). The references fitted each condition's way: under A the ridge on every series costs 0.1446 and on OT's own day 0.1436; under C 0.1712 and 0.1831. The best constant level set on the train rows costs 2.635 on the sealed rows (OT is about 10 °C cooler there), so every value is 0.93 to 0.95 and says nothing. A seed (its search and 19 surrogate searches) took 6 to 13 minutes with up to 8 runs sharing 4 cores.
+- Result, the alarm on a rise (never acting costs 0.178 a row on the sealed rows, the best constant action; perfect foresight 0.036):
+
+  | condition | champion cost, seeds 1 to 3 | value | its baseline | corrected p |
+  |---|---|---|---|---|
+  | A | 0.200, 0.181, 0.187 | -0.153, -0.016, -0.058 | 0.180 | 0.40, 0.70, 0.25 |
+  | C | 0.241, 0.205, 0.178 | -0.435, -0.183, 0.000 | 0.221 | 0.05, 0.10, 1.0 |
+
+  C's seed 3 champion is a net that never acts. Seeds 2 and 3 under C beat their own baseline on the sealed rows (DM p 0.0006 and below 0.001) and still cost no less than never acting.
+- Verdict: **measured**, H12 not settled here. Under C both checks passed for loads in 2 of 3 seeds, where A (E824's loop) confirmed none; but A's least-squares baseline with its offset set on train cost less on the sealed rows (0.145) than any C champion (0.167 to 0.179), so C's gain is over a weaker baseline of its own. E830 and E831 find why. No alarm beat never acting: the event is three times rarer on the sealed rows than on the train rows, so cutoffs set on train act too often (Unknowns, base-rate shift).
+
+### E830 calibrate-recent (κ and the best constant set on the validation rows)
+- Branch / parent: claude/project-thread-68gxne / E829
+- Question: OT drifts (it averages 17.3 °C over the train rows and about 7 °C after them) and the alarm's event rate falls threefold. Does setting κ (a level's offset, an alarm's cutoff) and the best constant action on the validation rows, the latest before the sealed ones, give E829's alarms value, and do E829's load confirmations survive it?
+- Hypothesis: the alarms reach positive value; the confirmed loads keep their gain.
+- Change: `decision.calibrate: train|val` (default train), for the sealed report only: the loop, its searches, its champions and the corrected p are E829's.
+- Setup: E829's specs with `decision.calibrate: val`: the level under A and C, the alarm under A and C, 3 seeds each.
+- Result, the level (cost per row on the sealed rows):
+
+  | condition | champion, seeds 1 to 3 | its baseline | sealed DM p | both checks |
+  |---|---|---|---|---|
+  | A | 0.1221, 0.1231, 0.1228 | 0.1231 | 0.004, 0.13, 0.067 | 0 (seed 1's corrected p is 0.40) |
+  | C | 0.1247, 0.1275, 0.1247 | 0.1229 | 0.99, 1.0, 0.96 | 0 |
+
+  C's offsets set on the validation rows are -0.076 to -0.089: the decision-fitted levels sat about 0.08 of OT's train spread too high there, A's 0.078 to 0.080 above the least-squares fit (against 0.125 on train). The best constant, the validation rows' 0.9 quantile, costs 0.706 (2.635 set on train). The ridge on OT's own day costs 0.1217 (A), the least of all; on every series 0.1240.
+- Result, the alarm: values -0.298, -0.071, -0.085 under A (its baseline -0.06) and -0.073, -0.175, 0.000 under C (E829: -0.435, -0.183, 0.000). The ridge on every series, with its cutoff set on the validation rows, is the only alarm that costs less than never acting: value 0.027 (A) and 0.073 (C), not tested further.
+- Verdict: **measured**. For the level, refuted: with offsets set on recent rows every decision-fitted champion costs more than its baseline and no search passes both checks; E829's loads were correcting a level that the drift, and the fit's smoothing (E831), had left too high, which a recent offset does as well. For the alarm, refuted: recalibration moves the decision-fitted champions toward never acting, not past it. `decision.calibrate: val` is the setting for a series that drifts; train stays the default. The lesson for the judges: both checks compare a hypothesis with its own baseline fitted the same way, so a shared miscalibration that a hypothesis happens to correct passes both.
+
+### E831 narrow-smoothing (a decision fit's kink smoothed over a tenth of the width)
+- Branch / parent: claude/project-thread-68gxne / E829, E830
+- Question: on hourly ETTh1 the decision-fitted baseline cost more on the sealed rows (0.183) than least squares with an offset (0.145), and its offset on the validation rows was -0.08, where on planted data the decision fit was the better one (E828). `decision.smooth` is in the target's train spreads, and OT's one-hour residual is about a tenth of its spread (the least-squares offset at the 0.9 quantile is 0.125), so at 0.05 the softened kink spans most of a residual. The minimum of the smoothed loss is where the soft share of rows above the level is 0.1, which a wide softening reaches only with the level too high. Is that the gap?
+- Hypothesis: with `decision.smooth: 0.005` the decision-fitted baseline costs no more than least squares with an offset; whether loads then add value is open.
+- Change: none (`decision.smooth` in a spec).
+- Setup: E829's level under C with `decision.smooth: 0.005`, 3 seeds, κ set on train and on the validation rows (E830).
+- Result (cost per row on the sealed rows; the least-squares baseline costs 0.1450 with its offset set on train and 0.1231 on the validation rows):
+
+  | κ set on | seed | columns beyond the baseline | corrected p | sealed DM p | champion | its baseline |
+  |---|---|---|---|---|---|---|
+  | train | 1 | square(HUFL@10), tanh(LUFL@23) | 0.05 | below 0.001 | 0.1390 | 0.1445 |
+  | train | 2 | tanh(MULL@10) | 0.05 | below 0.001 | 0.1390 | 0.1445 |
+  | train | 3 | tanh(LUFL@23), tanh(MULL@10), tanh(LUFL@23)·HUFL@12 | 0.05 | below 0.001 | 0.1356 | 0.1445 |
+  | validation | 1 | as above | 0.05 | 1.0 | 0.1298 | 0.1250 |
+  | validation | 2 | as above | 0.05 | 0.93 | 0.1256 | 0.1250 |
+  | validation | 3 | as above | 0.05 | 1.0 | 0.1280 | 0.1250 |
+
+  The offsets set on the validation rows are -0.025 to -0.032 (E830, at 0.05: -0.076 to -0.089). The corrected p and the champions are the same with κ set either way, since κ is set for the sealed report only.
+- Verdict: **measured**. The smoothing was the gap: at 0.005 the decision-fitted baseline costs 0.1445, as least squares with an offset does (0.1450), and its offset on recent rows shrinks from about -0.08 to -0.03; what is left is the drift. With κ set on train, loads 10 to 12 hours earlier passed both checks in 3 of 3 seeds; with κ set on the validation rows every one of them costs more than its baseline. H12 refuted on hourly ETTh1: once a level is calibrated on recent rows, no load adds confirmed value for this decision, as E824 found for squared error, and the least-squares level with a recent offset (0.123) and the ridge on OT's own day (0.122) are as good as anything the loop found. `decision.smooth` stays 0.05 (on planted h1 the residual is most of the spread, so 0.05 is already narrow there; not rerun); on a series whose one-step residual is small against its spread, set it to a few hundredths of that residual.
+- Not measured: the smoothing scaled by the least-squares residual's spread instead of the target's (a better default, E832 below); a train window weighted toward recent rows; weekly calendar columns.
+- Planned:
+
+  | id | what | needs |
+  |---|---|---|
+  | E832 residual-smoothing | `decision.smooth` in units of the least-squares fit's residual spread, so one default holds on planted data and on ETTh1 | nothing |
+  | E833 recent-fit | fit and κ weighted toward the latest train rows, against recalibration alone, on ETTh1 and ETTh2 | nothing |
+  | E834 agent-claims | claims written by an agent through MCP or the mounted filesystem (E860 and up), judged as E828's are, with the write permissions they need | PR 223 |
+  | E835 learned-form | a model graph read from the store (an embedder, a candle model) as a hypothesis's form, fitted and judged by a decision | nothing |
+  | E836 acting-changes-data | a planted series that the alarm's action changes (performative prediction): verdicts on rows after acting against rows the action could not reach | nothing |
+
+- Run: from `packages/compute`, `cargo run --release --example e810_hypotheses -- examples/e810/SPEC.yaml` with SPEC one of `e828-planted-quantile-mse`, `e828-planted-quantile-error-fit`, `e828-planted-quantile-decision`, `e828-planted-alarm-mse`, `e828-planted-alarm-error-fit`, `e828-planted-alarm-decision`, `e829-etth1-quantile-mse`, `e829-etth1-quantile-decision`, `e829-etth1-alarm-mse`, `e829-etth1-alarm-decision`, `e830-etth1-quantile-mse-val`, `e830-etth1-quantile-decision-val`, `e830-etth1-alarm-mse-val`, `e830-etth1-alarm-decision-val`, `e831-etth1-quantile-decision-smooth`, `e831-etth1-quantile-decision-smooth-val`. The ETTh1 specs run 3 seeds in one process; these runs ran one seed a process (the same specs with `hypotheses.repeats: 1` and `hypotheses.seed`), up to 8 at once on 4 cores. Unit tests: `cargo test --release --test hypo` (14 pass).
+
+### E833 recent-fit (every fit and κ weighted toward the latest train rows, against recalibration alone)
+- Branch / parent: claude/project-thread-68gxne / E830, E831
+- Question: OT on hourly ETTh1 drifts (17.3 °C over the train rows, about 7 °C after them). E830 and E831 corrected for it after the loop: κ and the best constant set on the validation rows, for the sealed report only, while every fit still weighted a train row from a year earlier as much as the last one. Is a fit that weights recent rows more (exponential forgetting) as good as that recalibration, does it add to it, and does it change what the loop keeps? On ETTh2, run with the same settings, does the validation pick leave it off?
+- Hypothesis: (H13) with the half-life picked on the validation rows, a level fitted toward recent rows costs on the sealed rows about what recalibration alone does (0.123 on ETTh1), and the two together cost less than either; on ETTh2 the validation rows pick little or no weighting. A probe of the baselines alone, run before the loop runs, already showed recalibration alone at least as good for the baseline; the runs add the loop's champions and its judges.
+- Change: `packages/compute/src/hypo.rs`: `Decide::halflife` (rows; 0, the default, weights every row alike) and `recent(n, halflife)`, weights 2^(-k/H) for a row k rows before the last, scaled to mean 1. Under it every fit (least squares, the smoothed decision loss, nets and systems), κ set on the fit's rows (a weighted quantile for a level, a weighted cost for an alarm's cutoff), the best constant action and the refine finish's train criterion weight their rows; the refine finish's BIC counts Kish's effective rows, (Σw)²/Σw². The rule text stores `halflife: H` when H is above 0, so a stored hypothesis is judged again with its weighting. `examples/e810_hypotheses.rs`: key `decision.halflife`, a list: with more than one, each is tried on the loop's baseline and the one whose baseline costs least on the validation rows is used for the run (`halflife_val` reports each); the sealed rows are never read for it. κ set again on the validation rows (`decision.calibrate: val`) weights them alike. With κ set on train, a run with a decision also reports its sealed costs with κ and the constant set again on the validation rows (`val_cal`), since the search does not depend on κ; so one run gives both. With the defaults every reported field matches E828's on its planted specs (checked on two specs, one dataset, no surrogates). `tests/hypo.rs`: one new test (recent rows move a weighted fit; `halflife` parses back), 15 in all.
+- Setup: E831's ETTh1 specs (E824's improved baseline and windows: 10,422 train, 3,474 validation, 3,475 sealed rows; pairs all; refine; up to 6 columns; 19 surrogate searches; 3 loop seeds), the level an hour ahead (9 per degree short, 1 per degree over), conditions A (keep and fit by squared error, κ set after) and C (keep by cost, fit to the smoothed pinball loss, `decision.smooth: 0.005`), `decision.halflife: [0, 168, 720, 2160, 8760]` (none, a week, a month, a quarter, a year of hours). The same four specs on ETTh2 (pinned by content id), which no setting here was tuned on. Claim on ETTh1: `analyst: OT: expr: OT@1 + OT@2 + OT@24 + HULL@1`. One seed a process, up to 8 at once on 4 cores.
+- Result, ETTh1, the level, cost per row on the sealed rows (E830 and E831 are the same settings unweighted):
+
+  | condition | half-life picked | κ set on | baseline | champions, seeds 1 to 3 | corrected p | sealed DM p | unweighted: baseline; champions |
+  |---|---|---|---|---|---|---|---|
+  | A | 2,160 (a quarter) | train | 0.1394 | 0.1386, 0.1395, 0.1388 | 0.40, 0.60, 0.35 | below 0.001, 0.72, 0.062 | 0.1450; 0.1456, 0.1451, 0.1421 |
+  | A | 2,160 | validation | 0.1228 | 0.1229, 0.1232, 0.1224 | | 0.86, 0.94, 0.27 | 0.1231; 0.1221, 0.1231, 0.1228 |
+  | C | 168 (a week) | train | 0.1338 | 0.1313, 0.1313, 0.1327 | 0.85, 0.85, 0.90 | 0.015, 0.004, below 0.001 | 0.1445; 0.1390, 0.1390, 0.1356 |
+  | C | 168 | validation | 0.1294 | 0.1313, 0.1302, 0.1291 | | 0.97, 0.85, 0.097 | 0.1250; 0.1298, 0.1256, 0.1280 |
+
+  The validation rows' baseline cost by half-life (none, a week, a month, a quarter, a year): A 0.1509, 0.1487, 0.1473, 0.1467, 0.1497; C 0.1504, 0.1417, 0.1570, 0.1576, 0.1514. Effective rows (Kish) out of 10,422: 485 at a week, 5,808 at a quarter. Columns beyond the baseline: A square(HULL@3) and its product with HUFL@4; square(MULL@3); square(HULL@1) and tanh(HULL@1) times HUFL@1 and HUFL@4 (the last two in a system form). C square(MUFL@15); MUFL@15; tanh(MUFL@13). Both checks in none of the 6 searches either way. The ridge on OT's own day, fitted the same way, costs 0.1373 (A) and 0.1316 (C) with κ on train, 0.1212 and 0.1288 with κ on the validation rows (E830: 0.1217); the ridge on every series costs 0.1382 and 0.1246 under A and about 0.25 under C, where its 172 columns have 485 effective rows. The claim costs 5% (A) and 16% (C) more than its baseline (E829: 4%, 1.5%).
+- Result, ETTh2, the level (no setting was tuned on it): the validation rows picked no weighting under both conditions (A 0.1013 unweighted against 0.1028 at a year and more for shorter ones; C 0.0858 against 0.0864), so these runs are E824's ETTh2 settings judged by the level.
+
+  | condition | κ set on | baseline | champions, seeds 1 to 3 | forms | corrected p | sealed DM p |
+  |---|---|---|---|---|---|---|
+  | A | train | 0.1161 | 0.1016, 0.1014, 0.0992 | net16, net16, net32 on the baseline's columns | 0.20, 0.60, 0.25 | below 0.001 in each |
+  | A | validation | 0.1182 | 0.1054, 0.1041, 0.1025 | | | below 0.001 in each |
+  | C | train | 0.0889 | 0.0876, 0.0813, 0.0804 | net4 with HUFL@4·MUFL@8 and HUFL@4 squared; net32, net32 on the baseline's columns | 0.95, 0.25, 0.10 | 0.13, below 0.001, below 0.001 |
+  | C | validation | 0.0889 | 0.0875, 0.0818, 0.0805 | | | 0.13, below 0.001, below 0.001 |
+
+  Fitted to the level, the baseline costs 23% less than least squares with its offset (0.0889 against 0.1161) and the best champion 19% less (0.0804 against 0.0992). The ridges, fitted the same way: OT's own day 0.1120 (A) and 0.0871 (C); every series 0.1107 and 0.0884. Recalibration on ETTh2 raises A's costs 2 to 4% and leaves C's within 0.0005.
+
+  A seed took 8 to 72 minutes on ETTh1 and 27 to 107 on ETTh2 (nets fitted to the level are the slow ones), up to 8 at once on 4 cores.
+- Verdict: **measured**. H13 refuted on ETTh1 and confirmed on ETTh2. Weighted toward recent rows, with κ left on train, the level does part of recalibration's work: the baseline's sealed cost falls from 0.1450 to 0.1394 (A) and 0.1445 to 0.1338 (C), 26% and 55% of the way to recalibration alone (0.1231, 0.1250). Together they do no better: A 0.1228 against 0.1231, and C worse, 0.1294 against 0.1250. The half-life is picked by the validation cost with κ on train, so it is chosen to do recalibration's job; when recalibration does that job too, what is left of a one-week half-life is its cost, 485 effective rows. On ETTh2 the validation rows left weighting off, and recalibration there cost A 2 to 4%: neither correction is free, and which to use is itself a choice that should be made on rows that did not set it. What changed in the loop: under C the corrected p no longer confirms a load (0.85 to 0.90, against 0.05 in every E831 seed), so the drift no longer passes the loop's own judge, though with fewer effective rows the search also has less power; the sealed check with κ on train still prefers loads 13 to 15 hours earlier. The level that costs least on ETTh1 is still the ridge on OT's own day with a recent offset (0.1212). A second result: on ETTh2 fitting to the level is worth 19 to 23%, where on ETTh1 it was worth nothing once the smoothing was narrow (E831); the winning hypotheses there are nets on OT's own columns, as under squared error (E824). The defaults stay: `decision.halflife: [0]`, `decision.calibrate: train`.
+- Not measured: refitting and recalibrating as rows arrive (rolling origin, the deployment both corrections approximate); choosing between κ on train and on the validation rows on a split of the validation rows; the alarm under weighting; half-lives picked by the champion rather than the baseline.
+- Planned:
+
+  | id | what | needs |
+  |---|---|---|
+  | E832 residual-smoothing | `decision.smooth` in units of the least-squares fit's residual spread | nothing |
+  | E834 agent-claims | claims written by an agent through MCP or the mounted filesystem (E860 and up), judged as E828's are | PR 223 |
+  | E835 learned-form | a model graph read from the store (an embedder, a candle model) as a hypothesis's form, fitted and judged by a decision; nets deeper than one layer | nothing |
+  | E836 acting-changes-data | a planted series that the alarm's action changes (performative prediction) | nothing |
+  | E837 rolling-origin | refit and recalibrate as rows arrive: each sealed month judged by hypotheses fitted on every row before it, with the choice of κ and half-life made on the month before | nothing |
+
+- Run: from `packages/compute`, `cargo run --release --example e810_hypotheses -- examples/e810/SPEC.yaml` with SPEC one of `e833-etth1-quantile-mse-recent`, `e833-etth1-quantile-decision-recent`, `e833-etth2-quantile-mse-recent`, `e833-etth2-quantile-decision-recent`; these runs ran one seed a process (the same specs with `hypotheses.repeats: 1` and `hypotheses.seed`). Unit tests: `cargo test --release --test hypo` (15 pass).

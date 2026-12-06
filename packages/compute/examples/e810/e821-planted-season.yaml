@@ -1,0 +1,17 @@
+# E821: a shared-cycle null. Target s1 and series n3 share a cycle of 24
+# rows and nothing else, so a discovery of n3 for s1 is false. The loop
+# as E825 leaves it, without calendar columns; 40 datasets.
+apiVersion: ikam/v1
+kind: Build
+spec:
+  use: template:local:planted.yaml
+  planted.seeds: 40
+  planted.season: 24
+  hypotheses.targets: [s1]
+  hypotheses.keep: ladder
+  hypotheses.propose: fixed
+  judge.wrap: test
+  hypotheses.pairs: all
+  hypotheses.finish: refine
+  judge.statistic: cv
+  judge.folds: 5
