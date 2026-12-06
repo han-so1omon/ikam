@@ -287,6 +287,41 @@ fn erfc(x: f64) -> f64 {
     libm::erfc(x)
 }
 
+/// Blocked cross-validated skill of `h` over `base` on `rows`: the rows
+/// cut into `folds` contiguous blocks, each predicted by both models
+/// refitted on the other rows less `gap` rows either side of the block
+/// (h-block cross-validation, Burman, Chow and Nolan 1994), the
+/// out-of-block losses pooled. Every row is scored once, so the estimate
+/// rests on all of `rows` rather than one window; a caller can use it as
+/// the statistic of a search-corrected p, computed the same way on the
+/// real data and on each surrogate.
+pub fn cv_skill(h: &Hypothesis, base: &Hypothesis, d: &Data, rows: Range<usize>, folds: usize, gap: usize, net_iters: usize) -> Result<f64, Error> {
+    let n = rows.len();
+    let folds = folds.clamp(2, n.max(2));
+    let pooled = |h: &Hypothesis| -> Result<Vec<f64>, Error> {
+        let (x, y, b) = h.design(d, rows.clone());
+        let p = x.shape[1];
+        let take = |t: &Tensor, idx: &[usize], w: usize| Tensor {
+            shape: vec![idx.len(), w],
+            data: idx.iter().flat_map(|i| t.data[i * w..(i + 1) * w].iter().copied()).collect(),
+        };
+        let mut out = vec![0.0; n];
+        for k in 0..folds {
+            let (lo, hi) = (k * n / folds, (k + 1) * n / folds);
+            let fit_rows: Vec<usize> = (0..n).filter(|i| *i + gap < lo || *i >= hi + gap).collect();
+            let block: Vec<usize> = (lo..hi).collect();
+            let theta = fit(h, &take(&x, &fit_rows, p), &take(&y, &fit_rows, 1), 0, net_iters)?;
+            let bb: Vec<f64> = block.iter().map(|i| b[*i]).collect();
+            let pred = predict(h, &theta, &take(&x, &block, p), &bb)?;
+            for (i, v) in block.iter().zip(pred) {
+                out[*i] = v;
+            }
+        }
+        Ok(losses(d, &h.target, rows.clone(), &out))
+    };
+    Ok(skill(&pooled(h)?, &pooled(base)?))
+}
+
 /// Seeded uniform values in `[-a, a]` (splitmix64).
 pub fn seeded(k: usize, seed: u64, a: f64) -> Vec<f64> {
     let mut r = Rng(seed);
@@ -380,8 +415,36 @@ pub struct Config {
     pub own: usize,
     /// For a system, powers 1..=own_powers of the target's last value.
     pub own_powers: usize,
+    /// Further own lags of the target (a season, say 24 for hourly data),
+    /// in the baseline and in every hypothesis, so other series are judged
+    /// beyond a cycle the target already carries (E821).
+    pub seasonal: Vec<usize>,
+    /// Series known ahead of time (calendar columns such as a daily
+    /// sine and cosine), read at lag 0 in the baseline and in every
+    /// hypothesis and never screened, edited or shifted (E821).
+    pub known: Vec<String>,
     /// Lagged series kept by the screen, best first.
     pub screen: usize,
+    /// Each candidate is first regressed on this many of its own earlier
+    /// values and screened by what is left (0: screened as is). PCMCI's
+    /// momentary test conditions a lagged driver on its own past the same
+    /// way, so an autocorrelated driver stops lighting up its
+    /// neighbouring lags (E822).
+    pub screen_past: usize,
+    /// Products of two lagged series added to the screened columns
+    /// (E820): none, every pair, or pairs among the columns whose square
+    /// tracks the squared residual (Fan, Kong, Li and Lv 2016), which
+    /// finds a factor of a pure interaction that plain correlation misses.
+    pub pairs: Pairs,
+    /// Products kept by the pair screen, best first.
+    pub pair_keep: usize,
+    /// For `Pairs::Square`, columns kept by the squared screen before
+    /// their pairs are formed.
+    pub pair_pre: usize,
+    /// How the final champion is picked among the forms' champions (E815).
+    pub choose: Choose,
+    /// What happens to the final champion once the rounds are done (E823).
+    pub finish: Finish,
     /// Chance that an added column is any lagged series, not a screened one.
     pub explore: f64,
     pub transforms: Vec<Fx>,
@@ -394,6 +457,51 @@ pub struct Config {
     pub l2: f64,
     pub net_iters: usize,
     pub seed: u64,
+}
+
+/// How the final champion is picked among the forms' champions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choose {
+    /// The lowest validation loss.
+    Best,
+    /// The fewest parameters among those whose validation loss is not
+    /// worse than the best's by more than the paired standard error (the
+    /// one-standard-error rule of Breiman et al. 1984), with each system's
+    /// and net's columns also tried as an expression, so a net that only
+    /// matches a line on the judged rows gives way to the line (KAN's and
+    /// PySR's preference for the simpler of two equally good fits).
+    Simplest,
+}
+
+/// The last step on the champion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finish {
+    /// Kept as the rounds left it.
+    None,
+    /// Each column's lags and transform set by train loss (equal size, so
+    /// the 60% of rows that fit it decide, not the 20% that judge it),
+    /// then columns dropped while the train BIC falls; kept unless the
+    /// validation rows find it worse by more than their paired standard
+    /// error. A lag next to the true one fits the validation rows almost
+    /// as well when a driver is autocorrelated, and train rows tell them
+    /// apart three times more surely.
+    Refine,
+}
+
+/// How products of two lagged series are screened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pairs {
+    None,
+    All,
+    Square,
+}
+
+impl Config {
+    /// The most rows back any column, screen or baseline reads, so the
+    /// first usable row is `reach() + 1`.
+    pub fn reach(&self) -> usize {
+        (self.lags + self.screen_past).max(self.own).max(self.seasonal.iter().copied().max().unwrap_or(0))
+    }
 }
 
 /// One judged candidate.
@@ -414,6 +522,8 @@ pub struct Trial {
 #[derive(Clone, Debug)]
 pub struct Found {
     pub trials: Vec<Trial>,
+    /// The screened columns edits drew from.
+    pub pool: Vec<Feature>,
     pub baseline: (Hypothesis, Vec<f64>),
     pub champions: Vec<usize>,
 }
@@ -426,23 +536,123 @@ impl Found {
 
 /// The target's own-lag baseline.
 pub fn baseline(target: &str, cfg: &Config) -> Hypothesis {
-    let features = (1..=cfg.own).map(|l| Feature::new(target, l, Fx::Id)).collect();
+    let features =
+        own_lags(cfg).map(|l| Feature::new(target, l, Fx::Id)).chain(cfg.known.iter().map(|k| Feature::new(k, 0, Fx::Id))).collect();
     Hypothesis { target: target.into(), form: Form::Expr, features, l2: cfg.l2 }
 }
 
 /// Lagged series ranked by |correlation| with the baseline's residual on
 /// the train rows (the target's past taken out first, PCMCI's point that
-/// raw lagged correlation is inflated by autocorrelation).
+/// raw lagged correlation is inflated by autocorrelation), each first
+/// conditioned on `screen_past` of its own earlier values, then the
+/// best `pair_keep` products of two lagged series under `pairs`.
 pub fn screen(d: &Data, resid: &[f64], target: &str, train: Range<usize>, cfg: &Config) -> Vec<Feature> {
-    let mut ranked: Vec<(f64, Feature)> = Vec::new();
-    for s in d.keys().filter(|s| *s != target) {
-        for lag in 1..=cfg.lags {
-            let xs: Vec<f64> = train.clone().map(|t| d[s][t - lag]).collect();
-            ranked.push((corr(&xs, resid).abs(), Feature::new(s, lag, Fx::Id)));
+    let cands = candidates(d, target, cfg);
+    let cols: Vec<Vec<f64>> = cands.iter().map(|f| train.clone().map(|t| d[&f.series][t - f.lag]).collect()).collect();
+    let mut ranked: Vec<(f64, Feature)> = cands
+        .iter()
+        .zip(&cols)
+        .map(|(f, xs)| {
+            let c = if cfg.screen_past > 0 { corr(&own_past_resid(d, f, train.clone(), cfg.screen_past), resid) } else { corr(xs, resid) };
+            (c.abs(), f.clone())
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut out: Vec<Feature> = ranked.into_iter().take(cfg.screen).map(|(_, f)| f).collect();
+    out.extend(pair_screen(&cands, &cols, resid, cfg));
+    out
+}
+
+/// Every other series at lags `1..=lags`: the columns a search may add.
+fn candidates(d: &Data, target: &str, cfg: &Config) -> Vec<Feature> {
+    d.keys()
+        .filter(|s| *s != target && !cfg.known.contains(s))
+        .flat_map(|s| (1..=cfg.lags).map(move |l| Feature::new(s, l, Fx::Id)))
+        .collect()
+}
+
+/// A lagged series less its least-squares fit on its own `k` earlier
+/// values (and a constant), over the train rows.
+fn own_past_resid(d: &Data, f: &Feature, train: Range<usize>, k: usize) -> Vec<f64> {
+    let v = &d[&f.series];
+    let rows: Vec<(f64, Vec<f64>)> = train
+        .map(|t| (v[t - f.lag], (1..=k).map(|j| v[t - f.lag - j]).chain(std::iter::once(1.0)).collect()))
+        .collect();
+    let beta = least_squares(&rows);
+    rows.iter().map(|(y, x)| y - x.iter().zip(&beta).map(|(a, b)| a * b).sum::<f64>()).collect()
+}
+
+/// Ordinary least squares by the normal equations (few columns), with a
+/// tiny ridge so a constant column cannot make them singular.
+fn least_squares(rows: &[(f64, Vec<f64>)]) -> Vec<f64> {
+    let p = rows.first().map_or(0, |r| r.1.len());
+    let mut a = vec![vec![0.0; p + 1]; p];
+    for (y, x) in rows {
+        for i in 0..p {
+            for j in 0..p {
+                a[i][j] += x[i] * x[j];
+            }
+            a[i][p] += x[i] * y;
         }
     }
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    ranked.into_iter().take(cfg.screen).map(|(_, f)| f).collect()
+    for (i, row) in a.iter_mut().enumerate() {
+        row[i] += 1e-9;
+    }
+    // Gauss-Jordan with partial pivoting.
+    for c in 0..p {
+        let piv = (c..p).max_by(|i, j| a[*i][c].abs().total_cmp(&a[*j][c].abs())).unwrap();
+        a.swap(c, piv);
+        let lead = a[c][c];
+        for v in a[c].iter_mut() {
+            *v /= lead;
+        }
+        for r in 0..p {
+            if r != c {
+                let m = a[r][c];
+                let pivot_row = a[c].clone();
+                for (v, w) in a[r].iter_mut().zip(&pivot_row) {
+                    *v -= m * w;
+                }
+            }
+        }
+    }
+    a.iter().map(|row| row[p]).collect()
+}
+
+/// The best `pair_keep` products of two lagged series by |correlation|
+/// of the product with the residual: over every pair, or over pairs of
+/// the `pair_pre` columns whose square best tracks the squared residual.
+fn pair_screen(cands: &[Feature], cols: &[Vec<f64>], resid: &[f64], cfg: &Config) -> Vec<Feature> {
+    let pick: Vec<usize> = match cfg.pairs {
+        Pairs::None => return vec![],
+        Pairs::All => (0..cands.len()).collect(),
+        Pairs::Square => {
+            let r2: Vec<f64> = resid.iter().map(|v| v * v).collect();
+            let mut by: Vec<(f64, usize)> = cols
+                .iter()
+                .enumerate()
+                .map(|(i, xs)| (corr(&xs.iter().map(|v| v * v).collect::<Vec<_>>(), &r2).abs(), i))
+                .collect();
+            by.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            by.into_iter().take(cfg.pair_pre).map(|(_, i)| i).collect()
+        }
+    };
+    let mut ranked: Vec<(f64, usize, usize)> = Vec::new();
+    let mut prod = vec![0.0; resid.len()];
+    for (a, &i) in pick.iter().enumerate() {
+        for &j in &pick[a + 1..] {
+            for (p, (x, y)) in prod.iter_mut().zip(cols[i].iter().zip(&cols[j])) {
+                *p = x * y;
+            }
+            ranked.push((corr(&prod, resid).abs(), i.min(j), i.max(j)));
+        }
+    }
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+    ranked
+        .into_iter()
+        .take(cfg.pair_keep)
+        .map(|(_, i, j)| Feature { by: Some((cands[j].series.clone(), cands[j].lag)), ..cands[i].clone() })
+        .collect()
 }
 
 fn corr(a: &[f64], b: &[f64]) -> f64 {
@@ -470,7 +680,11 @@ fn edit(h: &Hypothesis, kind: &str, pool: &[Feature], all: &[Feature], cfg: &Con
         "add" if free < cfg.max_terms => {
             let src = if r.unit() < cfg.explore || pool.is_empty() { all } else { pool };
             let mut f = src[r.below(src.len())].clone();
-            f.fx = cfg.transforms[r.below(cfg.transforms.len())];
+            // A screened product is added as found; a single column gets a
+            // drawn transform.
+            if f.by.is_none() {
+                f.fx = cfg.transforms[r.below(cfg.transforms.len())];
+            }
             if e.features.contains(&f) {
                 return None;
             }
@@ -509,16 +723,23 @@ fn edit(h: &Hypothesis, kind: &str, pool: &[Feature], all: &[Feature], cfg: &Con
 /// The leading columns every hypothesis of a form keeps: the target's own
 /// lags, or for a system its last value's powers.
 fn own_columns(h: &Hypothesis, cfg: &Config) -> usize {
-    if h.form == Form::System { cfg.own_powers } else { cfg.own }
+    cfg.seasonal.len() + cfg.known.len() + if h.form == Form::System { cfg.own_powers.min(3) } else { cfg.own }
+}
+
+/// The target's own lags: `1..=own`, then the seasonal ones.
+fn own_lags(cfg: &Config) -> impl Iterator<Item = usize> + '_ {
+    (1..=cfg.own).chain(cfg.seasonal.iter().copied())
 }
 
 /// A form's starting hypothesis: the target's own columns, nothing else.
 fn start(target: &str, form: Form, cfg: &Config) -> Hypothesis {
-    let features = if form == Form::System {
+    let mut features: Vec<Feature> = if form == Form::System {
         [Fx::Id, Fx::Square, Fx::Cube][..cfg.own_powers.min(3)].iter().map(|fx| Feature::new(target, 1, *fx)).collect()
     } else {
         (1..=cfg.own).map(|l| Feature::new(target, l, Fx::Id)).collect()
     };
+    features.extend(cfg.seasonal.iter().map(|l| Feature::new(target, *l, Fx::Id)));
+    features.extend(cfg.known.iter().map(|k| Feature::new(k, 0, Fx::Id)));
     Hypothesis { target: target.into(), form, features, l2: cfg.l2 }
 }
 
@@ -554,8 +775,7 @@ pub fn search(d: &Data, target: &str, train: Range<usize>, val: Range<usize>, cf
     let base_theta = fit(&base_h, &bx, &by, 0, cfg.net_iters)?;
     let resid: Vec<f64> = by.data.iter().zip(predict(&base_h, &base_theta, &bx, &bb)?).map(|(y, p)| y - p).collect();
     let pool = screen(d, &resid, target, train.clone(), cfg);
-    let all: Vec<Feature> =
-        d.keys().filter(|s| *s != target).flat_map(|s| (1..=cfg.lags).map(move |l| Feature::new(s, l, Fx::Id))).collect();
+    let all = candidates(d, target, cfg);
     let mut trials: Vec<Trial> = Vec::new();
     // Champion per form: (trial index, validation losses).
     let mut champs: Vec<(usize, Vec<f64>)> = Vec::new();
@@ -599,12 +819,137 @@ pub fn search(d: &Data, target: &str, train: Range<usize>, val: Range<usize>, cf
         }
         history.push(best_of(&champs));
     }
+    // The final champion: the lowest validation loss among the forms'
+    // champions, or under `Choose::Simplest` the one with the fewest
+    // parameters whose validation loss is not clearly worse (each
+    // system's and net's columns also offered as an expression).
+    let mut finals: Vec<(usize, Vec<f64>)> = champs.clone();
+    if cfg.choose == Choose::Simplest {
+        for (i, _) in champs.clone() {
+            let h = trials[i].hyp.clone();
+            if h.form == Form::Expr {
+                continue;
+            }
+            let mut e = start(target, Form::Expr, cfg);
+            e.features.extend(h.features[own_columns(&h, cfg)..].iter().cloned());
+            if finals.iter().any(|(j, _)| trials[*j].hyp.form == Form::Expr && trials[*j].hyp.features == e.features) {
+                continue;
+            }
+            finals.push(run(e, cfg.rounds + 1, "simplify", Some(i), &mut trials)?);
+        }
+    }
+    let total = |l: &[f64]| l.iter().sum::<f64>();
+    let best = (0..finals.len()).min_by(|a, b| total(&finals[*a].1).total_cmp(&total(&finals[*b].1))).unwrap();
+    let pick = match cfg.choose {
+        Choose::Best => best,
+        Choose::Simplest => (0..finals.len())
+            .filter(|k| not_worse(&finals[*k].1, &finals[best].1))
+            .min_by(|a, b| {
+                let (pa, pb) = (trials[finals[*a].0].hyp.params(), trials[finals[*b].0].hyp.params());
+                pa.cmp(&pb).then(total(&finals[*a].1).total_cmp(&total(&finals[*b].1)))
+            })
+            .unwrap_or(best),
+    };
+    let (mut fi, mut floss) = finals[pick].clone();
+    trials[fi].kept = true;
+    if cfg.finish == Finish::Refine {
+        let h = refine(&trials[fi].hyp, d, train.clone(), cfg)?;
+        if h.features != trials[fi].hyp.features {
+            let (i, loss) = run(h, cfg.rounds + 1, "refine", Some(fi), &mut trials)?;
+            if not_worse(&loss, &floss) {
+                trials[i].kept = true;
+                (fi, floss) = (i, loss);
+            }
+        }
+    }
+    let _ = floss;
+    if cfg.choose != Choose::Best || cfg.finish != Finish::None {
+        history.push(fi);
+    }
     for t in trials.iter_mut() {
         let (x, _, b) = t.hyp.design(d, val.clone());
         let loss = losses(d, target, val.clone(), &predict(&t.hyp, &t.theta, &x, &b)?);
         t.val_skill = skill(&loss, &base_loss);
     }
-    Ok(Found { trials, baseline: (base_h, base_theta), champions: history })
+    Ok(Found { trials, pool, baseline: (base_h, base_theta), champions: history })
+}
+
+/// Whether `new` is no worse than `old` by more than the paired loss
+/// difference's standard error.
+fn not_worse(new: &[f64], old: &[f64]) -> bool {
+    let n = new.len() as f64;
+    let diff: Vec<f64> = new.iter().zip(old).map(|(a, b)| a - b).collect();
+    let mean = diff.iter().sum::<f64>() / n;
+    let sd = (diff.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+    mean <= sd / n.sqrt()
+}
+
+/// The finish step (see [`Finish::Refine`]): one pass setting each free
+/// column's lags and transform by train loss, then backward elimination
+/// by the train BIC.
+pub fn refine(h: &Hypothesis, d: &Data, train: Range<usize>, cfg: &Config) -> Result<Hypothesis, Error> {
+    let sse = |h: &Hypothesis| -> Result<f64, Error> {
+        let (x, y, b) = h.design(d, train.clone());
+        let theta = fit(h, &x, &y, cfg.seed, cfg.net_iters)?;
+        Ok(losses(d, &h.target, train.clone(), &predict(h, &theta, &x, &b)?).iter().sum())
+    };
+    let fixed = own_columns(h, cfg);
+    let mut cur = h.clone();
+    let mut cur_sse = sse(&cur)?;
+    let try_swap = |cur: &mut Hypothesis, cur_sse: &mut f64, e: Hypothesis| -> Result<(), Error> {
+        let dup = e.features.iter().enumerate().any(|(i, f)| e.features[..i].contains(f));
+        if e.features != cur.features && !dup {
+            let s = sse(&e)?;
+            if s < *cur_sse {
+                *cur = e;
+                *cur_sse = s;
+            }
+        }
+        Ok(())
+    };
+    for i in fixed..cur.features.len() {
+        for lag in 1..=cfg.lags {
+            let mut e = cur.clone();
+            e.features[i].lag = lag;
+            try_swap(&mut cur, &mut cur_sse, e)?;
+        }
+        if cur.features[i].by.is_some() {
+            for lag in 1..=cfg.lags {
+                let mut e = cur.clone();
+                if let Some(b) = e.features[i].by.as_mut() {
+                    b.1 = lag;
+                }
+                try_swap(&mut cur, &mut cur_sse, e)?;
+            }
+        }
+        for fx in &cfg.transforms {
+            let mut e = cur.clone();
+            e.features[i].fx = *fx;
+            try_swap(&mut cur, &mut cur_sse, e)?;
+        }
+    }
+    let n = train.len() as f64;
+    let bic = |s: f64, k: usize| n * (s / n).max(1e-300).ln() + k as f64 * n.ln();
+    loop {
+        let here = bic(cur_sse, cur.params());
+        let mut best: Option<(f64, Hypothesis, f64)> = None;
+        for i in fixed..cur.features.len() {
+            let mut e = cur.clone();
+            e.features.remove(i);
+            let s = sse(&e)?;
+            let b = bic(s, e.params());
+            if b < here && best.as_ref().is_none_or(|x| b < x.0) {
+                best = Some((b, e, s));
+            }
+        }
+        match best {
+            Some((_, e, s)) => {
+                cur = e;
+                cur_sse = s;
+            }
+            None => return Ok(cur),
+        }
+    }
 }
 
 fn best_of(champs: &[(usize, Vec<f64>)]) -> usize {

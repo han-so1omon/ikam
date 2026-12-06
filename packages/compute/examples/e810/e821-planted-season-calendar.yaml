@@ -1,0 +1,19 @@
+# E821: the shared-cycle null with the cycle's calendar columns (sine and
+# cosine at period 24, two harmonics) in the baseline and every
+# hypothesis, known ahead and never shifted.
+apiVersion: ikam/v1
+kind: Build
+spec:
+  use: template:local:planted.yaml
+  planted.seeds: 40
+  planted.season: 24
+  hypotheses.targets: [s1]
+  hypotheses.periods: [24]
+  hypotheses.harmonics: 2
+  hypotheses.keep: ladder
+  hypotheses.propose: fixed
+  judge.wrap: test
+  hypotheses.pairs: all
+  hypotheses.finish: refine
+  judge.statistic: cv
+  judge.folds: 5

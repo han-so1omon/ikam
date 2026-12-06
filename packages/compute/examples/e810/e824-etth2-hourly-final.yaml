@@ -1,0 +1,26 @@
+# E824: the improved loop's settings, fixed on ETTh1, run once on ETTh2
+# (the second transformer of the same dataset, CC BY-ND 4.0,
+# github.com/zhouhaoyi/ETDataset), which no setting was tuned on.
+# Downloaded at lock time and checked against its pin; it is not in this
+# repository.
+apiVersion: ikam/v1
+kind: Load
+spec:
+  source.etth2.from: file:url:https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTh2.csv#id=22984776f96be0aff05f8a983b845ffa6c11f45375112b1f00db0b4dd0a2c22e
+  source.etth2.as: series-csv
+  source.etth2.skip: [date]
+  source.etth2.at: etth2
+  source.etth2.every: 1
+  hypotheses.targets: [OT]
+  hypotheses.forms: [expr, system, net]
+  hypotheses.repeats: 5
+  hypotheses.lags: 24
+  hypotheses.seasonal: [24]
+  hypotheses.periods: [24]
+  hypotheses.harmonics: 2
+  hypotheses.pairs: all
+  hypotheses.finish: refine
+  hypotheses.max_terms: 6
+  judge.surrogates: 19
+  judge.reference_lags: 24
+  split.skip: 49

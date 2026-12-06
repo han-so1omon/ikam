@@ -13322,3 +13322,132 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   | E821 seasonal-baseline | a baseline with time-of-day and day-of-week columns, so hourly drivers are judged beyond the daily cycle | nothing |
 
 - Run: from `packages/compute`, `cargo run --release --example e810_hypotheses -- examples/e810/SPEC.yaml` with SPEC one of `planted-best-fixed`, `planted-ladder-fixed`, `planted-ladder-fixed-wrap-test`, `planted-ladder-adapt`, `etth1-daily`, `etth1-daily-anywhere`, `etth1-hourly`, `etth1-hourly-anywhere` (the ETTh1 specs download the CSV with curl); one JSON line per search and a summary line per kind of target. `cargo test --release --test hypo`.
+
+### E820 pair-screen (a screen over products, so pure interactions are proposed)
+- Branch / parent: claude/project-thread-68gxne / E810 (a76c326a)
+- Question: E810's screen ranks single lagged series against the own-lag baseline's residual, and a product of two independent drivers is uncorrelated with either, so the loop found b1 = 0.5 b1@1 + 0.25 x2@1 x3@1 in 0 to 3 of 20 searches. Does screening products find it, at what cost in false finds?
+- Hypothesis: ranking products of two lagged series by their correlation with the residual puts x2@1 x3@1 in the pool and the loop then finds it in most searches, with null targets unchanged. Fan, Kong, Li and Lv (arXiv 1605.08933) screen by corr(X^2, Y^2) first, to avoid every pair; at b1's effect size that screen may be too weak.
+- Change: `hypotheses.pairs: none|all|square` (default none), `hypotheses.pair_keep` (products kept, 4), `hypotheses.pair_pre` (columns kept by the squared screen before pairing, 8); an added product keeps its own transform. New measures for every planted run from here on: `recovered` (every true column at its true lags, any transform; b1's as one product), `exact` (also no column beyond the target's own and no transform), and the oracle: the true model fitted on train and judged on the sealed rows the same way (`oracle_test`), the most any search could confirm there.
+- Setup: E810's planted data and settings (`keep: ladder`, `propose: fixed`, `judge.wrap: test`, 19 surrogate searches); 20 searches each on a1, b1, c1, 40 on n1, n2. Both checks: corrected p at most 0.05 and the sealed check.
+- Result:
+
+  | settings | a1: recovered, exact, both (oracle) | b1: recovered, exact, both (oracle) | c1: recovered, exact, both (oracle) | null: corrected, both |
+  |---|---|---|---|---|
+  | E810 (no pairs) | 12, 9, 10 (15) | 0, 0, 0 (12) | 18, 8, 20 (20) | 2, 0 |
+  | pairs: square | 12, 7, 13 (15) | 3, 1, 3 (12) | 18, 5, 20 (20) | 2, 0 |
+  | pairs: all | 12, 7, 11 (15) | 15, 8, 8 (12) | 17, 4, 19 (20) | 1, 0 |
+
+  Screening every pair costs about 0.02 s a search (15 candidates, 105 products, 895 rows); searches took 0.27 to 0.31 s against 0.30 to 0.40 s.
+- Verdict: **measured**. Confirmed for `all`: the product was recovered in 15 of 20 searches (from 0) and confirmed by both checks in 8, against 12 for the oracle; null targets unchanged (corrected 1 of 40, both 0). Refuted for `square` at this size: the squared screen found b1 in 3 of 20. Extra columns grew (c1 exact 8 to 4): E823.
+- Not measured: products of three series; screening cost with many series (pairs grow with the square of the candidates; 144 candidates on hourly ETTh1 make 10,296 products).
+
+### E822 own-past-screen (condition each candidate on its own past before screening)
+- Branch / parent: claude/project-thread-68gxne / E810
+- Question: E810 picked x1 at the wrong lag in 8 of 20 a1 searches (x1 is AR(1) with phi 0.9, so its neighbouring lags are nearly the same column). PCMCI's momentary conditional independence test (Runge et al. 2019) conditions a candidate on its own parents, which singles out the lag. Does conditioning each candidate on its own previous values before screening put the right lag first?
+- Hypothesis: a1's exact lag is recovered more often, nulls unchanged.
+- Change: `hypotheses.screen_past: N` (default 0): each lagged candidate is replaced, for ranking only, by its residual on its own N earlier values over the train rows.
+- Setup: as E820, without pairs, `screen_past: 1`. One more row of reach moves the windows by one row (later runs fix them with `split.skip`).
+- Result: a1 recovered 10 of 20 (12 without), exact 4 (9), both checks 12 (oracle 14 on these windows); b1 0; c1 recovered 17, both 20; null corrected 1 of 40, both 0.
+- Verdict: **refuted**. The screen ranks against the own-lag baseline's residual, which is not prewhitened the same way, so x1@3's innovation correlates with the residual through x1@2 and the wrong lag still ranks high. Lag choice moved to E823, which sets lags by the fit itself.
+
+### E823 refine-finish (set the champion's lags and transforms by train loss, drop columns by BIC)
+- Branch / parent: claude/project-thread-68gxne / E810
+- Question: champions carried neighbouring lags, transforms that a linear term would do, and extra columns (c1 exact 8 of 20 with 18 recovered; 4 with pairs). Does a finishing pass that refits the champion's structure on the train rows fix this without costing the sealed check?
+- Hypothesis: after the rounds, one coordinate pass over each free column's lag, its product partner's lag and its transform (keeping a change when train squared error falls), then backward elimination while the train BIC falls, raises `exact` on all three planted targets; the pass is kept only if validation loss is no worse by more than the paired standard error.
+- Change: `hypotheses.finish: none|refine` (default none), `hypo::refine`. New measure `ceiling`: the same refine applied to the true model; exact if the truth survives it, so the share of datasets in which the train rows single out the truth at all.
+- Setup: as E820, with and without `pairs: all`.
+- Result:
+
+  | settings | a1: recovered, exact, both (oracle) | b1: recovered, exact, both (oracle) | c1: recovered, exact, both (oracle) | null: corrected, both |
+  |---|---|---|---|---|
+  | refine | 16, 13, 10 (15) | 0, 0, 0 (12) | 19, 15, 20 (20) | 2, 0 |
+  | pairs all + refine | 14, 9, 10 (15) | 17, 10, 10 (12) | 20, 15, 20 (20) | 1, 0 |
+
+  Ceiling (truth survives refine): a1 14 of 20, b1 14, c1 20. The loss favours a neighbouring lag in 6 of 20 a1 datasets: for one, x1@3 had train squared error 571.1 against 573.2 for the true x1@2.
+- Verdict: **measured**. Confirmed for structure: c1 exact 4 to 15 (with pairs), b1 recovered 15 to 17, a1 12 to 14 (16 without pairs); confirmations unchanged (a1 10, b1 8 to 10, c1 20); nulls unchanged. a1's lag is limited by the data, not the loop: with 895 train rows and an effect of 0.25 on unit noise the truth itself loses its lag in 6 of 20 datasets (E827 doubles the effect).
+- Not measured: a bagged inclusion probability for each column (Ensemble-SINDy, arXiv 2111.10992) in place of the BIC.
+
+### E815 simple-champion (the simplest champion within a standard error of the best)
+- Branch / parent: claude/project-thread-68gxne / E810
+- Question: some champions were nets or systems holding the true columns, with weaker sealed skill than the expression with the same columns. Does preferring the fewest parameters among champions no worse than the best (the one-standard-error rule, Breiman et al. 1984), with each net and system also offered as an expression, raise confirmations?
+- Hypothesis: more expression champions, fewer columns, and both checks up on a1 and b1.
+- Change: `hypotheses.choose: best|simplest` (default best).
+- Setup: as E820 with `pairs: all`, with and without `finish: refine`.
+- Result: with `simplest`, expression champions on a1 18 of 20 (11 with `best`), b1 18 (9), null targets 36 of 40 (21). a1 recovered 10 (12 with best), both 10 (11); b1 recovered 14 (15), both 6 (8); with refine as well: a1 16, both 9; b1 18, both 8; c1 20, both 20; null corrected 2, both 0.
+- Verdict: **refuted** for confirmations: simpler champions were within a standard error on validation but lost sealed skill (b1 both 8 to 6). The option stays, off by default.
+
+### E821 seasonal-baseline (calendar columns, and a planted shared-cycle null)
+- Branch / parent: claude/project-thread-68gxne / E810
+- Question: a series that only shares the target's cycle predicts it, and a driver found that way is false. E810 inferred that circular shifts keep each series' cycle, so the corrected p already discounts it. Is that so on planted data, and do calendar columns in the baseline stop the loop proposing such a series?
+- Hypothesis: with a planted cycle shared by target s1 and series n3 (s1 = 0.5 s1@1 + sin(2 pi t / 24) + e; n3 = the same sine + AR(1) noise), the sealed check alone confirms n3 in some searches; the corrected p and both checks stay at the nominal rate; calendar columns stop n3 entering the champion.
+- Change: `hypotheses.periods` (calendar columns: sine and cosine of each period and `hypotheses.harmonics` harmonics, known ahead, in the baseline and every hypothesis, never screened or shifted), `hypotheses.seasonal` (further own lags in the baseline), `planted.season` (the shared-cycle null), and `hypotheses.targets` now selects planted targets.
+- Setup: 40 planted datasets with `planted.season: 24`, target s1 only, E825's settings (pairs all, refine; both p values reported); with and without `periods: [24]`, two harmonics.
+- Result: without calendar columns n3 entered the champion in 28 of 40 searches and the sealed check alone confirmed 7 of 40; the corrected p 1 of 40 (validation statistic) and 0 (cross-validated); both checks 0. With calendar columns n3 entered 5 of 40, sealed 0, corrected 3 (validation) and 1 (cross-validated), both 0.
+- Verdict: **measured**, confirmed: whole-search surrogates with shifted series carry the cycle at another phase and match a cycle-only driver, so no false discovery got past both checks either way; calendar columns keep the cycle out of the champions and are what to use when the cycle is a known calendar.
+- Not measured: day-of-week and other calendars on real data beyond ETTh1's daily cycle (E824).
+
+### E825 cv-statistic (the corrected p on cross-validated skill)
+- Branch / parent: claude/project-thread-68gxne / E823
+- Question: in E823 the loop's champion was the true model, and passed the sealed check, in searches where the corrected p was 0.15 to 0.65: validation skill over 298 rows is noisy, and the surrogate searches' best validation skill sometimes matched it. Does a statistic over more rows separate them better?
+- Hypothesis: the champion's blocked cross-validated skill over train and validation rows (5 contiguous blocks, each predicted by the champion's structure and the baseline's refitted on the other rows less the search's reach either side; Bergmeir, Hyndman and Koo 2018; h-block per Racine 2000), computed the same way on every surrogate search, raises corrected and confirmed discoveries on a1 and b1 with nulls at the nominal rate.
+- Change: `hypo::cv_skill`; `judge.statistic: val|cv` (default val) and `judge.folds` (5; 0 skips it); every run reports both p values from the same surrogate searches (`p_val`, `p_cv`).
+- Setup: as E823 with pairs all and refine; the same surrogate searches give both p values.
+- Result: corrected p at most 0.05, validation / cross-validated statistic: a1 16 / 17, b1 19 / 18, c1 20 / 20, null 1 / 5 of 40. Both checks: a1 10 / 11 (oracle 15), b1 10 / 10 (12), c1 20 / 20 (20), null 0 / 0. On the shared-cycle nulls (E821) 1 / 0 and 3 / 1 of 40. Searches with the statistic cost 1.5 to 3 times as long (10 more fits each).
+- Verdict: **refuted**. One more a1 confirmation is within noise, and the cross-validated statistic passed 5 of 40 null targets (P = 0.05 at a 5% rate; 6 of 120 with the shared-cycle nulls). The validation statistic stays the default.
+
+### E826 more-surrogates (39 surrogate searches)
+- Branch / parent: claude/project-thread-68gxne / E825
+- Question: with 19 surrogates the corrected p's floor is 0.05, so a single surrogate search as good as the real one rules a discovery out. Does 39 (floor 0.025, one match allowed at 0.05) recover the confirmations E825 lost?
+- Hypothesis: both checks rise on a1 and b1, nulls stay near 2 of 40.
+- Change: none beyond `judge.surrogates: 39` in a spec.
+- Setup: as E825.
+- Result: the real searches are the same (same champion in all 100), so only the p values move. Corrected p at most 0.05 (validation statistic), 19 / 39 surrogates: a1 16 / 17, b1 19 / 19, c1 20 / 20, null 1 / 2 of 40. Both checks: a1 10 / 11 (oracle 15), b1 10 / 10 (oracle 12), c1 20 / 20, null 0 / 0. The 100 searches took 9 min 22 s against 18 min 42 s. Of the 6 a1 datasets where the oracle passed the sealed check and the loop did not pass both, 5 failed the sealed check: the champion was not the truth (x1 at lag 1, a tanh of x1@2, the system form's own powers, or an extra column), and the one that failed only the corrected p (0.10) passed with 39.
+- Verdict: **refuted**. The corrected p is not what holds a1 and b1 below the oracle; the sealed check is, because the champion differs from the truth. 19 surrogates stay the default; 39 is a spec key for anyone who needs p below 0.05.
+
+### E827 effect-size (twice the planted effects)
+- Branch / parent: claude/project-thread-68gxne / E825
+- Question: E823's ceiling says the train rows single out a1's and b1's true lags in only 14 of 20 datasets at E810's effect sizes. Is the loop's shortfall on structure the data's, so that it closes when effects are larger?
+- Hypothesis: with `planted.effect: 2` (a1 0.5 x1@2, b1 0.5 x2@1 x3@1, c1 0.3 x4@1) recovered structure and both checks reach the oracle's counts.
+- Setup: as E825, `planted.effect: 2`.
+- Result:
+
+  | target | recovered | exact | corrected (val) | both | oracle | ceiling |
+  |---|---|---|---|---|---|---|
+  | a1 | 20 | 14 | 20 | 20 | 20 | 18 |
+  | b1 | 20 | 7 | 20 | 20 | 20 | 18 |
+  | c1 | 17 | 14 | 18 | 18 | 20 | 20 |
+  | null (40) | 0 | 0 | 1 | 0 | 0 | 0 |
+
+  The 2 c1 misses: a net with c1's own two lags won (validation skill 0.21 to 0.26 against the oracle's sealed 0.57 to 0.59) and neither the system nor the expression search reached x4 (only the drivers' effects are doubled; the double well is as in E810). A third holds x4@1 only inside products, so it is confirmed but not recovered.
+- Verdict: **measured**, confirmed for a1 and b1: at twice the effect the loop recovers and confirms both in every dataset, as many as the true model. Their shortfall at E810's effects is the data's (one train window of 895 rows); b1's extra columns survive the BIC (exact 7 of 20). Refuted for c1 at this size: 2 searches stuck in a net that left out the driver.
+- Not measured: why the system form missed x4 in those 2 datasets.
+
+### E824 etth-reference (hourly ETTh1 against standard references; the final settings once on ETTh2)
+- Branch / parent: claude/project-thread-68gxne / E810
+- Question: E810's hourly ETTh1 loop found OT's last two hours plus a load an hour earlier, with sealed skill 0.031. Is that good? Against what would someone use instead, and does the improved loop do better on a transformer it was never tuned on?
+- Hypothesis: (H1) the loop's champion matches a ridge regression on every series at lags 1 to 24 on the sealed rows, with a few columns instead of 168; (H2) with the improved settings it passes both checks in at least 4 of 5 seeds; (H3) the settings fixed on ETTh1 hold on ETTh2.
+- Change: `judge.reference_lags: N` reports two references on the sealed rows, each ridge fitted on train with its penalty picked on validation from a fixed grid: every series at lags 1..N (the standard autoregression with inputs) and the target's own lags 1..N alone; plus each one's and the champion's skill against the plain own-lag yardstick (OT's last two hours), and Diebold-Mariano p values both ways. `split.skip` fixes the windows across settings (49 rows here).
+- Setup: ETTh1 hourly as E810, windows fixed by `split.skip: 49` (10,422 train, 3,474 validation, 3,475 sealed rows); 5 loop seeds. E810's settings, and the improved settings: a day of lags for the loads, every pair screened, the refine finish, up to 6 columns, and a baseline of OT's last two hours, the same hour a day earlier and daily calendar columns with two harmonics, chosen among own-history baselines by validation skill alone (OT@1,2 0; with calendar columns 0.034; OT@1,2,24 0.016; OT@1..24 0.037; OT@1,2,24 with calendar columns 0.046). ETTh2: the improved settings, run once.
+- Result, ETTh1 hourly, OT, 5 seeds (skill on the sealed rows over OT's last two hours; references fixed across seeds):
+
+  | settings | corrected | sealed | both | champion columns | champion skill | all series, ridge (columns) | own lags, ridge (columns) | own ridge better than champion, DM p |
+  |---|---|---|---|---|---|---|---|---|
+  | E810's | 3 | 4 | 2 | 3 to 6 | 0.006 to 0.032 | -0.068 (168) | 0.036 (24) | 0.006, 0.012, 0.025, 0.40, 0.30 |
+  | improved | 0 | 0 | 0 | 8 to 10 | 0.040 to 0.046 | -0.035 (172) | 0.051 (28) | 0.13, 0.11, 0.007, 0.010, 0.13 |
+
+  Both checks under E810's settings: seeds 4 (OT@1, OT@2, MUFL@6, square(MUFL@6)·HULL@1, MUFL@1; 0.032) and 5 (OT@1, OT@2, HUFL@1; 0.031). Under the improved settings the baseline alone (OT@1, OT@2, OT@24 and the daily calendar columns) scores about 0.046 on the sealed rows, as on validation; the loads the loop adds gain 0.0003 to 0.006 on validation and lose 0.0003 to 0.007 on the sealed rows, with corrected p 0.25 to 0.70. The champion beats the all-series ridge in every seed (DM p below 0.001). A seed (its search and 19 surrogate searches) took about 2 minutes with E810's settings and about 6 with the improved ones, with other runs sharing 4 cores.
+- Result, ETTh2 hourly, OT, the improved settings run once (seeds 3 to 5 ran as separate processes with the same settings, to finish sooner; seed 3 also ran in the sequential run, which was then stopped, and matched in every field but stored bytes and time): every champion is a net (16 or 32 hidden units) on the baseline's own seven columns, with no load. Skill on the sealed rows over the baseline 0.19 to 0.23 (DM p below 0.0001), over OT's last two hours 0.37 to 0.40, against 0.261 for the ridge on OT's last day and the calendar (28 columns) and 0.253 for the ridge on every series (172); the champion beats both in every seed (DM p below 0.0001). Corrected p 0.20 to 0.80, because the surrogate searches found nets as good: a net on OT's own columns does not read the shifted series. Corrected 0, sealed 5, both 0. A seed took 6 to 20 minutes.
+- Verdict: **measured**. H1 confirmed: with 3 to 10 columns the champion beats a ridge on every series' last day (168 to 172 columns) in every seed; that ridge overfits the 10,422 train rows. H2 refuted: both checks passed in 2 of 5 seeds with E810's baseline and in none with the improved one. What E810 found on hourly ETTh1 (OT's last two hours and a load an hour before) is real against OT's last two hours, but OT's value a day earlier and the daily cycle predict more (0.046 against 0.032) and leave the loads nothing confirmed; a ridge on OT's last day and the calendar does 0.004 to 0.011 better than the loop's champions, significantly in 2 of 5 seeds. H3: the settings carried over to a transformer no setting was tuned on, where the champion beat both references by 0.11 to 0.15 in every seed; it found no driver there either, and the corrected p rightly said so, since it asks whether the other series help, not whether OT's own history is nonlinear. A judge for that second question needs surrogates of the target itself (phase-randomized, Theiler et al. 1992), which E811 would add.
+- Not measured: weekly calendar columns; the loads' own forecasts as known-ahead inputs (in ETT the loads are measured, not forecast); a longer train window.
+
+Bars set before the rounds, where they stand:
+
+| bar | target | after the rounds (E825 settings) | at twice the effect (E827) |
+|---|---|---|---|
+| B1 null false finds | n1, n2 both at most 2 of 40, corrected at most 4; shared cycle both at most 2 of 40 | met: both 0, corrected 1; shared cycle both 0 | met: both 0, corrected 1 |
+| B2 structure | a1 at least 18 of 20, b1 at least 16, c1 at least 18 | b1 17 and c1 20 met; a1 14 to 16 not met (the true model keeps its lag in 14) | a1 20, b1 20, c1 17 |
+| B3 confirmations | at least 90% of the oracle's | c1 20 of 20 met; a1 10 to 11 of 15, b1 10 of 12 not met | a1 20 of 20, b1 20 of 20, c1 18 of 20: met |
+| B4 real data | ETTh1 both in at least 4 of 5 seeds, within 0.01 of the ridge with far fewer columns | ridge comparison met; both checks not met (2 of 5, then 0); on ETTh2 the champion beat both references in 5 of 5, no driver | |
+
+The rounds stopped on the rule set with the bars: two rounds in a row (E815; then E825 and E826) moved no bar. What is left is the data's on planted a1 and b1 at E810's sizes (E823's ceiling, E827), and on ETTh1 the loads may simply add little beyond OT's own daily pattern.
+- Run: from `packages/compute`, `cargo run --release --example e810_hypotheses -- examples/e810/SPEC.yaml` with SPEC one of `e820-planted-pairs-all`, `e820-planted-pairs-square`, `e822-planted-mci`, `e823-planted-refine`, `e823-planted-pairs-refine`, `e815-planted-pairs-simplest`, `e815-planted-pairs-simplest-refine`, `e821-planted-season`, `e821-planted-season-calendar`, `e825-planted-pairs-refine-cv`, `e826-planted-pairs-refine-39`, `e827-planted-effect2`, `e824-etth1-hourly-reference`, `e824-etth1-hourly-improved`, `e824-etth2-hourly-final`. Every spec reads only what it names; the ETT files are fetched by URL and checked by content id. Unit tests: `cargo test --release --test hypo` (7 pass).

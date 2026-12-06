@@ -1,0 +1,11 @@
+# E822: the planted calibration (ladder, fixed, wrap in the sealed rows) with each
+# candidate screened after its own last value is taken out, as PCMCI's
+# momentary test conditions a lagged driver on its own past.
+apiVersion: ikam/v1
+kind: Build
+spec:
+  use: template:local:planted.yaml
+  hypotheses.keep: ladder
+  hypotheses.propose: fixed
+  judge.wrap: test
+  hypotheses.screen_past: 1

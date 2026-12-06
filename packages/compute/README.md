@@ -87,8 +87,11 @@ parameters, score, the series it reads and its parent, and scores the
 champion against the target's own past. `examples/e810_hypotheses.rs`
 runs the loop from a YAML spec (`examples/e810/`) and judges it three
 ways: the loop's own validation score, the whole search rerun on shifted
-drivers, and a sealed test window. See
-`docs/plans/2026-12-06-hypotheses.md`.
+drivers, and a sealed test window. Options measured in rounds after
+E810 (E815, E820 to E827): a screen over products of two series, a
+refine finish that sets lags and transforms by train loss and drops
+columns by BIC, calendar columns in the baseline, and two ridge
+references on real data. See `docs/plans/2026-12-06-hypotheses.md`.
 
 ```
 cargo test
@@ -99,4 +102,5 @@ cargo run --release --example e457_incremental
 cargo run --release --example e458_traced
 cargo run --release --example e670_steps
 cargo run --release --example e810_hypotheses -- examples/e810/planted-ladder-fixed.yaml
+cargo run --release --example e810_hypotheses -- examples/e810/e825-planted-pairs-refine-cv.yaml
 ```

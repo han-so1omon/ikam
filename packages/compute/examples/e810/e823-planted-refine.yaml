@@ -1,0 +1,9 @@
+# E823: the refine finish alone, on E810's planted calibration.
+apiVersion: ikam/v1
+kind: Build
+spec:
+  use: template:local:planted.yaml
+  hypotheses.keep: ladder
+  hypotheses.propose: fixed
+  judge.wrap: test
+  hypotheses.finish: refine

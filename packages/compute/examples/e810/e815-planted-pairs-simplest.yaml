@@ -1,0 +1,12 @@
+# E815: E820's pair screen with the final champion picked as the fewest
+# parameters not clearly worse on validation (one-standard-error rule),
+# nets and systems also tried as expressions.
+apiVersion: ikam/v1
+kind: Build
+spec:
+  use: template:local:planted.yaml
+  hypotheses.keep: ladder
+  hypotheses.propose: fixed
+  judge.wrap: test
+  hypotheses.pairs: all
+  hypotheses.choose: simplest

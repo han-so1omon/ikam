@@ -1,12 +1,14 @@
 //! Checks of hypotheses (E810): an expression's fit recovers known
 //! coefficients, a system predicts the target's level from its fitted
 //! change, a net fits a nonlinear link better than an expression, the
-//! search finds a planted lagged driver, and a stored hypothesis keeps
-//! its model, parameters and the series it reads.
+//! search finds a planted lagged driver, a stored hypothesis keeps its
+//! model, parameters and the series it reads, the refine finish puts a
+//! driver back at its lag, and the cross-validated skill sees a driver
+//! and nothing in a column of noise.
 
 use std::collections::BTreeMap;
 
-use ikam_compute::hypo::{self, Config, Data, Feature, Form, Fx, Hypothesis, Keep, Propose, Rng};
+use ikam_compute::hypo::{Choose, Finish, Pairs, self, Config, Data, Feature, Form, Fx, Hypothesis, Keep, Propose, Rng};
 use ikam_kernel::{MemStore, Object, Repo, Target};
 
 fn gauss(r: &mut Rng) -> f64 {
@@ -71,17 +73,21 @@ fn net_fits_what_a_line_cannot() {
     assert!(val["net8"] < 0.5 * val["expr"], "{val:?}");
 }
 
-#[test]
-fn search_finds_a_planted_driver() {
-    let mut d = data(1500, 0.6, |v| v, 4);
-    let mut r = Rng(9);
-    d.insert("z".into(), (0..1500).map(|_| gauss(&mut r)).collect());
-    let cfg = Config {
+fn test_config() -> Config {
+    Config {
         forms: vec![Form::Expr],
         lags: 4,
         own: 1,
         own_powers: 1,
+        seasonal: vec![],
+        known: vec![],
         screen: 4,
+        screen_past: 0,
+        pairs: Pairs::None,
+        pair_keep: 0,
+        pair_pre: 0,
+        choose: Choose::Best,
+        finish: Finish::None,
         explore: 0.0,
         transforms: vec![Fx::Id],
         products: false,
@@ -93,7 +99,15 @@ fn search_finds_a_planted_driver() {
         l2: 0.0,
         net_iters: 10,
         seed: 1,
-    };
+    }
+}
+
+#[test]
+fn search_finds_a_planted_driver() {
+    let mut d = data(1500, 0.6, |v| v, 4);
+    let mut r = Rng(9);
+    d.insert("z".into(), (0..1500).map(|_| gauss(&mut r)).collect());
+    let cfg = test_config();
     let found = hypo::search(&d, "y", 5..1000, 1000..1250, &cfg).unwrap();
     let ch = found.champion();
     assert!(ch.hyp.features.iter().any(|f| f.series == "x" && f.lag == 2), "{}", ch.hyp.describe());
@@ -122,4 +136,27 @@ fn stored_hypothesis_keeps_its_parts() {
     assert!(matches!(repo.get(&m).unwrap(), Object::Graph(_)));
     assert_eq!(node("series/x").target, Target::Content(ikam_kernel::Arg::Whole(ids["x"])));
     assert_eq!(node("hypothesis").edges.len(), 5);
+}
+
+#[test]
+fn refine_moves_a_driver_to_its_lag() {
+    let d = data(1500, 0.8, |v| v, 6);
+    let h = hyp(Form::Expr, vec![Feature::new("y", 1, Fx::Id), Feature::new("x", 4, Fx::Tanh)]);
+    let cfg = Config { lags: 6, own: 1, transforms: vec![Fx::Id, Fx::Tanh], ..test_config() };
+    let r = hypo::refine(&h, &d, 10..1200, &cfg).unwrap();
+    assert_eq!(r.features[1], Feature::new("x", 2, Fx::Id), "{r:?}");
+}
+
+#[test]
+fn cross_validated_skill_sees_a_driver_not_noise() {
+    let mut d = data(1500, 0.5, |v| v, 7);
+    let mut r = Rng(70);
+    d.insert("z".into(), (0..1500).map(|_| gauss(&mut r)).collect());
+    let base = hyp(Form::Expr, vec![Feature::new("y", 1, Fx::Id)]);
+    let with = |s: &str, l| hyp(Form::Expr, vec![Feature::new("y", 1, Fx::Id), Feature::new(s, l, Fx::Id)]);
+    let driver = hypo::cv_skill(&with("x", 2), &base, &d, 10..1500, 5, 3, 30).unwrap();
+    let noise = hypo::cv_skill(&with("z", 1), &base, &d, 10..1500, 5, 3, 30).unwrap();
+    assert!(driver > 0.5, "{driver}");
+    assert!(noise.abs() < 0.01, "{noise}");
+    assert_eq!(hypo::cv_skill(&base, &base, &d, 10..1500, 5, 3, 30).unwrap(), 0.0);
 }
