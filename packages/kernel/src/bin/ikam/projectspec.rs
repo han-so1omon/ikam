@@ -36,6 +36,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "the run page's tabs after the picture, each Label=path",
     ),
     (
+        "runs.linked",
+        "a tab that draws other tabs side by side, sharing the selections their views name (E910): their labels, the first as Tab=Label to name the tab (default Linked)",
+    ),
+    (
         "runs.table",
         "a TSV with a header line, then name and value rows",
     ),
@@ -88,6 +92,9 @@ pub struct Runs {
     pub picture: Option<(String, String)>,
     /// (label, path), in order.
     pub views: Vec<(String, String)>,
+    /// E910: the tab of linked views: its label, and the (label, path) of
+    /// each tab it draws, in order.
+    pub linked: Option<(String, Vec<(String, String)>)>,
     pub table: Option<String>,
     pub verdict: Option<String>,
     /// (words, tone), tried in order.
@@ -144,6 +151,57 @@ fn path(key: &str, s: String) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
+/// E910: `runs.linked`: the labels of the tabs drawn together (a list, or
+/// one line split at commas), the first as `Tab=Label` to name the tab.
+fn linked_tabs<'a>(
+    v: &Value,
+    tabs: impl Iterator<Item = &'a (String, String)> + Clone,
+) -> Result<(String, Vec<(String, String)>), String> {
+    const KEY: &str = "runs.linked";
+    // A list keeps a label's own commas; one line is split at them.
+    let mut items: Vec<String> = match v {
+        Value::List(_) => list(KEY, v)?,
+        v => text(KEY, v)?.split(',').map(str::to_string).collect(),
+    }
+    .into_iter()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .collect();
+    let mut tab = "Linked".to_string();
+    if let Some(first) = items.first_mut()
+        && let Some((t, l)) = first.split_once('=')
+    {
+        if t.trim().is_empty() || l.trim().is_empty() {
+            return Err(format!("{KEY}: {first:?} is not Tab=Label"));
+        }
+        tab = t.trim().to_string();
+        *first = l.trim().to_string();
+    }
+    if items.len() < 2 || items.len() > crate::linked::MAX_VIEWS {
+        return Err(format!(
+            "{KEY}: 2 to {} tabs, by their labels",
+            crate::linked::MAX_VIEWS
+        ));
+    }
+    let mut out = Vec::new();
+    for label in items {
+        match tabs.clone().find(|(l, _)| *l == label) {
+            Some(t) => out.push(t.clone()),
+            None => {
+                let known: Vec<&str> = tabs.clone().map(|(l, _)| l.as_str()).collect();
+                return Err(format!(
+                    "{KEY}: no tab {label:?}; tabs: {}",
+                    known.join(", ")
+                ));
+            }
+        }
+    }
+    if tabs.clone().any(|(l, _)| *l == tab) {
+        return Err(format!("{KEY}: the tab {tab:?} is already a view's"));
+    }
+    Ok((tab, out))
+}
+
 /// Read a Project spec.
 pub fn parse(src: &str) -> Result<Page, String> {
     let spec = Spec::parse(src).map_err(|e| e.to_string())?;
@@ -188,21 +246,27 @@ pub fn parse(src: &str) -> Result<Page, String> {
                     views.push((label, path("runs.views", p)?));
                 }
             }
+            let picture = match get("runs.picture")? {
+                Some(v) => Some(match v.split_once('=') {
+                    Some((l, p)) if !l.trim().is_empty() => (
+                        l.trim().to_string(),
+                        path("runs.picture", p.trim().to_string())?,
+                    ),
+                    _ => ("Picture".to_string(), path("runs.picture", v)?),
+                }),
+                None => None,
+            };
+            let linked = match e.get("runs.linked") {
+                Some(v) => Some(linked_tabs(v, picture.iter().chain(&views))?),
+                None => None,
+            };
             Some(Runs {
                 from,
                 heading: get("runs.heading")?.unwrap_or_else(|| "Runs".into()),
                 label: get("runs.label")?,
-                picture: match get("runs.picture")? {
-                    Some(v) => Some(match v.split_once('=') {
-                        Some((l, p)) if !l.trim().is_empty() => (
-                            l.trim().to_string(),
-                            path("runs.picture", p.trim().to_string())?,
-                        ),
-                        _ => ("Picture".to_string(), path("runs.picture", v)?),
-                    }),
-                    None => None,
-                },
+                picture,
                 views,
+                linked,
                 table: at("runs.table")?,
                 verdict: get("runs.verdict")?,
                 tones,
@@ -285,6 +349,36 @@ label: title\n    picture: Bend=views/shape.yaml\n    views:\n      - Outer face
 tones: [within=good, cracks=bad]\n    facts:\n      - Stretch=outer face, most stretch\n    \
 spec: spec.yaml\n    source: specs/{name}.yaml\n  source:\n    paths: [src, specs, README.md]\n    \
 mirror: https://example.com/bends\n";
+
+    /// E910: the tab of linked views names tabs the run has.
+    #[test]
+    fn a_linked_tab_names_the_tabs_it_draws() {
+        // `runs.linked` sits under runs:, before source:.
+        let at = |v: &str| {
+            parse(&FULL.replace(
+                "    table: data/summary.tsv\n",
+                &format!("    linked: {v}\n    table: data/summary.tsv\n"),
+            ))
+        };
+        let r = at("[Bend, Outer face]").unwrap().runs.unwrap();
+        let both = vec![
+            ("Bend".to_string(), "views/shape.yaml".to_string()),
+            ("Outer face".to_string(), "views/outer.yaml".to_string()),
+        ];
+        assert_eq!(r.linked, Some(("Linked".to_string(), both.clone())));
+        let r = at("\"Together=Bend, Outer face\"").unwrap().runs.unwrap();
+        assert_eq!(r.linked, Some(("Together".to_string(), both)));
+        assert_eq!(parse(FULL).unwrap().runs.unwrap().linked, None);
+        for (bad, why) in [
+            ("[Bend]", "2 to"),
+            ("[Bend, Nope]", "no tab \"Nope\""),
+            ("[Results=Bend, Outer face]", "already a view's"),
+            ("[=Bend, Outer face]", "is not Tab=Label"),
+        ] {
+            let e = at(bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+    }
 
     #[test]
     fn reads_every_key() {

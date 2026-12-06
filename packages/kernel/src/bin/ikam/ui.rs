@@ -54,6 +54,15 @@ pub fn handle(live: &Mutex<Live>, req: &Request) -> Response {
         ("GET", "log") => log_page(&mut live.lock().unwrap()),
         ("GET", "stats") => stats_page(&live.lock().unwrap()),
         ("GET", "view") => return view_route(live, req),
+        ("GET", "views") => {
+            let mut l = live.lock().unwrap();
+            if !l.view_specs {
+                return Response::text(404, VIEWS_OFF);
+            }
+            let (set, frame) = view_query(req);
+            return crate::linked::route(&mut l, req, &set, frame);
+        }
+        ("GET", "linked") => return linked_page(live, req),
         ("GET", "design") => return design_route(live, req),
         ("GET", "studio") => {
             let l = live.lock().unwrap();
@@ -744,7 +753,7 @@ fn api(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
 const VIEWS_OFF: &str = "view specs are off; start ikam live with --view-specs (E560)";
 
 /// `set.KEY=VALUE` pairs of a query (a page's sliders), and `frame=N`.
-fn view_query(req: &Request) -> (Vec<(String, String)>, Option<usize>) {
+pub(crate) fn view_query(req: &Request) -> (Vec<(String, String)>, Option<usize>) {
     let mut set = Vec::new();
     for kv in req.query.split('&') {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
@@ -758,7 +767,7 @@ fn view_query(req: &Request) -> (Vec<(String, String)>, Option<usize>) {
 }
 
 /// A View file's text and its version (the id its WebDAV ETag gives).
-fn view_text(l: &mut Live, path: &str) -> Result<(String, String), String> {
+pub(crate) fn view_text(l: &mut Live, path: &str) -> Result<(String, String), String> {
     match l.stat(path)? {
         Some((Kind::File, id)) => String::from_utf8(l.read(&id)?.to_vec())
             .map(|t| (t, id.to_hex()))
@@ -819,6 +828,33 @@ fn view_route(live: &Mutex<Live>, req: &Request) -> Response {
                 from.is_some(),
             ),
         })
+    })();
+    r.unwrap_or_else(|e| Response::text(422, e))
+}
+
+/// E910: `linked?path=A&path=B...[&frame=N][&set.KEY=V]...[&sel.S.VIEW=C]...`:
+/// views drawn side by side, sharing the selections they name; a drag or a
+/// click on one redraws the views it reaches through `views`.
+fn linked_page(live: &Mutex<Live>, req: &Request) -> Response {
+    let mut l = live.lock().unwrap();
+    if !l.view_specs {
+        return Response::text(404, VIEWS_OFF);
+    }
+    let r = (|| -> Result<Response, String> {
+        let paths = crate::linked::paths_of(req)?;
+        let clauses = viewspec::clauses_from(&req.query)?;
+        let (set, frame) = view_query(req);
+        let views: Vec<(String, String)> = paths.iter().map(|p| (p.clone(), p.clone())).collect();
+        let body = crate::linked::grid(
+            &mut l,
+            "",
+            &views,
+            &set,
+            frame,
+            &clauses,
+            "Drag across a chart to select a range, or click a legend entry; the views that read the selection are drawn again.",
+        );
+        Ok(html("Linked views", &body))
     })();
     r.unwrap_or_else(|e| Response::text(422, e))
 }
