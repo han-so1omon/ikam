@@ -13318,3 +13318,50 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   With `uri` and `name` only (no `mimeType`, no `size`): 1,694 to 2,015 bytes a file, 35,045 to 39,609 files on the shallow trees, no change on the deep one (nodes bind). Most of a file's charge is mcpfs's allowance for a decoded JSON object (about 1.3 KB for four fields), not the strings. A named (multi-server) mount doubles the nodes: this repository then uses 18.8%.
 - Verdict: **measured** (an estimate from source); H1 of `docs/research/mcpfs.md` supported. A project's tree fits one mount at 1 to 10% of either limit; about 26,000 to 33,000 files is the ceiling for one listing, so E862 defaults `mcp.resources.max` to 20,000 and lists one commit. Dropping `mimeType` and `size` gains at most 18% and loses file sizes before open, so it is not worth it. E863 checks these numbers against a real mount.
 - Run: see `packages/kernel/experiments/mcpfs-fit/README.md`.
+
+### E863 mcpfs-mount (ikam's MCP server mounted through mcpfs, beside ikam's own WebDAV mount)
+
+- Branch / parent: claude/project-thread-q6r8yg / E860
+- Question: E860 read mcpfs and inferred that `ikam mcp` works under it today as tools and skills, with no project file shown as a file. Does it, on a real mount? What does a call through the mount cost against the same call sent directly, and do any of ikam's calls pass mcpfs's 5 s limit (H2, H4 of `docs/research/mcpfs.md`)? And, since ikam is a filesystem itself (the owner, Dec 6: "Also ikam is a filesystem"), how does its own WebDAV mount do on the same store on Linux?
+- Hypothesis: every tool answers through the mount as it does directly, for a few milliseconds of process start; skills appear as files, project files do not; some first calls on a larger store pass 5 s (source: mcpfs `vfs/src/mcp.rs` at 48b359f; E359's timings).
+- Change: `packages/kernel/experiments/mcpfs-mount/mount_check.py` (standard library) and its README. On the owner's yes ("Build and mount it"), in a cloud session only: OpenAI's mcpfs built at 48b359f (`cargo build --workspace --locked --release`, rustc 1.97.0), ikam built from this branch, Ubuntu's `fuse3` and `davfs2` 1.7.0 installed, Linux 6.18. The script ingests a folder into a new store and, each on its own copy of it, calls 10 read tools of `ikam mcp --skills` directly over JSON-RPC (5 times each), mounts the same server with `mcpfs-fusefs mount stdio:// MNT -- ikam ... mcp --skills` and runs the same calls as `MNT/tools/NAME '{json}'`, comparing output byte for byte, then 5 `write` and `commit` pairs both ways; with `--dav` it mounts `ikam live`'s `/dav/` with davfs2, reads every file back against the folder, greps it and writes one file through it. No kernel change.
+- Result (two runs per store; medians of the last 4 of 5 calls, ms; run 1 / run 2; `rank` was added for run 2):
+
+  | call | `cases`, 815 files: direct | through mcpfs | this repository's tree, 2,622 files: direct | through mcpfs |
+  |---|---|---|---|---|
+  | list | 0.06 / 0.05 | 4.64 / 4.52 | 0.06 / 0.06 | 3.99 / 4.04 |
+  | read, 200 B file | 0.05 / 0.05 | 3.92 / 4.68 | 0.05 / 0.05 | 3.88 / 4.26 |
+  | read, first 64 K of the largest text file (97 KB; 5.5 MB) | 0.41 / 0.40 | 5.55 / 5.64 | 2.21 / 2.53 (first 31, 40) | 6.66 / 7.28 (first 35, 37) |
+  | search | 0.66 / 0.73 | 5.21 / 5.53 | 4.29 / 5.99 | 7.91 / 9.75 |
+  | passages | 0.78 / 0.82 | 5.46 / 5.67 | 4.81 / 7.62 | 9.12 / 11.76 |
+  | rank | 0.17 (first 48) | 4.83 (first 53) | 0.33 (first 987) | 5.42 (first 893) |
+  | history, status, diff, drafts | 0.04 to 0.06 | 3.95 to 4.51 | 0.04 to 0.06 | 4.01 to 4.83 |
+  | write | 2.84 / 2.90 (first 86, 91) | 7.58 / 8.21 (first 99, 93) | 5.02 / 4.46 (first 2,455, 2,399) | 8.40 / 10.96 (first 2,145, 2,947) |
+  | commit | 0.86 / 0.95 | 5.23 / 5.38 | 1.35 / 1.00 | 4.86 / 5.80 |
+
+  - Every read call's output through the mount was byte-identical to the direct answer (38 of 38 comparisons); every call exited 0; named options work too (`tools/history --path P --limit 2`). The mount adds 4 to 5 ms a call; a bare `bash -c :` is 1.8 to 2.1 ms of it, the rest is the script's ioctls and the daemon. `tools/read --help` prints 832 bytes in 3.5 to 4.2 ms; each tool script is about 3.8 KB; `search commit` over the mount's catalog answers locally in about 4 ms.
+  - The mount holds 26 entries on both stores: `search`, `tools/` (17 scripts), `skills/ikam-store/SKILL.md` (byte-exact against the built-in skill) and `resources/skill/ikam-store/SKILL.md`. No project file is a file, so `grep -r` over the mount finds nothing and E861's catalog estimate could not be checked: that needs E862.
+  - No call passed 5 s, in either run, on either store. The slowest first calls were the first `write` on the 2,622-file tree (2.1 to 2.9 s) and the first `rank` (0.9 to 1.0 s). Starting `ikam mcp` on that tree takes 7.7 s (cases: 0.24 s) and the mount came up in 7.4 to 7.6 s: mcpfs gives start and discovery 120 s, not 5.
+  - The mount and the server stop cleanly: `fusermount3 -u`, daemon exit 0, the server's pending edits committed at exit as usual.
+  - ikam's own mount (`ikam live` and davfs2 on the same store): every file read back byte-exact by name (815 of 815 and 2,622 of 2,622, both runs); a full read took 0.69 to 0.90 s on `cases` (0.16 s again, from davfs2's cache) and 5.5 to 6.6 s on the tree (3.8 to 5.0 s again); a file written through the mount was in `main` after unmount (4 of 4). But no directory listed: `getdents64` returned EINVAL on every directory, so `ls` and `grep -r` saw nothing. A 40-line stub WebDAV server (one folder, one file, written for this check) gave the same EINVAL, so this is davfs2 1.7.0 on this VM's kernel, not ikam's `/dav/`. (A third-party WebDAV server was not installed to confirm it further.)
+  - Ingest: `cases` 14.2 s (stored 0.40 MB of 4.7 MB); the tree 8 min, most of it repack.
+- Verdict: **measured**. H2 supported: `ikam mcp` works under mcpfs unchanged, every tool a command with byte-identical answers for 4 to 5 ms a call, the built-in skill a file. H4 not supported at these sizes: nothing near 5 s on the business cases; the risk is a first `write` on a store several times this repository's tree. The mount shows ikam's tools, not ikam's files: as a filesystem, ikam is reachable through mcpfs only once E862 lists its tree as resources. ikam's own WebDAV mount gave every file and a committed write, but on Linux it depends on the WebDAV client (E869, E871).
+- Run: see `packages/kernel/experiments/mcpfs-mount/README.md`.
+
+### E869 ikam-fs-peers (ikam as a filesystem beside mcpfs, AgentFS, AGFS and the rest)
+
+- Branch / parent: claude/project-thread-q6r8yg / E860
+- Question: the owner, Dec 6, after E860: "Also ikam is a filesystem". E860 asked what `ikam mcp` should take from mcpfs as one server under one client. Taken as a peer filesystem instead, how does ikam compare with mcpfs, AgentFS, AGFS, chuk-virtual-fs, Airstore, SurrealDB's view and YoloFS, what could it offer as its own mount and as a filesystem over MCP, and what changes for E862 to E868?
+- Change: none in the kernel. `docs/research/mcpfs.md` gains a peer table and what follows from it, updated hypotheses (H2, H4 from E863; H7, H8 new) and a mapping row for a native mount; `docs/plans/2026-12-06-mcpfs.md` is rewritten around one tree served through every door. Read for it: ikam's own `packages/kernel/README.md` (live filesystem, WebDAV, `--public`, `--watch`) and `bin/ikam/dav.rs`; the sources of E860.
+- Result:
+  - Most peers are a projection with no store (mcpfs, Airstore, SurrealDB's view) or a store with no history (AgentFS, AGFS). ikam is a store with history, dedup, merge and search, and its doors are what it lacks: over MCP it shows no files (E862), its tree shows only the head (versions, drafts, views and graphs are not folders), and on Linux its WebDAV mount depends on the client (E863).
+  - mcpfs is one more client of ikam: a read-only door into Linux sandboxes and VMs that needs no ikam code. It is not a model for ikam's own mount.
+  - AgentFS is the nearest peer. ikam already has what AgentFS leaves as extension points; AgentFS has three things ikam lacks: a log of every tool call (E865), an overlay on a host folder with copy-up, and NFS on macOS with no kernel extension.
+  - What changes in the plan: one tree projection for every door (E870, new: `@/COMMIT/`, `@drafts/NAME/`, `@views/NAME/`, `@graphs/G/`, `@log/` as read-only directories, served by WebDAV and by E862's resources alike); E866 (graphs and views as directories) folds into it; E865's log becomes a folder in every door; E862 is framed as ikam's tree over MCP, its template `ikam://{rev}/{+path}` being `REV:PATH` as a URI; a native mount is planned (E871, new); E868 gains a writable route through E871. E864 and E867 are unchanged.
+- Verdict: **measured** (reading, no change).
+- Planned:
+
+  | id | what | needs |
+  |---|---|---|
+  | E870 tree-views | `tree.views`: versions, drafts, View results, graphs and the call log as read-only `@` directories, one projection for WebDAV and MCP; head walk unchanged within 5%, byte-exact against `ikam cat` | E862 for the MCP side |
+  | E871 native-mount | `ikam mount DIR`: the live tree through FUSE on Linux, optional dependency off by default; walk, full read, `grep -r`, write and commit against WebDAV and against mcpfs over E862 | a FUSE crate behind a feature; the owner's word before anything on the Mac |

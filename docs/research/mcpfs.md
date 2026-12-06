@@ -1,12 +1,34 @@
 # mcpfs and tools like it: MCP as files, files over MCP, filesystems for agents
 
-Question (the owner, Dec 6: "Look into mcpfs and similar"): what do mcpfs and the tools near it do, how do they work, and what should `ikam mcp`, the I/O bindings (`docs/plans/2026-11-28-io-bindings.md`) and the fragment graph take from them? The design that uses this note is `docs/plans/2026-12-06-mcpfs.md`; results are E860 on in `docs/experiments/log.md`.
+Question (the owner, Dec 6: "Look into mcpfs and similar", then "Also ikam is a filesystem"): what do mcpfs and the tools near it do, how do they work, how does ikam compare with them as a filesystem in its own right, and what should ikam's doors (WebDAV, `ikam mcp`, the I/O bindings in `docs/plans/2026-11-28-io-bindings.md`) and the fragment graph take from them? The design that uses this note is `docs/plans/2026-12-06-mcpfs.md`; results are E860 on in `docs/experiments/log.md`.
 
-These are repositories, product pages and a few papers. Each line says what was read. Nothing here is verified for ikam until an experiment runs it. Read Dec 6, 2026.
+These are repositories, product pages and a few papers. Each line says what was read. Nothing here is verified for ikam until an experiment runs it; E863 ran mcpfs against ikam. Read Dec 6, 2026.
+
+## ikam among them, as a peer
+
+ikam is itself a filesystem: a live, writable tree over WebDAV (E110), the same tree through `ikam mcp`'s tools, the CLI and the C ABI, with every path readable at every commit (`REV:PATH`), edits staged until a commit, drafts as branches that merge, content stored once across versions, and text search over every file. Most tools below are either a projection with no store (mcpfs, Airstore, SurrealDB's view) or a store with no history (AgentFS, AGFS). From each project's own pages; ikam's column from its README and E863.
+
+| | writes through the files | history | dedup | search | its own mount | MCP |
+|---|---|---|---|---|---|---|
+| **ikam** | yes; staged until `commit`, drafts | every commit, any path at any version, merge | by content (the `cases` fixtures: 4.7 MB stored in 0.40 MB, E863) | exact text, BM25 passages, rank | WebDAV, writable (Finder, davfs2) | server: 17 tools and skills; files only through `read` until E862 |
+| mcpfs | no; tools run as commands | none (30 s cache) | none | catalog names and descriptions | FUSE, virtio-fs; Linux only | client of any server |
+| AgentFS | yes; overlay with copy-up | none; diff against the base | an extension point | not in the spec | FUSE (Linux), NFS (macOS) | server with a tool allow-list; logs every call |
+| chuk-virtual-fs | yes | checkpoints | not stated | not stated | FUSE, WebDAV | server (chuk-mcp-vfs) |
+| AGFS, drive9 | yes; services (queues, KV, SQL) as files | none stated | drive9: `cp` is a link | an SQL query written to a file | not read | not read |
+| Airstore | no; saved queries as folders | no | no | the query is the folder | FUSE | tools as executables |
+| SurrealDB file view (planned) | no; writes through its API | none | n/a | BM25 and HNSW (companion post) | none | server, resources only |
+| YoloFS (paper) | yes; held until the person commits | snapshots of intermediate states | not stated | not stated | not read | not read |
+
+What follows for ikam:
+
+- **mcpfs is a client, not a model.** It keeps nothing and cannot write; for ikam it is a read-only door into Linux sandboxes and VMs that needs no ikam code (E863: it works today, for tools).
+- **AgentFS is the nearest peer** (store, own mounts, MCP server). ikam has what AgentFS leaves as extension points: history, dedup, merge, search. AgentFS has what ikam lacks: a log of every tool call, an overlay on a host folder with copy-up (ikam's `--watch` mirrors one way, in), and NFS on macOS with no kernel extension.
+- **What no peer here combines** and ikam can offer an agent: plain-file reads at any version, staged writes with commits and drafts, dedup across versions and search, over the same tree through every door. The gap is the doors: over MCP ikam shows no files yet (E862), and its tree shows only the head, not versions, drafts or views as folders (E870), which AGFS, Airstore and SurrealDB show for services and queries.
+- **On Linux ikam's mount depends on the WebDAV client** (E863: davfs2 read every file by name and committed a write, but listed no directory, here even against a 40-line stub), which is the case for a native mount (E871).
 
 ## mcpfs (OpenAI)
 
-Read: github.com/openai/mcpfs at commit 48b359f (Dec 1, 2026): the README in full; `vfs/src/mcp.rs` (discovery, reads, tool calls), `vfs/src/tree.rs` (names and the node limit), `vfs/src/catalog_budget.rs` (the byte budget). Not built or run (E863 waits on the owner's yes to build it).
+Read: github.com/openai/mcpfs at commit 48b359f (Dec 1, 2026): the README in full; `vfs/src/mcp.rs` (discovery, reads, tool calls), `vfs/src/tree.rs` (names and the node limit), `vfs/src/catalog_budget.rs` (the byte budget). Built and mounted over `ikam mcp` in a cloud session in E863, on the owner's yes.
 
 - **What it is:** a Rust workspace (Apache-2.0) that mounts one or more MCP servers as a **read-only** filesystem, with Linux FUSE 3 (`mcpfs-fusefs`) or as a virtio-fs share served to a QEMU guest over vhost-user (`mcpfs-virtiofs`). Linux only. The README calls it "a developer demo, not production ready".
 - **Layout** for a server with resource `foo://a/b/c`, skill `demo` and tool `do_stuff`: `search`, `resources/foo/a/b/c`, `skills/demo/SKILL.md` (plus its other files), `tools/do_stuff`. Several servers mount as `--server NAME URI`, each under its own directory, with merged `tools/`, `resources/` and `skills/`; a name both servers have gets a `server:` prefix.
@@ -15,7 +37,7 @@ Read: github.com/openai/mcpfs at commit 48b359f (Dec 1, 2026): the README in ful
 - **Tools** are Bash scripts: reading one shows its name, description and schemas; running it takes `--name value` options or a JSON object (argument or stdin) and prints `structuredContent` if there is one, else a single text block verbatim, else the content array; an error exits non-zero with JSON on stderr. The script hands the arguments to the daemon through ioctls on the script's own inode (APPEND, RUN, NEXT; 4 KiB frames, 8 MiB of arguments).
 - **Discovery is eager:** at mount time it follows every page of `resources/list`, `skills/list` and `tools/list` and stops the mount past **262,144 projected nodes** or a **64 MiB catalog budget** shared by all servers. A path reserves (components + 1) nodes, twice on a named mount. Remount to see new names. `resources/templates/list` is not read: a template instance is mounted only when named with `--resource URI`.
 - **Cache:** per server 256 entries and 16 MiB, 30 s TTL unless a read's `ttlMs` is shorter (0 included). Any tool call clears that server's cached contents. With subscriptions it watches up to eight recently read URIs.
-- **Timeouts and limits:** a resource read or tool call is cancelled after **5 s** ("a timed-out tool may already have changed remote state"); 16 MiB per Streamable HTTP response; virtio-fs admits 8 tool calls and 1,024 open files per connection.
+- **Timeouts and limits:** a resource read or tool call is cancelled after **5 s** ("a timed-out tool may already have changed remote state"); starting the server and discovery have 120 s (`TIMEOUT` in `vfs/src/mcp.rs`); 16 MiB per Streamable HTTP response; virtio-fs admits 8 tool calls and 1,024 open files per connection.
 - **Protocol:** it asks for 2026-07-28 first and falls back to 2025-11-25 (`vfs/src/mcp.rs`, rmcp 3.6.0). Prompts, sampling, elicitation and interactive OAuth have no file mapping.
 
 ## Other projects named mcpfs or mcp-fs
@@ -62,22 +84,25 @@ Read through their web pages (not cloned, not run):
 | Eager catalog with hard limits (mcpfs) | nothing listed | a listing must fit about 26,000 to 33,000 files a mount (E861), so list one project's head, or a prefix the spec names, and leave other versions to the template |
 | Tools as executables, catalog search (mcpfs, airshelf, mcp2cli, code execution) | the `ikam` CLI already exists; the MCP tools have no annotations and no output schema | tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`) so hosts and mounts can sort reads from writes; `structuredContent` for list, status, history and diff so a mounted tool prints JSON (E864, E867) |
 | Read-only by not registering (server-filesystem, AgentFS `--tools`) | every tool is always listed | `mcp.tools.allow`: the tools a session lists, and so the bytes every session pays at start (E864) |
-| A log of every tool call (AgentFS `tool_calls`, YoloFS, AIOS) | commits record changes with messages; reads and refused calls leave nothing | `mcp.log.calls`: each call as a small record committed under its own ref, linked to the commit it made, read back with `history` (E865) |
+| A log of every tool call (AgentFS `tool_calls`, YoloFS, AIOS) | commits record changes with messages; reads and refused calls leave nothing | `mcp.log.calls`: each call as a small record committed under its own ref, linked to the commit it made, read back with `history`, and as `@log/` in every door with E870 (E865) |
 | Staged writes, conflict on a stale base (YoloFS, deepagents, fs-mcp) | already: edits wait in the working tree for `commit`, `expect` on writes (E588), drafts (E266) | nothing new; the cross-process `commit_if` of the I/O bindings' follow-up 3 is the remaining gap |
-| Graph and query as directories (SurrealDB entities/relations, Airstore source views, AGFS query files) | View specs (Nov 30) and graph tools in the editor; no file view of a graph | `mcp.resources.graphs`: a graph's nodes as `ikam://COMMIT/graph/G/nodes/...` with edges under each node, and a View spec's result as a directory: projections over fragments shown as folders (E866) |
+| Graph and query as directories (SurrealDB entities/relations, Airstore source views, AGFS query files) | View specs (Nov 30) and graph tools in the editor; no file view of a graph | one tree projection for every door (`tree.views`): versions, drafts, View results and graph nodes as read-only `@` directories, served by WebDAV and by E862's resources alike: projections over fragments shown as folders (E870, with E866 inside it) |
 | virtio-fs into a VM (mcpfs) | WebDAV is the mount, writable, macOS-native | no ikam code: once E862 exists, mcpfs serves a commit read-only into a Linux VM or sandbox. The Mac keeps WebDAV (mcpfs has no macOS support, and the filesystem itself is not replaced) (E868) |
+| Its own mount (AgentFS FUSE and NFS, chuk FUSE and WebDAV) | WebDAV only; on Linux it depends on the client (E863: davfs2 listed no directory here) | `ikam mount DIR`: the live tree through FUSE on Linux, the same edit path as `live`, an optional dependency off by default; the Mac only on the owner's word (E871) |
 
 ## Hypotheses
 
-- H1: an ikam project at one commit fits mcpfs's eager catalog with room to spare; whole stores with many versions do not. Source: mcpfs's limits read from its source. Status: **supported by E861** (estimate); checked against a real mount in E863.
-- H2: `ikam mcp` works under mcpfs today as tools only (`tools/read`, `tools/search`, ...), and its skills appear under `skills/`, because it already speaks both protocol eras and `resources/directory/read`. Source: mcpfs's discovery code and `mcp.rs`. Status: open (E863).
+- H1: an ikam project at one commit fits mcpfs's eager catalog with room to spare; whole stores with many versions do not. Source: mcpfs's limits read from its source. Status: **supported by E861** (estimate); a real mount checks it once E862 lists files (E863 could not: ikam lists none yet).
+- H2: `ikam mcp` works under mcpfs today as tools only (`tools/read`, `tools/search`, ...), and its skills appear under `skills/`, because it already speaks both protocol eras and `resources/directory/read`. Source: mcpfs's discovery code and `mcp.rs`. Status: **supported by E863** (every answer byte-identical to a direct call, the built-in skill byte-exact, 26 entries whatever the store holds).
 - H3: commit-pinned resources let a mount cache every read for its life and still never show stale bytes, while `work` reads stay fresh. Source: mcpfs's TTL and `ttlMs` rule; content ids. Status: open (E862, E863).
-- H4: some of ikam's calls pass mcpfs's 5 s limit on business-case stores (a first `rank`, `commit` of many files, render). Source: mcpfs's timeout; earlier MCP timings. Status: open (E863).
+- H4: some of ikam's calls pass mcpfs's 5 s limit on business-case stores (a first `rank`, `commit` of many files, render). Source: mcpfs's timeout; earlier MCP timings. Status: **not supported at these sizes (E863)**: no call over 5 s on the `cases` fixtures or this repository's tree (2,622 files); the slowest was a first `write` on the tree, 2.1 to 2.9 s, and `ikam mcp`'s own start there (7.7 s) falls under mcpfs's 120 s start limit, not the 5 s one. Render tools were not tried.
 - H5: a tool allow-list and annotations cut the bytes a session pays for `tools/list` in proportion to the tools dropped. Source: server-filesystem, mcp2cli. Status: open (E864).
 - H6: a call log in the store costs little next to the commits it explains, because records dedup and compress like any content. Source: AgentFS. Status: open (E865).
+- H7: versions, drafts and views as read-only `@` directories (E870) leave a walk of the head tree unchanged, because they are resolved only when opened. Source: ZFS's `.zfs/snapshot`, git's `REV:PATH`, E861's listing cost per node. Status: open (E870).
+- H8: a native FUSE mount of ikam (E871) lists and greps a tree on Linux where davfs2 could not list one, and reads it at least as fast as WebDAV through davfs2. Source: E863. Status: open (E871).
 
 ## Unknowns
 
-- Whether mcpfs builds and mounts in this cloud environment (FUSE 3 and `/dev/fuse` are present; `fusermount3` is not installed). Not tried: building and running a downloaded program waits on the owner's yes.
-- mcpfs's actual memory per entry; E861 guesses two Rust struct sizes it cannot see without building.
+- Whether davfs2's empty listings (EINVAL from `getdents64`) are davfs2 1.7.0 on this cloud VM's kernel only, or wider. Finder's WebDAV client was not tested here; E110 used it on the Mac.
+- mcpfs's actual memory per entry; E861 guesses two Rust struct sizes, which a mount of E862's resources would check.
 - Claims from airshelf, AgentFS, Airstore, mcp2cli and the Vercel test are their authors'; none was run here.
