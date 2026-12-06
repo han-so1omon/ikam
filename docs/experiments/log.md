@@ -13277,3 +13277,30 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   | E667 pareto-keep | a Pareto archive over the suites' metrics as an option beside the keep rule: how many E400, E401 and later candidates are non-dominated | E661 to E663 |
 
 - Run: from `packages/kernel`, `cargo build --release --bin ikam`; `experiments/eval-engine/prepare.sh target/release/ikam`; with Harbor installed (`uv tool install harbor==0.27.0`) and Docker running, `HARBOR_TELEMETRY=0 harbor run -p experiments/eval-engine/ikam-search -a oracle -k 3 -n 1 -o JOBS --job-name oracle -y` (and `-a nop -k 1`); `python3 -I experiments/eval-engine/harbor_times.py JOBS/oracle`; `python3 -I experiments/eval-engine/host_run.py target/release/ikam experiments/eval-engine/ikam-search/environment/corpus WORK 5`.
+
+### E890 view-shapes (a view that draws a shape: points joined in their own order, at one scale, and a Play button)
+
+- Branch / parent: claude/project-thread-yw2ynz / main ea6cdd8 (E560 view specs)
+- Question: E560's views draw series against x: a line's points are sorted left to right and each axis is stretched to the plot. A simulation's state is often a shape (a rod's centerline, an outline traced by arc length), which doubles back in x and is only read right at equal scale; and a replay is read as motion, where E560 gives only a slider. Can a View draw a shape and play a run with two keys and a button, as options, so a project that writes TSV and view specs needs no code of its own?
+- Hypothesis: an `order.field` that sets the join order (and turns off the x sort), an `aspect: equal` that widens one axis about its centre to the other's units per pixel, and a Play button that steps the replay slider through its frames are enough; nothing changes for a view without them.
+- Change (`viewspec.rs`, `ui.rs`; behind `--view-specs` as E560):
+  - `order.field` and `layer.*.order.field`: rows are joined in the field's numeric order (rows without a number last, in their own order), and lines and areas are not sorted by x. Vega-Lite gets the same `order` encoding.
+  - `aspect: free | equal` (default free): with equal, both axes take the larger of the two units per pixel and are widened about their centres, ticks inside the new bounds; done twice, since the new y tick labels move the plot's left edge.
+  - The view page's replay slider has a Play button: it draws each frame from the current one to the last (restarting from the first when at the end), one drawing at a time, at least 100 ms apart, and reads Pause while playing.
+- Checks: `draws_a_shape_in_order_and_to_scale` (a circle traced by angle: joined in order from its rightmost point and closed, the same pixel span across and up with `aspect: equal`, a different drawing when free, joined left to right with no order field, and the `order` encoding in Vega-Lite); `view_specs_over_http` (a view with a replay has the slider and the Play button, one without has neither). `cargo test --release --bin ikam view`: 34 pass. Clippy `-D warnings` clean. Drawn end to end through `ikam host` from a folder of four simulation runs (E891): every shape view drew at one scale, and its replay played to the last frame in a browser-less check of each frame's SVG.
+- Verdict: **kept as an option** (keys absent: drawings unchanged; the button only shows with a replay).
+- Not measured: draw time of a shape with many thousand points per frame; Play in a real browser over a slow link (each frame is a full SVG fetch; frames are not prefetched); an `order.field` that is text (sorted as missing).
+- Run: `cargo test --release --bin ikam view`.
+
+### E891 explorer-own-projects (serve folders of your own beside the explorer demos)
+
+- Branch / parent: claude/project-thread-yw2ynz / E440 explorer, E890
+- Question: E440's `scripts/explorer-demo.sh` builds its demo stores from this repository; a folder of results made elsewhere (runs written as TSV and view specs) can only be served by editing the script or the host config by hand. Can the script take such folders as a setting, keep them current on each run, and draw their views, without letting a folder's own file change anything but its own project page?
+- Change (`scripts/explorer-demo.sh` only):
+  - `PROJECTS="NAME=DIR ..."`: each pair is checked (NAME a-z, 0-9, -; not a demo's name; DIR exists) and DIR is committed to `stores/NAME` on every run, so new results show as a new version.
+  - The host config gets `view-specs NAME` for each, and from `DIR/explorer.conf` only `title`, `about` and `link` lines naming NAME (users, hosts, shares and other projects' lines are left out).
+  - A check per `DIR/views/*.yaml`: `/p/NAME/view?path=...&as=svg` answers an SVG.
+- Result (cloud, release): with one folder of four runs and five view specs each, 56 of 56 checks passed (the 36 demo checks and 20 view checks); the project page shows the folder's title, about and links by group; a second run with changed results committed a new version and the views drew the new data.
+- Verdict: **kept** (nothing changes when `PROJECTS` is unset).
+- Not measured: a folder of many thousand files (commit time each run); folders that share names with later demos.
+- Run: `ROOT=DIR PROJECTS="name=/path/to/folder" bash packages/kernel/scripts/explorer-demo.sh` (add `SERVE=1` to leave the host running).

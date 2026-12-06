@@ -180,6 +180,16 @@ const VIEW_KEYS: &[(&str, T, &str)] = &[
     ),
     ("color.field", T::Text, "one series per value of this field"),
     ("color.title", T::Text, "the legend title"),
+    (
+        "order.field",
+        T::Text,
+        "line, area: join the points in this field's order (default: left to right)",
+    ),
+    (
+        "aspect",
+        T::Word(&["free", "equal"]),
+        "equal: a unit across is as long as a unit up, for shapes (default free)",
+    ),
     ("layer.*.data", T::Text, "the source this layer draws"),
     ("layer.*.mark", T::Word(MARKS), "this layer's mark"),
     ("layer.*.x.field", T::Text, "this layer's field across"),
@@ -190,6 +200,7 @@ const VIEW_KEYS: &[(&str, T, &str)] = &[
         "this layer's aggregate",
     ),
     ("layer.*.color.field", T::Text, "this layer's series field"),
+    ("layer.*.order.field", T::Text, "this layer's point order"),
     (
         "layer.*.label",
         T::Text,
@@ -1720,6 +1731,8 @@ struct Layer {
     agg: String,
     color: Option<String>,
     label: Option<String>,
+    /// E890: join the points in this field's order (lines and areas).
+    order: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1769,6 +1782,7 @@ fn layers(e: &BTreeMap<String, Value>, sources: &[String]) -> Result<Vec<Layer>,
             agg: txt("y.aggregate").unwrap_or_else(|| "none".into()),
             color: txt("color.field"),
             label: None,
+            order: txt("order.field"),
         });
     }
     for n in names {
@@ -1784,6 +1798,7 @@ fn layers(e: &BTreeMap<String, Value>, sources: &[String]) -> Result<Vec<Layer>,
             agg: l("y.aggregate").unwrap_or_else(|| "none".into()),
             color: l("color.field"),
             label: l("label"),
+            order: l("order.field").or_else(|| txt("order.field")),
             name: n,
         });
     }
@@ -1838,9 +1853,16 @@ fn series(
     } else {
         String::new()
     };
+    // E890: with an order field, rows are taken in its order (a number;
+    // rows without one keep theirs, last), and lines are not sorted by x.
+    let mut rows_in: Vec<usize> = (0..t.rows.len()).collect();
+    if let Some(oc) = l.order.as_ref().map(|o| t.col(o, &what)).transpose()? {
+        let key = |r: usize| t.get(r, oc).num().unwrap_or(f64::INFINITY);
+        rows_in.sort_by(|a, b| key(*a).total_cmp(&key(*b)));
+    }
     let mut order: Vec<String> = Vec::new();
     let mut groups: BTreeMap<String, Vec<(String, X, Option<f64>)>> = BTreeMap::new();
-    for r in 0..t.rows.len() {
+    for r in rows_in {
         let xv = t.get(r, xc);
         let x = if numeric_x {
             match xv.num() {
@@ -1911,7 +1933,7 @@ fn series(
                 }
             }
         }
-        if numeric_x && matches!(l.mark, Mark::Line | Mark::Area) {
+        if numeric_x && l.order.is_none() && matches!(l.mark, Mark::Line | Mark::Area) {
             pts.sort_by(|a, b| match (&a.0, &b.0) {
                 (X::Num(p), X::Num(q)) => p.total_cmp(q),
                 _ => std::cmp::Ordering::Equal,
@@ -2004,6 +2026,17 @@ fn axis(
         ticks,
         decimals,
     }
+}
+
+/// E890: the two axes widened about their centres to one scale, units per
+/// pixel, the larger of the two; bounds fixed, ticks inside them.
+fn equalize(x: &Axis, y: &Axis, pw: f64, ph: f64) -> (Axis, Axis) {
+    let u = ((x.hi - x.lo) / pw).max((y.hi - y.lo) / ph);
+    let span = |a: &Axis, px: f64| {
+        let (c, half) = ((a.lo + a.hi) / 2.0, u * px / 2.0);
+        axis(c - half, c + half, Some(c - half), Some(c + half), false)
+    };
+    (span(x, pw), span(y, ph))
 }
 
 /// A number as short plain text, the same on every machine.
@@ -2471,14 +2504,14 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         .layers
         .iter()
         .any(|l| matches!(l.mark, Mark::Bar | Mark::Area));
-    let yaxis = axis(
+    let mut yaxis = axis(
         ylo,
         yhi,
         num("y.min"),
         num("y.max"),
         boolean("y.zero").unwrap_or(filled),
     );
-    let xaxis = numeric_x.then(|| {
+    let mut xaxis = numeric_x.then(|| {
         axis(
             xlo,
             xhi,
@@ -2513,12 +2546,9 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
     } else {
         ly - (pad + title_h) + fs + 10.0
     };
-    let ylabels: Vec<String> = yaxis
-        .ticks
-        .iter()
-        .map(|t| tick_text(*t, yaxis.decimals))
-        .collect();
-    let ylab_w = ylabels.iter().map(|s| text_w(s, fs)).fold(0.0, f64::max);
+    let labels =
+        |a: &Axis| -> Vec<String> { a.ticks.iter().map(|t| tick_text(*t, a.decimals)).collect() };
+    let mut ylabels = labels(&yaxis);
     let ytitle = txt("y.title")
         .or_else(|| p.layers[0].y.clone())
         .or_else(|| Some("count".into()))
@@ -2526,13 +2556,29 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
     let xtitle = txt("x.title")
         .or_else(|| p.layers[0].x.clone())
         .filter(|s| !s.is_empty());
-    let left = pad + if ytitle.is_some() { fs + 8.0 } else { 0.0 } + ylab_w + 8.0;
+    let left_of = |ls: &[String]| {
+        let ylab_w = ls.iter().map(|s| text_w(s, fs)).fold(0.0, f64::max);
+        pad + if ytitle.is_some() { fs + 8.0 } else { 0.0 } + ylab_w + 8.0
+    };
+    let mut left = left_of(&ylabels);
     let top = pad + title_h + legend_h + 4.0;
     let bottom = pad + fs + 8.0 + if xtitle.is_some() { fs + 8.0 } else { 0.0 };
     let right = pad + 8.0;
-    let (pw, ph) = (w - left - right, h - top - bottom);
+    let (mut pw, ph) = (w - left - right, h - top - bottom);
     if pw < 40.0 || ph < 40.0 {
         return Err("the view is too small for its axes and legend; raise width or height".into());
+    }
+    // E890: an equal aspect widens the axis with fewer units per pixel; the
+    // tick labels' width moves the plot's left edge, so twice.
+    if txt("aspect").as_deref() == Some("equal") {
+        for _ in 0..2 {
+            let Some(xa) = &xaxis else { break };
+            let (xa, ya) = equalize(xa, &yaxis, pw, ph);
+            (xaxis, yaxis) = (Some(xa), ya);
+            ylabels = labels(&yaxis);
+            left = left_of(&ylabels);
+            pw = w - left - right;
+        }
     }
     let sy = |v: f64| top + ph - (v - yaxis.lo) / (yaxis.hi - yaxis.lo) * ph;
     let band = if numeric_x {
@@ -3023,6 +3069,15 @@ pub fn vega_lite(
             ("x".to_string(), Json::Obj(x)),
             ("y".to_string(), Json::Obj(y)),
         ];
+        if let Some(o) = &l.order {
+            enc.push((
+                "order".into(),
+                Json::Obj(vec![
+                    ("field".into(), s(o)),
+                    ("type".into(), s("quantitative")),
+                ]),
+            ));
+        }
         match &l.color {
             Some(c) => enc.push((
                 "color".into(),
@@ -3530,6 +3585,57 @@ mod tests {
                 .unwrap_err()
                 .contains("not a View key")
         );
+    }
+
+    /// E890: a shape (a circle traced by angle, so x goes back) is joined in
+    /// its order field's order, and with an equal aspect a unit across is as
+    /// many pixels as a unit up.
+    #[test]
+    fn draws_a_shape_in_order_and_to_scale() {
+        let mut rows = String::from("s\tx\ty\n");
+        for k in 0..=12 {
+            let a = k as f64 * std::f64::consts::PI / 6.0;
+            rows += &format!("{k}\t{}\t{}\n", a.cos(), a.sin());
+        }
+        let view = "apiVersion: ikam/v1\nkind: View\nspec:\n  source:\n    ring:\n      \
+            from: file:data/ring.tsv\n  mark: line\n  x: {field: x}\n  y: {field: y}\n  \
+            order: {field: s}\n  aspect: equal\n";
+        let mut l = live("shape", &[("data/ring.tsv", &rows)]);
+        let d = draw(&mut l, view, &[], None).unwrap();
+        let path = d.svg.split("<path d=\"").nth(1).unwrap();
+        let xy: Vec<(f64, f64)> = path[..path.find('"').unwrap()]
+            .split(['M', 'L'])
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let (a, b) = p.split_once(',').unwrap();
+                (a.parse().unwrap(), b.parse().unwrap())
+            })
+            .collect();
+        assert_eq!(xy.len(), 13);
+        let (xs, ys): (Vec<f64>, Vec<f64>) = xy.iter().cloned().unzip();
+        let span = |v: &[f64]| {
+            v.iter().cloned().fold(f64::MIN, f64::max) - v.iter().cloned().fold(f64::MAX, f64::min)
+        };
+        // It starts at angle 0, the rightmost point, and closes on itself.
+        assert_eq!(xs[0], xs.iter().cloned().fold(f64::MIN, f64::max));
+        assert!((xs[0] - xs[12]).abs() < 0.02 && (ys[0] - ys[12]).abs() < 0.02);
+        assert!((span(&xs) - span(&ys)).abs() < 0.1, "{xy:?}");
+        // Free, the default, stretches it to the plot; without an order the
+        // points are joined left to right.
+        let free = draw(&mut l, &view.replace("  aspect: equal\n", ""), &[], None).unwrap();
+        assert_ne!(free.svg, d.svg);
+        let sorted = draw(
+            &mut l,
+            &view.replace("  order: {field: s}\n", ""),
+            &[],
+            None,
+        )
+        .unwrap();
+        let p = sorted.svg.split("<path d=\"").nth(1).unwrap();
+        let first: f64 = p[1..p.find(',').unwrap()].parse().unwrap();
+        assert_eq!(first, xs.iter().cloned().fold(f64::MAX, f64::min));
+        let vl = vega_lite(&mut l, view, &[], None).unwrap();
+        assert!(vl.contains("\"order\":{\"field\":\"s\""), "{vl}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # View specs and data outputs (E560 to E565)
 
-Status: E560 built (off by default, `ikam live --view-specs`, or `view-specs NAME` in an `ikam host` config). E561 to E565 planned.
+Status: E560 built (off by default, `ikam live --view-specs`, or `view-specs NAME` in an `ikam host` config). E890 (shapes and playback) and E891 (explorer folders) built. E561 to E565 planned.
 
 ## Why
 
@@ -93,6 +93,25 @@ A view reads an output with `as: output` and `projection: NAME` (`log` for the r
 - `ikam live --view-specs`: a View file's page shows a "draw" link; `GET view?path=P` is the drawing, a slider per replay frame and knob, a line per output's dataflow ("stream, folded 1 of 201 log segments") and the editor; `&as=svg`, `&as=vega-lite` and `&as=spec` give the drawing, the Vega-Lite form and the spec with slider values written in; `&frame=N` and `&set.KEY=V` pick a frame and set keys. `POST api/view` (with `X-Ikam`) draws a posted spec without saving it.
 - `ikam host`: `view-specs NAME` turns it on for one project.
 - Off, every view route answers 404 and names the flag.
+
+## Shapes and playback (E890, E891): built
+
+A simulation's state is often a shape that doubles back in x (a rod's centerline traced by arc length), read only at true scale, and a run is read as motion.
+
+```yaml
+spec:
+  mark: line
+  x: {field: x}
+  y: {field: y}
+  order: {field: s}        # join the points in this field's order, not left to right
+  aspect: equal            # one unit across is as long as one unit up
+  replay: {field: stage, mode: at}
+```
+
+- `order.field` (and `layer.*.order.field`) sets the join order of lines and areas and turns off their x sort; Vega-Lite gets the same `order` encoding.
+- `aspect: equal` (default `free`) gives both axes the larger units per pixel, widened about their centres.
+- The view page's replay slider has a Play button that steps through the frames.
+- `scripts/explorer-demo.sh` takes `PROJECTS="NAME=DIR ..."`: folders of your own (data and view specs written elsewhere), committed again every run and served with views on, beside the demos (E891).
 
 ## Planned
 

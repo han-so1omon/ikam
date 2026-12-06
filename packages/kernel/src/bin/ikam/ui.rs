@@ -881,7 +881,7 @@ fn view_page(
                 let labels = Json::Arr(d.frames.iter().map(|f| Json::Str(f.clone())).collect());
                 c += &format!(
                     "<label>replay <input type=range id=frame min=0 max={} value={} data-labels=\"{}\" oninput='redraw()'> \
-<span id=framelabel>{}</span></label>",
+<span id=framelabel>{}</span></label> <button type=button id=play onclick='play()'>Play</button>",
                     d.frames.len() - 1,
                     d.frame,
                     esc(&labels.encode()),
@@ -984,6 +984,21 @@ function sets() {
 async function redraw() {
   const r = await fetch('view?path=' + encodeURIComponent(VIEW) + '&as=svg&' + sets());
   document.getElementById('chart').innerHTML = r.ok ? await r.text() : '<p>' + r.status + '</p>';
+}
+// E890: step the replay slider through its frames, one drawing at a time.
+let playing = false;
+async function play() {
+  const f = document.getElementById('frame'), b = document.getElementById('play');
+  if (playing) { playing = false; return; }
+  playing = true; b.textContent = 'Pause';
+  if (+f.value >= +f.max) f.value = 0;
+  while (playing) {
+    await redraw();
+    await new Promise(r => setTimeout(r, 100));
+    if (+f.value >= +f.max) break;
+    f.value = +f.value + 1;
+  }
+  playing = false; b.textContent = 'Play';
 }
 async function preview() {
   const r = await fetch('api/view?path=' + encodeURIComponent(VIEW) + '&' + sets(),
@@ -1426,6 +1441,14 @@ mod tests {
         l.apply(vec![
             Op::Put("data/s.csv".into(), b"month,units\njan,4\nfeb,9\n".to_vec()),
             Op::Put("views/sales.yaml".into(), view.as_bytes().to_vec()),
+            Op::Put(
+                "views/steps.yaml".into(),
+                view.replace(
+                    "  knob:\n    top: {key: y.max, min: 10, max: 100}\n",
+                    "  replay: {field: month}\n",
+                )
+                .into_bytes(),
+            ),
         ])
         .unwrap();
         let live = Mutex::new(l);
@@ -1442,6 +1465,13 @@ mod tests {
             p.contains("<svg")
                 && p.contains("class=knob")
                 && p.contains("<title>Units by month</title>")
+                && !p.contains("id=play")
+        );
+        // E890: a replay has a Play button beside its slider.
+        let steps = page("/view?path=views/steps.yaml");
+        assert!(
+            steps.contains("id=frame") && steps.contains("id=play"),
+            "{steps}"
         );
         // E602: the page's script names the file as JavaScript, not as an
         // attribute (where `&quot;` would end the script before it starts),

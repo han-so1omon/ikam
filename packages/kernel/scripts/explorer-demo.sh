@@ -22,6 +22,11 @@
 #   LINKS     a file of more config lines (title, about, link) added last
 #   ENWIK     a MediaWiki dump (such as enwik8) for the wiki demo; PAGES of
 #             its pages (default 3000) are stored one file each and rebuilt
+#   PROJECTS  folders of your own served as projects, as NAME=DIR pairs
+#             (space separated; NAME a-z, 0-9, -). Each DIR is committed again
+#             every run, so new results show; view specs (views/*.yaml) are
+#             drawn. A DIR/explorer.conf may hold title, about and link lines
+#             for NAME only (other lines are left out) (E891)
 #   SERVE=1   leave the host running (nohup; pid in $ROOT/host.pid)
 #
 # Prints one line per check ("name: got X, want Y") and a summary.
@@ -232,6 +237,18 @@ MD
   fi
 done
 
+# E891: folders of your own, committed again every run.
+OWN=()
+for pair in ${PROJECTS:-}; do
+  n=${pair%%=*}; dir=${pair#*=}
+  if [ "$n" = "$pair" ] || ! [[ "$n" =~ ^[a-z0-9-]+$ ]]; then echo "projects: $pair is not NAME=DIR"; continue; fi
+  if [ -e "$S/$n" ]; then echo "projects: $n is a demo's name, skipped"; continue; fi
+  if [ ! -d "$dir" ]; then echo "projects: no folder $dir for $n, skipped"; continue; fi
+  "$B" --store "$ROOT/stores/$n" commit "$dir" -m "$n: from its folder" >/dev/null 2>>"$ROOT/commit.log" \
+    || { echo "commit $n: failed (see commit.log)"; continue; }
+  OWN+=("$n=$(cd "$dir" && pwd)")
+done
+
 echo "== fsck"
 for d in "$ROOT"/stores/*/; do
   n=$(basename "$d")
@@ -301,6 +318,15 @@ link wiki try search?q=anarchism Search the pages
 link wiki pr $GH/pull/82 Why a page tree ingests slowly (pull request)
 CONF
   fi
+  for pair in ${OWN[@]+"${OWN[@]}"}; do
+    n=${pair%%=*}; dir=${pair#*=}
+    echo "view-specs $n"
+    # Only this project's title, about and link lines: a folder's file
+    # cannot add users or reach other projects.
+    if [ -f "$dir/explorer.conf" ]; then
+      awk -v n="$n" '($1 == "title" || $1 == "about" || $1 == "link") && $2 == n' "$dir/explorer.conf"
+    fi
+  done
   if [ -n "${LINKS:-}" ]; then cat "$LINKS"; fi
 } > "$ROOT/host.conf"
 
@@ -334,6 +360,14 @@ check shared-read "$(body "${N[@]}" "$U/p/partner/from/lab/pub/read?path=pub/not
 check outside-share "$(code "${N[@]}" "$U/p/partner/from/lab/pub/read?path=priv/plan.md")" 404
 check search-finds "$(body "${N[@]}" "$U/p/search/search?q=Petri+net" | grep -q 'file?path=' && echo yes)" yes
 check unknown-project "$(code "${N[@]}" "$U/p/nope/")" 401
+for pair in ${OWN[@]+"${OWN[@]}"}; do
+  n=${pair%%=*}; dir=${pair#*=}
+  for v in "$dir"/views/*.yaml; do
+    [ -f "$v" ] || continue
+    rel=views/$(basename "$v")
+    check "view-$n-$(basename "$v" .yaml)" "$(body "${N[@]}" "$U/p/$n/view?path=$rel&as=svg" | head -c 4)" "<svg"
+  done
+done
 echo "checks: $PASS passed, $FAIL failed"
 
 if [ "${SERVE:-}" = 1 ]; then
