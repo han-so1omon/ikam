@@ -1,0 +1,15 @@
+# E810: hypotheses for the oil temperature (OT) of an electricity
+# transformer from its six load series: ETTh1 (CC BY-ND 4.0,
+# github.com/zhouhaoyi/ETDataset), downloaded at lock time and checked
+# against its pin; it is not in this repository. The specs beside this
+# one use it and set the time step.
+apiVersion: ikam/v1
+kind: Template
+spec:
+  source.etth1.as: series-csv
+  source.etth1.skip: [date]
+  source.etth1.at: etth1
+  hypotheses.targets: [OT]
+  hypotheses.forms: [expr, system, net]
+  hypotheses.repeats: 5
+  judge.surrogates: 19

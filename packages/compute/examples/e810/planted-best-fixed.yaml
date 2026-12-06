@@ -1,0 +1,7 @@
+# E810: the planted calibration with keep: best, propose: fixed.
+apiVersion: ikam/v1
+kind: Build
+spec:
+  use: template:local:planted.yaml
+  hypotheses.keep: best
+  hypotheses.propose: fixed

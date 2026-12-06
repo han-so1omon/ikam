@@ -79,6 +79,17 @@ On a pack store with ref files alone, step refs wait in memory and are
 written as files at the store's next sync (E684). E671 to E684 measure
 each against the memo.
 
+Hypotheses (E810): `hypo` builds hypotheses about one series from the
+other series a graph holds (an expression, a dynamical system or a small
+net, each an op graph fitted with the solver above), refines them by
+edits under a keep rule, stores each as a graph object with its model,
+parameters, score, the series it reads and its parent, and scores the
+champion against the target's own past. `examples/e810_hypotheses.rs`
+runs the loop from a YAML spec (`examples/e810/`) and judges it three
+ways: the loop's own validation score, the whole search rerun on shifted
+drivers, and a sealed test window. See
+`docs/plans/2026-12-06-hypotheses.md`.
+
 ```
 cargo test
 cargo run --release --example engine_numbers
@@ -87,4 +98,5 @@ cargo run --release --example float_bounds
 cargo run --release --example e457_incremental
 cargo run --release --example e458_traced
 cargo run --release --example e670_steps
+cargo run --release --example e810_hypotheses -- examples/e810/planted-ladder-fixed.yaml
 ```
