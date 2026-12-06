@@ -36,6 +36,11 @@
 //! decision's rule, the outcome it is judged on and who wrote the
 //! hypothesis beside the model, and [`rejudge`] scores a stored
 //! hypothesis from those fragments alone.
+//!
+//! Recent rows (E833). A series that drifts makes old rows a worse guide
+//! than new ones; [`Decide::halflife`] weights every fit, κ and train
+//! criterion toward the latest rows ([`recent`]), and the refine finish's
+//! BIC counts the effective rows ([`effective_rows`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -235,18 +240,43 @@ pub enum Fit {
 /// smoothing of the decision loss's kink (in the target's units), and
 /// whether the outcome is the target's rise from its last value rather
 /// than the target itself (an alarm on a jump: a fixed level means
-/// little on a series whose level drifts).
+/// little on a series whose level drifts). `halflife` (E833), in rows,
+/// weights every fit and every κ toward the latest of the rows it is
+/// set on: a row `k` rows before the last counts `2^(-k / halflife)` as
+/// much (exponential forgetting); 0 weights every row alike.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Decide {
     pub decision: Decision,
     pub fit: Fit,
     pub smooth: f64,
     pub rise: bool,
+    pub halflife: f64,
 }
 
 impl Default for Decide {
     fn default() -> Decide {
-        Decide { decision: Decision::Error, fit: Fit::Error, smooth: 0.05, rise: false }
+        Decide { decision: Decision::Error, fit: Fit::Error, smooth: 0.05, rise: false, halflife: 0.0 }
+    }
+}
+
+/// Weights for `n` rows in time order under a half-life in rows, the
+/// latest row's 1 before scaling, scaled to a mean of 1 (so a penalty
+/// means what it means unweighted); `None` for a half-life of 0.
+pub fn recent(n: usize, halflife: f64) -> Option<Vec<f64>> {
+    if halflife <= 0.0 || n == 0 {
+        return None;
+    }
+    let w: Vec<f64> = (0..n).map(|i| (-((n - 1 - i) as f64) / halflife * std::f64::consts::LN_2).exp()).collect();
+    let mean = w.iter().sum::<f64>() / n as f64;
+    Some(w.into_iter().map(|v| v / mean).collect())
+}
+
+/// Kish's effective number of rows, `(sum w)^2 / sum w^2`: what `n`
+/// weighted rows are worth in a penalty (`n` unweighted).
+pub fn effective_rows(n: usize, w: Option<&[f64]>) -> f64 {
+    match w {
+        None => n as f64,
+        Some(w) => w.iter().sum::<f64>().powi(2) / w.iter().map(|v| v * v).sum::<f64>(),
     }
 }
 
@@ -263,7 +293,11 @@ impl Decide {
             s += "event: rise\n";
         }
         let fit = if self.fit == Fit::Decision { "decision" } else { "error" };
-        s + &format!("fit: {fit}\nsmooth: {}\n", self.smooth)
+        s += &format!("fit: {fit}\nsmooth: {}\n", self.smooth);
+        if self.halflife > 0.0 {
+            s += &format!("halflife: {}\n", self.halflife);
+        }
+        s
     }
 
     /// A rule from its text.
@@ -277,7 +311,7 @@ impl Decide {
             _ => return None,
         };
         let fit = if *kv.get("fit")? == "decision" { Fit::Decision } else { Fit::Error };
-        Some(Decide { decision, fit, smooth: num("smooth")?, rise: kv.get("event") == Some(&"rise") })
+        Some(Decide { decision, fit, smooth: num("smooth")?, rise: kv.get("event") == Some(&"rise"), halflife: num("halflife").unwrap_or(0.0) })
     }
 
     /// The outcome over `rows` that the decision is judged on, and the
@@ -417,6 +451,11 @@ impl Hypothesis {
 /// parameters. A net starts from seeded small weights and gets
 /// `net_iters` steps (a budget); a linear form is solved to convergence.
 pub fn fit(h: &Hypothesis, x: &Tensor, y: &Tensor, seed: u64, net_iters: usize) -> Result<Vec<f64>, Error> {
+    fit_w(h, x, y, None, seed, net_iters)
+}
+
+/// [`fit`] with a weight per row (`None`: every row alike).
+pub fn fit_w(h: &Hypothesis, x: &Tensor, y: &Tensor, w: Option<&[f64]>, seed: u64, net_iters: usize) -> Result<Vec<f64>, Error> {
     let k = h.params();
     let n = y.shape[0];
     let model = h.model();
@@ -426,7 +465,11 @@ pub fn fit(h: &Hypothesis, x: &Tensor, y: &Tensor, seed: u64, net_iters: usize) 
     let yv = g.input("y");
     let f = g.inline(&model, &BTreeMap::from([("x".to_string(), xv), ("theta".to_string(), th)]))?[0];
     let r = g.sub(f, yv);
-    let r2 = g.mul(r, r);
+    let mut r2 = g.mul(r, r);
+    if w.is_some() {
+        let wv = g.input("w");
+        r2 = g.mul(r2, wv);
+    }
     let s = g.sum(r2);
     let inv = g.scalar(1.0 / n as f64);
     let mse = g.mul(s, inv);
@@ -435,13 +478,17 @@ pub fn fit(h: &Hypothesis, x: &Tensor, y: &Tensor, seed: u64, net_iters: usize) 
     let l2 = g.scalar(h.l2);
     let pen = g.mul(t2, l2);
     let e: V = g.add(mse, pen);
-    let shapes = BTreeMap::from([
+    let mut shapes = BTreeMap::from([
         ("x".to_string(), x.shape.clone()),
         ("y".to_string(), y.shape.clone()),
         ("theta".to_string(), vec![k]),
     ]);
+    let mut env: Env = BTreeMap::from([("x".to_string(), x.clone()), ("y".to_string(), y.clone())]);
+    if let Some(w) = w {
+        shapes.insert("w".to_string(), vec![n, 1]);
+        env.insert("w".to_string(), Tensor { shape: vec![n, 1], data: w.to_vec() });
+    }
     let m = Minimizer::new(&g, e, "theta", &shapes)?;
-    let env: Env = BTreeMap::from([("x".to_string(), x.clone()), ("y".to_string(), y.clone())]);
     let net = matches!(h.form, Form::Net { .. });
     let x0 = if net { seeded(k, seed, 0.5 / (x.shape[1] as f64).sqrt()) } else { vec![0.0; k] };
     let opt = Options { tol: 1e-9, max_iter: if net { net_iters } else { 50 }, budget: true, ..Options::default() };
@@ -461,7 +508,8 @@ pub fn predict(h: &Hypothesis, theta: &[f64], x: &Tensor, base: &[f64]) -> Resul
 /// to the prediction or the cutoff an alarm acts above. With
 /// [`Fit::Error`] (or the error decision) the parameters are [`fit`]'s
 /// and κ is set on the same rows; with [`Fit::Decision`] they minimize
-/// the decision's smoothed loss from there and κ is 0.
+/// the decision's smoothed loss from there and κ is 0. Rows are in time
+/// order: under `dc.halflife` the fit and κ weight the latest most.
 #[allow(clippy::too_many_arguments)]
 pub fn fit_xy(
     h: &Hypothesis,
@@ -473,29 +521,33 @@ pub fn fit_xy(
     seed: u64,
     net_iters: usize,
 ) -> Result<(Vec<f64>, f64), Error> {
-    let ls = fit(h, x, y, seed, net_iters)?;
+    let w = recent(y.shape[0], dc.halflife);
+    let ls = fit_w(h, x, y, w.as_deref(), seed, net_iters)?;
     if dc.fit == Fit::Error || dc.decision == Decision::Error {
-        let kappa = calibrate(h, &ls, x, base, level, &dc.decision)?;
+        let kappa = calibrate(h, &ls, x, base, level, &dc.decision, w.as_deref())?;
         return Ok((ls, kappa));
     }
-    Ok((fit_smooth(h, x, y, level, &ls, dc, seed, net_iters)?, 0.0))
+    Ok((fit_smooth(h, x, y, level, &ls, dc, w.as_deref(), seed, net_iters)?, 0.0))
 }
 
 /// κ for parameters fitted by least squares: a level's offset is the
 /// residuals' quantile, an alarm's cutoff the one with the least cost,
-/// on the given rows.
-fn calibrate(h: &Hypothesis, theta: &[f64], x: &Tensor, base: &[f64], level: &[f64], dec: &Decision) -> Result<f64, Error> {
+/// on the given rows (weighted by `w`).
+fn calibrate(h: &Hypothesis, theta: &[f64], x: &Tensor, base: &[f64], level: &[f64], dec: &Decision, w: Option<&[f64]>) -> Result<f64, Error> {
     Ok(match *dec {
         Decision::Error => 0.0,
         Decision::Quantile { .. } => {
             let p = predict(h, theta, x, base)?;
             let r: Vec<f64> = level.iter().zip(&p).map(|(y, p)| y - p).collect();
-            quantile(&r, dec.alpha())
+            match w {
+                Some(w) => wquantile(&r, w, dec.alpha()),
+                None => quantile(&r, dec.alpha()),
+            }
         }
         Decision::Alarm { act, miss, level: lv } => {
             let p = predict(h, theta, x, base)?;
             let ev: Vec<bool> = level.iter().map(|y| *y > lv).collect();
-            cutoff(&p, &ev, act, miss)
+            cutoff(&p, &ev, act, miss, w)
         }
     })
 }
@@ -509,7 +561,7 @@ pub fn kappa_for(h: &Hypothesis, theta: &[f64], d: &Data, rows: Range<usize>, dc
     let (x, _, base) = h.design(d, rows.clone());
     let (level, base) = dc.frame(d, &h.target, rows, &base);
     let base = if dc.logit() { vec![0.0; base.len()] } else { base };
-    calibrate(h, theta, &x, &base, &level, &dc.decision)
+    calibrate(h, theta, &x, &base, &level, &dc.decision, recent(level.len(), dc.halflife).as_deref())
 }
 
 /// [`fit_xy`] on `rows` of `d`.
@@ -580,6 +632,7 @@ fn fit_smooth(
     level: &[f64],
     start: &[f64],
     dc: &Decide,
+    w: Option<&[f64]>,
     seed: u64,
     net_iters: usize,
 ) -> Result<Vec<f64>, Error> {
@@ -590,7 +643,11 @@ fn fit_smooth(
     let th = g.input("theta");
     let yv = g.input("y");
     let f = g.inline(&h.model(), &BTreeMap::from([("x".to_string(), xv), ("theta".to_string(), th)]))?[0];
-    let per = smooth_loss(&mut g, f, yv, dc);
+    let mut per = smooth_loss(&mut g, f, yv, dc);
+    if w.is_some() {
+        let wv = g.input("w");
+        per = g.mul(per, wv);
+    }
     let s = g.sum(per);
     let inv = g.scalar(1.0 / n as f64);
     let mean = g.mul(s, inv);
@@ -599,18 +656,24 @@ fn fit_smooth(
     let l2 = g.scalar(h.l2);
     let pen = g.mul(t2, l2);
     let e: V = g.add(mean, pen);
-    let shapes = BTreeMap::from([
+    let mut shapes = BTreeMap::from([
         ("x".to_string(), x.shape.clone()),
         ("y".to_string(), y.shape.clone()),
         ("theta".to_string(), vec![k]),
     ]);
+    if w.is_some() {
+        shapes.insert("w".to_string(), vec![n, 1]);
+    }
     let m = Minimizer::new(&g, e, "theta", &shapes)?;
     let alarm = dc.logit();
     let yt = match dc.decision {
         Decision::Alarm { level: lv, .. } => Tensor { shape: vec![n, 1], data: level.iter().map(|v| f64::from(u8::from(*v > lv))).collect() },
         _ => y.clone(),
     };
-    let env: Env = BTreeMap::from([("x".to_string(), x.clone()), ("y".to_string(), yt)]);
+    let mut env: Env = BTreeMap::from([("x".to_string(), x.clone()), ("y".to_string(), yt)]);
+    if let Some(w) = w {
+        env.insert("w".to_string(), Tensor { shape: vec![n, 1], data: w.to_vec() });
+    }
     let net = matches!(h.form, Form::Net { .. });
     let x0 = match (alarm, net) {
         (true, true) => seeded(k, seed, 0.5 / (x.shape[1] as f64).sqrt()),
@@ -630,17 +693,38 @@ pub fn quantile(v: &[f64], a: f64) -> f64 {
     s[lo] + (h - lo as f64) * (s[hi] - s[lo])
 }
 
+/// The `a` quantile of `v` with a weight per value: the least value
+/// whose share of the total weight at or below it reaches `a`.
+pub fn wquantile(v: &[f64], w: &[f64], a: f64) -> f64 {
+    let mut idx: Vec<usize> = (0..v.len()).collect();
+    idx.sort_by(|i, j| v[*i].total_cmp(&v[*j]));
+    let total: f64 = w.iter().sum();
+    let mut acc = 0.0;
+    for &i in &idx {
+        acc += w[i];
+        if acc >= a.clamp(0.0, 1.0) * total {
+            return v[i];
+        }
+    }
+    idx.last().map_or(0.0, |i| v[*i])
+}
+
 /// The cutoff with the least cost for acting when a prediction is above
-/// it, given which rows had the event: below every prediction (always
-/// act), at a prediction (act on those above), or at the largest (never).
-fn cutoff(p: &[f64], ev: &[bool], act: f64, miss: f64) -> f64 {
+/// it, given which rows had the event (each row's cost weighted by `w`):
+/// below every prediction (always act), at a prediction (act on those
+/// above), or at the largest (never).
+fn cutoff(p: &[f64], ev: &[bool], act: f64, miss: f64, w: Option<&[f64]>) -> f64 {
+    let wt = |i: usize| w.map_or(1.0, |w| w[i]);
     let mut idx: Vec<usize> = (0..p.len()).collect();
     idx.sort_by(|a, b| p[*a].total_cmp(&p[*b]));
-    let mut cost = act * p.len() as f64;
+    let mut cost = match w {
+        Some(w) => act * w.iter().sum::<f64>(),
+        None => act * p.len() as f64,
+    };
     let lowest = idx.first().map_or(0.0, |i| p[*i]);
     let (mut best, mut kappa) = (cost, lowest - 1.0);
     for (j, &i) in idx.iter().enumerate() {
-        cost += if ev[i] { miss - act } else { -act };
+        cost += if ev[i] { (miss - act) * wt(i) } else { -act * wt(i) };
         let next_differs = j + 1 == idx.len() || p[idx[j + 1]] > p[i];
         if next_differs && cost < best {
             best = cost;
@@ -730,17 +814,24 @@ pub fn costs(h: &Hypothesis, theta: &[f64], kappa: f64, d: &Data, rows: Range<us
 }
 
 /// The cost per row on `rows` of the best constant action on `train`
-/// (the outcome's train mean, its quantile, or always or never acting):
-/// the climatological reference of forecast value.
+/// (the outcome's train mean, its quantile, or always or never acting;
+/// weighted toward the latest rows under `dc.halflife`): the
+/// climatological reference of forecast value.
 pub fn constant_costs(d: &Data, target: &str, train: Range<usize>, rows: Range<usize>, dc: &Decide) -> Vec<f64> {
     let dec = &dc.decision;
     let tr = dc.frame(d, target, train.clone(), &vec![0.0; train.len()]).0;
-    let action = match *dec {
-        Decision::Error => tr.iter().sum::<f64>() / tr.len() as f64,
-        Decision::Quantile { .. } => quantile(&tr, dec.alpha()),
-        Decision::Alarm { act, miss, level } => {
-            let rate = tr.iter().filter(|y| **y > level).count() as f64 / tr.len() as f64;
-            f64::from(u8::from(act < miss * rate))
+    let w = recent(tr.len(), dc.halflife);
+    let action = match (*dec, &w) {
+        (Decision::Error, None) => tr.iter().sum::<f64>() / tr.len() as f64,
+        (Decision::Error, Some(w)) => tr.iter().zip(w).map(|(y, w)| y * w).sum::<f64>() / w.iter().sum::<f64>(),
+        (Decision::Quantile { .. }, None) => quantile(&tr, dec.alpha()),
+        (Decision::Quantile { .. }, Some(w)) => wquantile(&tr, w, dec.alpha()),
+        (Decision::Alarm { act, miss, level }, _) => {
+            let (hit, all) = match &w {
+                Some(w) => (tr.iter().zip(w).filter(|(y, _)| **y > level).map(|(_, w)| w).sum::<f64>(), w.iter().sum::<f64>()),
+                None => (tr.iter().filter(|y| **y > level).count() as f64, tr.len() as f64),
+            };
+            f64::from(u8::from(act < miss * (hit / all)))
         }
     };
     dc.frame(d, target, rows.clone(), &vec![0.0; rows.len()]).0.iter().map(|y| dec.cost(action, *y)).collect()
@@ -1561,13 +1652,22 @@ pub fn refine(h: &Hypothesis, d: &Data, train: Range<usize>, cfg: &Config) -> Re
     // decision's exact loss (a level's pinball loss; an alarm's
     // cost-weighted log loss, scaled to the rows' mean weight so that
     // twice it is a deviance).
+    // Under a half-life (E833) every row's loss counts by its weight and
+    // the BIC counts the effective rows.
     let dc = cfg.decide;
     let by_decision = dc.fit == Fit::Decision && dc.decision != Decision::Error;
+    let w = recent(train.len(), dc.halflife);
+    let wsum = |v: &[f64]| -> f64 {
+        match &w {
+            Some(w) => v.iter().zip(w).map(|(a, b)| a * b).sum(),
+            None => v.iter().sum(),
+        }
+    };
     let sse = |h: &Hypothesis| -> Result<f64, Error> {
         let (x, y, b) = h.design(d, train.clone());
         if !by_decision {
-            let theta = fit(h, &x, &y, cfg.seed, cfg.net_iters)?;
-            return Ok(losses(d, &h.target, train.clone(), &predict(h, &theta, &x, &b)?).iter().sum());
+            let theta = fit_w(h, &x, &y, w.as_deref(), cfg.seed, cfg.net_iters)?;
+            return Ok(wsum(&losses(d, &h.target, train.clone(), &predict(h, &theta, &x, &b)?)));
         }
         let (level, b) = dc.frame(d, &h.target, train.clone(), &b);
         let (theta, kappa) = fit_xy(h, &x, &y, &b, &level, &dc, cfg.seed, cfg.net_iters)?;
@@ -1576,11 +1676,13 @@ pub fn refine(h: &Hypothesis, d: &Data, train: Range<usize>, cfg: &Config) -> Re
                 let f = predict(h, &theta, &x, &vec![0.0; b.len()])?;
                 let sp = |z: f64| z.max(0.0) + (-z.abs()).exp().ln_1p();
                 let (w1, w0) = ((miss - act) / miss, act / miss);
-                let rate = level.iter().filter(|y| **y > lv).count() as f64 / level.len() as f64;
+                let ev: Vec<f64> = level.iter().map(|y| f64::from(u8::from(*y > lv))).collect();
+                let rate = wsum(&ev) / wsum(&vec![1.0; ev.len()]);
                 let mean_w = rate * w1 + (1.0 - rate) * w0;
-                Ok(level.iter().zip(&f).map(|(y, f)| if *y > lv { w1 * sp(-f) } else { w0 * sp(*f) }).sum::<f64>() / mean_w)
+                let per: Vec<f64> = level.iter().zip(&f).map(|(y, f)| if *y > lv { w1 * sp(-f) } else { w0 * sp(*f) }).collect();
+                Ok(wsum(&per) / mean_w)
             }
-            _ => Ok(costs_xy(h, &theta, kappa, &x, &level, &b, &dc)?.iter().sum()),
+            _ => Ok(wsum(&costs_xy(h, &theta, kappa, &x, &level, &b, &dc)?)),
         }
     };
     let fixed = own_columns(h, cfg);
@@ -1621,10 +1723,12 @@ pub fn refine(h: &Hypothesis, d: &Data, train: Range<usize>, cfg: &Config) -> Re
     let n = train.len() as f64;
     // Gaussian BIC on squared error; a Laplace likelihood's on a level's
     // pinball loss (twice the log of its mean); a deviance for an alarm.
+    // Weighted, each counts `ne` effective rows (`n` unweighted).
+    let ne = effective_rows(train.len(), w.as_deref());
     let bic = |s: f64, k: usize| match (by_decision, dc.decision) {
-        (false, _) | (_, Decision::Error) => n * (s / n).max(1e-300).ln() + k as f64 * n.ln(),
-        (true, Decision::Quantile { .. }) => 2.0 * n * (s / n).max(1e-300).ln() + k as f64 * n.ln(),
-        (true, Decision::Alarm { .. }) => 2.0 * s + k as f64 * n.ln(),
+        (false, _) | (_, Decision::Error) => ne * (s / n).max(1e-300).ln() + k as f64 * ne.ln(),
+        (true, Decision::Quantile { .. }) => 2.0 * ne * (s / n).max(1e-300).ln() + k as f64 * ne.ln(),
+        (true, Decision::Alarm { .. }) => 2.0 * s * (ne / n) + k as f64 * ne.ln(),
     };
     loop {
         let here = bic(cur_sse, cur.params());

@@ -10,6 +10,8 @@
 //! beats acting always or never, a stored hypothesis is judged from its
 //! graph alone on the outcomes it was stored with, texts parse back, a
 //! search keeps to the candidates it is given, and a rise is a change.
+//! Recent rows (E833): under a half-life a fit follows a link that
+//! changed late in its rows, and a level's offset the latest spread.
 
 use std::collections::BTreeMap;
 
@@ -269,9 +271,11 @@ fn texts_parse_back() {
         Decide::default(),
         Decide { decision: Decision::Quantile { over: 1.0, under: 9.0 }, fit: Fit::Decision, ..Decide::default() },
         Decide { decision: Decision::Alarm { act: 1.0, miss: 5.0, level: 0.25 }, rise: true, ..Decide::default() },
+        Decide { decision: Decision::Quantile { over: 1.0, under: 9.0 }, halflife: 720.0, ..Decide::default() },
     ] {
         assert_eq!(Decide::parse(&dc.describe()), Some(dc));
     }
+    assert!(!Decide::default().describe().contains("halflife"));
     let (by, c) = Hypothesis::claim("analyst: y: expr: y@1 + x@2", 0.0, &["cal".to_string()]).unwrap();
     assert_eq!(by, "analyst");
     assert_eq!(c.describe(), "target: y\nform: expr\nfeatures: [y@1, x@2, cal@0]\nl2: 0\n");
@@ -300,4 +304,50 @@ fn rise_is_a_change() {
         assert_eq!(b[i], -d["y"][t - 1]);
     }
     assert_eq!(Decide::default().frame(&d, "y", 5..10, &[0.0; 5]).0, d["y"][5..10].to_vec());
+}
+
+/// y[t] = a x[t-1] + s e[t], with a and s changing at row `at`.
+fn changed(n: usize, at: usize, a: (f64, f64), s: (f64, f64), seed: u64) -> Data {
+    let mut r = Rng(seed);
+    let x: Vec<f64> = (0..n).map(|_| gauss(&mut r)).collect();
+    let mut y = vec![0.0; n];
+    for t in 1..n {
+        let (a, s) = if t < at { (a.0, s.0) } else { (a.1, s.1) };
+        y[t] = a * x[t - 1] + s * gauss(&mut r);
+    }
+    BTreeMap::from([("x".to_string(), x), ("y".to_string(), y)])
+}
+
+#[test]
+fn recent_rows_weigh_more_under_a_halflife() {
+    let w = hypo::recent(5, 1.0).unwrap();
+    assert!((w.iter().sum::<f64>() - 5.0).abs() < 1e-12);
+    assert!((w[4] / w[3] - 2.0).abs() < 1e-12, "{w:?}");
+    assert!(hypo::recent(5, 0.0).is_none());
+    assert_eq!(hypo::effective_rows(5, None), 5.0);
+    assert!(hypo::effective_rows(5, Some(&w)) < 5.0);
+    // The link triples for the last fifth of the rows: unweighted, the
+    // fit sits between; with a half-life of 50 rows it follows the end.
+    let d = changed(2000, 1600, (1.0, 3.0), (0.1, 0.1), 21);
+    let h = hyp(Form::Expr, vec![Feature::new("x", 1, Fx::Id)]);
+    let plain = Decide::default();
+    let recent = Decide { halflife: 50.0, ..plain };
+    let (all, _) = hypo::fit_decide(&h, &d, 1..2000, &plain, 0, 50).unwrap();
+    let (late, _) = hypo::fit_decide(&h, &d, 1..2000, &recent, 0, 50).unwrap();
+    assert!(all[0] > 1.2 && all[0] < 2.0, "{all:?}");
+    assert!((late[0] - 3.0).abs() < 0.05, "{late:?}");
+    // The noise triples for the last fifth: a level's offset (the 0.9
+    // quantile of the residuals) follows the latest spread when weighted.
+    let d = changed(2000, 1600, (1.0, 1.0), (1.0, 3.0), 22);
+    let q = Decision::Quantile { over: 1.0, under: 9.0 };
+    let by = |halflife: f64| Decide { decision: q, halflife, ..Decide::default() };
+    let (_, k_all) = hypo::fit_decide(&h, &d, 1..2000, &by(0.0), 0, 50).unwrap();
+    let (_, k_late) = hypo::fit_decide(&h, &d, 1..2000, &by(50.0), 0, 50).unwrap();
+    assert!(k_all < 2.5, "{k_all}");
+    assert!((k_late - 3.0 * 1.2816).abs() < 0.6, "{k_late}");
+    // Decision-fitted, the level's intercept moves up with the spread too.
+    let fitd = |halflife: f64| Decide { fit: Fit::Decision, ..by(halflife) };
+    let (t_all, _) = hypo::fit_decide(&h, &d, 1..2000, &fitd(0.0), 0, 50).unwrap();
+    let (t_late, _) = hypo::fit_decide(&h, &d, 1..2000, &fitd(50.0), 0, 50).unwrap();
+    assert!(t_late[1] > t_all[1] + 1.0, "{t_all:?} {t_late:?}");
 }

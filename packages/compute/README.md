@@ -100,7 +100,10 @@ recomputes its verdict from the graph alone. Stated claims, a person's
 or an agent's, are judged beside the loop's champion. On hourly
 ETTh1, once a level's offset is set on the latest rows before the
 sealed ones (`decision.calibrate: val`), no load adds confirmed value
-(E829 to E831). See `docs/plans/2026-12-06-hypotheses.md`.
+(E829 to E831); weighting every fit toward recent rows
+(`decision.halflife`) does part of that recalibration and adds nothing
+to it, and on ETTh2 fitting to the level cuts its cost by a fifth
+(E833). See `docs/plans/2026-12-06-hypotheses.md`.
 
 ```
 cargo test
@@ -113,4 +116,5 @@ cargo run --release --example e670_steps
 cargo run --release --example e810_hypotheses -- examples/e810/planted-ladder-fixed.yaml
 cargo run --release --example e810_hypotheses -- examples/e810/e825-planted-pairs-refine-cv.yaml
 cargo run --release --example e810_hypotheses -- examples/e810/e828-planted-quantile-decision.yaml
+cargo run --release --example e810_hypotheses -- examples/e810/e833-etth1-quantile-decision-recent.yaml
 ```

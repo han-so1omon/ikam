@@ -19,6 +19,11 @@
 //! relative value against the best constant action. `hypotheses.claims`
 //! adds stated hypotheses, a person's or an agent's, fitted and judged
 //! beside the loop's on the same rows and stored with their author.
+//!
+//! E833: `decision.halflife` weights every fit toward the latest train
+//! rows (a list: the validation rows pick one), and with κ set on train
+//! each run also reports the sealed costs with κ set on the validation
+//! rows (`val_cal`), since the search does not depend on it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -35,6 +40,10 @@ const fn key(name: &'static str, ty: Ty, default: &'static str, doc: &'static st
 
 const fn key828(name: &'static str, ty: Ty, default: &'static str, doc: &'static str) -> Key {
     Key { name, ty, default, doc, since: "E828" }
+}
+
+const fn key833(name: &'static str, ty: Ty, default: &'static str, doc: &'static str) -> Key {
+    Key { name, ty, default, doc, since: "E833" }
 }
 
 const FORMS: &[&str] = &["expr", "system", "net"];
@@ -110,6 +119,7 @@ const KEYS: &[Key] = &[
     key828("decision.fit", Ty::Word(&["error", "decision"]), "error", "parameters by least squares with the decision set on train, or by the decision's own smoothed loss"),
     key828("decision.loop", Ty::Word(&["error", "decision"]), "decision", "what the loop keeps, chooses and corrects by: squared error (the champion then used for the decision), or the decision's cost"),
     key828("decision.smooth", Ty::Float, "0.05", "width of the smoothing of a decision fit's kink, in train spreads"),
+    key833("decision.halflife", Ty::List(&Ty::Float), "[0]", "half-life in rows weighting every fit, and κ set on the train rows, toward the latest train rows (0: every row alike; κ set again on the validation rows weights them alike); with more than one, the one whose baseline costs least on the validation rows"),
     key828("hypotheses.claims", Ty::List(&Ty::Str), "[]", "stated hypotheses, 'author: target: form: column + column', each fitted and judged beside the loop's champion for its target"),
     key828("hypotheses.candidates", Ty::Word(&["all", "linked"]), "all", "series the loop may add: every other series, or those linked to the target in the data's graph"),
 ];
@@ -563,7 +573,7 @@ fn shifted(d: &Data, target: &str, known: &[String], seed: u64, offsets: std::op
 /// last value (E828, E829).
 fn decide(p: &BTreeMap<String, Value>, d: &Data, target: &str, train: std::ops::Range<usize>) -> Decide {
     let fit = if word(p, "decision.fit") == "decision" { Fit::Decision } else { Fit::Error };
-    let mut dc = Decide { decision: Decision::Error, fit, smooth: num(p, "decision.smooth"), rise: word(p, "decision.event") == "rise" };
+    let mut dc = Decide { decision: Decision::Error, fit, smooth: num(p, "decision.smooth"), rise: word(p, "decision.event") == "rise", halflife: 0.0 };
     let outcome = dc.frame(d, target, train.clone(), &vec![0.0; train.len()]).0;
     dc.decision = match word(p, "decision.kind").as_str() {
         "quantile" => Decision::Quantile { over: num(p, "decision.over"), under: num(p, "decision.under") },
@@ -602,17 +612,39 @@ fn run<S: Store>(
     if let Decision::Alarm { act, miss, .. } = dc.decision {
         assert!(miss > act, "decision.miss must exceed decision.act");
     }
+    // The half-life (E833): with more than one in the spec, the one whose
+    // baseline, fitted for the decision with it, costs least on the
+    // validation rows (the sealed rows are not read).
+    let lives: Vec<f64> = list(p, "decision.halflife").iter().map(|s| s.parse().expect("decision.halflife")).collect();
+    let mut by_life = Vec::new();
+    if lives.len() > 1 {
+        let bh = hypo::baseline(target, cfg);
+        for h in &lives {
+            let dh = Decide { halflife: *h, ..dc };
+            let (th, k) = hypo::fit_decide(&bh, &d, train.clone(), &dh, 0, cfg.net_iters)?;
+            let c = hypo::costs(&bh, &th, k, &d, val.clone(), &dh)?;
+            by_life.push((*h, c.iter().sum::<f64>() / c.len() as f64));
+        }
+    }
+    let life = match by_life.iter().min_by(|a, b| a.1.total_cmp(&b.1)) {
+        Some(b) => b.0,
+        None => lives.first().copied().unwrap_or(0.0),
+    };
+    let dc = Decide { halflife: life, ..dc };
     let by_loop = word(p, "decision.loop") == "decision";
     assert!(by_loop || dc.fit == Fit::Error, "decision.loop error needs decision.fit error");
     let only = (word(p, "hypotheses.candidates") == "linked")
         .then(|| links.get(target).map(|s| s.iter().cloned().collect()).unwrap_or_default());
-    let cfg = &Config { decide: if by_loop { dc } else { Decide::default() }, only, ..cfg.clone() };
+    let cfg = &Config { decide: if by_loop { dc } else { Decide { halflife: dc.halflife, ..Decide::default() } }, only, ..cfg.clone() };
     // κ for the sealed report: the loop's (set on train), or set again
     // on the validation rows when the outcome's distribution drifts.
     let cal = if word(p, "decision.calibrate") == "val" { val.clone() } else { train.clone() };
     let recal = cal != train;
+    // κ set again on the validation rows weights them alike: the
+    // half-life is about the fit's rows, and these are the latest.
+    let dc_val = Decide { halflife: 0.0, ..dc };
     let kap = |h: &Hypothesis, theta: &[f64], k: f64| -> Result<f64, Error2> {
-        if by_loop && !recal { Ok(k) } else { hypo::kappa_for(h, theta, &d, cal.clone(), &dc) }
+        if by_loop && !recal { Ok(k) } else { hypo::kappa_for(h, theta, &d, cal.clone(), if recal { &dc_val } else { &dc }) }
     };
     let t0 = Instant::now();
     let found = hypo::search(&d, target, train.clone(), val.clone(), cfg)?;
@@ -650,7 +682,7 @@ fn run<S: Store>(
     let base_k = kap(bh, bt, found.baseline_kappa)?;
     let base_cost = hypo::costs(bh, bt, base_k, &d, test.clone(), &dc)?;
     let base_val = hypo::costs(bh, bt, base_k, &d, val.clone(), &dc)?;
-    let clim = hypo::constant_costs(&d, target, cal.clone(), test.clone(), &dc);
+    let clim = hypo::constant_costs(&d, target, cal.clone(), test.clone(), if recal { &dc_val } else { &dc });
     let perfect = hypo::perfect_costs(&d, target, test.clone(), &dc);
     let sealed = |h: &Hypothesis, theta: &[f64], k: f64| -> Result<(f64, f64, Vec<f64>), Error2> {
         let c = hypo::costs(h, theta, k, &d, test.clone(), &dc)?;
@@ -740,6 +772,30 @@ fn run<S: Store>(
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
     let mut nulls_sorted = nulls.clone();
     nulls_sorted.sort_by(f64::total_cmp);
+    // With κ set on train, the same champion and baseline with κ set on
+    // the validation rows as well (E833: the search and the corrected p
+    // do not depend on it, so one run reports both).
+    let val_cal = if !recal && dc.decision != Decision::Error {
+        let bk = hypo::kappa_for(bh, bt, &d, val.clone(), &dc_val)?;
+        let bc = hypo::costs(bh, bt, bk, &d, test.clone(), &dc)?;
+        let ck = hypo::kappa_for(&ch.hyp, &ch.theta, &d, val.clone(), &dc_val)?;
+        let cc = hypo::costs(&ch.hyp, &ch.theta, ck, &d, test.clone(), &dc)?;
+        let r = reference(&d, &cc, target, cfg, &dc, int(p, "judge.reference_lags"), train.clone(), val.clone(), test.clone(), Some(val.clone()))?;
+        format!(
+            ",\"val_cal\":{{\"kappa\":{ck:.5},\"base_kappa\":{bk:.5},\"test_cost\":{:.5},\"base_cost\":{:.5},\"test_skill\":{:.5},\"dm_p\":{:.4},\"own_ref_test_skill\":{:.5},\"ref_test_skill\":{:.5},\"champ_over_own_ref_p\":{:.4},\"own_ref_over_champ_p\":{:.4}}}",
+            mean(&cc),
+            mean(&bc),
+            hypo::skill(&cc, &bc),
+            hypo::dm(&cc, &bc).1,
+            r.own.skill,
+            r.all.skill,
+            r.own.champ_over,
+            r.own.over_champ,
+        )
+    } else {
+        String::new()
+    };
+    let life_val = by_life.iter().map(|(h, c)| format!("{h}:{c:.5}")).collect::<Vec<_>>().join(" ");
     Ok(format!(
         "{{\"data\":\"{name}\",\"target\":\"{target}\",\"seed\":{},\"rows\":[{},{},{}],\"champion\":\"{}\",\"form\":\"{}\",\
          \"decision\":\"{}\",\"fit\":\"{}\",\"loop\":\"{}\",\"kappa\":{ch_k:.5},\"test_cost\":{:.5},\"base_cost\":{:.5},\"clim_cost\":{:.5},\"perfect_cost\":{:.5},\"value\":{:.5},\"value_base\":{:.5},\"oracle_value\":{:.5},\"true_found\":\"{}\",\"rejudged\":{rejudged},\
@@ -748,7 +804,7 @@ fn run<S: Store>(
          \"naive\":{},\"corrected\":{},\"test\":{},\"both\":{},\"driver\":{driver},\"recovered\":{recovered},\"exact\":{exact},\
          \"oracle_test_skill\":{:.5},\"oracle_dm_p\":{:.4},\"oracle_test\":{},\"ceiling\":{ceiling},\"pool\":\"{}\",\
          \"rounds_val_test\":{rounds},\"ref_test_skill\":{:.5},\"champ_skill_plain\":{:.5},\"ref_skill_plain\":{:.5},\"ref_cols\":{},\"champ_over_ref_p\":{:.4},\"ref_over_champ_p\":{:.4},\
-         \"own_ref_test_skill\":{:.5},\"own_ref_skill_plain\":{:.5},\"own_ref_cols\":{},\"champ_over_own_ref_p\":{:.4},\"own_ref_over_champ_p\":{:.4},\"champ_cols\":{},\"champ_edit\":\"{}\",\"refined\":\"{}\",\"claims\":[{}],\"stored_bytes\":{stored_bytes},\"alone_bytes\":{alone},\"search_s\":{search_s:.2}}}",
+         \"own_ref_test_skill\":{:.5},\"own_ref_skill_plain\":{:.5},\"own_ref_cols\":{},\"champ_over_own_ref_p\":{:.4},\"own_ref_over_champ_p\":{:.4},\"champ_cols\":{},\"champ_edit\":\"{}\",\"refined\":\"{}\",\"claims\":[{}],\"stored_bytes\":{stored_bytes},\"alone_bytes\":{alone},\"search_s\":{search_s:.2},\"halflife\":{life},\"halflife_val\":\"{life_val}\"{val_cal}}}",
         cfg.seed,
         train.len(),
         val.len(),
@@ -846,7 +902,7 @@ fn reference(
     let fitted = |h: &Hypothesis, rows: std::ops::Range<usize>| -> Result<(Vec<f64>, Vec<f64>), Error2> {
         let (theta, k) = hypo::fit_decide(h, d, train.clone(), dc, 0, cfg.net_iters)?;
         let k = match &cal {
-            Some(c) => hypo::kappa_for(h, &theta, d, c.clone(), dc)?,
+            Some(c) => hypo::kappa_for(h, &theta, d, c.clone(), &Decide { halflife: 0.0, ..*dc })?,
             None => k,
         };
         Ok((hypo::costs(h, &theta, k, d, rows, dc)?, hypo::costs(h, &theta, k, d, test.clone(), dc)?))
