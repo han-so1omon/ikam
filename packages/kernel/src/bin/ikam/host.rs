@@ -1327,7 +1327,7 @@ impl Host {
                         None => (rest, None),
                     };
                     match (open.iter().find(|(p, _)| p.name == name), run) {
-                        (Some((p, r)), None) => explorer::project(p, *r),
+                        (Some((p, r)), None) => explorer::project(p, *r, &req),
                         (Some((p, r)), Some(run)) if !run.is_empty() && !run.contains('/') => {
                             explorer::run(p, *r, &run, &req)
                         }
@@ -3809,7 +3809,12 @@ mod tests {
         ];
         for (run, verdict) in [("one", "within both limits"), ("two", "outer face cracks")] {
             let d = format!("runs/{run}");
-            let summary = format!("quantity\tvalue\nverdict\t{verdict}\nstretch\t1.2%\n");
+            let stretch = if run == "one" {
+                "1.2%"
+            } else {
+                "1.6% (limit 1.5%)"
+            };
+            let summary = format!("quantity\tvalue\nverdict\t{verdict}\nstretch\t{stretch}\n");
             files.push((format!("{d}/spec.yaml"), kept(run, 3).into_bytes()));
             files.push((format!("{d}/data/summary.tsv"), summary.into_bytes()));
             files.push((format!("{d}/data/shape.tsv"), shape.to_vec()));
@@ -3839,7 +3844,7 @@ mod tests {
         let (st, g) = get(ar, "/projects/a");
         assert_eq!(st, 200);
         assert!(
-            g.contains("<h2>Runs <span class=count>2</span></h2>"),
+            g.contains("<h2>Runs <span class=count>2</span><span class=seg"),
             "{g}"
         );
         assert!(g.contains("href=\"/projects/a/runs/one\"") && g.contains("Bend &lt;one&gt;"));
@@ -3847,8 +3852,37 @@ mod tests {
         assert!(g.contains("<span class=\"badge bad\">outer face cracks</span>"));
         assert_eq!(g.matches("spec changed since").count(), 1);
         assert!(g.contains("<dt>Stretch</dt><dd>1.2%</dd>"));
+        // E904: each card's picture is drawn into the page for both
+        // schemes, and the page has its theme switch.
+        assert_eq!(
+            g.matches("<div class=pic aria-hidden=true><svg").count(),
+            2,
+            "{g}"
+        );
+        assert!(g.contains("@media (prefers-color-scheme:dark)") && g.contains(" class=\"it\""));
+        assert!(g.contains("<div class=theme role=group") && g.contains("localStorage"));
+        // E907: the same runs as one table to compare.
+        assert!(g.contains("<a aria-current=page href=\"/projects/a\">Cards</a>"));
+        let (st, t) = get(ar, "/projects/a?runs=table");
+        assert_eq!(st, 200);
+        assert!(
+            t.contains("<table class=runs>") && !t.contains("<div class=grid>"),
+            "{t}"
+        );
+        assert!(t.contains("<a aria-current=page href=\"/projects/a?runs=table\">Table</a>"));
+        assert!(
+            t.contains("<th scope=col class=n>Stretch</th>") && t.contains("<td class=n>1.2%</td>")
+        );
+        assert!(
+            t.contains("<th scope=row><a href=\"/projects/a/runs/two\">Bend &lt;two&gt;</a></th>")
+        );
+        // A fact's closing parenthetical stays whole, so a narrow column
+        // breaks before it.
+        assert!(t.contains("<td class=n>1.6% <span class=lim>(limit 1.5%)</span></td>"));
+        assert!(t.contains("<td>the same</td>") && t.contains("changed since</span></td>"));
+        // Spec keys appear only where the runs differ (the label key aside).
+        assert!(!t.contains("class=k>steps<") && !t.contains("class=k>title<"));
         let pic = "/p/a/view?path=runs/one/views/shape.yaml&as=svg";
-        assert!(g.contains(&format!("src=\"{}\"", pic.replace('&', "&amp;"))));
         assert!(g.contains("href=\"/p/a/?dir=specs\"") && !g.contains(">missing<"));
         assert!(g.contains("href=\"https://example.org/repo\""));
         let (st, svg) = get(ar, pic);
@@ -3857,10 +3891,11 @@ mod tests {
         // as it is now; a reader may view it, a writer edit it.
         let (st, one) = get(ar, "/projects/a/runs/one");
         assert_eq!(st, 200, "{one}");
-        assert!(one.contains("<h1>Bend &lt;one&gt;</h1>") && one.contains("<svg"));
+        assert!(one.contains("<h1>Bend &lt;one&gt;</h1>") && one.contains("<svg xmlns"));
         assert!(
             one.contains("id=play") && one.contains("const VIEW=\"runs/one/views/shape.yaml\"")
         );
+        assert!(one.contains("&set.style.scheme=auto&frame=") && one.contains("<style>#iv"));
         assert!(one.contains("The same spec as specs/one.yaml now."));
         assert!(one.contains("<dt>made-from</dt><dd>specs/one.yaml</dd>"));
         assert!(one.contains("View the spec") && !one.contains("Edit the spec"));
@@ -3871,7 +3906,7 @@ mod tests {
         assert!(
             tab.contains("<a class=\"btn on\" href=\"/projects/a/runs/one?tab=1\">Numbers</a>")
         );
-        assert!(tab.contains("<svg") && !tab.contains("id=play"));
+        assert!(tab.contains("<svg xmlns") && !tab.contains("id=play"));
         let (_, first) = get(ar, "/projects/a/runs/one?frame=0");
         assert!(
             first.contains("max=2 value=0") && first.contains("id=framelabel>step 1<"),
@@ -3923,9 +3958,12 @@ mod tests {
         );
         put_files(&h, "a", &refs);
         let (_, g) = text(h.handle(req("GET", ex, ar, "/projects/a", b"")));
-        assert!(g.contains("view-specs a") && !g.contains("<img"), "{g}");
+        assert!(
+            g.contains("view-specs a") && !g.contains("<svg xmlns"),
+            "{g}"
+        );
         let (_, one) = text(h.handle(req("GET", ex, ar, "/projects/a/runs/one", b"")));
-        assert!(one.contains("view-specs a") && !one.contains("<svg"));
+        assert!(one.contains("view-specs a") && !one.contains("<svg xmlns"));
         done(dirs);
         // The config line: the default path, another, none outside the tree.
         let owner = user("o", "pw");

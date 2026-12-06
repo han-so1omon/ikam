@@ -475,7 +475,7 @@ is the guide.
 | `compute.steps.op_prices` | `tanh=90 exp=51 ln=42 sin=35 cos=35 sqrt=13` | what an element of an op's output costs a check, in multiply-adds of a product, for the ops dearer than reading and writing it; a per-node check runs a node on a thread of its own and a whole graph's first run plans its parts by these costs; ops not named cost the elements they read or write | as `pinned` arithmetic took against its 128 by 128 product on a 4-core Xeon: `tanh` over 16,384 elements 215 us, the product 306 us; the matrix stage's per-node checks on `MemStore` 1,133 and 1,115 us with these prices, 1,277 and 1,241 us with every op priced by its bytes (30 repetitions, interleaved); its whole-graph checks 770 and 870 us against 780 and 899; the rod and mixed workloads unchanged (E683) |
 | `Repo::step_keep` | 65,536 | memory: each kept lookup holds its ref name and decoded record; 0 keeps none | exact reruns per node 12 to 25x faster than the memo on `MemStore` (E673, E674) |
 
-## The explorer's project pages (E900 to E902)
+## The explorer's project pages (E900 to E907)
 
 `ikam host` shows a project's runs and source only when its config names a Project spec; the spec, kept in the project's own tree, says how. Pictures and views also need `view-specs NAME` (E560).
 
@@ -484,3 +484,8 @@ is the guide.
 | `project-page NAME [PATH]` | off (PATH `project.yaml`) | the project page reads PATH on every view: a card per run (its table and kept spec read, its picture drawn by the view route on each load) and a page per run at `/projects/NAME/runs/RUN` | four runs, 45 of 45 demo checks (E900, E901) |
 | `runs.*`, `source.*` in the spec | none | which folder holds the runs, what each card and run page shows, what counts as a good or bad verdict, where each run's spec lives now (for the "spec changed since" mark), which paths are the source and its mirror; unknown keys are refused | (E900) |
 | `label` in a View | the y title, where the view has other layers | the main layer's name in the legend; with a colour field the series are named by it and nothing is added | (E902) |
+| `scheme` design token | `light` | `dark` draws with the `dark.*` tokens; `auto` draws for both (light attributes, role classes and a small style per drawing), following the page's `data-theme` or the system; the explorer draws every view with `auto` | (E904) |
+| `dark.color.*`, `dark.palette` design tokens | a dark set measured against the explorer's dark surface | the colours a view takes in dark; set in a design or a view's `style.*` | dark palette 6.0 to 9.2:1 on the dark surface (E904, E906) |
+| `color.domain` in a View | none: colours by order of appearance | each listed value (or a layer's legend name) keeps its palette colour on every drawing, unlisted values follow; the legend follows the list | one colour per category across a gallery (E905) |
+| the explorer's theme switch | the system's | light or dark kept in the browser (`ikam-theme` in localStorage), set before the page draws | (E904) |
+| `?runs=table` on a project page | cards | one table to compare the runs: verdict, facts, the spec keys that differ between runs | (E907) |

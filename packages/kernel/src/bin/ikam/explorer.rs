@@ -14,6 +14,8 @@
 //! has changed since. E902: one look for the explorer's pages, light and
 //! dark.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use ikam_kernel::Kind;
 use ikam_kernel::spec::{Spec, Value};
 
@@ -24,15 +26,35 @@ use crate::live::{Live, is_junk, norm};
 use crate::projectspec::{self, Page, Runs};
 use crate::viewspec;
 
-/// E902: the explorer's look: tokens first, light then dark.
-pub const STYLE: &str = r#"
-:root{--bg:#f6f5f1;--surface:#fff;--sunk:#f1efea;--ink:#1c1b19;--muted:#66635c;--faint:#98948b;--line:#e4e1d9;
+/// E904: the dark tokens, used where the system is dark and the page is
+/// not set to light, and where the page is set to dark.
+macro_rules! dark_tokens {
+    () => {
+        "--bg:#141413;--surface:#1d1d1b;--sunk:#252523;--ink:#ecebe7;--muted:#a6a29a;--faint:#949088;\
+--line:#32312e;--accent:#8fc4d8;--accent-ink:#10191d;--good:#86d3a6;--good-bg:#17301f;--bad:#f0a191;\
+--bad-bg:#3a1d17;--warn:#eec46c;--warn-bg:#342910;--chip:#2a2a27;--shadow:none;"
+    };
+}
+
+/// E902: the explorer's look: tokens first, light then dark. E904: the
+/// page follows the system unless its switch (kept in the browser's
+/// localStorage as `ikam-theme`) says light or dark, set on the root as
+/// `data-theme` before the page draws, so it does not flash.
+pub const STYLE: &str = concat!(
+    r#"
+:root{--bg:#f6f5f1;--surface:#fff;--sunk:#f1efea;--ink:#1c1b19;--muted:#66635c;--faint:#6f6b63;--line:#e4e1d9;
 --accent:#2d5f73;--accent-ink:#fff;--good:#1c6a44;--good-bg:#e3f2e8;--bad:#a2321e;--bad-bg:#fbe8e3;--warn:#865800;
 --warn-bg:#fcf0d5;--chip:#edebe5;--shadow:0 1px 2px rgba(28,27,25,.05),0 4px 14px rgba(28,27,25,.05);color-scheme:light dark}
-@media(prefers-color-scheme:dark){:root{--bg:#141413;--surface:#1d1d1b;--sunk:#252523;--ink:#ecebe7;--muted:#a6a29a;
---faint:#76736c;--line:#32312e;--accent:#8fc4d8;--accent-ink:#10191d;--good:#86d3a6;--good-bg:#17301f;--bad:#f0a191;
---bad-bg:#3a1d17;--warn:#eec46c;--warn-bg:#342910;--chip:#2a2a27;--shadow:none}}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){"#,
+    dark_tokens!(),
+    r#"}}
+:root[data-theme=dark]{"#,
+    dark_tokens!(),
+    r#"color-scheme:dark}
+:root[data-theme=light]{color-scheme:light}
 *{box-sizing:border-box}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+a.card:focus-visible{outline-offset:3px}
 html{background:var(--bg)}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Inter,Roboto,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
 a{color:inherit;text-decoration:none}a:hover{text-decoration:underline}
@@ -62,8 +84,8 @@ section{margin:0 0 44px}
 @media(max-width:760px){.grid{grid-template-columns:minmax(0,1fr)}}
 .card{display:block;background:var(--surface);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);overflow:hidden}
 a.card:hover{text-decoration:none;border-color:var(--faint)}
-.pic{background:#fff;border-bottom:1px solid var(--line);padding:10px 12px 6px}
-.pic img{width:100%;height:auto;display:block}
+.pic{background:var(--surface);border-bottom:1px solid var(--line);padding:10px 12px 6px}
+.pic img,.pic svg{width:100%;height:auto;display:block}
 .pic.none{height:120px;display:flex;align-items:center;justify-content:center;background:var(--sunk);color:var(--faint);font-size:13px}
 .cb{padding:14px 16px 16px}
 .name{font-size:15px;font-weight:620;line-height:1.3;margin:0 0 10px}
@@ -91,7 +113,7 @@ dl.facts dt{color:var(--muted)}dl.facts dd{margin:0;text-align:right;font-varian
 @media(max-width:900px){.split{grid-template-columns:1fr}}
 .tabs{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}
 .view{padding:12px}
-.viewbox{background:#fff;border-radius:10px;padding:6px}
+.viewbox{background:var(--surface);border-radius:10px;padding:6px}
 .viewbox svg{max-width:100%;height:auto;display:block;margin:0 auto}
 .controls{display:flex;align-items:center;gap:12px;padding:12px 4px 2px;font-size:13px;color:var(--muted)}
 .controls input[type=range]{flex:1;accent-color:var(--accent)}
@@ -110,7 +132,56 @@ pre.spec .k{color:var(--accent)}pre.spec .c{color:var(--faint)}
 .pcard p{margin:0 0 14px;color:var(--muted);font-size:14px}
 .meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;font-size:13px;color:var(--muted)}
 .meta a{color:var(--accent);font-weight:550}
-"#;
+.seg{margin-left:auto;display:inline-flex;gap:2px;padding:2px;border:1px solid var(--line);border-radius:9px;background:var(--sunk);text-transform:none;letter-spacing:0}
+.seg a{padding:2px 12px;border-radius:7px;font-size:13px;font-weight:550;color:var(--muted)}
+.seg a:hover{text-decoration:none;color:var(--ink)}
+.seg a[aria-current=page]{background:var(--surface);color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.14)}
+.tablewrap{padding:0;overflow-x:auto}
+table.runs{border-collapse:collapse;width:100%;font-size:13px}
+table.runs th,table.runs td{padding:9px 12px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle;white-space:nowrap}
+table.runs thead th{font-size:12px;font-weight:650;color:var(--muted);background:var(--sunk);white-space:normal;vertical-align:bottom}
+table.runs tbody th{font-weight:600;white-space:normal;min-width:11em;background:var(--surface)}
+table.runs tr>:first-child{position:sticky;left:0;z-index:1;box-shadow:inset -1px 0 var(--line)}
+table.runs tbody tr:last-child>*{border-bottom:0}
+table.runs tbody tr:hover,table.runs tbody tr:hover>th{background:var(--sunk)}
+table.runs .n{text-align:right;font-variant-numeric:tabular-nums}
+table.runs td.n{white-space:normal;min-width:6em}
+table.runs .lim{display:inline-block;white-space:nowrap;color:var(--muted)}
+table.runs .k{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:12px}
+table.runs .none{color:var(--faint)}
+.tnote{margin:0;padding:10px 14px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+.theme{margin-left:auto;flex:none;display:flex;gap:2px;padding:2px;border:1px solid var(--line);border-radius:9px;background:var(--sunk)}
+.theme[hidden]{display:none}
+.theme button{width:30px;height:26px;padding:0;border:0;border-radius:7px;background:none;color:var(--muted);display:grid;place-items:center;cursor:pointer}
+.theme button:hover{color:var(--ink)}
+.theme button[aria-pressed=true]{background:var(--surface);color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.14)}
+.theme svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+"#
+);
+
+/// E904: set before the page draws, so a chosen theme does not flash.
+const THEME_HEAD: &str = "<script>try{var t=localStorage.getItem('ikam-theme');\
+if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>";
+
+/// E904: the switch: system, light or dark. Hidden without scripts (the
+/// page then follows the system); kept in step across tabs.
+const THEME_SWITCH: &str = "<div class=theme role=group aria-label=\"Theme\" hidden>\
+<button type=button value=system title=\"Match the system\" aria-label=\"Match the system\">\
+<svg viewBox=\"0 0 16 16\" width=16 height=16 fill=none stroke=currentColor stroke-width=1.5 stroke-linecap=round stroke-linejoin=round aria-hidden=true><rect x=\"2\" y=\"2.5\" width=\"12\" height=\"8.5\" rx=\"1.5\"/><path d=\"M5.5 14h5M8 11v3\"/></svg></button>\
+<button type=button value=light title=Light aria-label=Light>\
+<svg viewBox=\"0 0 16 16\" width=16 height=16 fill=none stroke=currentColor stroke-width=1.5 stroke-linecap=round stroke-linejoin=round aria-hidden=true><circle cx=\"8\" cy=\"8\" r=\"2.8\"/><path d=\"M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1\"/></svg></button>\
+<button type=button value=dark title=Dark aria-label=Dark>\
+<svg viewBox=\"0 0 16 16\" width=16 height=16 fill=none stroke=currentColor stroke-width=1.5 stroke-linecap=round stroke-linejoin=round aria-hidden=true><path d=\"M13.6 9.6A5.8 5.8 0 0 1 6.4 2.4a5.8 5.8 0 1 0 7.2 7.2z\"/></svg></button></div>";
+
+const THEME_SCRIPT: &str = r#"<script>(function(){var r=document.documentElement,b=document.querySelector('.theme');
+if(!b)return;b.hidden=false;
+function set(t){if(t==='light'||t==='dark')r.dataset.theme=t;else delete r.dataset.theme;
+b.querySelectorAll('button').forEach(function(x){x.setAttribute('aria-pressed',String(x.value===(r.dataset.theme||'system')))})}
+b.addEventListener('click',function(e){var x=e.target.closest('button');if(!x)return;
+try{if(x.value==='system')localStorage.removeItem('ikam-theme');else localStorage.setItem('ikam-theme',x.value)}catch(_){}
+set(x.value)});
+addEventListener('storage',function(e){if(e.key==='ikam-theme')set(e.newValue)});
+set(r.dataset.theme)})()</script>"#;
 
 fn shell(title: &str, crumbs: &[(String, String)], body: &str) -> Response {
     let mut nav = String::from(
@@ -126,8 +197,9 @@ fn shell(title: &str, crumbs: &[(String, String)], body: &str) -> Response {
     }
     Response::html(format!(
         "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
-<title>{t}</title><style>{STYLE}</style><header class=top><div class=wrap>{nav}</div></header>\
-<main class=wrap>{body}</main></html>",
+<meta name=color-scheme content=\"light dark\">{THEME_HEAD}\
+<title>{t}</title><style>{STYLE}</style><header class=top><div class=wrap>{nav}{THEME_SWITCH}</div></header>\
+<main class=wrap>{body}</main>{THEME_SCRIPT}</html>",
         t = esc(title),
     ))
 }
@@ -318,22 +390,36 @@ fn badges(run: &Run) -> String {
     s
 }
 
-/// A View in the project, drawn as SVG by the project's own route.
-fn svg_url(p: &Project, path: &str) -> String {
-    format!("/p/{}/view?path={}&as=svg", p.name, enc(path))
+/// E904: the explorer draws every view for both schemes, so its pictures
+/// follow the page's theme (a view's design gives its dark colors with
+/// `dark.*` tokens).
+fn auto() -> [(String, String); 1] {
+    [("style.scheme".into(), "auto".into())]
 }
 
 fn run_url(p: &Project, name: &str) -> String {
     format!("/projects/{}/runs/{}", p.name, enc(name))
 }
 
-fn card(p: &Project, r: &Runs, run: &Run, views: bool) -> String {
-    let pic = match &r.picture {
-        Some((_, v)) if views => format!(
-            "<div class=pic><img alt=\"\" src=\"{}\"></div>",
-            esc(&svg_url(p, &format!("{}/{v}", run.dir)))
+fn card(p: &Project, l: &mut Live, r: &Runs, run: &Run, views: bool) -> String {
+    // E904: drawn into the page (not an <img>), so the theme reaches it.
+    let drawn = match &r.picture {
+        Some((_, v)) if views => {
+            let path = format!("{}/{v}", run.dir);
+            Some(match read_text(l, &path) {
+                Some(t) => viewspec::draw(l, &t, &auto(), None).map(|d| d.svg),
+                None => Err(format!("no view {path}")),
+            })
+        }
+        _ => None,
+    };
+    let pic = match drawn {
+        Some(Ok(svg)) => format!("<div class=pic aria-hidden=true>{svg}</div>"),
+        Some(Err(e)) => format!(
+            "<div class=\"pic none\" title=\"{}\">The picture could not be drawn</div>",
+            esc(&e)
         ),
-        _ => "<div class=\"pic none\">no picture</div>".into(),
+        None => "<div class=\"pic none\">no picture</div>".into(),
     };
     let mut facts = String::new();
     for (k, v) in &run.facts {
@@ -347,6 +433,133 @@ fn card(p: &Project, r: &Runs, run: &Run, views: bool) -> String {
         esc(&run_url(p, &run.name)),
         esc(&run.label),
         badges(run),
+    )
+}
+
+/// A link in a segmented switch, marked when it is the page shown.
+fn seg(href: &str, label: &str, on: bool) -> String {
+    if on {
+        format!(
+            "<a aria-current=page href=\"{}\">{}</a>",
+            esc(href),
+            esc(label)
+        )
+    } else {
+        a(href, label)
+    }
+}
+
+/// E907: the runs as one table to compare, as MLflow and Aim compare
+/// runs: each run's verdict and facts, the keys of its kept spec whose
+/// values differ between runs (the label key aside), and whether its spec
+/// has changed since.
+/// A fact for a table cell: a closing parenthetical, like "(limit 1.50%)",
+/// is kept whole and quieter, so a narrow column breaks before it.
+fn fact_text(v: &str) -> String {
+    match v.rfind(" (") {
+        Some(i) if v.ends_with(')') && i > 0 => {
+            format!(
+                "{} <span class=lim>{}</span>",
+                esc(&v[..i]),
+                esc(&v[i + 1..])
+            )
+        }
+        _ => esc(v),
+    }
+}
+
+fn runs_table(p: &Project, r: &Runs, runs: &[Run]) -> String {
+    let specs: Vec<BTreeMap<String, String>> = runs
+        .iter()
+        .map(|run| {
+            run.spec_text
+                .as_deref()
+                .and_then(|t| Spec::parse(t).ok())
+                .map(|s| {
+                    s.entries
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let keys: BTreeSet<&String> = specs.iter().flat_map(|m| m.keys()).collect();
+    let differ: Vec<&String> = keys
+        .into_iter()
+        .filter(|k| r.label.as_deref() != Some(k.as_str()))
+        .filter(|k| specs.iter().any(|m| m.get(*k) != specs[0].get(*k)))
+        .collect();
+    let mut facts: Vec<&String> = Vec::new();
+    for run in runs {
+        for (k, _) in &run.facts {
+            if !facts.contains(&k) {
+                facts.push(k);
+            }
+        }
+    }
+    let mut head = String::from("<th scope=col>Run</th>");
+    if r.verdict.is_some() {
+        head += "<th scope=col>Verdict</th>";
+    }
+    for k in &facts {
+        head += &format!("<th scope=col class=n>{}</th>", esc(k));
+    }
+    for k in &differ {
+        // A long key may break after a dot.
+        head += &format!(
+            "<th scope=col class=k>{}</th>",
+            esc(k).replace('.', ".<wbr>")
+        );
+    }
+    if r.source.is_some() {
+        head += "<th scope=col>Spec now</th>";
+    }
+    let mut rows = String::new();
+    for (run, spec) in runs.iter().zip(&specs) {
+        rows += &format!(
+            "<tr><th scope=row><a href=\"{}\">{}</a></th>",
+            esc(&run_url(p, &run.name)),
+            esc(&run.label)
+        );
+        if r.verdict.is_some() {
+            rows += &match &run.verdict {
+                Some(v) => format!(
+                    "<td><span class=\"badge {}\">{}</span></td>",
+                    run.tone,
+                    esc(v)
+                ),
+                None => "<td class=none>none</td>".into(),
+            };
+        }
+        for k in &facts {
+            rows += &match run.facts.iter().find(|(f, _)| f == *k) {
+                Some((_, v)) => format!("<td class=n>{}</td>", fact_text(v)),
+                None => "<td class=\"n none\">none</td>".into(),
+            };
+        }
+        for k in &differ {
+            rows += &match spec.get(*k) {
+                Some(v) => format!("<td class=k>{}</td>", esc(v)),
+                None => "<td class=\"k none\">not set</td>".into(),
+            };
+        }
+        if r.source.is_some() {
+            rows += match &run.source {
+                Some((_, Some(c))) if c.is_empty() => "<td>the same</td>",
+                Some((_, Some(_))) => "<td><span class=\"badge changed\">changed since</span></td>",
+                _ => "<td class=none>none to compare</td>",
+            };
+        }
+        rows += "</tr>";
+    }
+    let note = if differ.is_empty() {
+        String::new()
+    } else {
+        "<p class=tnote>Spec keys shown are those whose values differ between the runs.</p>".into()
+    };
+    format!(
+        "<div class=\"panel tablewrap\"><table class=runs><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table>{note}</div>"
     )
 }
 
@@ -462,7 +675,7 @@ pub fn index(open: &[(&Project, Role)]) -> Response {
 
 /// `/projects/NAME`: one project's page: its gallery and source when its
 /// Project spec says so, then its links.
-pub fn project(p: &Project, role: Role) -> Response {
+pub fn project(p: &Project, role: Role, req: &Request) -> Response {
     let mut l = p.live.lock().unwrap();
     let (page, notice) = match page_spec(p, &mut l) {
         Some(Ok(page)) => (Some(page), None),
@@ -488,8 +701,20 @@ pub fn project(p: &Project, role: Role) -> Response {
     if let Some(page) = &page {
         if let Some(r) = &page.runs {
             let names = run_names(&mut l, r);
+            // E907: cards (the default) or one table to compare the runs.
+            let table = req.param("runs").as_deref() == Some("table");
+            let here = format!("/projects/{}", p.name);
+            let toggle = if names.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<span class=seg role=group aria-label=\"Show the runs as\">{}{}</span>",
+                    seg(&here, "Cards", !table),
+                    seg(&format!("{here}?runs=table"), "Table", table)
+                )
+            };
             body += &format!(
-                "<section><h2>{} <span class=count>{}</span></h2>",
+                "<section><h2>{} <span class=count>{}</span>{toggle}</h2>",
                 esc(&r.heading),
                 names.len()
             );
@@ -502,13 +727,18 @@ pub fn project(p: &Project, role: Role) -> Response {
                 if !l.view_specs && (r.picture.is_some() || !r.views.is_empty()) {
                     body += &views_off(p);
                 }
-                body += "<div class=grid>";
                 let views = l.view_specs;
-                for n in &names {
-                    let run = gather(&mut l, r, n);
-                    body += &card(p, r, &run, views);
+                if table {
+                    let runs: Vec<Run> = names.iter().map(|n| gather(&mut l, r, n)).collect();
+                    body += &runs_table(p, r, &runs);
+                } else {
+                    body += "<div class=grid>";
+                    for n in &names {
+                        let run = gather(&mut l, r, n);
+                        body += &card(p, &mut l, r, &run, views);
+                    }
+                    body += "</div>";
                 }
-                body += "</div>";
             }
             body += "</section>";
         }
@@ -622,7 +852,7 @@ pub fn run(p: &Project, role: Role, name: &str, req: &Request) -> Response {
         main += "</div>";
         let path = format!("{}/{}", run.dir, tabs[chosen].1);
         let drawn = match read_text(&mut l, &path) {
-            Some(t) => viewspec::draw(&mut l, &t, &[], frame),
+            Some(t) => viewspec::draw(&mut l, &t, &auto(), frame),
             None => Err(format!("no view {path}")),
         };
         let open = btn(
@@ -736,7 +966,7 @@ let playing = false;
 async function show(i) {
   document.getElementById('frame').value = i;
   document.getElementById('framelabel').textContent = LABELS[i];
-  const r = await fetch(BASE + 'view?path=' + encodeURIComponent(VIEW) + '&as=svg&frame=' + i);
+  const r = await fetch(BASE + 'view?path=' + encodeURIComponent(VIEW) + '&as=svg&set.style.scheme=auto&frame=' + i);
   if (r.ok) document.getElementById('chart').innerHTML = await r.text();
 }
 async function play() {

@@ -13810,3 +13810,57 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
 - Result: stills of the projects list, the gallery, run pages (a step of the replay, tabs, a results table) and the changed-spec state, drawn from the served HTML without a browser (scripts not run).
 - Verdict: **kept**; the owner judges the look.
 - Not measured: the dark set and phone widths in a browser.
+
+### E903 explorer-practice (what others write about galleries, dark modes and chart colours)
+
+- Branch / parent: claude/run-gallery / E902
+- Question: the owner asked that the explorer follow the best practice people write about on the web, in blogs and on GitHub, and that it have a dark mode. What do design systems, dark-mode write-ups, chart style guides and experiment trackers agree on, and which of it fits the explorer?
+- Method: read, not run. Four reading passes, each on the pages themselves: dark-mode practice (Figma's dark mode write-up, GitLab's dark-mode rollout notes, LogRocket's dark-mode practices, Primer's colour overview, Radix's scale guide); theme switches and SVG in dark pages (Chrome's dark-mode toggle guide, brandur.org's dark-mode notes, the "avoid flickering" note on dev.to, ctrl.blog on SVG and dark mode, MDN on `prefers-color-scheme`, WebKit bug 199134); chart colours (data.europa.eu's dark-mode and categorical colour guides, Datawrapper's colours for data vis style guides, Datadog's consistent colour palette, Elastic EUI's chart theming); galleries and run lists (Simple Thread on cards, PatternFly's card view, GNOME's grid views, Baymard on dashboard cards, Databricks on MLflow's experiments page, Aim's UI overview, Toptal on empty states). Two pages could not be read (Apple's HIG page and Adobe Spectrum returned no content).
+- Findings (where several sources agree):
+  - A theme switch has three states: the system's (nothing stored), light and dark. Two states is "by far the most common" mistake (brandur.org). Keep the choice in the browser, set it on the root in a small blocking script before the page draws so it does not flash, keep `color-scheme` right for form controls and scroll bars, and let the page read with scripts off.
+  - Dark is its own set of colours, not an inversion: surfaces a few steps apart rather than black, lighter for raised surfaces, muted rather than saturated accents, borders by shade, and role-named tokens shared by both sets (Figma, Primer, GitLab, Radix).
+  - An SVG in an `<img>` cannot see the page's switch: an embedded `prefers-color-scheme` follows the system in Firefox and Chromium (Safari not confirmed), never a page toggle. Drawing it into the page (inline) is the way a toggle reaches it.
+  - Charts take a dark palette of their own, not the light one inverted (EUI, data.europa.eu, Datawrapper); grid, axis and text each get their own grey; grey is for context ("the most important color", Datawrapper); a category that recurs keeps its colour everywhere (Datadog, Datawrapper); at most about seven categories, red used sparingly.
+  - Contrast: 4.5:1 for text, 3:1 for graphics and controls (WCAG 1.4.3, 1.4.11), in both sets; a visible focus ring.
+  - Galleries: one subject per card, the same placement and type on every card, a picture used the same way on each; a grid or table switch where people compare details (GNOME, MLflow); compare runs by the parameters that differ between them (Aim) with everything about one run on its page; empty states say what, why and what next.
+- Applied: E904 (three-state theme; views drawn for both schemes, inline), E905 (a fixed colour per category, grey for context), E906 (contrast fixes, focus rings), E907 (a table to compare runs). Not applied, as ideas: pinning a baseline run, filtering runs, a colour-blind check of each design.
+- Verdict: **kept** as the reasoning for E904 to E907.
+
+### E904 explorer-dark (a dark mode for the explorer and the views it draws)
+
+- Branch / parent: claude/run-gallery / E902, E903
+- Question: E902 had a dark set under `prefers-color-scheme`, but no switch, white boxes behind every picture, and pictures that stayed light. Can the page and its pictures follow one switch (system, light, dark) with no flash, and can a view's dark colours be configuration rather than code?
+- Change:
+  - `viewspec.rs`: design tokens `scheme` (`light`, the default and the drawing as before; `dark`; `auto`) and dark twins `dark.color.background`, `dark.color.text`, `dark.color.muted`, `dark.color.grid`, `dark.color.axis`, `dark.palette`, checked as colours are. `dark` draws with the twins. `auto` draws the light colours as attributes (so a reader without CSS sees the light drawing) and gives each colour a role class (`ib`, `it`, `im`, `ig`, `ia`, `f0`, `s0`, ...) and the drawing an id and a `<style>`: each role reads a custom property with its light colour as the fallback, and the dark values are set when the page root says `data-theme="dark"`, or when the system is dark and the root does not say light. Standing alone (opened, or in an `<img>`) the drawing follows the system. A design or a view's `style.*` sets any of it.
+  - `explorer.rs`: a switch in the header (system, light, dark; icon buttons with labels, `aria-pressed`, hidden without scripts, kept in step across tabs by the `storage` event); the choice in `localStorage` as `ikam-theme`, set on the root by a blocking script in the head; `<meta name=color-scheme>`; the dark tokens written once (a macro) and used both under the system query and under `data-theme="dark"`; pictures sit on the surface colour, not white. The explorer draws every view with `style.scheme: auto`: the cards' pictures are drawn into the page (they were `<img>`, which a switch cannot reach), as is the run page's view, and Play fetches each frame with `set.style.scheme=auto`.
+- Checks: `a_scheme_draws_light_dark_or_both` (light unchanged and without classes; dark colours; auto's attributes, classes, id, both rules and the dark values; a dark palette set by the view; a bad dark colour refused; an unknown scheme refused); the project page test (two inline pictures with the auto style, the switch and its script, Play's URL).
+- Result (cloud, release): the private four-run project of E900 in the demo, 45 of 45 checks; stills of the gallery and a run page in light and dark (WeasyPrint lays out the page's own theme rules but not a drawing's custom properties, so for the dark stills only, the capture script resolves each drawing's style as a browser would for the chosen theme).
+- Verdict: **kept**. The default view drawing is unchanged (`scheme: light`); the explorer's pages draw with `auto`.
+- Not measured: the switch in each browser (Safari's handling of a system change while a page is open); pages with very many drawings (each carries its own small style).
+
+### E905 fixed-category-colours (a value keeps its colour on every drawing)
+
+- Branch / parent: claude/run-gallery / E902, E903
+- Question: colours went by order of appearance, so in a gallery the same category took a different colour card to card wherever a run lacked an earlier category. Can a view say which colour each value gets?
+- Change: View key `color.domain`: the colour field's values in colour order (a layer without a colour field goes by its legend name): each takes the palette colour at its place in the list on every drawing, whatever else the drawing has; values not listed follow, in order. The legend follows the same order, and the Vega-Lite form gets the order as its colour scale's domain. With a design's palette in the same order, a project names its categories' colours in its own YAML, light and dark, grey for context included.
+- Checks: `a_color_domain_keeps_each_values_color_on_every_drawing` (without a domain a value's colour moves between two drawings; with one it stays; the legend in domain order; unlisted values after it; a layer by its label; the Vega-Lite domain).
+- Result: in the private project's gallery, each of six categories has one colour on all four cards (it had moved on two of them).
+- Verdict: **kept as an option** (no change without `color.domain`).
+
+### E906 explorer-contrast (text and graphics contrast, focus)
+
+- Branch / parent: claude/run-gallery / E902, E903
+- Question: do the explorer's and the views' colours meet 4.5:1 for text and 3:1 for graphics in both sets?
+- Measured (WCAG relative luminance): ink and muted text pass in both sets; the faint text (file kinds, sub-labels, spec comments) did not: light #98948b was 3.0 on white and 2.8 on the page, dark #76736c 3.6 on the surface. Status badges pass in both. The views' default light palette on white: amber #e9a03b is 2.2 and teal #2a9d8f 3.3; the others pass 3:1. The new dark palette is 6.0 to 9.2 on the dark surface; dark grid 1.3 (as light's grid, kept faint on purpose), dark axis 3.0, dark muted text 6.6.
+- Change: faint text #6f6b63 light (4.6 or more on every light surface), #949088 dark (4.5 or more on every dark one); a focus ring on every focusable element (`:focus-visible`, the accent colour, 2px). The default light palette is left as it is (changing it changes every existing drawing); a design that needs 3:1 for each colour sets its own palette (as the private project's design does).
+- Verdict: **kept**; the default palette's amber is noted, not changed.
+
+### E907 runs-table (the runs as one table to compare)
+
+- Branch / parent: claude/run-gallery / E900, E903
+- Question: cards are good for seeing runs, poor for comparing them. Can the gallery switch to a table that compares runs the way experiment trackers do?
+- Change (`explorer.rs`, with `project-page` on): a Cards and Table switch beside the runs' heading (`?runs=table`). The table: a row per run with its label (linked to its page), its verdict badge, its facts, then the keys of its kept spec whose values differ between the runs (the label key aside; "not set" where a run lacks one), then whether its spec has changed since. Scrolls sideways when it does not fit, with the run's name kept in view (a sticky first column); a fact's closing parenthetical, such as "(limit 1.50%)", is kept whole and quieter, so a narrow column breaks before it; a long spec key may break after a dot.
+- Checks: in `a_project_page_shows_its_runs_and_where_each_came_from`: the switch marks the page shown; the table's rows, facts (a parenthetical kept whole), verdicts and spec states; keys that are the same in every run, and the label key, are not columns.
+- Result: the private project's four runs give 13 columns (3 facts, 7 spec keys); at 1280 wide all but the last two fit, and the run names stay in view while it scrolls.
+- Verdict: **kept as an option** (with E900).
+- Not measured: many runs (no sorting or paging yet).

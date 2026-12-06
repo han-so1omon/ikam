@@ -186,6 +186,11 @@ const VIEW_KEYS: &[(&str, T, &str)] = &[
     ("color.field", T::Text, "one series per value of this field"),
     ("color.title", T::Text, "the legend title"),
     (
+        "color.domain",
+        T::Texts,
+        "the color field's values (or layers' legend names) in color order: each keeps its palette place on every drawing; others come after (E905)",
+    ),
+    (
         "order.field",
         T::Text,
         "line, area: join the points in this field's order (default: left to right)",
@@ -279,6 +284,29 @@ const TOKENS: &[(&str, T, &str)] = &[
     ("point.size", T::Num, "3"),
     ("bar.gap", T::Num, "0.2"),
     ("grid.show", T::Bool, "true"),
+    // E904: light (default) draws with the tokens above, dark with the
+    // dark.* ones, auto with both, following the page or the system.
+    ("scheme", T::Word(&["light", "dark", "auto"]), "light"),
+    ("dark.color.background", T::Text, "#1d1d1b"),
+    ("dark.color.text", T::Text, "#ecebe7"),
+    ("dark.color.muted", T::Text, "#a6a29a"),
+    ("dark.color.grid", T::Text, "#34332f"),
+    ("dark.color.axis", T::Text, "#6b6862"),
+    (
+        "dark.palette",
+        T::Texts,
+        "#6ea1f5 #f07a89 #47c1b1 #f2b54f #a98be0 #7dbf8f #e38fa8 #8aa8d6",
+    ),
+];
+
+/// E904: the tokens a scheme swaps; each has a `dark.` twin.
+const SCHEMED: [&str; 6] = [
+    "color.background",
+    "color.text",
+    "color.muted",
+    "color.grid",
+    "color.axis",
+    "palette",
 ];
 
 const OUTPUT_KEYS: &[(&str, T, &str)] = &[
@@ -476,7 +504,7 @@ pub fn design_tokens(live: &mut Live, path: &str) -> Result<Vec<Token>, String> 
                 Value::Bool(b) => b.to_string(),
                 v => texts_of(v).join(", "),
             },
-            colors: if k.starts_with("color.") || k == "palette" {
+            colors: if k.starts_with("color.") || k == "palette" || k.starts_with("dark.") {
                 texts_of(v)
             } else {
                 Vec::new()
@@ -571,16 +599,17 @@ impl Design {
             }
             (_, v) => v,
         };
-        if token.starts_with("color.") {
+        let base = token.strip_prefix("dark.").unwrap_or(token);
+        if base.starts_with("color.") {
             safe_color(&text_of(&v).unwrap_or_default()).map_err(|e| format!("{token}: {e}"))?;
         }
-        if token == "palette" {
+        if base == "palette" {
             let cs = texts_of(&v);
             if cs.is_empty() {
-                return Err("palette: give at least one color".into());
+                return Err(format!("{token}: give at least one color"));
             }
             for c in &cs {
-                safe_color(c).map_err(|e| format!("palette: {e}"))?;
+                safe_color(c).map_err(|e| format!("{token}: {e}"))?;
             }
         }
         if token == "font.family" {
@@ -612,6 +641,21 @@ impl Design {
 
     fn grid(&self) -> bool {
         matches!(self.tokens["grid.show"], Value::Bool(true))
+    }
+
+    /// E904: this design with its dark tokens in the light ones' places.
+    fn darkened(&self) -> Design {
+        let mut d = self.clone();
+        for k in SCHEMED {
+            d.tokens
+                .insert(k.to_string(), self.tokens[&format!("dark.{k}")].clone());
+        }
+        d
+    }
+
+    /// E904: drawn for both schemes, the page or the system choosing.
+    fn auto(&self) -> bool {
+        self.s("scheme") == "auto"
     }
 }
 
@@ -1750,6 +1794,8 @@ enum X {
 struct Series {
     layer: usize,
     name: String,
+    /// The color field's value it was drawn for (E905).
+    value: Option<String>,
     pts: Vec<(X, f64)>,
 }
 
@@ -1874,6 +1920,7 @@ fn series(
         rows_in.sort_by(|a, b| key(*a).total_cmp(&key(*b)));
     }
     let mut order: Vec<String> = Vec::new();
+    let mut values: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut groups: BTreeMap<String, Vec<(String, X, Option<f64>)>> = BTreeMap::new();
     for r in rows_in {
         let xv = t.get(r, xc);
@@ -1889,19 +1936,15 @@ fn series(
             }
         };
         let y = yc.and_then(|c| t.get(r, c).num());
-        let name = match cc {
-            Some(c) => {
-                let v = t.get(r, c).label();
-                if base.is_empty() {
-                    v
-                } else {
-                    format!("{base}: {v}")
-                }
-            }
+        let value = cc.map(|c| t.get(r, c).label());
+        let name = match &value {
+            Some(v) if base.is_empty() => v.clone(),
+            Some(v) => format!("{base}: {v}"),
             None => base.clone(),
         };
         if !groups.contains_key(&name) {
             order.push(name.clone());
+            values.insert(name.clone(), value);
         }
         let xk = match &x {
             X::Num(n) => format!("n{n}"),
@@ -1954,6 +1997,7 @@ fn series(
         }
         out.push(Series {
             layer: li,
+            value: values.remove(&name).flatten(),
             name,
             pts,
         });
@@ -2179,6 +2223,10 @@ fn prepare(
         if let Some(token) = k.strip_prefix("style.") {
             design.set(token, v.clone())?;
         }
+    }
+    // E904: a dark scheme draws with the dark tokens; auto keeps both.
+    if design.s("scheme") == "dark" {
+        design = design.darkened();
     }
     let names: BTreeSet<String> = e
         .keys()
@@ -2426,18 +2474,93 @@ pub fn draw(
     })
 }
 
-fn svg_open(p: &Prepared, w: f64, h: f64) -> String {
+/// The drawing's id, for its clip path and, with scheme auto, its colors.
+fn svg_id(p: &Prepared) -> String {
+    format!("v{}", &p.key.to_hex()[..10])
+}
+
+/// A class naming a color's role, drawn with scheme auto only (E904).
+fn role(p: &Prepared, class: &str) -> String {
+    if p.design.auto() {
+        format!(" class=\"{class}\"")
+    } else {
+        String::new()
+    }
+}
+
+fn svg_open(p: &Prepared, w: f64, h: f64, slots: &[usize]) -> String {
     let d = &p.design;
-    format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" \
-font-family=\"{ff}\" font-size=\"{fs}\" role=\"img\" aria-label=\"{t}\">\
-<rect width=\"{w}\" height=\"{h}\" fill=\"{bg}\"/>",
+    let mut out = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"{id} width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" \
+font-family=\"{ff}\" font-size=\"{fs}\" role=\"img\" aria-label=\"{t}\">",
+        id = if d.auto() {
+            format!(" id=\"i{}\"", svg_id(p))
+        } else {
+            String::new()
+        },
         w = f(w),
         h = f(h),
         ff = esc(&d.s("font.family")),
         fs = f(d.n("font.size")),
         t = esc(&p.title),
-        bg = esc(&d.s("color.background")),
+    );
+    if d.auto() {
+        out.push_str(&scheme_css(p, slots));
+    }
+    write!(
+        out,
+        "<rect width=\"{}\" height=\"{}\" fill=\"{}\"{}/>",
+        f(w),
+        f(h),
+        esc(&d.s("color.background")),
+        role(p, "ib")
+    )
+    .unwrap();
+    out
+}
+
+/// E904: with scheme auto, each color is drawn by its role's class: the
+/// light token as written, the dark one when the page says
+/// `data-theme="dark"` on its root, or when the system is dark and the page
+/// does not say light. Standing alone (opened, or in an `<img>`), the
+/// drawing follows the system. Colors are checked by `safe_color`, so none
+/// can leave the CSS value.
+fn scheme_css(p: &Prepared, slots: &[usize]) -> String {
+    let (d, k) = (&p.design, p.design.darkened());
+    let id = format!("#i{}", svg_id(p));
+    let (mut rules, mut vars) = (String::new(), String::new());
+    for (class, prop, var, token) in [
+        ("ib", "fill", "b", "color.background"),
+        ("it", "fill", "t", "color.text"),
+        ("im", "fill", "m", "color.muted"),
+        ("ig", "stroke", "g", "color.grid"),
+        ("ia", "stroke", "a", "color.axis"),
+    ] {
+        write!(
+            rules,
+            "{id} .{class}{{{prop}:var(--ikv-{var},{})}}",
+            d.s(token)
+        )
+        .unwrap();
+        write!(vars, "--ikv-{var}:{};", k.s(token)).unwrap();
+    }
+    let (light, dark) = (d.palette(), k.palette());
+    let mut seen = BTreeSet::new();
+    for &i in slots {
+        if !seen.insert(i) {
+            continue;
+        }
+        let (l, n) = (&light[i % light.len()], &dark[i % dark.len()]);
+        write!(
+            rules,
+            "{id} .f{i}{{fill:var(--ikv-{i},{l})}}{id} .s{i}{{stroke:var(--ikv-{i},{l})}}"
+        )
+        .unwrap();
+        write!(vars, "--ikv-{i}:{n};").unwrap();
+    }
+    format!(
+        "<style>{rules}@media (prefers-color-scheme:dark){{:root:not([data-theme=light]) {id},{id}:root{{{vars}}}}}\
+:root[data-theme=dark] {id}{{{vars}}}</style>"
     )
 }
 
@@ -2478,17 +2601,36 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         }
     }
     // Series names, in order, for colors and the legend.
-    let mut names: Vec<String> = Vec::new();
+    let mut found: Vec<(String, Option<String>)> = Vec::new();
     for s in every.iter().chain(&shown) {
-        if !names.contains(&s.name) {
-            names.push(s.name.clone());
+        if !found.iter().any(|(n, _)| *n == s.name) {
+            found.push((s.name.clone(), s.value.clone()));
         }
     }
+    // E905: with color.domain, a value's color is its place in the domain,
+    // the same on every drawing that names it (a layer without a color
+    // field goes by its legend name); series not in it come after, in
+    // order. The legend follows the same order.
+    let domain: Vec<String> = e.get("color.domain").map(texts_of).unwrap_or_default();
+    let mut next = domain.len();
+    let mut slotted: Vec<(usize, String)> = found
+        .into_iter()
+        .map(|(name, v)| {
+            let v = v.unwrap_or_else(|| name.clone());
+            let at = domain.iter().position(|d| *d == v);
+            let slot = at.unwrap_or_else(|| {
+                next += 1;
+                next - 1
+            });
+            (slot, name)
+        })
+        .collect();
+    slotted.sort_by_key(|(slot, _)| *slot);
+    let names: Vec<String> = slotted.iter().map(|(_, n)| n.clone()).collect();
+    let slots: Vec<usize> = slotted.iter().map(|(slot, _)| *slot).collect();
     let palette = d.palette();
-    let color_of = |name: &str| {
-        let i = names.iter().position(|n| n == name).unwrap_or(0);
-        palette[i % palette.len()].clone()
-    };
+    let slot_of = |name: &str| names.iter().position(|n| n == name).map_or(0, |i| slots[i]);
+    let color_of = |name: &str| palette[slot_of(name) % palette.len()].clone();
     let mut cats: Vec<String> = Vec::new();
     let (mut xlo, mut xhi, mut ylo, mut yhi) = (
         f64::INFINITY,
@@ -2606,14 +2748,15 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         }
         _ => left,
     };
-    let clip = format!("v{}", &p.key.to_hex()[..10]);
+    let clip = svg_id(p);
     let (text_c, muted, grid, axis_c) = (
         esc(&d.s("color.text")),
         esc(&d.s("color.muted")),
         esc(&d.s("color.grid")),
         esc(&d.s("color.axis")),
     );
-    let mut out = svg_open(p, w, h);
+    let (kt, km, kg, ka) = (role(p, "it"), role(p, "im"), role(p, "ig"), role(p, "ia"));
+    let mut out = svg_open(p, w, h, &slots);
     write!(
         out,
         "<defs><clipPath id=\"{clip}\"><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/></clipPath></defs>",
@@ -2626,7 +2769,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
     if !p.title.is_empty() {
         write!(
             out,
-            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-weight=\"600\" fill=\"{text_c}\">{}</text>",
+            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-weight=\"600\" fill=\"{text_c}\"{kt}>{}</text>",
             f(pad),
             f(pad + ft),
             f(ft),
@@ -2638,7 +2781,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         if let Some(t) = &legend_title {
             write!(
                 out,
-                "<text x=\"{}\" y=\"{}\" fill=\"{muted}\">{}</text>",
+                "<text x=\"{}\" y=\"{}\" fill=\"{muted}\"{km}>{}</text>",
                 f(pad),
                 f(pad + title_h + fs),
                 esc(t)
@@ -2648,10 +2791,11 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         for (x, y, n) in &legend_items {
             write!(
                 out,
-                "<rect x=\"{}\" y=\"{}\" width=\"12\" height=\"12\" rx=\"2\" fill=\"{}\"/><text x=\"{}\" y=\"{}\" fill=\"{text_c}\">{}</text>",
+                "<rect x=\"{}\" y=\"{}\" width=\"12\" height=\"12\" rx=\"2\" fill=\"{}\"{}/><text x=\"{}\" y=\"{}\" fill=\"{text_c}\"{kt}>{}</text>",
                 f(*x),
                 f(y + fs - 10.0),
                 esc(&color_of(n)),
+                role(p, &format!("f{}", slot_of(n))),
                 f(x + 16.0),
                 f(y + fs),
                 esc(n)
@@ -2665,7 +2809,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         if d.grid() {
             write!(
                 out,
-                "<line x1=\"{}\" y1=\"{y}\" x2=\"{}\" y2=\"{y}\" stroke=\"{grid}\"/>",
+                "<line x1=\"{}\" y1=\"{y}\" x2=\"{}\" y2=\"{y}\" stroke=\"{grid}\"{kg}/>",
                 f(left),
                 f(left + pw),
                 y = f(y)
@@ -2674,7 +2818,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         }
         write!(
             out,
-            "<text x=\"{}\" y=\"{}\" text-anchor=\"end\" fill=\"{muted}\">{}</text>",
+            "<text x=\"{}\" y=\"{}\" text-anchor=\"end\" fill=\"{muted}\"{km}>{}</text>",
             f(left - 6.0),
             f(y + fs * 0.35),
             esc(label)
@@ -2688,7 +2832,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
                 if d.grid() {
                     write!(
                         out,
-                        "<line x1=\"{x}\" y1=\"{}\" x2=\"{x}\" y2=\"{}\" stroke=\"{grid}\"/>",
+                        "<line x1=\"{x}\" y1=\"{}\" x2=\"{x}\" y2=\"{}\" stroke=\"{grid}\"{kg}/>",
                         f(top),
                         f(top + ph),
                         x = f(x)
@@ -2697,7 +2841,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
                 }
                 write!(
                     out,
-                    "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"{muted}\">{}</text>",
+                    "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"{muted}\"{km}>{}</text>",
                     f(x),
                     f(top + ph + fs + 4.0),
                     esc(&tick_text(*t, a.decimals))
@@ -2714,7 +2858,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
                 }
                 write!(
                     out,
-                    "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"{muted}\">{}</text>",
+                    "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"{muted}\"{km}>{}</text>",
                     f(left + band * (i as f64 + 0.5)),
                     f(top + ph + fs + 4.0),
                     esc(c)
@@ -2725,7 +2869,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
     }
     write!(
         out,
-        "<line x1=\"{l}\" y1=\"{b}\" x2=\"{r}\" y2=\"{b}\" stroke=\"{axis_c}\"/><line x1=\"{l}\" y1=\"{t}\" x2=\"{l}\" y2=\"{b}\" stroke=\"{axis_c}\"/>",
+        "<line x1=\"{l}\" y1=\"{b}\" x2=\"{r}\" y2=\"{b}\" stroke=\"{axis_c}\"{ka}/><line x1=\"{l}\" y1=\"{t}\" x2=\"{l}\" y2=\"{b}\" stroke=\"{axis_c}\"{ka}/>",
         l = f(left),
         r = f(left + pw),
         t = f(top),
@@ -2735,7 +2879,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
     if let Some(t) = &xtitle {
         write!(
             out,
-            "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"{text_c}\">{}</text>",
+            "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"{text_c}\"{kt}>{}</text>",
             f(left + pw / 2.0),
             f(h - pad),
             esc(t)
@@ -2746,7 +2890,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         let (x, y) = (pad + fs, top + ph / 2.0);
         write!(
             out,
-            "<text x=\"{x}\" y=\"{y}\" text-anchor=\"middle\" transform=\"rotate(-90 {x} {y})\" fill=\"{text_c}\">{}</text>",
+            "<text x=\"{x}\" y=\"{y}\" text-anchor=\"middle\" transform=\"rotate(-90 {x} {y})\" fill=\"{text_c}\"{kt}>{}</text>",
             esc(t),
             x = f(x),
             y = f(y)
@@ -2768,6 +2912,10 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         .collect();
     for s in &shown {
         let c = esc(&color_of(&s.name));
+        let (kf, ks) = (
+            role(p, &format!("f{}", slot_of(&s.name))),
+            role(p, &format!("s{}", slot_of(&s.name))),
+        );
         match p.layers[s.layer].mark {
             Mark::Line | Mark::Area => {
                 if s.pts.is_empty() {
@@ -2788,7 +2936,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
                     let (first, last) = (sx(&s.pts[0].0), sx(&s.pts[s.pts.len() - 1].0));
                     write!(
                         out,
-                        "<path d=\"{path}L{},{b}L{},{b}Z\" fill=\"{c}\" fill-opacity=\"0.25\" stroke=\"none\"/>",
+                        "<path d=\"{path}L{},{b}L{},{b}Z\" fill=\"{c}\"{kf} fill-opacity=\"0.25\" stroke=\"none\"/>",
                         f(last),
                         f(first),
                         b = f(base)
@@ -2797,7 +2945,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
                 }
                 write!(
                     out,
-                    "<path d=\"{path}\" fill=\"none\" stroke=\"{c}\" stroke-width=\"{}\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>",
+                    "<path d=\"{path}\" fill=\"none\" stroke=\"{c}\"{ks} stroke-width=\"{}\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>",
                     f(lw)
                 )
                 .unwrap();
@@ -2806,7 +2954,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
                 for (x, y) in &s.pts {
                     write!(
                         out,
-                        "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{c}\"/>",
+                        "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{c}\"{kf}/>",
                         f(sx(x)),
                         f(sy(*y)),
                         f(pr)
@@ -2831,7 +2979,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
                     let (y0, y1) = (sy(*y).min(base), sy(*y).max(base));
                     write!(
                         out,
-                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{c}\"/>",
+                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{c}\"{kf}/>",
                         f(x0),
                         f(y0),
                         f(bw.max(1.0)),
@@ -2887,11 +3035,12 @@ fn table_svg(p: &Prepared) -> Result<String, String> {
         esc(&d.s("color.muted")),
         esc(&d.s("color.grid")),
     );
-    let mut out = svg_open(p, w, h);
+    let (kt, km, kg) = (role(p, "it"), role(p, "im"), role(p, "ig"));
+    let mut out = svg_open(p, w, h, &[]);
     if !p.title.is_empty() {
         write!(
             out,
-            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-weight=\"600\" fill=\"{text_c}\">{}</text>",
+            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-weight=\"600\" fill=\"{text_c}\"{kt}>{}</text>",
             f(pad),
             f(pad + ft),
             f(ft),
@@ -2912,7 +3061,7 @@ fn table_svg(p: &Prepared) -> Result<String, String> {
         };
         write!(
             out,
-            "<text x=\"{}\" y=\"{}\" text-anchor=\"{anchor}\" font-weight=\"600\" fill=\"{text_c}\">{}</text>",
+            "<text x=\"{}\" y=\"{}\" text-anchor=\"{anchor}\" font-weight=\"600\" fill=\"{text_c}\"{kt}>{}</text>",
             f(x),
             f(top + row_h - 6.0),
             esc(&fit(c))
@@ -2923,7 +3072,7 @@ fn table_svg(p: &Prepared) -> Result<String, String> {
         let y = top + row_h * (r as f64 + 1.0);
         write!(
             out,
-            "<line x1=\"{}\" y1=\"{y}\" x2=\"{}\" y2=\"{y}\" stroke=\"{grid}\"/>",
+            "<line x1=\"{}\" y1=\"{y}\" x2=\"{}\" y2=\"{y}\" stroke=\"{grid}\"{kg}/>",
             f(pad),
             f(w - pad),
             y = f(y)
@@ -2940,7 +3089,7 @@ fn table_svg(p: &Prepared) -> Result<String, String> {
             };
             write!(
                 out,
-                "<text x=\"{}\" y=\"{}\" text-anchor=\"{anchor}\" fill=\"{text_c}\">{}</text>",
+                "<text x=\"{}\" y=\"{}\" text-anchor=\"{anchor}\" fill=\"{text_c}\"{kt}>{}</text>",
                 f(x),
                 f(y + row_h - 6.0),
                 esc(&fit(&t.get(r, *c).label()))
@@ -2951,7 +3100,7 @@ fn table_svg(p: &Prepared) -> Result<String, String> {
     if more {
         write!(
             out,
-            "<text x=\"{}\" y=\"{}\" fill=\"{muted}\">{} more rows (table.rows)</text>",
+            "<text x=\"{}\" y=\"{}\" fill=\"{muted}\"{km}>{} more rows (table.rows)</text>",
             f(pad + 4.0),
             f(top + row_h * (shown as f64 + 2.0) - 6.0),
             t.rows.len() - shown
@@ -3092,17 +3241,38 @@ pub fn vega_lite(
             ));
         }
         match &l.color {
-            Some(c) => enc.push((
-                "color".into(),
-                Json::Obj(vec![
+            Some(c) => {
+                let mut color = vec![
                     ("field".into(), s(c)),
                     ("type".into(), s("nominal")),
                     (
                         "title".into(),
                         s(&txt("color.title").unwrap_or_else(|| c.clone())),
                     ),
-                ]),
-            )),
+                ];
+                // E905: the domain first, then the values it leaves out.
+                let mut domain: Vec<String> =
+                    e.get("color.domain").map(texts_of).unwrap_or_default();
+                if !domain.is_empty() {
+                    for t in &p.all[&l.data] {
+                        let at = t.col(c, "color.field")?;
+                        for r in 0..t.rows.len() {
+                            let v = t.get(r, at).label();
+                            if !domain.contains(&v) {
+                                domain.push(v);
+                            }
+                        }
+                    }
+                    color.push((
+                        "scale".into(),
+                        Json::Obj(vec![(
+                            "domain".into(),
+                            Json::Arr(domain.iter().map(|v| s(v)).collect()),
+                        )]),
+                    ));
+                }
+                enc.push(("color".into(), Json::Obj(color)));
+            }
             None if p.layers.len() > 1 => enc.push((
                 "color".into(),
                 Json::Obj(vec![(
@@ -3699,6 +3869,106 @@ mod tests {
         // Alone, the main layer has no legend, as before.
         let alone = view.split("  layer:").next().unwrap().to_string();
         assert_eq!(titles(&draw(&mut l, &alone, &[], None).unwrap().svg), 1);
+    }
+
+    #[test]
+    fn a_scheme_draws_light_dark_or_both() {
+        // E904: light (the default) as before; dark with the dark.* tokens;
+        // auto with both, by role, the page or the system choosing.
+        let tsv = "s\tv\tpart\n0\t1\ta\n1\t2\ta\n0\t2\tb\n1\t3\tb\n";
+        let view = "apiVersion: ikam/v1\nkind: View\nspec:\n  source:\n    t:\n      from: file:t.tsv\n  \
+            mark: line\n  x: {field: s}\n  y: {field: v}\n  color: {field: part}\n";
+        let mut l = live("scheme", &[("t.tsv", tsv)]);
+        let set = |v: &str| [("style.scheme".to_string(), v.to_string())];
+        let light = draw(&mut l, view, &[], None).unwrap().svg;
+        assert!(light.contains("fill=\"#ffffff\"") && light.contains("stroke=\"#2f6fdd\""));
+        assert!(!light.contains("<style>") && !light.contains("class="));
+        let said = draw(&mut l, view, &set("light"), None).unwrap().svg;
+        assert!(said.contains("stroke=\"#2f6fdd\"") && !said.contains("class="));
+        let dark = draw(&mut l, view, &set("dark"), None).unwrap().svg;
+        assert!(dark.contains("fill=\"#1d1d1b\"") && dark.contains("stroke=\"#6ea1f5\""));
+        assert!(dark.contains("fill=\"#ecebe7\"") && !dark.contains("#2f6fdd"));
+        let auto = draw(&mut l, view, &set("auto"), None).unwrap().svg;
+        // Light as written, so a reader without CSS still sees it.
+        assert!(auto.contains("fill=\"#ffffff\" class=\"ib\""), "{auto}");
+        assert!(auto.contains("stroke=\"#2f6fdd\" class=\"s0\""));
+        assert!(auto.contains("fill=\"#d1495b\" class=\"f1\""));
+        let id = &auto[auto.find(" id=\"").unwrap() + 5..][..12];
+        assert!(auto.contains(&format!("#{id} .it{{fill:var(--ikv-t,#1f2328)}}")));
+        assert!(auto.contains(&format!(
+            "@media (prefers-color-scheme:dark){{:root:not([data-theme=light]) #{id},#{id}:root{{--ikv-b:#1d1d1b;"
+        )));
+        assert!(auto.contains(&format!(":root[data-theme=dark] #{id}{{--ikv-b:#1d1d1b;")));
+        assert!(auto.contains("--ikv-1:#f07a89;"));
+        // A design or the view gives the dark colors, checked as colors are.
+        let mine = view.replace(
+            "  mark:",
+            "  style.dark.palette: [\"#ffaa00\", \"#00aaff\"]\n  mark:",
+        );
+        let d = draw(&mut l, &mine, &set("dark"), None).unwrap().svg;
+        assert!(d.contains("stroke=\"#ffaa00\"") && d.contains("stroke=\"#00aaff\""));
+        let bad = view.replace(
+            "  mark:",
+            "  style.dark.color.text: \"red\\\" onload=\\\"x\"\n  mark:",
+        );
+        let e = draw(&mut l, &bad, &[], None).unwrap_err();
+        assert!(e.contains("dark.color.text"), "{e}");
+        assert!(draw(&mut l, view, &set("dusk"), None).is_err());
+    }
+
+    #[test]
+    fn a_color_domain_keeps_each_values_color_on_every_drawing() {
+        // E905: a part has its color whichever parts a drawing shows.
+        fn drawn(l: &mut Live, file: &str, domain: &str) -> String {
+            let view = format!(
+                "apiVersion: ikam/v1\nkind: View\nspec:\n  source:\n    t:\n      from: file:{file}\n  \
+                 mark: line\n  x: {{field: s}}\n  y: {{field: v}}\n  color: {{field: part{domain}}}\n"
+            );
+            draw(l, &view, &[], None).unwrap().svg
+        }
+        // The legend swatch drawn before a part's name.
+        fn swatch(svg: &str, part: &str) -> String {
+            let at = svg.find(&format!(">{part}</text>")).unwrap();
+            let r = svg[..at].rfind("<rect").unwrap();
+            let f = r + svg[r..].find("fill=\"").unwrap() + 6;
+            svg[f..f + 7].to_string()
+        }
+        let one = "s\tv\tpart\n0\t1\theld\n1\t2\theld\n0\t2\tstrip\n1\t3\tstrip\n";
+        let two = "s\tv\tpart\n0\t2\tstrip\n1\t3\tstrip\n0\t1\tform\n1\t1\tform\n";
+        let mut l = live("domain", &[("one.tsv", one), ("two.tsv", two)]);
+        // Without one, colors go by order of appearance, and move.
+        let (a, b) = (drawn(&mut l, "one.tsv", ""), drawn(&mut l, "two.tsv", ""));
+        assert_ne!(swatch(&a, "strip"), swatch(&b, "strip"));
+        let dom = ", domain: [strip, held, form]";
+        let (a, b) = (drawn(&mut l, "one.tsv", dom), drawn(&mut l, "two.tsv", dom));
+        assert_eq!(swatch(&a, "strip"), "#2f6fdd");
+        assert_eq!(swatch(&b, "strip"), "#2f6fdd");
+        assert_eq!(swatch(&a, "held"), "#d1495b");
+        assert_eq!(swatch(&b, "form"), "#2a9d8f");
+        // The legend follows the domain.
+        assert!(a.find(">strip<").unwrap() < a.find(">held<").unwrap());
+        // Values it leaves out come after it, in order.
+        let c = drawn(&mut l, "one.tsv", ", domain: [form]");
+        assert_eq!(swatch(&c, "held"), "#d1495b");
+        assert_eq!(swatch(&c, "strip"), "#2a9d8f");
+        // A layer without a color field goes by its legend name.
+        let layered = "apiVersion: ikam/v1\nkind: View\nspec:\n  source:\n    t:\n      from: file:one.tsv\n    \
+             f:\n      from: file:two.tsv\n  data: t\n  mark: line\n  x: {field: s}\n  y: {field: v}\n  \
+             color: {field: part, domain: [strip, held, \"the form\"]}\n  layer:\n    f:\n      data: f\n      \
+             mark: line\n      x: {field: s}\n      y: {field: v}\n      label: the form\n";
+        let g = draw(&mut l, layered, &[], None).unwrap().svg;
+        assert_eq!(swatch(&g, "the form"), "#2a9d8f", "{g}");
+        assert_eq!(swatch(&g, "strip"), "#2f6fdd");
+        // Vega-Lite gets the same order.
+        let view = format!(
+            "apiVersion: ikam/v1\nkind: View\nspec:\n  source:\n    t:\n      from: file:one.tsv\n  \
+             mark: line\n  x: {{field: s}}\n  y: {{field: v}}\n  color: {{field: part{dom}}}\n"
+        );
+        let vl = vega_lite(&mut l, &view, &[], None).unwrap();
+        assert!(
+            vl.contains("\"scale\":{\"domain\":[\"strip\",\"held\",\"form\"]}"),
+            "{vl}"
+        );
     }
 
     #[test]
