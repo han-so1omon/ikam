@@ -6,6 +6,11 @@
   wiki DUMP PAGES OUT       the dump's head and its first PAGES pages, one file each,
                             exactly as their bytes stand; prints the slice's sha256
   join DIR                  the sha256 of head + pages in order, as `wiki` wrote them
+  stage DIR OUT             a copy of the git checkout DIR as the explorer shows it:
+                            the files git keeps (tracked, or new and not ignored)
+                            and the runs folder its project.yaml names (runs.from),
+                            which a checkout usually ignores (E900); prints a count
+  runs FILE                 the runs folder a project.yaml names, or nothing
 
 Only the standard library; nothing leaves 127.0.0.1.
 """
@@ -15,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -184,6 +190,63 @@ def join(d):
     print(h.hexdigest())
 
 
+def runs_from(path):
+    """runs.from of a Project spec: the key under spec.runs, or spec's
+    flat `runs.from`; None when there is none."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    stack = []
+    for line in text.splitlines():
+        body = line.rstrip()
+        if not body.strip() or body.lstrip().startswith(("#", "-")):
+            continue
+        m = re.match(r"(\s*)([A-Za-z0-9_.-]+):\s*(.*)$", body)
+        if not m:
+            continue
+        indent, key, value = len(m.group(1)), m.group(2), m.group(3)
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        full = ".".join([k for _, k in stack] + [key])
+        value = re.sub(r"\s+#.*$", "", value).strip().strip("\"'")
+        if not value:
+            stack.append((indent, key))
+        elif full == "spec.runs.from":
+            return value
+    return None
+
+
+def stage(src, out):
+    src = os.path.realpath(src)
+    listed = subprocess.run(
+        ["git", "-C", src, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        check=True, capture_output=True).stdout.decode().split("\0")
+    files = {f for f in listed if f}
+    runs = runs_from(os.path.join(src, "project.yaml"))
+    if runs and ".." not in runs.split("/") and not runs.startswith("/"):
+        top = os.path.join(src, runs)
+        for d, _, names in os.walk(top):
+            for n in names:
+                files.add(os.path.relpath(os.path.join(d, n), src))
+    shutil.rmtree(out, ignore_errors=True)
+    kept = 0
+    for f in sorted(files):
+        a = os.path.join(src, f)
+        if os.path.islink(a) or not os.path.isfile(a):
+            continue
+        b = os.path.join(out, f)
+        os.makedirs(os.path.dirname(b), exist_ok=True)
+        shutil.copyfile(a, b)
+        kept += 1
+    print(kept)
+
+
+def runs(path):
+    print(runs_from(path) or "")
+
+
 if __name__ == "__main__":
     cmd, args = sys.argv[1], sys.argv[2:]
-    {"mcp": mcp, "db": db, "wiki": wiki, "join": join}[cmd](*args)
+    {"mcp": mcp, "db": db, "wiki": wiki, "join": join, "stage": stage, "runs": runs}[cmd](*args)

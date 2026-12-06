@@ -31,6 +31,7 @@ mod live;
 mod mcp;
 mod mcpspec;
 mod netcmd;
+mod projectspec;
 mod render;
 mod searchspec;
 mod serve;

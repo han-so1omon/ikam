@@ -13772,3 +13772,41 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
   | E837 rolling-origin | refit and recalibrate as rows arrive: each sealed month judged by hypotheses fitted on every row before it, with the choice of κ and half-life made on the month before | nothing |
 
 - Run: from `packages/compute`, `cargo run --release --example e810_hypotheses -- examples/e810/SPEC.yaml` with SPEC one of `e833-etth1-quantile-mse-recent`, `e833-etth1-quantile-decision-recent`, `e833-etth2-quantile-mse-recent`, `e833-etth2-quantile-decision-recent`; these runs ran one seed a process (the same specs with `hypotheses.repeats: 1` and `hypotheses.seed`). Unit tests: `cargo test --release --test hypo` (15 pass).
+
+### E900 project-page (a project's runs as a gallery and its source, from a Project spec)
+
+- Branch / parent: claude/run-gallery / main 05b1f00, E890 and E891 (claude/project-thread-yw2ynz)
+- Question: E891 serves a folder of runs beside the demos, but its project page is a list of links: to see a run you open its views one at a time, nothing says how each run turned out, and nothing says whether a run still matches the spec it was made from. The owner asked for a gallery of runs, a page per run, and the runs and their source as one project. Can a project say in YAML how its runs show and where its source is, with no code of its own?
+- Hypothesis: one `kind: Project` spec, read where it is shown, can name the runs' folder and, by path inside each run, its picture, its views, a table of results, the row that is its verdict and how verdicts are toned, the rows shown as facts, the spec it kept and where that spec lives now; plus the folders that are its source and a mirror.
+- Change (off unless the host config says `project-page NAME`):
+  - `spec.rs`: `kind: Project`, read where it is shown and not locked, as View, Design and Output.
+  - `projectspec.rs`: the keys `title`, `about`; `runs.from`, `runs.heading`, `runs.label` (a key of the run's kept spec), `runs.picture`, `runs.views` (`Label=path` lists), `runs.table`, `runs.verdict`, `runs.tones` (`word=good|warn|bad|neutral`, first match wins, case ignored), `runs.facts` (`Label=row`), `runs.spec`, `runs.source` (`{name}` is the run's folder); `source.heading`, `source.about`, `source.paths`, `source.mirror` (http or https only). Unknown keys, paths that leave the tree and `runs.*` keys without `runs.from` are refused.
+  - `host.rs`: `project-page NAME [PATH]` (PATH default `project.yaml`, inside the project's tree).
+  - `explorer.rs`: the project page reads the spec: a card per folder in `runs.from`, sorted, with its picture drawn by the project's own view route, its label, its verdict as a toned badge, its facts, and a "spec changed since" badge when the spec at `runs.source` now differs from the one the run kept (kind, uses and keys; layout, comments and metadata ignored); then the source folders and files as chips and the mirror. Pictures need `view-specs NAME`; without it the page says which line turns them on. A spec that does not read is named on the page in place of the gallery. The projects list takes the spec's title and counts the runs.
+  - `scripts/explorer-demo.sh` and `explorer-demo.py`: a folder with a `project.yaml` gets `project-page NAME`; a folder that is a git checkout is served as git keeps it (tracked files and new files not ignored) plus the runs folder its `project.yaml` names, so build output stays out; a check per run page (200, one drawing).
+- Checks: `a_project_page_shows_its_runs_and_where_each_came_from` (list title and run count; cards, badges by tone, drift on one card only, facts, picture URL that answers an SVG, source chips with a missing path left out, mirror; run pages and tabs; 404 for a missing run, an empty name, a name with a slash and another project's user; an empty runs folder; an unreadable spec named on the page; pictures off without `view-specs`; the config line's default, a path, and refusals); `projectspec` tests (every key, refusals, table rows). The explorer's earlier test now expects counts beside its link groups.
+- Result (cloud, release): a private project of four simulation runs and its source, served by `explorer-demo.sh` with the other demos: 45 of 45 checks, including the gallery with no notice and each run page drawn; editing a run's spec through the project's files marked that card and named the changed key on its run page.
+- Verdict: **kept as an option** (nothing changes without `project-page`).
+- Not measured: a project with hundreds of runs (each card reads its table and spec, and each picture is a full drawing per page view); a browser on a phone.
+- Run: `cargo test --release --bin ikam project_page projectspec`; `ROOT=DIR PROJECTS="name=/path/to/checkout" SERVE=1 bash packages/kernel/scripts/explorer-demo.sh`.
+
+### E901 run-page (one run: its views as tabs with Play, and the spec it was made from)
+
+- Branch / parent: claude/run-gallery / E900
+- Question: a run is several views and a spec. Can one page show its numbers, let you switch views and play the replay, and say beside them what made the run and whether that has changed?
+- Change (`explorer.rs`, `/projects/NAME/runs/RUN[?tab=N][&frame=F]`, with `project-page` on):
+  - The run's facts as tiles; the picture and `runs.views` as tabs; the chosen view drawn on the server, so the page reads without scripts; with a replay, a Play button and a slider that redraw frames through the project's view route, and `frame=F` to open at a step (the last by default).
+  - Beside it, "Made from": whether `runs.source` is the same spec now, has changed (up to eight changed keys as `key: was → now`, then a count), or is missing; the kept spec's metadata annotations (such as which spec and commit made it); the kept spec as text; Edit the spec for the write and owner roles, View for readers; and the run's files.
+- Checks: in `a_project_page_shows_its_runs_and_where_each_came_from`: Play only on a view with a replay, the tab marked, `frame=0` opening at the first step, the same and changed states, the changed key listed, and the Edit or View button by role.
+- Verdict: **kept as an option** (with E900).
+- Not measured: Play over a slow link (each frame is a full SVG fetch, nothing prefetched).
+
+### E902 explorer-look (one look for the explorer's pages)
+
+- Branch / parent: claude/run-gallery / E440, E900
+- Question: the owner found the explorer "not very friendly" and asked that it be good "like from Claude design". What would a plain, calm look for its pages be, without a framework or scripts?
+- Change: `explorer.rs` `STYLE`: colour, type and spacing tokens with a dark set under `prefers-color-scheme`; a header with the breadcrumbs; cards, badges, tabs, stat tiles, panels and chips; a two-column grid that becomes one column on a narrow screen; a Search button beside the search field; link groups with counts. `viewspec.rs`: in a view with several layers the main layer is no longer called by its internal name `main` in the legend: where its colour field names the series nothing is added, else it goes by the new `label` key, else by its y title (on for every view).
+- Checks: the stills below; the explorer tests; `a_main_layer_goes_by_its_label_or_y_title_in_a_legend`; the other view tests unchanged.
+- Result: stills of the projects list, the gallery, run pages (a step of the replay, tabs, a results table) and the changed-spec state, drawn from the served HTML without a browser (scripts not run).
+- Verdict: **kept**; the owner judges the look.
+- Not measured: the dark set and phone widths in a browser.

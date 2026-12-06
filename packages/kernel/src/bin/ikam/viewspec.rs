@@ -154,6 +154,11 @@ const VIEW_KEYS: &[(&str, T, &str)] = &[
         "the source the main layer draws (default: the only one)",
     ),
     ("mark", T::Word(MARKS), "line, point, bar, area or table"),
+    (
+        "label",
+        T::Text,
+        "the main layer's legend name (default: its y title, where there are other layers)",
+    ),
     ("x.field", T::Text, "the field across"),
     (
         "x.type",
@@ -1781,7 +1786,13 @@ fn layers(e: &BTreeMap<String, Value>, sources: &[String]) -> Result<Vec<Layer>,
             y: txt("y.field"),
             agg: txt("y.aggregate").unwrap_or_else(|| "none".into()),
             color: txt("color.field"),
-            label: None,
+            // E902: in a legend beside other layers, the main layer goes by
+            // its label, else its y title, not by its internal name.
+            label: txt("label").or_else(|| {
+                (!names.is_empty() && !e.contains_key("color.field"))
+                    .then(|| txt("y.title"))
+                    .flatten()
+            }),
             order: txt("order.field"),
         });
     }
@@ -1842,9 +1853,11 @@ fn series(
     let xc = t.col(l.x.as_ref().unwrap(), &what)?;
     let yc = l.y.as_ref().map(|y| t.col(y, &what)).transpose()?;
     let cc = l.color.as_ref().map(|c| t.col(c, &what)).transpose()?;
+    // E902: the main layer's own name is not shown where its color field
+    // already names each series.
     let base = if many_layers || l.color.is_none() {
         l.label.clone().unwrap_or_else(|| {
-            if many_layers {
+            if many_layers && !(l.name == "main" && l.color.is_some()) {
                 l.name.clone()
             } else {
                 String::new()
@@ -3665,6 +3678,27 @@ mod tests {
         );
         let now = draw(&mut l, &view, &[], None).unwrap();
         assert_eq!(now.frames.last().unwrap(), "now (not committed)");
+    }
+
+    #[test]
+    fn a_main_layer_goes_by_its_label_or_y_title_in_a_legend() {
+        let tsv = "s\tv\tlim\n0\t1\t3\n1\t2\t3\n";
+        let view = "apiVersion: ikam/v1\nkind: View\nspec:\n  source:\n    t:\n      from: file:t.tsv\n  \
+            mark: line\n  x: {field: s}\n  y: {field: v, title: inner face (%)}\n  layer:\n    \
+            limit:\n      mark: line\n      y: {field: lim}\n      label: crushing limit\n";
+        let mut l = live("legend", &[("t.tsv", tsv)]);
+        // The y title is the axis title; a second one is the legend's.
+        let titles = |svg: &str| count(svg, ">inner face (%)<");
+        let d = draw(&mut l, view, &[], None).unwrap();
+        assert_eq!(titles(&d.svg), 2, "{}", d.svg);
+        assert!(d.svg.contains(">crushing limit<") && !d.svg.contains(">main<"));
+        let named = view.replace("  mark: line\n  x:", "  label: strip\n  mark: line\n  x:");
+        let named = draw(&mut l, &named, &[], None).unwrap();
+        assert!(named.svg.contains(">strip<"), "{}", named.svg);
+        assert_eq!(titles(&named.svg), 1);
+        // Alone, the main layer has no legend, as before.
+        let alone = view.split("  layer:").next().unwrap().to_string();
+        assert_eq!(titles(&draw(&mut l, &alone, &[], None).unwrap().svg), 1);
     }
 
     #[test]

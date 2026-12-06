@@ -48,6 +48,10 @@
 //!   answers 404, as if the share did not exist.
 //! - E560 (off): `view-specs NAME` draws NAME's files of kind View at
 //!   `view?path=` (as `ikam live --view-specs` does).
+//! - E900 (off): `project-page NAME [PATH]` has the explorer show NAME as
+//!   its Project spec at PATH (default `project.yaml`) says: its runs as
+//!   a gallery with a page each at `/projects/NAME/runs/RUN`, and its
+//!   source (`explorer.rs`, `projectspec.rs`).
 //! - E569 (off): `render-tools NAME` serves the render tools on NAME's
 //!   `/api/tool/` (as `ikam live --render-tools`): writers draw and edit
 //!   Render chains in the project; readers list a chain's nodes.
@@ -201,7 +205,7 @@ use crate::http::{self, Request, Response};
 use crate::json::Json;
 use crate::live::{self, Live};
 use crate::tokens::{Bucket, Rate, Token};
-use crate::{dav, explorer, ui, viewspec};
+use crate::{dav, explorer, projectspec, ui, viewspec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
@@ -253,6 +257,10 @@ pub struct ProjectConfig {
     pub hand_edits: crate::render::HandEdits,
     /// E615 (`studio NAME`, off): the studio is served at `/studio`.
     pub studio: bool,
+    /// E900 (`project-page NAME [PATH]`, off): the explorer shows the
+    /// project as the Project spec at PATH in its tree says (default
+    /// `project.yaml`).
+    pub project_page: Option<String>,
     /// E585 (`conns NAME N`, off): connections the project's requests hold
     /// at once.
     pub conns: Option<usize>,
@@ -411,6 +419,7 @@ impl Config {
                         render_tools: false,
                         hand_edits: crate::render::HandEdits::Replace,
                         studio: false,
+                        project_page: None,
                         conns: None,
                         attribute: false,
                         edit_journal: false,
@@ -507,6 +516,17 @@ impl Config {
                 ["studio", name] => {
                     let i = project(&mut projects, name)?;
                     projects[i].studio = true;
+                }
+                ["project-page", name, rest @ ..] if rest.len() <= 1 => {
+                    let i = project(&mut projects, name)?;
+                    let path =
+                        live::norm(rest.first().copied().unwrap_or(projectspec::DEFAULT_PATH));
+                    if path.is_empty() || path.split('/').any(|p| p == "..") {
+                        return Err(bad(
+                            "project-page NAME [PATH], a path in the project's tree",
+                        ));
+                    }
+                    projects[i].project_page = Some(path);
                 }
                 ["render-hand-edits", name, mode] => {
                     let i = project(&mut projects, name)?;
@@ -701,6 +721,9 @@ pub struct Project {
     pub title: Option<String>,
     pub about: Option<String>,
     pub links: Vec<Link>,
+    /// E900: the Project spec's path in the tree, when the explorer shows
+    /// the project by it.
+    pub project_page: Option<String>,
     /// E416 (`share-rank`): the BM25 index of each recently ranked share's
     /// scope, by the share's encoding (which names its commit and scope),
     /// newest last. `None`: shares do not rank.
@@ -1088,6 +1111,7 @@ impl Host {
                     title: p.title,
                     about: p.about,
                     links: p.links,
+                    project_page: p.project_page,
                     ranked: p.share_rank.then(|| Mutex::new(VecDeque::new())),
                     conns: p.conns,
                 },
@@ -1296,10 +1320,21 @@ impl Host {
         match req.path.as_str() {
             "/" => explorer::index(&open),
             path => match path.strip_prefix("/projects/") {
-                Some(name) => match open.iter().find(|(p, _)| p.name == name) {
-                    Some((p, r)) => explorer::project(p, *r),
-                    None => Response::text(404, "no such project"),
-                },
+                Some(rest) => {
+                    // E900: `/projects/NAME/runs/RUN` is one run's page.
+                    let (name, run) = match rest.split_once("/runs/") {
+                        Some((n, r)) => (n, Some(http::decode(r, false))),
+                        None => (rest, None),
+                    };
+                    match (open.iter().find(|(p, _)| p.name == name), run) {
+                        (Some((p, r)), None) => explorer::project(p, *r),
+                        (Some((p, r)), Some(run)) if !run.is_empty() && !run.contains('/') => {
+                            explorer::run(p, *r, &run, &req)
+                        }
+                        (Some(_), Some(_)) => Response::text(404, "no such run"),
+                        (None, _) => Response::text(404, "no such project"),
+                    }
+                }
                 None => Response::text(404, "no such page"),
             },
         }
@@ -3673,7 +3708,11 @@ mod tests {
         assert!(!list.contains("/projects/b") && !list.contains("Beta demo"));
         let (st, page) = text(h.handle(req("GET", ex, ar, "/projects/a", b"")));
         assert_eq!(st, 200);
-        assert!(page.contains("<h2>project</h2>") && page.contains("<h2>demo</h2>"));
+        assert!(
+            page.contains("<h2>project <span class=count>1</span></h2>")
+                && page.contains("<h2>demo <span class=count>1</span></h2>"),
+            "{page}"
+        );
         assert!(page.contains("your role: read"));
         assert_eq!(h.handle(req("GET", ex, ar, "/projects/b", b"")).status, 404);
         assert_eq!(h.handle(req("GET", ex, OB, "/projects/a", b"")).status, 404);
@@ -3720,6 +3759,194 @@ mod tests {
         assert_eq!(h.body_limit("explorer.example", "/"), Some(0));
         assert_eq!(h.body_limit("c.example-host", "/dav/x"), Some(1024));
         done(dirs);
+    }
+
+    #[test]
+    fn a_project_page_shows_its_runs_and_where_each_came_from() {
+        // E900-E902 (off): `project-page a` reads a's project.yaml; its runs
+        // are cards, each run a page with its views and the spec it kept.
+        let (h, dirs) = host_with(
+            "projectpage",
+            "explorer explorer.example\nview-specs a\nproject-page a\n",
+        );
+        let ex = "explorer.example";
+        let ar = Some(("a-reader", "pw"));
+        let aw = Some(("a-writer", "pw"));
+        let text = |r: Response| (r.status, String::from_utf8_lossy(&r.body).into_owned());
+        let get = |who, path: &str| text(h.handle(req("GET", ex, who, path, b"")));
+        let page = "apiVersion: ikam/v1\nkind: Project\nspec:\n  title: Bends <lab>\n  \
+             about: Strips bent and let go.\n  runs:\n    from: runs\n    label: title\n    \
+             picture: Shape=views/shape.yaml\n    views: [Numbers=views/numbers.yaml]\n    \
+             table: data/summary.tsv\n    verdict: verdict\n    \
+             tones: [within=good, cracks=bad]\n    facts: [Stretch=stretch]\n    \
+             spec: spec.yaml\n    source: specs/{name}.yaml\n  source:\n    \
+             paths: [specs, project.yaml, missing]\n    mirror: https://example.org/repo\n";
+        let kept = |name: &str, steps: u32| {
+            format!(
+                "# kept\napiVersion: ikam/v1\nkind: Build\nmetadata:\n  name: {name}\n  \
+                 annotations:\n    made-from: specs/{name}.yaml\nspec:\n  title: \"Bend <{name}>\"\n  \
+                 steps: {steps}\n"
+            )
+        };
+        let now = |name: &str, steps: u32| {
+            format!(
+                "apiVersion: ikam/v1\nkind: Build\nmetadata:\n  name: {name}\nspec:\n  \
+                 steps: {steps}\n  title: Bend <{name}>\n"
+            )
+        };
+        let view = |run: &str, file: &str, replay: &str| {
+            format!(
+                "apiVersion: ikam/v1\nkind: View\nspec:\n  title: Shape\n  source:\n    s:\n      \
+                 from: file:runs/{run}/data/{file}\n  mark: line\n  x: {{field: x}}\n  \
+                 y: {{field: y}}\n{replay}"
+            )
+        };
+        let shape = b"step\tx\ty\n1\t0\t0\n2\t1\t1\n3\t2\t1\n";
+        let mut files: Vec<(String, Vec<u8>)> = vec![
+            ("project.yaml".into(), page.as_bytes().to_vec()),
+            ("specs/one.yaml".into(), now("one", 3).into_bytes()),
+            ("specs/two.yaml".into(), now("two", 4).into_bytes()),
+        ];
+        for (run, verdict) in [("one", "within both limits"), ("two", "outer face cracks")] {
+            let d = format!("runs/{run}");
+            let summary = format!("quantity\tvalue\nverdict\t{verdict}\nstretch\t1.2%\n");
+            files.push((format!("{d}/spec.yaml"), kept(run, 3).into_bytes()));
+            files.push((format!("{d}/data/summary.tsv"), summary.into_bytes()));
+            files.push((format!("{d}/data/shape.tsv"), shape.to_vec()));
+            let replay = "  replay: {field: step}\n";
+            files.push((
+                format!("{d}/views/shape.yaml"),
+                view(run, "shape.tsv", replay).into_bytes(),
+            ));
+            files.push((
+                format!("{d}/views/numbers.yaml"),
+                view(run, "shape.tsv", "").into_bytes(),
+            ));
+        }
+        let refs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        put_files(&h, "a", &refs);
+        // The list takes the page's title and counts the runs.
+        let (st, list) = get(ar, "/");
+        assert_eq!(st, 200);
+        assert!(
+            list.contains("Bends &lt;lab&gt;") && list.contains("2 runs"),
+            "{list}"
+        );
+        // The gallery: a card per run, its verdict toned, its spec's drift.
+        let (st, g) = get(ar, "/projects/a");
+        assert_eq!(st, 200);
+        assert!(
+            g.contains("<h2>Runs <span class=count>2</span></h2>"),
+            "{g}"
+        );
+        assert!(g.contains("href=\"/projects/a/runs/one\"") && g.contains("Bend &lt;one&gt;"));
+        assert!(g.contains("<span class=\"badge good\">within both limits</span>"));
+        assert!(g.contains("<span class=\"badge bad\">outer face cracks</span>"));
+        assert_eq!(g.matches("spec changed since").count(), 1);
+        assert!(g.contains("<dt>Stretch</dt><dd>1.2%</dd>"));
+        let pic = "/p/a/view?path=runs/one/views/shape.yaml&as=svg";
+        assert!(g.contains(&format!("src=\"{}\"", pic.replace('&', "&amp;"))));
+        assert!(g.contains("href=\"/p/a/?dir=specs\"") && !g.contains(">missing<"));
+        assert!(g.contains("href=\"https://example.org/repo\""));
+        let (st, svg) = get(ar, pic);
+        assert!(st == 200 && svg.contains("<svg"), "{st} {svg}");
+        // A run: its picture drawn with Play, the spec it kept, and the spec
+        // as it is now; a reader may view it, a writer edit it.
+        let (st, one) = get(ar, "/projects/a/runs/one");
+        assert_eq!(st, 200, "{one}");
+        assert!(one.contains("<h1>Bend &lt;one&gt;</h1>") && one.contains("<svg"));
+        assert!(
+            one.contains("id=play") && one.contains("const VIEW=\"runs/one/views/shape.yaml\"")
+        );
+        assert!(one.contains("The same spec as specs/one.yaml now."));
+        assert!(one.contains("<dt>made-from</dt><dd>specs/one.yaml</dd>"));
+        assert!(one.contains("View the spec") && !one.contains("Edit the spec"));
+        let (_, w) = get(aw, "/projects/a/runs/one");
+        assert!(w.contains("href=\"/p/a/edit?path=specs/one.yaml\""));
+        let (st, tab) = get(ar, "/projects/a/runs/one?tab=1");
+        assert_eq!(st, 200);
+        assert!(
+            tab.contains("<a class=\"btn on\" href=\"/projects/a/runs/one?tab=1\">Numbers</a>")
+        );
+        assert!(tab.contains("<svg") && !tab.contains("id=play"));
+        let (_, first) = get(ar, "/projects/a/runs/one?frame=0");
+        assert!(
+            first.contains("max=2 value=0") && first.contains("id=framelabel>step 1<"),
+            "{first}"
+        );
+        let (_, two) = get(ar, "/projects/a/runs/two");
+        assert!(two.contains("specs/two.yaml has changed since this run."));
+        assert!(two.contains("<li>steps: 3 → 4</li>"), "{two}");
+        for bad in [
+            "/projects/a/runs/nope",
+            "/projects/a/runs/",
+            "/projects/a/runs/one%2Fx",
+        ] {
+            assert_eq!(get(ar, bad).0, 404, "{bad}");
+        }
+        assert_eq!(get(OB, "/projects/a/runs/one").0, 404);
+        // No folder of runs yet: the gallery says so.
+        put_files(
+            &h,
+            "a",
+            &[(
+                "project.yaml",
+                page.replace("from: runs", "from: none").as_bytes(),
+            )],
+        );
+        let (_, empty) = get(ar, "/projects/a");
+        assert!(empty.contains("No runs yet") && empty.contains("<span class=count>0</span>"));
+        // A spec it cannot read is named on the page; its runs are gone.
+        put_files(
+            &h,
+            "a",
+            &[(
+                "project.yaml",
+                b"apiVersion: ikam/v1\nkind: Project\nspec:\n  colour: red\n",
+            )],
+        );
+        let (st, broken) = get(ar, "/projects/a");
+        assert_eq!(st, 200);
+        assert!(
+            broken.contains("<div class=notice>project.yaml: "),
+            "{broken}"
+        );
+        assert_eq!(get(ar, "/projects/a/runs/one").0, 404);
+        done(dirs);
+        // Views off: the runs show, the pictures say what turns them on.
+        let (h, dirs) = host_with(
+            "projectpage-off",
+            "explorer explorer.example\nproject-page a\n",
+        );
+        put_files(&h, "a", &refs);
+        let (_, g) = text(h.handle(req("GET", ex, ar, "/projects/a", b"")));
+        assert!(g.contains("view-specs a") && !g.contains("<img"), "{g}");
+        let (_, one) = text(h.handle(req("GET", ex, ar, "/projects/a/runs/one", b"")));
+        assert!(one.contains("view-specs a") && !one.contains("<svg"));
+        done(dirs);
+        // The config line: the default path, another, none outside the tree.
+        let owner = user("o", "pw");
+        let c =
+            |extra: &str| Config::parse(&format!("project a st\nuser a owner {owner}\n{extra}"));
+        assert_eq!(c("").unwrap().projects[0].project_page, None);
+        assert_eq!(
+            c("project-page a\n").unwrap().projects[0]
+                .project_page
+                .as_deref(),
+            Some("project.yaml")
+        );
+        assert_eq!(
+            c("project-page a /docs/page.yaml\n").unwrap().projects[0]
+                .project_page
+                .as_deref(),
+            Some("docs/page.yaml")
+        );
+        assert!(c("project-page a ../page.yaml\n").is_err());
+        assert!(c("project-page b\n").is_err());
+        assert!(c("project-page a x y\n").is_err());
     }
 
     #[test]
