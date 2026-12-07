@@ -74,6 +74,13 @@ pub const MCP_KEYS: &[Key] = &[
         doc: "what a render tool's draw does with an artifact's file changed since its last draw: replace it, keep it (refuse the call) or take the change into the chain (`--render-hand-edits MODE`)",
         since: "E583",
     },
+    Key {
+        name: "mcp.spec.patches",
+        ty: Ty::Bool,
+        default: "false",
+        doc: "serve spec_patch: edits to specs as JSON Patches, checked against the keys of the spec's kind and drawn before they are written (`--spec-patches`)",
+        since: "E911",
+    },
 ];
 
 /// What a spec sets.
@@ -89,6 +96,8 @@ pub struct McpSpec {
     pub render_tools: bool,
     /// E583: what a draw does with hand edits.
     pub hand_edits: crate::render::HandEdits,
+    /// E911: serve the spec_patch tool.
+    pub spec_patches: bool,
     /// The lock's id, hex.
     pub id: String,
 }
@@ -140,6 +149,7 @@ pub fn parse(path: &str, text: &str) -> Result<McpSpec, String> {
         rank_paths: on("mcp.rank.paths"),
         frames,
         render_tools: on("mcp.render.tools"),
+        spec_patches: on("mcp.spec.patches"),
         hand_edits: match entries.get("mcp.render.hand_edits") {
             Some(Value::Word(w)) => crate::render::HandEdits::parse(w).map_err(e)?,
             _ => crate::render::HandEdits::Replace,
@@ -212,6 +222,10 @@ mod tests {
         let absorb = parse("s.yaml", &spec("mcp.render.hand_edits: absorb")).unwrap();
         assert_eq!(absorb.hand_edits, crate::render::HandEdits::Absorb);
         assert!(parse("s.yaml", &spec("mcp.render.hand_edits: always")).is_err());
+        assert!(!empty.spec_patches && !render.spec_patches);
+        let patches = parse("s.yaml", &spec("mcp.spec.patches: true")).unwrap();
+        assert!(patches.spec_patches && !patches.render_tools);
+        assert!(parse("s.yaml", &spec("mcp.spec.patches: yes please")).is_err());
     }
 
     #[test]

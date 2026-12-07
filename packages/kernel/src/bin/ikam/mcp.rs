@@ -135,6 +135,7 @@ pub fn run(
     skills: Option<Option<String>>,
     frames: Option<bool>,
     render_tools: bool,
+    spec_patches: bool,
     hand_edits: crate::render::HandEdits,
     input: impl BufRead,
     mut output: impl Write,
@@ -142,6 +143,7 @@ pub fn run(
     let mut s = Session::open(store_dir, refname)?;
     s.skills = skills;
     s.live.render_tools = render_tools;
+    s.live.spec_patches = spec_patches;
     s.live.render_hand_edits = hand_edits;
     if let Some(sketch) = frames {
         write_frames(&mut s.live, sketch);
@@ -200,13 +202,22 @@ pub const READ_TOOLS: &[&str] = &[
 ];
 
 /// The tool list with its schemas, as `tools/list` gives it: with the
-/// render tools when the `Live` has them on (E569).
-pub fn tool_list_for(render: bool) -> Json {
+/// render tools when the `Live` has them on (E569), and `spec_patch` when
+/// spec patches are on (E911).
+pub fn tool_list_for(render: bool, patches: bool) -> Json {
     let mut t = tools();
     if render {
         t.extend(render_tools());
     }
+    if patches {
+        t.push(patch_tool());
+    }
     Json::Arr(t)
+}
+
+/// The tools a `Live` serves.
+pub fn tool_list(l: &Live) -> Json {
+    tool_list_for(l.render_tools, l.spec_patches)
 }
 
 /// `text` cut to `MAX_TEXT`, as a tool result is.
@@ -238,7 +249,7 @@ impl<L: DerefMut<Target = Live>> Session<L> {
         let result = match method {
             "initialize" => initialize(&params, self.skills.is_some()),
             "ping" => Json::Obj(Vec::new()),
-            "tools/list" => obj(vec![("tools", tool_list_for(self.live.render_tools))]),
+            "tools/list" => obj(vec![("tools", tool_list(&self.live))]),
             "tools/call" => self.tools_call(&params),
             _ => match self.skills_method(method, &params) {
                 Some(Ok(mut r)) => {
@@ -274,7 +285,7 @@ impl<L: DerefMut<Target = Live>> Session<L> {
                 Some(LIST_TTL_MS),
             ),
             "tools/list" => (
-                obj(vec![("tools", tool_list_for(self.live.render_tools))]),
+                obj(vec![("tools", tool_list(&self.live))]),
                 Some(LIST_TTL_MS),
             ),
             "tools/call" => (self.tools_call(params), None),
@@ -443,6 +454,19 @@ impl<L: DerefMut<Target = Live>> Session<L> {
                     flag(a, "overwrite"),
                 )?;
                 Ok(self.held(t))
+            }
+            "spec_patch" if !self.live.spec_patches => Err(
+                "spec patches are off here (--spec-patches, mcp.spec.patches, or spec-patches in a host's config)"
+                    .into(),
+            ),
+            "spec_patch" => {
+                let ask = crate::specpatch::Ask::from_json(None, a, &[])?;
+                let done = crate::specpatch::run(&mut self.live, &ask);
+                if done.status != 200 {
+                    return Err(done.summary());
+                }
+                let text = done.summary();
+                Ok(if done.committed.is_some() { text } else { self.held(text) })
             }
             _ => Err(format!("no tool {name}")),
         }
@@ -1876,6 +1900,82 @@ fn render_tools() -> Vec<Json> {
     ]
 }
 
+/// E911: `spec_patch`, whose patch is a list of operation objects.
+fn patch_tool() -> Json {
+    let prop = |t: &str, d: &str| obj(vec![("type", s(t)), ("description", s(d))]);
+    let props = vec![
+        (
+            "path".to_string(),
+            prop(
+                "string",
+                "path of the spec (a YAML file of kind View, Design, Output, Render, Project or Build) in the project",
+            ),
+        ),
+        (
+            "patch".to_string(),
+            obj(vec![
+                ("type", s("array")),
+                ("items", obj(vec![("type", s("object"))])),
+                (
+                    "description",
+                    s(
+                        "JSON Patch (RFC 6902) operations, applied in order, all or none: {op: add|remove|replace|move|copy|test, path, value, from}. Paths are JSON Pointers into the spec as its YAML lays it out: /spec/title, /spec/source/sales/file (the key source.sales.file), /spec/palette/0 (an item of a list), /spec/use, /metadata/name, /metadata/labels/KEY. An object value sets the keys under its path; remove takes every key under it.",
+                    ),
+                ),
+            ]),
+        ),
+        (
+            "text".to_string(),
+            prop(
+                "string",
+                "the whole spec in place of a patch (to make a new spec, or replace one that does not read)",
+            ),
+        ),
+        (
+            "expect".to_string(),
+            prop(
+                "string",
+                "the version you read (8 or more hex digits), or new; refused if the spec changed since",
+            ),
+        ),
+        (
+            "message".to_string(),
+            prop(
+                "string",
+                "commit the change at once with this message (otherwise it waits for commit)",
+            ),
+        ),
+        (
+            "dry_run".to_string(),
+            prop("boolean", "check and draw the change, and write nothing"),
+        ),
+        (
+            "graph".to_string(),
+            prop(
+                "string",
+                "for a Render spec: the chain graph to draw it into after the write (needs the render tools); a chain that does not draw writes nothing",
+            ),
+        ),
+    ];
+    obj(vec![
+        ("name", s("spec_patch")),
+        (
+            "description",
+            s(
+                "Edit a spec by JSON Patch: the change is checked against the keys the spec's kind may hold (an unknown key names the nearest known one), a View is drawn, a Design's tokens and a Render chain are read, and only then is the spec written as its next version, keeping its comments and layout where it can. Refused changes write nothing and come back as issues, each with its path and a code (bad-op, bad-path, missing, test-failed, unknown-key, wrong-type, parse, invalid, draw, render, stale, write) to fix and send again.",
+            ),
+        ),
+        (
+            "inputSchema",
+            obj(vec![
+                ("type", s("object")),
+                ("properties", Json::Obj(props)),
+                ("required", Json::Arr(vec![s("path")])),
+            ]),
+        ),
+    ])
+}
+
 fn tool(name: &str, description: &str, props: &[(&str, &str, &str)], required: &[&str]) -> Json {
     let props = props
         .iter()
@@ -2989,6 +3089,61 @@ mod tests {
         assert_eq!(
             call(&mut s, "rank", r#"{"query":"absent"}"#).unwrap(),
             "no file shares a word with the query"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// E911: `spec_patch` is listed and taken only when asked for, writes
+    /// a checked edit as the spec's next version, and answers a refused one
+    /// with each issue's code and path.
+    #[test]
+    fn spec_patches_are_checked_edits_when_turned_on() {
+        let (dir, mut s) = session("patch");
+        let view = "apiVersion: ikam/v1\nkind: View\nspec:\n  title: Curves\n  \
+            source.run.from: file:data/c.csv\n  mark: line\n  x.field: d\n  y.field: f\n";
+        call(
+            &mut s,
+            "write",
+            r#"{"path":"data/c.csv","content":"d,f\n0,0\n1,2\n2,3\n"}"#,
+        )
+        .unwrap();
+        call(
+            &mut s,
+            "write",
+            &format!(
+                r#"{{"path":"v.yaml","content":{}}}"#,
+                Json::Str(view.into()).encode()
+            ),
+        )
+        .unwrap();
+        let listed = |s: &Session| {
+            tool_list(&s.live)
+                .as_arr()
+                .iter()
+                .any(|t| t.get("name").and_then(Json::as_str) == Some("spec_patch"))
+        };
+        let edit =
+            r#"{"path":"v.yaml","patch":[{"op":"replace","path":"/spec/title","value":"Load"}]}"#;
+        assert!(!listed(&s));
+        assert!(
+            call(&mut s, "spec_patch", edit)
+                .unwrap_err()
+                .contains("off")
+        );
+        s.live.spec_patches = true;
+        assert!(listed(&s));
+        let done = call(&mut s, "spec_patch", edit).unwrap();
+        assert!(done.starts_with("v.yaml is now version "), "{done}");
+        assert!(done.contains("drawn: Load"), "{done}");
+        let refused = call(
+            &mut s,
+            "spec_patch",
+            r#"{"path":"v.yaml","patch":[{"op":"add","path":"/spec/mrak","value":"bar"}]}"#,
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("unknown-key /spec/mrak: mrak is not a View key; did you mean mark?"),
+            "{refused}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

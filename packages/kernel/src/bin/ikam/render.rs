@@ -983,7 +983,7 @@ spec:
         let e = call(&mut s, "render", &[("spec", "render/quarter.yaml"), G]).unwrap_err();
         assert!(e.contains("off"), "{e}");
         let listed = |s: &Session| {
-            crate::mcp::tool_list_for(s.live.render_tools)
+            crate::mcp::tool_list(&s.live)
                 .as_arr()
                 .iter()
                 .filter(|t| {
