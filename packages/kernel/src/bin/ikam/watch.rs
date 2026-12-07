@@ -60,9 +60,15 @@
 //!   alert in `IKAM_WATCH_TITLE`, `IKAM_WATCH_MESSAGE`, `IKAM_WATCH_CHECK`,
 //!   `IKAM_WATCH_STATE` and on stdin; this is how to reach ntfy, mail or a
 //!   desktop notification), `file` (appends a JSON line) and `http` (a POST
-//!   to a plain-http address). `detail: false` sends the check's name and
-//!   state only. A check's `notify` lists channels (default: all); `repeat`
-//!   resends while it fires. A failed delivery is tried again next tick.
+//!   to a plain-http address). What a channel says is data: `text.firing`,
+//!   `text.repeat` and `text.recovered` are each notice's line, `title.*`
+//!   the title of one notice and `title.many` of several, as templates with
+//!   `{watch}`, `{check}`, `{state}`, `{detail}`, `{since}`, `{at}` and
+//!   `{took}` (`{failing}` and `{recovered}` in `title.many`; `{{` and `}}`
+//!   for braces). `detail: false` leaves `{detail}` empty, and an empty
+//!   value drops the `: ` before it. A check's `notify` lists channels
+//!   (default: all); `repeat` resends while it fires. A failed delivery is
+//!   tried again next tick.
 //!
 //! The state is kept in memory first and written to the store after, so a
 //! store that stops taking writes delays the record, never the alert: the
@@ -265,7 +271,49 @@ const NOTIFY: &[Key] = &[
         "detail",
         Ty::Bool,
         "true",
-        "send the check's detail (false: name and state only)"
+        "send the check's detail (false: {detail} is left empty)"
+    ),
+    key!(
+        "text.firing",
+        Ty::Str,
+        "\"{check} failing since {since}: {detail}\"",
+        "a notice's line when its check starts failing"
+    ),
+    key!(
+        "text.repeat",
+        Ty::Str,
+        "\"{check} still failing since {since}: {detail}\"",
+        "a reminder's line while it fails"
+    ),
+    key!(
+        "text.recovered",
+        Ty::Str,
+        "\"{check} recovered after {took} (failing since {since}): {detail}\"",
+        "a notice's line when its check works again"
+    ),
+    key!(
+        "title.firing",
+        Ty::Str,
+        "\"{watch}: {check} failing\"",
+        "the title of one failing notice"
+    ),
+    key!(
+        "title.repeat",
+        Ty::Str,
+        "\"{watch}: {check} still failing\"",
+        "the title of one reminder"
+    ),
+    key!(
+        "title.recovered",
+        Ty::Str,
+        "\"{watch}: {check} recovered\"",
+        "the title of one recovery"
+    ),
+    key!(
+        "title.many",
+        Ty::Str,
+        "\"{watch}: {failing} failing, {recovered} recovered\"",
+        "the title of several notices sent as one"
     ),
 ];
 const JOB: &[Key] = &[
@@ -335,6 +383,93 @@ pub struct NotifySpec {
     pub name: String,
     pub channel: Channel,
     pub detail: bool,
+    /// What the channel says (E921): templates from the spec.
+    pub text: Wording,
+}
+
+/// A channel's templates, one per notice state and one per title.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wording {
+    pub firing: String,
+    pub repeat: String,
+    pub recovered: String,
+    pub title_firing: String,
+    pub title_repeat: String,
+    pub title_recovered: String,
+    pub title_many: String,
+}
+
+impl Wording {
+    /// The key table's defaults, for channels made in code.
+    #[cfg(test)]
+    pub fn defaults() -> Wording {
+        let d = |k: &str| {
+            let raw = NOTIFY.iter().find(|x| x.name == k).unwrap().default;
+            raw.trim_matches('"').to_string()
+        };
+        Wording {
+            firing: d("text.firing"),
+            repeat: d("text.repeat"),
+            recovered: d("text.recovered"),
+            title_firing: d("title.firing"),
+            title_repeat: d("title.repeat"),
+            title_recovered: d("title.recovered"),
+            title_many: d("title.many"),
+        }
+    }
+
+    fn line(&self, state: &str) -> &str {
+        match state {
+            "firing" => &self.firing,
+            "recovered" => &self.recovered,
+            _ => &self.repeat,
+        }
+    }
+
+    fn title(&self, state: &str) -> &str {
+        match state {
+            "firing" => &self.title_firing,
+            "recovered" => &self.title_recovered,
+            _ => &self.title_repeat,
+        }
+    }
+}
+
+const NOTICE_VARS: &[&str] = &["watch", "check", "state", "detail", "since", "at", "took"];
+const MANY_VARS: &[&str] = &["watch", "failing", "recovered"];
+
+/// Fill a template's `{name}`s from `vars` (`{{` and `}}` are braces). An
+/// empty value drops a `: ` just before it. Names not in `vars` are an error,
+/// so a spec's templates are checked when it is read.
+fn fill(t: &str, vars: &[(&str, String)]) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = t;
+    while let Some(i) = rest.find(['{', '}']) {
+        out.push_str(&rest[..i]);
+        let r = &rest[i..];
+        if r.starts_with("{{") || r.starts_with("}}") {
+            out.push_str(&r[..1]);
+            rest = &r[2..];
+            continue;
+        }
+        if r.starts_with('}') {
+            return Err(format!("a lone }} in {t:?}"));
+        }
+        let end = r.find('}').ok_or_else(|| format!("an open {{ in {t:?}"))?;
+        let name = &r[1..end];
+        let v = vars
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.as_str())
+            .ok_or_else(|| format!("{{{name}}} is not a value here (in {t:?})"))?;
+        if v.is_empty() && out.ends_with(": ") {
+            out.truncate(out.len() - 2);
+        }
+        out.push_str(v);
+        rest = &r[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out.trim_end().to_string())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -619,10 +754,33 @@ fn notify(
         _ => Channel::File(need(s("path"), &at("path"))?.into()),
     };
     let detail = !matches!(v.get(&at("detail")), Some(Value::Bool(false)));
+    let text = Wording {
+        firing: s("text.firing"),
+        repeat: s("text.repeat"),
+        recovered: s("text.recovered"),
+        title_firing: s("title.firing"),
+        title_repeat: s("title.repeat"),
+        title_recovered: s("title.recovered"),
+        title_many: s("title.many"),
+    };
+    let probe: Vec<(&str, String)> = NOTICE_VARS.iter().map(|k| (*k, "x".into())).collect();
+    for (k, t) in [
+        ("text.firing", &text.firing),
+        ("text.repeat", &text.repeat),
+        ("text.recovered", &text.recovered),
+        ("title.firing", &text.title_firing),
+        ("title.repeat", &text.title_repeat),
+        ("title.recovered", &text.title_recovered),
+    ] {
+        fill(t, &probe).map_err(|m| format!("{}: {m}", at(k)))?;
+    }
+    let probe: Vec<(&str, String)> = MANY_VARS.iter().map(|k| (*k, "x".into())).collect();
+    fill(&text.title_many, &probe).map_err(|m| format!("{}: {m}", at("title.many")))?;
     Ok(NotifySpec {
         name: n.into(),
         channel,
         detail,
+        text,
     })
 }
 
@@ -1128,6 +1286,8 @@ pub struct Notice {
     pub state: &'static str,
     pub detail: String,
     pub since: u64,
+    /// When the notice was made; for `recovered`, when the check came back.
+    pub at: u64,
     pub channels: Vec<String>,
 }
 
@@ -1138,6 +1298,7 @@ pub fn step(a: &mut Alert, c: &CheckSpec, s: &Sample, now: u64) -> Option<Notice
         state,
         detail: a.detail.clone(),
         since: a.since,
+        at: now,
         channels: c.notify.clone(),
     };
     a.detail = s.detail.clone();
@@ -1328,51 +1489,66 @@ fn evidence(a: &Alert, now: u64) -> Vec<u8> {
 
 // ---------------------------------------------------------------- delivery
 
-fn state_word(state: &str) -> &'static str {
-    match state {
-        "firing" => "failing",
-        "recovered" => "recovered",
-        _ => "still failing",
+/// How long from `from` to `to`, in whole minutes rounded up, or hours
+/// and minutes.
+fn took(from: u64, to: u64) -> String {
+    let m = to.saturating_sub(from).div_ceil(60);
+    match (m / 60, m % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
     }
 }
 
-/// One notice as a line: the detail and since when, or (with `detail:
-/// false`) the check's name and state only.
-fn notice_line(n: &Notice, detail: bool) -> String {
-    let since = crate::live::iso_date(UNIX_EPOCH + Duration::from_secs(n.since));
-    if detail {
-        format!("{} (since {since})", n.detail)
-    } else {
-        format!("{} {} since {since}", n.check, state_word(n.state))
-    }
+/// The values a notice's templates can name.
+fn notice_vars(spec: &WatchSpec, n: &Notice, detail: bool) -> Vec<(&'static str, String)> {
+    let date = |t: u64| crate::live::iso_date(UNIX_EPOCH + Duration::from_secs(t));
+    vec![
+        ("watch", spec.name.clone()),
+        ("check", n.check.clone()),
+        ("state", n.state.to_string()),
+        (
+            "detail",
+            if detail {
+                n.detail.clone()
+            } else {
+                String::new()
+            },
+        ),
+        ("since", date(n.since)),
+        ("at", date(n.at)),
+        ("took", took(n.since, n.at)),
+    ]
+}
+
+/// One notice as a line, from the channel's template for its state.
+fn notice_line(spec: &WatchSpec, n: &Notice, ch: &NotifySpec) -> String {
+    let vars = notice_vars(spec, n, ch.detail);
+    // Templates are checked when the spec is read; a failure here is a
+    // channel made in code with a bad one, so say what it was.
+    fill(ch.text.line(n.state), &vars).unwrap_or_else(|e| format!("{} {}: {e}", n.check, n.state))
 }
 
 /// The title and message for what one tick has for one channel. Several
 /// notices go as one message (an outage that fails five checks at once is
-/// one push, not five; E784).
-fn summary(spec: &WatchSpec, ns: &[Notice], detail: bool) -> (String, String) {
-    if let [n] = ns {
-        let title = format!("{}: {} {}", spec.name, n.check, state_word(n.state));
-        return (title, notice_line(n, detail));
-    }
-    let failing = ns.iter().filter(|n| n.state != "recovered").count();
-    let title = match (failing, ns.len() - failing) {
-        (f, 0) => format!("{}: {f} checks failing", spec.name),
-        (0, r) => format!("{}: {r} checks recovered", spec.name),
-        (f, r) => format!("{}: {f} checks failing, {r} recovered", spec.name),
+/// one push, not five; E784): the `title.many` template and one line each.
+fn summary(spec: &WatchSpec, ns: &[Notice], ch: &NotifySpec) -> (String, String) {
+    let lines: Vec<String> = ns.iter().map(|n| notice_line(spec, n, ch)).collect();
+    let title = if let [n] = ns {
+        fill(ch.text.title(n.state), &notice_vars(spec, n, ch.detail))
+    } else {
+        let failing = ns.iter().filter(|n| n.state != "recovered").count();
+        let vars = [
+            ("watch", spec.name.clone()),
+            ("failing", failing.to_string()),
+            ("recovered", (ns.len() - failing).to_string()),
+        ];
+        fill(&ch.text.title_many, &vars)
     };
-    let lines: Vec<String> = ns
-        .iter()
-        .map(|n| {
-            let line = notice_line(n, detail);
-            if detail {
-                format!("{} {}: {line}", n.check, state_word(n.state))
-            } else {
-                line
-            }
-        })
-        .collect();
-    (title, lines.join("\n"))
+    (
+        title.unwrap_or_else(|e| format!("{}: {e}", spec.name)),
+        lines.join("\n"),
+    )
 }
 
 fn deliver(spec: &WatchSpec, ns: &[Notice], ch: &NotifySpec) -> Result<(), String> {
@@ -1388,7 +1564,7 @@ fn deliver(spec: &WatchSpec, ns: &[Notice], ch: &NotifySpec) -> Result<(), Strin
                     quote(&n.check),
                     quote(n.state),
                     n.since,
-                    quote(&notice_line(n, ch.detail))
+                    quote(&notice_line(spec, n, ch))
                 ));
             }
             std::fs::OpenOptions::new()
@@ -1399,7 +1575,7 @@ fn deliver(spec: &WatchSpec, ns: &[Notice], ch: &NotifySpec) -> Result<(), Strin
                 .map_err(|e| format!("{}: {e}", p.display()))
         }
         Channel::Command(run) => {
-            let (title, message) = summary(spec, ns, ch.detail);
+            let (title, message) = summary(spec, ns, ch);
             let checks: Vec<&str> = ns.iter().map(|n| n.check.as_str()).collect();
             let state = if ns.iter().any(|n| n.state != "recovered") {
                 "firing"
@@ -1420,7 +1596,7 @@ fn deliver(spec: &WatchSpec, ns: &[Notice], ch: &NotifySpec) -> Result<(), Strin
             }
         }
         Channel::Http(url, auth) => {
-            let (title, message) = summary(spec, ns, ch.detail);
+            let (title, message) = summary(spec, ns, ch);
             let a = auth_header(auth.as_deref())?;
             match http_request(
                 "POST",
@@ -1640,6 +1816,7 @@ impl<S: Store> Watcher<S> {
                     state: "recovered",
                     detail: e,
                     since: now,
+                    at: now,
                     channels: all,
                 };
                 self.queue(n);
@@ -1653,6 +1830,7 @@ impl<S: Store> Watcher<S> {
                         state: "firing",
                         detail,
                         since: now,
+                        at: now,
                         channels: all,
                     });
                 }
@@ -2100,8 +2278,80 @@ mod tests {
         assert_eq!(step(&mut a, &c, &bad, 100), None);
         assert_eq!(step(&mut a, &c, &bad, 340).unwrap().state, "repeat");
         let r = step(&mut a, &c, &ok, 400).unwrap();
-        assert_eq!((r.state, r.since), ("recovered", 30));
+        assert_eq!((r.state, r.since, r.at), ("recovered", 30, 400));
         assert_eq!((a.place.as_str(), a.since), ("ok", 400));
+        assert_eq!(took(0, 59), "1 min");
+        assert_eq!(took(0, 3600), "1 h");
+        assert_eq!(took(0, 7500), "2 h 5 min");
+    }
+
+    #[test]
+    fn a_channel_says_what_its_spec_says() {
+        let w = parse(
+            "w.yaml",
+            &spec_text(
+                "  watch:\n    check:\n      reads:\n        kind: pid\n        path: p\n    notify:\n      plain:\n        kind: file\n        path: a.jsonl\n      short:\n        kind: file\n        path: b.jsonl\n        detail: false\n      own:\n        kind: file\n        path: c.jsonl\n        text:\n          recovered: \"{{ok}} {check} back, down {took}\"\n        title:\n          many: \"{failing} bad, {recovered} good\"\n",
+            ),
+        )
+        .unwrap();
+        let ch = |name: &str| w.notify.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(
+            ch("plain").text,
+            Wording::defaults(),
+            "unset keys take the defaults"
+        );
+        let fire = Notice {
+            check: "reads".into(),
+            state: "firing",
+            detail: "http 500".into(),
+            since: 0,
+            at: 0,
+            channels: vec![],
+        };
+        let back = Notice {
+            state: "recovered",
+            detail: "http 200".into(),
+            at: 370,
+            ..fire.clone()
+        };
+        let t0 = crate::live::iso_date(UNIX_EPOCH);
+        assert_eq!(
+            notice_line(&w, &fire, ch("plain")),
+            format!("reads failing since {t0}: http 500")
+        );
+        assert_eq!(
+            notice_line(&w, &back, ch("plain")),
+            format!("reads recovered after 7 min (failing since {t0}): http 200")
+        );
+        // `detail: false` leaves {detail} empty, and its `: ` goes with it.
+        assert_eq!(
+            notice_line(&w, &fire, ch("short")),
+            format!("reads failing since {t0}")
+        );
+        assert_eq!(
+            summary(&w, std::slice::from_ref(&back), ch("short")).0,
+            "t: reads recovered"
+        );
+        // A spec's own wording, braces escaped; unset keys keep the defaults.
+        assert_eq!(
+            notice_line(&w, &back, ch("own")),
+            "{ok} reads back, down 7 min"
+        );
+        let (title, message) = summary(&w, &[fire.clone(), back.clone()], ch("own"));
+        assert_eq!(title, "1 bad, 1 good");
+        assert_eq!(message.lines().count(), 2);
+        assert_eq!(
+            summary(&w, &[fire, back], ch("plain")).0,
+            "t: 1 failing, 1 recovered"
+        );
+        // A name a template can't fill, or an open brace, is refused on read.
+        for bad in ["{chek} failing", "{check failing", "{failing} failing"] {
+            let text = spec_text(&format!(
+                "  watch:\n    check:\n      reads:\n        kind: pid\n        path: p\n    notify:\n      out:\n        kind: file\n        path: a.jsonl\n        text:\n          firing: \"{bad}\"\n"
+            ));
+            let e = parse("w.yaml", &text).unwrap_err();
+            assert!(e.contains("watch.notify.out.text.firing"), "{e}");
+        }
     }
 
     #[test]
@@ -2443,6 +2693,7 @@ mod tests {
                 name: "push".into(),
                 channel: Channel::Command(vec!["/bin/sh".into(), "-c".into(), script]),
                 detail: true,
+                text: Wording::defaults(),
             }],
         };
         let mut w = Watcher::open(spec, Repo::new(MemStore::default())).unwrap();
@@ -2454,6 +2705,7 @@ mod tests {
                 state,
                 detail,
                 since: 0,
+                at: 0,
                 channels,
             });
         }
@@ -2462,14 +2714,16 @@ mod tests {
         let mut lines = got.lines();
         assert_eq!(
             lines.next(),
-            Some("w: 2 checks failing|reads,writes|firing")
+            Some("w: 2 failing, 0 recovered|reads,writes|firing")
         );
-        assert!(lines.next().unwrap().starts_with("reads failing: http 500"));
-        assert!(
-            lines
-                .next()
-                .unwrap()
-                .starts_with("writes failing: http 500")
+        let t0 = crate::live::iso_date(UNIX_EPOCH);
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("reads failing since {t0}: http 500: Operation not permitted")
+        );
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("writes failing since {t0}: http 500: Operation not permitted")
         );
     }
 
