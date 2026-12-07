@@ -1,0 +1,45 @@
+# Best-practices review of each push and pull request, beside the privacy scan.
+# Rules: .github/review/rules.yaml (data); engine: .github/review/check.py.
+# Warnings show inline on the pull request's diff and in the job summary and
+# never fail the job; a rule at level "error" does.
+name: review
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  best-practices:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install PyYAML (pinned by hash)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/review"
+          "$RUNNER_TEMP/review/bin/pip" install --quiet --require-hashes --only-binary=:all: -r .github/review/requirements.txt
+      - name: Test the check itself
+        run: |
+          "$RUNNER_TEMP/review/bin/python" -m unittest discover -s .github/review
+      - name: Review what this push or pull request adds
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            base=$(git merge-base "$PR_BASE" "$PR_HEAD"); head=$PR_HEAD
+          elif [ -z "$BEFORE" ] || [ "$BEFORE" = 0000000000000000000000000000000000000000 ]; then
+            base=$(git merge-base "$AFTER" origin/main 2>/dev/null || true); head=$AFTER
+          elif git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            base=$BEFORE; head=$AFTER
+          else
+            base=  # a force push from a commit no longer here
+          fi
+          if [ -n "$base" ] && [ "$base" != "$head" ]; then
+            "$RUNNER_TEMP/review/bin/python" .github/review/check.py --range "$base..$head"
+          fi

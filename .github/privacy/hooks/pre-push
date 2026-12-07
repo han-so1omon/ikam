@@ -10,4 +10,6 @@ while read -r _ local_sha _ remote_sha; do
     base=$remote_sha
   fi
   python3 "$top/.github/privacy/scan.py" --range "$base..$local_sha" || exit 1
+  # Best-practices review: warnings are printed, only an "error" rule stops the push.
+  python3 "$top/.github/review/check.py" --range "$base..$local_sha" || exit 1
 done

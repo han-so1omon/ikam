@@ -1,0 +1,243 @@
+# Best-practices review rules, read by check.py next to this file (E931).
+#
+# Each rule: id, kind (how it is checked; the kinds are in check.py), level,
+# message, sources (the guidance it comes from), and the kind's settings.
+#   level: warn   reported in the review (inline on the pull request's diff and
+#                 in the job summary); never fails the check. The default.
+#          error  fails the check. Kept for findings that are almost always a
+#                 real bug: a spec that does not load the way it reads, or a
+#                 workflow an outsider could take over.
+#   enabled: false   switches a rule off without deleting it.
+#   paths / exclude: globs (fnmatch: * also crosses folders).
+# Line rules look only at added lines when reviewing a change, so older code
+# never holds one up. To accept a finding on purpose, put
+# "review-ok: <rule-id>" in a comment on that line or the line above it.
+
+version: 1
+settings:
+  suppress: 'review-ok:\s*(?P<ids>[\w-]+(?:\s*,\s*[\w-]+)*)'
+
+rules:
+  # --- Rust ---------------------------------------------------------------
+  - id: rust-unwrap
+    kind: line
+    level: warn
+    message: 'unwrap() in library code panics with no reason given; return a Result, or use expect("why this cannot fail")'
+    pattern: '\.unwrap\(\)'
+    paths: ['packages/*/src/*.rs']
+    exclude: ['*/src/bin/*', '*/src/main.rs', '*/tests.rs', '*/tests/*']
+    test_marker: '#\[(cfg\(test\)|test)\]'
+    skip_comments: true
+    sources:
+      - https://www.lurklurk.org/effective-rust/panic.html
+      - https://microsoft.github.io/rust-guidelines/guidelines/correctness/
+      - https://doc.rust-lang.org/stable/clippy/
+
+  - id: rust-leftover-debug
+    kind: line
+    level: warn
+    message: 'dbg!() is a debugging aid; remove it before merging'
+    pattern: '\bdbg!\s*\('
+    paths: ['packages/*.rs']
+    skip_comments: true
+    sources:
+      - https://doc.rust-lang.org/stable/clippy/
+
+  - id: rust-todo
+    kind: line
+    level: warn
+    message: 'todo!() or unimplemented!() panics when reached; finish it or return an error that says what is missing'
+    pattern: '\b(todo|unimplemented)!\s*\('
+    paths: ['packages/*.rs']
+    test_marker: '#\[(cfg\(test\)|test)\]'
+    skip_comments: true
+    sources:
+      - https://doc.rust-lang.org/stable/clippy/
+      - https://microsoft.github.io/rust-guidelines/guidelines/correctness/
+
+  - id: rust-unsafe-without-safety
+    kind: line
+    level: warn
+    message: 'an unsafe block needs a // SAFETY: comment saying why it is sound'
+    pattern: '\bunsafe\s*\{'
+    unless: 'SAFETY:'
+    unless_above: {pattern: 'SAFETY:', lines: 3}
+    paths: ['packages/*.rs']
+    skip_comments: true
+    sources:
+      - https://std-dev-guide.rust-lang.org/policy/safety-comments.html
+      - https://microsoft.github.io/rust-guidelines/guidelines/correctness/
+
+  - id: rust-allow-without-reason
+    kind: line
+    level: warn
+    message: 'a lint silenced without a reason; prefer #[expect(lint, reason = "...")], which also warns once it is no longer needed'
+    pattern: '#!?\[allow\('
+    unless: 'reason\s*='
+    paths: ['packages/*.rs']
+    sources:
+      - https://doc.rust-lang.org/reference/attributes/diagnostics.html
+      - https://doc.rust-lang.org/stable/clippy/
+
+  # --- Cargo --------------------------------------------------------------
+  - id: cargo-git-dependency-unpinned
+    kind: line
+    level: warn
+    message: 'a git dependency with no rev or tag follows a moving branch; pin it with rev = "<commit>" or a tag'
+    pattern: '\bgit\s*=\s*"'
+    unless: '\b(rev|tag)\s*='
+    paths: ['*Cargo.toml']
+    skip_comments: true
+    sources:
+      - https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html
+
+  - id: cargo-wildcard-version
+    kind: line
+    level: warn
+    message: 'a bare "*" version accepts any release, breaking ones included (crates.io refuses it)'
+    pattern: '(^|[\s{,])(version\s*=\s*)?"\*"'
+    paths: ['*Cargo.toml']
+    skip_comments: true
+    sources:
+      - https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html
+
+  # --- YAML specs ---------------------------------------------------------
+  - id: yaml-parse
+    kind: yaml
+    check: parse
+    level: error
+    message: 'this YAML does not parse'
+    paths: ['*.yaml', '*.yml']
+    sources:
+      - https://yamllint.readthedocs.io/en/latest/rules.html
+
+  - id: yaml-duplicate-key
+    kind: yaml
+    check: duplicate-keys
+    level: error
+    message: 'a key appears twice in one mapping; loaders keep only one of the values'
+    paths: ['*.yaml', '*.yml']
+    sources:
+      - https://yamllint.readthedocs.io/en/latest/rules.html
+
+  - id: yaml-truthy
+    kind: yaml
+    check: truthy
+    level: warn
+    message: 'an unquoted yes/no/on/off is a boolean to YAML 1.1 loaders and a string to YAML 1.2 ones; write true/false, or quote it'
+    allowed: ['true', 'false']
+    check_keys: false   # a workflow's "on:" key is how GitHub spells it
+    paths: ['*.yaml', '*.yml']
+    sources:
+      - https://yamllint.readthedocs.io/en/latest/rules.html
+
+  # --- GitHub Actions -----------------------------------------------------
+  - id: actions-untrusted-in-run
+    kind: workflow
+    check: untrusted-in-run
+    level: error
+    message: 'text an outsider controls is pasted into a run script, where it can run as commands; pass it through env and quote the variable'
+    contexts: 'github\.(event\.(issue|pull_request|comment|review|review_comment|discussion|pages|commits|head_commit|workflow_run)|head_ref)\b'
+    paths: ['.github/workflows/*']
+    sources:
+      - https://docs.github.com/en/actions/reference/security/secure-use
+      - https://docs.zizmor.sh/audits/
+
+  - id: actions-pr-target-checkout
+    kind: workflow
+    check: pr-target-checkout
+    level: error
+    message: 'a privileged trigger checks out the pull request''s own code, which then runs with the repository''s token and secrets'
+    triggers: [pull_request_target, workflow_run]
+    action: 'actions/checkout@'
+    head_ref: 'head|merge|github\.event\.(pull_request|workflow_run)'
+    paths: ['.github/workflows/*']
+    sources:
+      - https://docs.github.com/en/actions/reference/security/secure-use
+      - https://docs.zizmor.sh/audits/
+
+  - id: actions-unpinned
+    kind: line
+    level: warn
+    message: 'an action used by tag can change under you; pin it to a full commit SHA with the tag in a comment'
+    pattern: '^\s*(-\s*)?uses:\s*(?!\./|docker://)[^\s@#]+@(?![0-9a-f]{40}\b)'
+    paths: ['.github/workflows/*']
+    sources:
+      - https://docs.github.com/en/actions/reference/security/secure-use
+      - https://wellarchitected.github.com/library/application-security/recommendations/actions-security/
+
+  - id: actions-permissions
+    kind: workflow
+    check: permissions
+    level: warn
+    message: 'no permissions block, so the job''s token gets the repository''s default; declare the least it needs (contents read)'
+    paths: ['.github/workflows/*']
+    sources:
+      - https://docs.github.com/en/actions/reference/security/secure-use
+      - https://docs.zizmor.sh/audits/
+
+  - id: actions-checkout-credentials
+    kind: workflow
+    check: checkout-credentials
+    level: warn
+    message: 'checkout leaves the token in .git/config for every later step; set persist-credentials false unless a step pushes'
+    action: 'actions/checkout@'
+    paths: ['.github/workflows/*']
+    sources:
+      - https://docs.zizmor.sh/audits/
+
+  # --- The change as a whole (code review practice) -----------------------
+  - id: review-change-size
+    kind: change-size
+    level: warn
+    message: 'a large change is hard to review well; split it where it splits cleanly'
+    max_lines: 1000
+    exclude: ['docs/experiments/log.md', 'docs/experiments/registry.tsv', '*Cargo.lock', '*/fixtures/*', 'tests/fixtures/*', '*.json', '*.jsonl', '*.csv']
+    sources:
+      - https://google.github.io/eng-practices/review/developer/small-cls.html
+
+  - id: review-tests-with-code
+    kind: tests-with-code
+    level: warn
+    message: 'new code with no tests added or changed; add tests that would fail if it broke'
+    min_lines: 40
+    paths: ['packages/*/src/*.rs']
+    tests: ['packages/*/tests/*', '*/test_*.py', '*_test.py']
+    test_marker: '#\[(cfg\(test\)|test)\]'
+    sources:
+      - https://google.github.io/eng-practices/review/developer/small-cls.html
+      - https://google.github.io/eng-practices/review/reviewer/looking-for.html
+
+  - id: review-commit-subject
+    kind: commit-subject
+    level: warn
+    message: 'a commit subject over 72 characters is cut short by git tools and GitHub'
+    max_length: 72
+    sources:
+      - https://cbea.ms/git-commit/
+
+  - id: review-large-file
+    kind: file-size
+    level: warn
+    message: 'a large file stays in the history of every clone; keep large data out of git or say why it belongs'
+    max_bytes: 5000000
+    sources:
+      - https://docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github
+
+  # --- This repository's experiments format -------------------------------
+  - id: experiments-entry
+    kind: experiments
+    level: warn
+    message: 'an experiment entry is missing part of the format in docs/experiments/README.md'
+    log: docs/experiments/log.md
+    registry: docs/experiments/registry.tsv
+    heading: '^### (?P<id>E\d+)\b'
+    fields:
+      - [Branch / parent]
+      - [Hypothesis, Question]
+      - [Verdict]
+    require_row: true
+    columns: 9
+    verdicts: [kept, discarded, inconclusive, measured, planned, reference, partial, refuted, not-applicable, dropped]
+    sources:
+      - docs/experiments/README.md
