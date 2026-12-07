@@ -52,6 +52,11 @@
 //!   its Project spec at PATH (default `project.yaml`) says: its runs as
 //!   a gallery with a page each at `/projects/NAME/runs/RUN`, and its
 //!   source (`explorer.rs`, `projectspec.rs`).
+//! - E914 (off): `runner NAME RUNNER DIR [timeout=SECS] [scratch=DIR]
+//!   ARGV...` gives NAME a runner: when NAME's Project spec says
+//!   `runs.rerun: RUNNER`, a run whose spec is edited is made again by
+//!   running ARGV in DIR, and the new run is committed over the old one
+//!   (`rerun.rs`). Only this config says what runs; the tree only picks.
 //! - E569 (off): `render-tools NAME` serves the render tools on NAME's
 //!   `/api/tool/` (as `ikam live --render-tools`): writers draw and edit
 //!   Render chains in the project; readers list a chain's nodes.
@@ -269,6 +274,9 @@ pub struct ProjectConfig {
     /// project as the Project spec at PATH in its tree says (default
     /// `project.yaml`).
     pub project_page: Option<String>,
+    /// E914 (`runner NAME RUNNER DIR [OPTIONS] ARGV...`, none): the
+    /// runners a Project spec's `runs.rerun` may name.
+    pub runners: Vec<crate::rerun::Runner>,
     /// E585 (`conns NAME N`, off): connections the project's requests hold
     /// at once.
     pub conns: Option<usize>,
@@ -429,6 +437,7 @@ impl Config {
                         hand_edits: crate::render::HandEdits::Replace,
                         studio: false,
                         project_page: None,
+                        runners: Vec::new(),
                         conns: None,
                         attribute: false,
                         edit_journal: false,
@@ -540,6 +549,14 @@ impl Config {
                         ));
                     }
                     projects[i].project_page = Some(path);
+                }
+                ["runner", name, rest @ ..] => {
+                    let i = project(&mut projects, name)?;
+                    let r = crate::rerun::Runner::parse(rest).map_err(|e| bad(&e))?;
+                    if projects[i].runners.iter().any(|x| x.name == r.name) {
+                        return Err(bad(&format!("{name} has a runner {} already", r.name)));
+                    }
+                    projects[i].runners.push(r);
                 }
                 ["render-hand-edits", name, mode] => {
                     let i = project(&mut projects, name)?;
@@ -737,6 +754,9 @@ pub struct Project {
     /// E900: the Project spec's path in the tree, when the explorer shows
     /// the project by it.
     pub project_page: Option<String>,
+    /// E914: the project's runners and the runs they are making; none
+    /// without a `runner` line.
+    pub reruns: Option<Arc<crate::rerun::Reruns>>,
     /// E416 (`share-rank`): the BM25 index of each recently ranked share's
     /// scope, by the share's encoding (which names its commit and scope),
     /// newest last. `None`: shares do not rank.
@@ -1126,6 +1146,8 @@ impl Host {
                     about: p.about,
                     links: p.links,
                     project_page: p.project_page,
+                    reruns: (!p.runners.is_empty())
+                        .then(|| Arc::new(crate::rerun::Reruns::new(p.runners))),
                     ranked: p.share_rank.then(|| Mutex::new(VecDeque::new())),
                     conns: p.conns,
                 },
@@ -1204,6 +1226,19 @@ impl Host {
             }
         }
         failed
+    }
+
+    /// E914: one look at each project that reruns its runs (a project
+    /// with a runner and a Project spec); `stop`: stop the jobs running.
+    pub fn rerun_round(&self, stop: bool) {
+        for p in self.projects.values() {
+            let Some(r) = &p.reruns else { continue };
+            if stop {
+                r.stop();
+            } else if let Some(page) = &p.project_page {
+                r.round(&p.name, &p.live, page);
+            }
+        }
     }
 
     /// The project a Host header names.
@@ -3034,6 +3069,7 @@ pub fn host_cmd(args: &[String]) -> Result<(), String> {
                     w.tick(&host, Instant::now());
                 }
                 let stopping = auth::stopping();
+                host.rerun_round(stopping);
                 let failed = host.commit_round(stopping);
                 if stopping {
                     say!("{} stopped ({})", live::stamp(), auth::stop_signal());
@@ -4251,6 +4287,186 @@ mod tests {
         assert!(c("project-page a ../page.yaml\n").is_err());
         assert!(c("project-page b\n").is_err());
         assert!(c("project-page a x y\n").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edited_spec_makes_its_run_again() {
+        // E914 (off): `runs.rerun: make` in a's Project spec and a `runner a
+        // make ...` line: a run whose spec is edited is made again by the
+        // runner and committed over the old run; a new spec gets a run; a
+        // failure is marked and not tried again until the spec changes.
+        let work = dir("rerun-runner");
+        std::fs::create_dir_all(&work).unwrap();
+        let script = "spec=\"$1\"; out=\"$2\"; name=\"$3\"\n\
+            if grep -q 'fail: true' \"$spec\"; then echo \"$spec: the bend would not settle\" >&2; \
+            for i in 1 2 3 4 5 6; do echo \"   $i: a frame\" >&2; done; echo 'note: frames left out' >&2; exit 3; fi\n\
+            mkdir -p \"$out/runs/$name/data\"\n\
+            cp \"$spec\" \"$out/runs/$name/spec.yaml\"\n\
+            steps=$(sed -n 's/^ *steps: *//p' \"$spec\")\n\
+            printf 'quantity\\tvalue\\nverdict\\twithin\\nsteps\\t%s\\npath\\t%s\\n' \"$steps\" \"$IKAM_PATH\" > \"$out/runs/$name/data/summary.tsv\"\n";
+        std::fs::write(work.join("make.sh"), script).unwrap();
+        let (h, dirs) = host_with(
+            "rerun",
+            &format!(
+                "explorer explorer.example\nproject-page a\nrunner a make {} timeout=30 sh make.sh {{spec}} {{out}} {{name}}\n",
+                work.display()
+            ),
+        );
+        let ex = "explorer.example";
+        let ar = Some(("a-reader", "pw"));
+        let page = |rerun: &str| {
+            format!(
+                "apiVersion: ikam/v1\nkind: Project\nspec:\n  runs:\n    from: runs\n    \
+                 table: data/summary.tsv\n    verdict: verdict\n    facts: [Steps=steps]\n    \
+                 spec: spec.yaml\n    source: specs/{{name}}.yaml\n    rerun: {rerun}\n"
+            )
+        };
+        let spec = |steps: u32, extra: &str| {
+            format!("apiVersion: ikam/v1\nkind: Build\nspec:\n  steps: {steps}\n{extra}")
+        };
+        put_files(
+            &h,
+            "a",
+            &[
+                ("project.yaml", page("make").as_bytes()),
+                ("specs/one.yaml", spec(3, "").as_bytes()),
+                ("runs/one/spec.yaml", spec(3, "").as_bytes()),
+                (
+                    "runs/one/data/summary.tsv",
+                    b"quantity\tvalue\nverdict\twithin\nsteps\t3\n",
+                ),
+            ],
+        );
+        let reruns = h.projects["a"].reruns.clone().unwrap();
+        let settle = |name: &str| {
+            for _ in 0..300 {
+                h.rerun_round(false);
+                match reruns.job(name).map(|j| j.state) {
+                    Some(crate::rerun::State::Queued | crate::rerun::State::Running) | None => {
+                        std::thread::sleep(Duration::from_millis(50))
+                    }
+                    Some(s) => return s,
+                }
+            }
+            panic!("{name} was not made");
+        };
+        let read = |path: &str| {
+            let mut l = h.projects["a"].live.lock().unwrap();
+            let id = match l.stat(path).unwrap() {
+                Some((_, id)) => id,
+                None => return None,
+            };
+            Some(String::from_utf8(l.read(&id).unwrap().to_vec()).unwrap())
+        };
+        let gallery = || {
+            let r = h.handle(req("GET", ex, ar, "/projects/a", b""));
+            String::from_utf8_lossy(&r.body).into_owned()
+        };
+        // Nothing changed: nothing is made.
+        h.rerun_round(false);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(reruns.jobs().is_empty());
+        // An edit: the run is made again from it, in a commit of its own.
+        put_files(&h, "a", &[("specs/one.yaml", spec(5, "").as_bytes())]);
+        assert!(matches!(settle("one"), crate::rerun::State::Done(Some(_))));
+        assert_eq!(read("runs/one/spec.yaml").unwrap(), spec(5, ""));
+        let summary = read("runs/one/data/summary.tsv").unwrap();
+        assert!(
+            summary.contains("steps\t5\npath\tspecs/one.yaml"),
+            "{summary}"
+        );
+        let log = h.projects["a"].live.lock().unwrap().history(1).unwrap();
+        assert_eq!(log[0].1, "rerun one (from specs/one.yaml)");
+        let g = gallery();
+        assert!(
+            !g.contains("spec changed since") && g.contains("<dd>5</dd>"),
+            "{g}"
+        );
+        // Made once per version: another look makes nothing new.
+        h.rerun_round(false);
+        assert!(matches!(
+            reruns.job("one").unwrap().state,
+            crate::rerun::State::Done(_)
+        ));
+        // A new spec gets a run.
+        put_files(&h, "a", &[("specs/two.yaml", spec(7, "").as_bytes())]);
+        assert!(matches!(settle("two"), crate::rerun::State::Done(Some(_))));
+        assert!(
+            read("runs/two/data/summary.tsv")
+                .unwrap()
+                .contains("steps\t7")
+        );
+        // A failure is marked with what the runner said, and kept.
+        put_files(
+            &h,
+            "a",
+            &[("specs/one.yaml", spec(6, "  fail: true\n").as_bytes())],
+        );
+        let crate::rerun::State::Failed(e) = settle("one") else {
+            panic!("one did not fail");
+        };
+        assert!(
+            e.contains("exit 3")
+                && e.contains("would not settle")
+                && e.contains("frames left out")
+                && !e.contains("a frame")
+                && e.contains("specs/one.yaml: the bend")
+                && !e.contains("ikam-rerun-"),
+            "{e}"
+        );
+        assert_eq!(read("runs/one/spec.yaml").unwrap(), spec(5, ""));
+        let g = gallery();
+        assert!(
+            g.contains("rerun failed") && !g.contains("spec changed since"),
+            "{g}"
+        );
+        let r = h.handle(req("GET", ex, ar, "/projects/a/runs/one", b""));
+        let one = String::from_utf8_lossy(&r.body).into_owned();
+        assert!(
+            one.contains("Making this run again from specs/one.yaml failed"),
+            "{one}"
+        );
+        h.rerun_round(false);
+        assert!(matches!(
+            reruns.job("one").unwrap().state,
+            crate::rerun::State::Failed(_)
+        ));
+        // A runner the host does not give the project: edits are marked.
+        put_files(
+            &h,
+            "a",
+            &[
+                ("project.yaml", page("other").as_bytes()),
+                ("specs/two.yaml", spec(8, "").as_bytes()),
+            ],
+        );
+        h.rerun_round(false);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(matches!(
+            reruns.job("two").unwrap().state,
+            crate::rerun::State::Done(_)
+        ));
+        let g = gallery();
+        assert!(
+            g.contains("gives this project none by that name") && g.contains("spec changed since"),
+            "{g}"
+        );
+        done(dirs);
+        let _ = std::fs::remove_dir_all(&work);
+        // The config line.
+        let owner = user("o", "pw");
+        let c =
+            |extra: &str| Config::parse(&format!("project a st\nuser a owner {owner}\n{extra}"));
+        assert!(c("").unwrap().projects[0].runners.is_empty());
+        let r = &c("runner a make /path/to/repo cargo run -- {spec}\n")
+            .unwrap()
+            .projects[0]
+            .runners;
+        assert_eq!(r[0].argv, ["cargo", "run", "--", "{spec}"]);
+        assert!(c("runner b make /path/to/repo sh\n").is_err());
+        assert!(c("runner a make /path/to/repo\n").is_err());
+        assert!(c("runner a make d sh\nrunner a make d sh\n").is_err());
     }
 
     #[test]

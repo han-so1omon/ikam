@@ -19,7 +19,10 @@
 #             $ROOT/viewer.pw (mode 600). Passwords are never printed.
 #   EXTRA     more project names to make with a stub README, for pages that
 #             only hold links (space separated)
-#   LINKS     a file of more config lines (title, about, link) added last
+#   LINKS     a file of more config lines (title, about, link) added last;
+#             it may also turn options on for a project, such as
+#             `spec-patches NAME` (E911) or a `runner NAME ...` line for a
+#             project.yaml's `runs.rerun` (E914)
 #   ENWIK     a MediaWiki dump (such as enwik8) for the wiki demo; PAGES of
 #             its pages (default 3000) are stored one file each and rebuilt
 #   PROJECTS  folders of your own served as projects, as NAME=DIR pairs

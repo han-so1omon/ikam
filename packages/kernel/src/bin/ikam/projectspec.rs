@@ -61,6 +61,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "where that spec is now, from the project's root ({name} is the run's folder); a run whose spec differs is marked",
     ),
     (
+        "runs.rerun",
+        "the runner (a host config runner line) that makes a run again when its spec at runs.source changes, and makes one for a spec there with no run (E914); none: a change is only marked",
+    ),
+    (
         "source.heading",
         "the source section's heading (default Source)",
     ),
@@ -103,6 +107,8 @@ pub struct Runs {
     pub facts: Vec<(String, String)>,
     pub spec: Option<String>,
     pub source: Option<String>,
+    /// E914: the runner that makes a run again when its spec changes.
+    pub rerun: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -260,6 +266,19 @@ pub fn parse(src: &str) -> Result<Page, String> {
                 Some(v) => Some(linked_tabs(v, picture.iter().chain(&views))?),
                 None => None,
             };
+            let rerun = get("runs.rerun")?;
+            if let Some(n) = &rerun {
+                if !crate::rerun::valid_name(n) {
+                    return Err(format!(
+                        "runs.rerun: {n:?} is not a runner's name (lowercase letters, digits, - and _)"
+                    ));
+                }
+                if !e.contains_key("runs.spec") || !e.contains_key("runs.source") {
+                    return Err(
+                        "runs.rerun needs runs.spec and runs.source: what a run kept, and where its spec is now".into(),
+                    );
+                }
+            }
             Some(Runs {
                 from,
                 heading: get("runs.heading")?.unwrap_or_else(|| "Runs".into()),
@@ -276,6 +295,7 @@ pub fn parse(src: &str) -> Result<Page, String> {
                 },
                 spec: at("runs.spec")?,
                 source: at("runs.source")?,
+                rerun,
             })
         }
     };
@@ -380,6 +400,25 @@ mirror: https://example.com/bends\n";
         }
     }
 
+    /// E914: a rerun names a runner, and needs what the run kept and
+    /// where its spec is now.
+    #[test]
+    fn a_rerun_names_its_runner() {
+        let with = |v: &str| {
+            parse(&FULL.replace(
+                "    spec: spec.yaml\n",
+                &format!("    rerun: {v}\n    spec: spec.yaml\n"),
+            ))
+        };
+        assert_eq!(
+            with("bends").unwrap().runs.unwrap().rerun.as_deref(),
+            Some("bends")
+        );
+        assert!(with("Bends").unwrap_err().contains("not a runner's name"));
+        let e = parse(&FULL.replace("    spec: spec.yaml\n", "    rerun: bends\n")).unwrap_err();
+        assert!(e.contains("needs runs.spec and runs.source"), "{e}");
+    }
+
     #[test]
     fn reads_every_key() {
         let p = parse(FULL).unwrap();
@@ -406,6 +445,7 @@ mirror: https://example.com/bends\n";
             )]
         );
         assert_eq!(r.source.as_deref(), Some("specs/{name}.yaml"));
+        assert_eq!(r.rerun, None);
         assert_eq!(tone(&r.tones, "Outer face CRACKS"), "bad");
         assert_eq!(tone(&r.tones, "within both limits"), "good");
         assert_eq!(tone(&r.tones, "inner face crushes"), "neutral");

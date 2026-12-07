@@ -24,6 +24,7 @@ use crate::http::{Request, Response, enc, esc};
 use crate::json::Json;
 use crate::live::{Live, is_junk, norm};
 use crate::projectspec::{self, Page, Runs};
+use crate::rerun::{Job, Reruns, Setting, State};
 use crate::viewspec;
 
 /// E904: the dark tokens, used where the system is dark and the page is
@@ -262,7 +263,7 @@ fn page_spec(p: &Project, l: &mut Live) -> Option<Result<Page, String>> {
 }
 
 /// The runs' folder names, sorted.
-fn run_names(l: &mut Live, r: &Runs) -> Vec<String> {
+pub(crate) fn run_names(l: &mut Live, r: &Runs) -> Vec<String> {
     let Ok(Some((Kind::Tree, id))) = l.stat(&r.from) else {
         return Vec::new();
     };
@@ -291,12 +292,14 @@ struct Run {
     /// Where its spec is now, and what differs from the spec it was made
     /// from: empty when nothing, none when there is nothing to compare.
     source: Option<(String, Option<Vec<String>>)>,
+    /// E914: the host making it again, or the last time it did.
+    job: Option<Job>,
 }
 
 /// What differs between the spec a run kept (`was`) and the spec now:
 /// kind, uses and keys, whatever their layout, comments and metadata; one
 /// line each.
-fn spec_changes(was: &str, now: &str) -> Vec<String> {
+pub(crate) fn spec_changes(was: &str, now: &str) -> Vec<String> {
     let (Ok(x), Ok(y)) = (Spec::parse(was), Spec::parse(now)) else {
         return if was == now {
             Vec::new()
@@ -376,6 +379,59 @@ fn gather(l: &mut Live, r: &Runs, name: &str) -> Run {
         spec_text,
         annotations,
         source,
+        job: None,
+    }
+}
+
+/// `gather`, with what the host is doing to make the run again (E914).
+fn gather_job(p: &Project, l: &mut Live, r: &Runs, name: &str) -> Run {
+    let mut run = gather(l, r, name);
+    run.job = p.reruns.as_ref().and_then(|x| x.job(name));
+    run
+}
+
+fn drifted(run: &Run) -> bool {
+    matches!(&run.source, Some((_, Some(c))) if !c.is_empty())
+}
+
+/// E914: what the page says of reruns: none when the spec names no
+/// runner; that edits only mark a run when the host gives the project no
+/// runner by that name; the runs being made that have no folder yet, and
+/// those that failed.
+fn reruns_note(p: &Project, r: &Runs, names: &[String]) -> String {
+    match Reruns::setting(p.reruns.as_deref(), r) {
+        Setting::Off => String::new(),
+        Setting::Missing(n) => format!(
+            "<div class=notice>The spec makes runs again with the runner <code>{}</code>, but the host config gives this project none by that name (<code>runner {} {} DIR ARGV...</code>), so an edited spec is only marked.</div>",
+            esc(n),
+            esc(&p.name),
+            esc(n)
+        ),
+        Setting::On(_) => {
+            let jobs = p.reruns.as_ref().map(|x| x.jobs()).unwrap_or_default();
+            let mut making = Vec::new();
+            let mut failed = String::new();
+            for (name, j) in jobs.iter().filter(|(n, _)| !names.contains(n)) {
+                match &j.state {
+                    State::Queued | State::Running => {
+                        making.push(format!("{} ({})", esc(name), j.word()))
+                    }
+                    State::Failed(e) => {
+                        failed += &format!(
+                            "<div class=notice>Making a run from {} failed: {}</div>",
+                            esc(&j.path),
+                            esc(e)
+                        )
+                    }
+                    State::Done(_) => {}
+                }
+            }
+            let mut out = failed;
+            if !making.is_empty() {
+                out += &format!("<p class=sub>Being made: {}</p>", making.join(", "));
+            }
+            out
+        }
     }
 }
 
@@ -384,8 +440,22 @@ fn badges(run: &Run) -> String {
         Some(v) => format!("<span class=\"badge {}\">{}</span>", run.tone, esc(v)),
         None => String::new(),
     };
-    if matches!(&run.source, Some((_, Some(c))) if !c.is_empty()) {
-        s += "<span class=\"badge changed\">spec changed since</span>";
+    // E914: a run being made again says so in place of the drift.
+    match &run.job {
+        Some(j) if matches!(j.state, State::Queued | State::Running) => {
+            s += &format!("<span class=\"badge changed\">{}</span>", j.word());
+        }
+        Some(Job {
+            state: State::Failed(e),
+            ..
+        }) if drifted(run) => {
+            s += &format!(
+                "<span class=\"badge bad\" title=\"{}\">rerun failed</span>",
+                esc(e)
+            );
+        }
+        _ if drifted(run) => s += "<span class=\"badge changed\">spec changed since</span>",
+        _ => {}
     }
     s
 }
@@ -718,6 +788,7 @@ pub fn project(p: &Project, role: Role, req: &Request) -> Response {
                 esc(&r.heading),
                 names.len()
             );
+            body += &reruns_note(p, r, &names);
             if names.is_empty() {
                 body += &format!(
                     "<div class=panel><p>No runs yet: each folder in {} is one.</p></div>",
@@ -729,12 +800,13 @@ pub fn project(p: &Project, role: Role, req: &Request) -> Response {
                 }
                 let views = l.view_specs;
                 if table {
-                    let runs: Vec<Run> = names.iter().map(|n| gather(&mut l, r, n)).collect();
+                    let runs: Vec<Run> =
+                        names.iter().map(|n| gather_job(p, &mut l, r, n)).collect();
                     body += &runs_table(p, r, &runs);
                 } else {
                     body += "<div class=grid>";
                     for n in &names {
-                        let run = gather(&mut l, r, n);
+                        let run = gather_job(p, &mut l, r, n);
                         body += &card(p, &mut l, r, &run, views);
                     }
                     body += "</div>";
@@ -811,7 +883,7 @@ pub fn run(p: &Project, role: Role, name: &str, req: &Request) -> Response {
     if !run_names(&mut l, r).iter().any(|n| n == name) {
         return Response::text(404, "no such run");
     }
-    let run = gather(&mut l, r, name);
+    let run = gather_job(p, &mut l, r, name);
     let project_name = page.title.clone().unwrap_or_else(|| title(p).to_string());
     let tabs: Vec<(String, String)> = r.picture.iter().chain(&r.views).cloned().collect();
     // E910: the tab of linked views comes after the others.
@@ -829,6 +901,19 @@ pub fn run(p: &Project, role: Role, name: &str, req: &Request) -> Response {
         badges(&run),
         esc(&run.dir),
     );
+    if let Some(Job {
+        state: State::Failed(e),
+        path,
+        ..
+    }) = &run.job
+        && drifted(&run)
+    {
+        body += &format!(
+            "<div class=notice>Making this run again from {} failed: {}</div>",
+            esc(path),
+            esc(e)
+        );
+    }
     if !run.facts.is_empty() {
         body += "<div class=stats>";
         for (k, v) in &run.facts {
@@ -938,8 +1023,16 @@ pub fn run(p: &Project, role: Role, name: &str, req: &Request) -> Response {
             if c.len() > SHOWN {
                 list += &format!("<li>and {} more</li>", c.len() - SHOWN);
             }
+            // E914: with a runner, the host is making it again.
+            let next = match run.job.as_ref().map(|j| &j.state) {
+                Some(State::Queued | State::Running) => "The host is making the run again from it.",
+                Some(State::Failed(_)) => {
+                    "Making the run again from it failed; edit it to try again."
+                }
+                _ => "Run it again to see the new result.",
+            };
             side += &format!(
-                "<div class=\"state diff\">{} has changed since this run. Run it again to see the new result.<ul>{list}</ul></div>",
+                "<div class=\"state diff\">{} has changed since this run. {next}<ul>{list}</ul></div>",
                 esc(src)
             )
         }

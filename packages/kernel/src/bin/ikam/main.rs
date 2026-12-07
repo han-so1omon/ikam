@@ -34,6 +34,7 @@ mod mcpspec;
 mod netcmd;
 mod projectspec;
 mod render;
+mod rerun;
 mod searchspec;
 mod serve;
 mod servespec;
