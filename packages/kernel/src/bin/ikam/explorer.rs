@@ -692,8 +692,10 @@ fn source_section(p: &Project, l: &mut Live, page: &Page) -> String {
     )
 }
 
-/// `/`: every project the caller opens, with its links.
-pub fn index(open: &[(&Project, Role)]) -> Response {
+/// `/`: every project the caller opens, with its links (and, E920, a link
+/// to the alerts page when the host lists watcher outboxes and the caller
+/// owns a project here).
+pub fn index(open: &[(&Project, Role)], alerts: bool) -> Response {
     let mut cards = String::new();
     for (p, role) in open {
         let mut name = title(p).to_string();
@@ -738,7 +740,199 @@ pub fn index(open: &[(&Project, Role)]) -> Response {
         "Projects",
         &[],
         &format!(
-            "<h1>Projects</h1><p class=lede>Every project you can open here.</p><div class=grid>{cards}</div>"
+            "<h1>Projects</h1><p class=lede>Every project you can open here.{}</p><div class=grid>{cards}</div>",
+            if alerts {
+                format!(" {}", a("/alerts", "Alerts from your watchers"))
+            } else {
+                String::new()
+            }
+        ),
+    )
+}
+
+/// E920: how much of each outbox's end the alerts page reads.
+const ALERTS_TAIL: u64 = 256 * 1024;
+/// E920: the most recent alerts the page lists.
+const ALERTS_LIST: usize = 200;
+
+/// E920: one line of a watcher's outbox (`ikam watch`'s `file` channel).
+struct Alert {
+    at: u64,
+    source: String,
+    watch: String,
+    check: String,
+    state: String,
+    since: u64,
+    message: String,
+}
+
+/// E920: the alerts in the last `ALERTS_TAIL` bytes of each outbox, oldest
+/// first, with an outbox that can't be read named in the notes.
+fn read_alerts(outboxes: &[(String, std::path::PathBuf)]) -> (Vec<Alert>, Vec<String>) {
+    use std::io::{Read, Seek, SeekFrom};
+    let (mut out, mut notes) = (Vec::new(), Vec::new());
+    for (label, path) in outboxes {
+        let text = std::fs::File::open(path).and_then(|mut f| {
+            let len = f.metadata()?.len();
+            let from = len.saturating_sub(ALERTS_TAIL);
+            f.seek(SeekFrom::Start(from))?;
+            let mut b = Vec::new();
+            f.read_to_end(&mut b)?;
+            Ok((from > 0, String::from_utf8_lossy(&b).into_owned()))
+        });
+        let (cut, text) = match text {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                notes.push(format!("{label}: can't be read ({})", e.kind()));
+                continue;
+            }
+        };
+        // A read that starts mid-file drops its first, partial line.
+        for line in text.lines().skip(usize::from(cut)) {
+            let Ok(j) = crate::json::parse(line) else {
+                continue;
+            };
+            let s = |k: &str| j.get(k).and_then(Json::as_str).unwrap_or("").to_string();
+            let n = |k: &str| match j.get(k) {
+                Some(Json::Num(n)) if *n >= 0.0 => *n as u64,
+                _ => 0,
+            };
+            out.push(Alert {
+                at: n("at"),
+                source: label.clone(),
+                watch: s("watch"),
+                check: s("check"),
+                state: s("state"),
+                since: n("since"),
+                message: s("message"),
+            });
+        }
+    }
+    out.sort_by_key(|a| a.at);
+    (out, notes)
+}
+
+fn utc(secs: u64) -> String {
+    crate::live::iso_date(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+}
+
+/// E920: how long a check was down, for a recovery: `4 min`, `2 h 5 min`.
+fn took(from: u64, to: u64) -> String {
+    let m = to.saturating_sub(from).div_ceil(60);
+    match (m / 60, m % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// E920: `/alerts`: each watcher's checks as their latest alert left them,
+/// then the latest alerts, newest first; `/alerts.json` the same as JSON
+/// for a program (such as a scheduled local reader) to fetch.
+pub fn alerts(outboxes: &[(String, std::path::PathBuf)], json: bool) -> Response {
+    let (all, notes) = read_alerts(outboxes);
+    // The newest state of each check, by source then check.
+    let mut now: BTreeMap<(String, String), &Alert> = BTreeMap::new();
+    for a in &all {
+        now.insert((a.source.clone(), a.check.clone()), a);
+    }
+    let recent: Vec<&Alert> = all.iter().rev().take(ALERTS_LIST).collect();
+    if json {
+        let item = |a: &Alert| {
+            Json::Obj(vec![
+                ("at".into(), Json::Str(utc(a.at))),
+                ("source".into(), Json::Str(a.source.clone())),
+                ("watch".into(), Json::Str(a.watch.clone())),
+                ("check".into(), Json::Str(a.check.clone())),
+                ("state".into(), Json::Str(a.state.clone())),
+                ("since".into(), Json::Str(utc(a.since))),
+                ("message".into(), Json::Str(a.message.clone())),
+            ])
+        };
+        let firing = now
+            .values()
+            .filter(|a| a.state != "recovered")
+            .map(|a| item(a));
+        let body = Json::Obj(vec![
+            ("firing".into(), Json::Arr(firing.collect())),
+            (
+                "recent".into(),
+                Json::Arr(recent.iter().map(|a| item(a)).collect()),
+            ),
+            (
+                "notes".into(),
+                Json::Arr(notes.into_iter().map(Json::Str).collect()),
+            ),
+        ]);
+        return Response::new(200)
+            .body("application/json", body.encode())
+            .with("Cache-Control", "no-store");
+    }
+    let tone = |state: &str| match state {
+        "recovered" => "good",
+        "firing" | "repeat" => "bad",
+        _ => "warn",
+    };
+    fn word(state: &str) -> &str {
+        match state {
+            "repeat" => "still failing",
+            s => s,
+        }
+    }
+    let firing: Vec<&&Alert> = now.values().filter(|a| a.state != "recovered").collect();
+    let lede = match firing.len() {
+        0 if all.is_empty() => "No alerts yet.".to_string(),
+        0 => "Nothing is failing: every check's latest alert is a recovery.".to_string(),
+        1 => "1 check is failing.".to_string(),
+        n => format!("{n} checks are failing."),
+    };
+    let mut rows = String::new();
+    for a in &recent {
+        let when = if a.state == "recovered" {
+            format!("down {} from {}", took(a.since, a.at), utc(a.since))
+        } else {
+            format!("since {}", utc(a.since))
+        };
+        rows += &format!(
+            "<tr><td class=k>{}</td><td>{}</td><th>{}</th><td><span class=\"badge {}\">{}</span></td><td class=k>{}</td><td>{}</td></tr>",
+            esc(&utc(a.at)),
+            esc(&a.source),
+            esc(&a.check),
+            tone(&a.state),
+            esc(word(&a.state)),
+            esc(&when),
+            esc(&a.message),
+        );
+    }
+    let now_list: String = firing
+        .iter()
+        .map(|a| {
+            format!(
+                "<li><b>{}</b> {}: {} since {}</li>",
+                esc(&a.source),
+                esc(&a.check),
+                esc(word(&a.state)),
+                esc(&utc(a.since))
+            )
+        })
+        .collect();
+    let notes: String = notes
+        .iter()
+        .map(|n| format!("<p class=lede>{}</p>", esc(n)))
+        .collect();
+    shell(
+        "Alerts",
+        &[("/alerts".into(), "Alerts".into())],
+        &format!(
+            "<h1>Alerts</h1><p class=lede>{}</p>{}{}<div class=\"card tablewrap\"><table class=runs><thead><tr><th>At (UTC)</th><th>Watcher</th><th>Check</th><th>State</th><th>When</th><th>Message</th></tr></thead><tbody>{rows}</tbody></table></div>",
+            esc(&lede),
+            if now_list.is_empty() {
+                String::new()
+            } else {
+                format!("<ul>{now_list}</ul>")
+            },
+            notes,
         ),
     )
 }
@@ -1115,3 +1309,73 @@ async function play() {
   playing = false; b.textContent = 'Play';
 }
 "#;
+
+#[cfg(test)]
+mod alerts_tests {
+    use super::*;
+
+    #[test]
+    fn the_alerts_page_lists_each_outbox_newest_first() {
+        let d = std::env::temp_dir().join(format!("ikam-alerts-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (a, b) = (d.join("a.jsonl"), d.join("b.jsonl"));
+        std::fs::write(
+            &a,
+            "{\"at\":1000,\"watch\":\"m\",\"check\":\"reads\",\"state\":\"firing\",\"since\":900,\"message\":\"reads failing\"}\n\
+             not json\n\
+             {\"at\":1300,\"watch\":\"m\",\"check\":\"reads\",\"state\":\"recovered\",\"since\":900,\"message\":\"reads <ok>\"}\n\
+             {\"at\":1400,\"watch\":\"m\",\"check\":\"collect\",\"state\":\"firing\",\"since\":1200,\"message\":\"collect failing\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &b,
+            "{\"at\":1100,\"watch\":\"c\",\"check\":\"live\",\"state\":\"firing\",\"since\":1000,\"message\":\"x\"}\n",
+        )
+        .unwrap();
+        let boxes = vec![
+            ("web".to_string(), a.clone()),
+            ("store".to_string(), b.clone()),
+            ("gone".to_string(), d.join("none.jsonl")),
+        ];
+        let (all, notes) = read_alerts(&boxes);
+        assert_eq!(all.len(), 4);
+        assert!(
+            notes.is_empty(),
+            "a missing outbox is no alert yet: {notes:?}"
+        );
+        assert_eq!(
+            all.iter().map(|a| a.at).collect::<Vec<_>>(),
+            [1000, 1100, 1300, 1400]
+        );
+
+        let html = String::from_utf8(alerts(&boxes, false).body).unwrap();
+        assert!(html.contains("2 checks are failing."), "{html}");
+        assert!(
+            html.contains("down 7 min from"),
+            "a recovery says how long: {html}"
+        );
+        assert!(html.contains("reads &lt;ok&gt;"), "messages are escaped");
+        assert!(html.find("collect failing").unwrap() < html.find("reads &lt;ok&gt;").unwrap());
+
+        let r = alerts(&boxes, true);
+        let j = crate::json::parse(std::str::from_utf8(&r.body).unwrap()).unwrap();
+        let firing: Vec<&str> = j
+            .get("firing")
+            .unwrap()
+            .as_arr()
+            .iter()
+            .map(|a| a.get("check").and_then(Json::as_str).unwrap())
+            .collect();
+        assert_eq!(firing, ["live", "collect"]);
+        assert_eq!(j.get("recent").unwrap().as_arr().len(), 4);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_recovery_says_how_long_it_was_down() {
+        assert_eq!(took(0, 59), "1 min");
+        assert_eq!(took(0, 240), "4 min");
+        assert_eq!(took(0, 3600), "1 h");
+        assert_eq!(took(0, 7500), "2 h 5 min");
+    }
+}

@@ -294,6 +294,9 @@ pub struct Config {
     pub heavy: Option<(usize, Duration)>,
     /// E440: host names that answer with the explorer.
     pub explorers: Vec<String>,
+    /// E920 (`alerts LABEL PATH`, off): watcher outboxes (`ikam watch`'s
+    /// `file` notify channel) the explorer lists at `/alerts` for owners.
+    pub alerts: Vec<(String, std::path::PathBuf)>,
     /// E418: the commit round passes over a project whose lock is held.
     pub skip_busy_commits: bool,
     /// E418: tree entries each project may cache.
@@ -330,13 +333,14 @@ impl Config {
     /// BYTES`, `max-body NAME BYTES`, `token NAME ROLE ID:HASH [rate=N/s]
     /// [expires=SECS]` and `rate NAME N/s` (E363); `explorer HOSTNAME`,
     /// `title NAME TEXT`, `about NAME TEXT` and `link NAME GROUP URL LABEL`
-    /// (E440); `max-conns N`, `idle SECS`, `open-files N` and `conns NAME N`
-    /// (E585); `paths=A,B` at the end of a write `user` or `token` line
+    /// (E440); `alerts LABEL PATH` (E920); `max-conns N`, `idle SECS`,
+    /// `open-files N` and `conns NAME N` (E585); `paths=A,B` at the end of a write `user` or `token` line
     /// (E593); `#` starts a comment.
     pub fn parse(text: &str) -> Result<Config, String> {
         let mut port = 8750;
         let mut projects: Vec<ProjectConfig> = Vec::new();
         let mut explorers: Vec<String> = Vec::new();
+        let mut alerts: Vec<(String, std::path::PathBuf)> = Vec::new();
         let (mut heavy_jobs, mut heavy_wait) = (None, Duration::from_secs(60));
         let mut skip_busy_commits = false;
         let mut tree_cache = None;
@@ -454,6 +458,20 @@ impl Config {
                     host_name(host)
                         .ok_or_else(|| bad("explorer HOSTNAME, a name without a port"))?,
                 ),
+                ["alerts", label, path] => {
+                    if !valid_name(label) {
+                        return Err(bad("alerts LABEL PATH, a label of a-z, 0-9 and -"));
+                    }
+                    if !path.starts_with('/') {
+                        return Err(bad(
+                            "alerts LABEL PATH, an absolute path to a watcher's outbox",
+                        ));
+                    }
+                    if alerts.iter().any(|(l, _)| l == label) {
+                        return Err(bad(&format!("alerts {label} is in the config already")));
+                    }
+                    alerts.push((label.to_string(), path.into()));
+                }
                 ["title" | "about", name, text @ ..] if !text.is_empty() => {
                     let i = project(&mut projects, name)?;
                     let text = Some(text.join(" "));
@@ -621,6 +639,7 @@ impl Config {
             projects,
             heavy: heavy_jobs.map(|n| (n, heavy_wait)),
             explorers,
+            alerts,
             skip_busy_commits,
             tree_cache,
             heavy_nice,
@@ -829,6 +848,8 @@ pub struct Host {
     port: u16,
     heavy: Option<Heavy>,
     explorers: Vec<String>,
+    /// E920: watcher outboxes listed at `/alerts`.
+    alerts: Vec<(String, std::path::PathBuf)>,
     skip_busy_commits: bool,
     heavy_nice: Option<i32>,
     /// E592: failed sign-ins by the name or token they named.
@@ -1158,6 +1179,7 @@ impl Host {
             port: config.port,
             heavy: config.heavy.map(|(n, wait)| Heavy::new(n, wait)),
             explorers: config.explorers,
+            alerts: config.alerts,
             skip_busy_commits: config.skip_busy_commits,
             heavy_nice: config.heavy_nice,
             reload_auth: config.reload_auth,
@@ -1366,8 +1388,12 @@ impl Host {
         if !matches!(req.method.as_str(), "GET" | "HEAD") {
             return Response::text(405, "the explorer only reads");
         }
+        // E920: the alerts page is for callers who own a project here.
+        let alerts = !self.alerts.is_empty() && open.iter().any(|(_, r)| *r == Role::Owner);
         match req.path.as_str() {
-            "/" => explorer::index(&open),
+            "/" => explorer::index(&open, alerts),
+            "/alerts" if alerts => explorer::alerts(&self.alerts, false),
+            "/alerts.json" if alerts => explorer::alerts(&self.alerts, true),
             path => match path.strip_prefix("/projects/") {
                 Some(rest) => {
                     // E900: `/projects/NAME/runs/RUN` is one run's page.
@@ -3703,6 +3729,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.explorers, ["explorer.example"]);
+        assert!(
+            c.alerts.is_empty(),
+            "no alerts page unless a line names one"
+        );
+        let al = parse("alerts web /x/alerts.jsonl\nalerts store /y/alerts.jsonl\n").unwrap();
+        assert_eq!(al.alerts.len(), 2);
+        assert_eq!(al.alerts[0].0, "web");
+        for bad in [
+            "alerts Bad /x",
+            "alerts a relative/path",
+            "alerts a /x\nalerts a /y",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
         let p = &c.projects[0];
         assert_eq!(p.title.as_deref(), Some("The A project"));
         assert_eq!(p.about.as_deref(), Some("What a is."));

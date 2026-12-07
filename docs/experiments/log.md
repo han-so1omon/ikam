@@ -14002,3 +14002,14 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
   - Idle, the host used no CPU over 10 s; no scratch folder was left.
   - The demo script commits the checkout again on each start, so explorer edits and the runs made from them are replaced by the checkout's on a restart: the project and the checkout are not kept in step both ways yet.
 - Verdict: **kept as an option** (off unless both `runs.rerun` and a `runner` line; with either missing an edited spec is only marked, as before); on its branch until the owner says to merge. It is wired in the host's loop, not as a step a flow spec names; a flow spec's `watch` (E623) taking a runner is the next step, with the run's files made into fragments of the graph rather than one folder replaced. Next: the two-way sync between a project and its checkout, so an edit and its rerun can go back to the source.
+
+### E920 alerts-page (watchers' alerts on the explorer)
+
+- Branch / parent: claude/alerts-page / claude/project-thread-yw2ynz (E914); `ikam watch`'s `file` notify channel, E440's explorer
+- Question: can the explorer list what one or more `ikam watch` watchers sent, newest first, with what is failing now and how long each recovered check was down, read straight from the watchers' outboxes, so an owner (or an agent reading for them) sees alerts without a phone push; with nothing new served while the option is off?
+- Change (small additions to `host.rs` and `explorer.rs`):
+  - A host config line `alerts LABEL PATH` (a label of a-z, 0-9 and -; an absolute path to a watcher's outbox, the JSON lines its `file` channel writes). Any number of lines, one label each.
+  - `/alerts` (a page) and `/alerts.json` (`firing`, `recent`, `notes`), answered only when a line names an outbox and the caller owns a project here; the index links the page then. Each outbox's last 256 KiB is read per request (a cut first line and lines that are not JSON skipped; a missing outbox is no alert yet, an unreadable one a note by its error kind); 200 newest rows listed.
+  - Failing now: the newest notice per watcher and check, when it is not `recovered`. A recovered row says how long the check was down (from its `since` to the notice), a firing or repeat row since when.
+- Checks: explorer `the_alerts_page_lists_each_outbox_newest_first` (two outboxes and a missing one, a bad line skipped, order, the failing count, the down time, messages escaped, the JSON's firing list), `a_recovery_says_how_long_it_was_down`; host `explorer_lines_are_checked` (no page unless named; labels, absolute paths, one line per label). The `ikam` binary's 235 tests passed (7 ignored); clippy `-D warnings` clean; rustfmt clean for the changed files.
+- Verdict: **kept as an option** (off unless an `alerts` line names an outbox); on its branch until the owner says to merge. Next: the outboxes as fragments in the graph, so alerts are a view a flow or a page names rather than files the host reads.
