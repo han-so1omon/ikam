@@ -1,0 +1,7 @@
+# E810: ETTh1 as daily means (24 hourly rows each).
+apiVersion: ikam/v1
+kind: Load
+spec:
+  use: template:local:etth1.yaml
+  source.etth1.from: file:url:https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTh1.csv#id=4524af285372d6e26c7781753eb729366ea274ad2d77ff3549810dfa90a37eba
+  source.etth1.every: 24

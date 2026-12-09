@@ -1,0 +1,36 @@
+# E829: E828's decisions on hourly ETTh1 (CC BY-ND 4.0,
+# github.com/zhouhaoyi/ETDataset; fetched at lock time, checked against
+# its pin, not in this repository), with E824's improved settings. The
+# decision is an alarm raised an hour ahead: raising it costs 1, missing
+# an hour when the oil temperature (OT) rises by more than the train
+# rows' 0.9 quantile of hourly rises costs 5. The event is a rise, not a
+# level: OT's level drifts (17.3 °C on average over the train rows,
+# about 7 °C after them), so the train rows' 0.9 quantile of OT is never
+# crossed after them. A stated claim that a load adds to OT's own
+# history is judged beside the loop's champion.
+# Condition C: the loop keeps by decision cost and each hypothesis is
+# fitted to the decision's own loss.
+apiVersion: ikam/v1
+kind: Load
+spec:
+  use: template:local:etth1.yaml
+  source.etth1.from: file:url:https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTh1.csv#id=4524af285372d6e26c7781753eb729366ea274ad2d77ff3549810dfa90a37eba
+  source.etth1.every: 1
+  hypotheses.lags: 24
+  hypotheses.seasonal: [24]
+  hypotheses.periods: [24]
+  hypotheses.harmonics: 2
+  hypotheses.pairs: all
+  hypotheses.finish: refine
+  hypotheses.max_terms: 6
+  judge.reference_lags: 24
+  split.skip: 49
+  hypotheses.repeats: 3
+  decision.kind: alarm
+  decision.act: 1
+  decision.miss: 5
+  decision.level: 0.9
+  decision.event: rise
+  decision.loop: decision
+  decision.fit: decision
+  hypotheses.claims: ["analyst: OT: expr: OT@1 + OT@2 + OT@24 + HULL@1"]

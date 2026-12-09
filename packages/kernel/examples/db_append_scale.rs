@@ -93,6 +93,7 @@ fn main() {
         lazy_checkpoint: true,
         ref_log: false,
         filters: true,
+        later_log: false,
     };
     // `db serve --packs --plain-events --no-object-templates`, and with
     // `live` its `--edit-index` (E356; concurrent reads change no write).

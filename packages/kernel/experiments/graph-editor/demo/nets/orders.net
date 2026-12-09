@@ -1,0 +1,10 @@
+net orders 1
+place new 3
+place paid
+place packed
+place shipped
+place refunded
+transition pay pure: new -> paid
+transition pack cmd: paid -> packed
+transition ship human: packed -> shipped
+transition refund human: paid -> refunded

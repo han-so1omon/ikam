@@ -353,10 +353,13 @@ pub enum SpecKind {
     /// A render chain (E566, `artifacts.rs`): artifacts drawn from
     /// fragments by steps; lowered to a graph and drawn, not locked.
     Render,
+    /// How the explorer shows a project (E900, `project.yaml`): its runs
+    /// as a gallery and its source; read where it is shown, not locked.
+    Project,
 }
 
 impl SpecKind {
-    const ALL: [(SpecKind, &'static str); 9] = [
+    const ALL: [(SpecKind, &'static str); 10] = [
         (SpecKind::Build, "Build"),
         (SpecKind::Load, "Load"),
         (SpecKind::Template, "Template"),
@@ -366,6 +369,7 @@ impl SpecKind {
         (SpecKind::Design, "Design"),
         (SpecKind::Output, "Output"),
         (SpecKind::Render, "Render"),
+        (SpecKind::Project, "Project"),
     ];
 
     pub const fn name(self) -> &'static str {
@@ -420,7 +424,7 @@ const MAX_NEST: usize = 64;
 fn envelope_hint() -> Error {
     Error::Spec(format!(
         "a spec starts with apiVersion: {API_VERSION} and a kind (Build, Load, \
-         Template, Case, View, Design or Output), then its keys under spec:"
+         Template, Case, View, Design, Output, Render or Project), then its keys under spec:"
     ))
 }
 
@@ -1277,7 +1281,7 @@ pub fn lock_with<S: Store>(
     }
     if matches!(
         head.kind,
-        SpecKind::View | SpecKind::Design | SpecKind::Output
+        SpecKind::View | SpecKind::Design | SpecKind::Output | SpecKind::Project
     ) {
         return Err(Error::Spec(format!(
             "a {} is read where it is drawn (E560), not locked",

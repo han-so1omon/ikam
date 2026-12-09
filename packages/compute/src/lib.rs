@@ -34,6 +34,10 @@
 //!   a rerun after an input change reuses the latest trace's values for
 //!   the nodes that input does not reach, and `Keep::Cut` stores only the
 //!   outputs and the values a later run may have to read.
+//! - [`steps`] (E670; the default since E671): stored evaluation on the
+//!   kernel's step cache, one recorded step per op (or per graph), with
+//!   Within bounds as check steps; [`steps::Records`] picks it or the memo,
+//!   from code or a build spec (`compute.records: memo`).
 //!
 //! See docs/plans/2026-11-26-math-engine.md.
 
@@ -41,6 +45,7 @@ pub mod dynamics;
 pub mod bounds;
 pub mod eval;
 pub mod grad;
+pub mod hypo;
 pub mod incr;
 pub mod ir;
 pub mod memo;
@@ -49,6 +54,7 @@ pub mod pinned;
 pub mod plan;
 pub mod run;
 pub mod solve;
+pub mod steps;
 pub mod trace;
 mod tensor;
 

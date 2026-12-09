@@ -3,6 +3,31 @@ use std::str::FromStr;
 
 use crate::Error;
 
+/// The tag of a blob encoding: content's id is `Id::of` the tag and its bytes.
+pub(crate) const CONTENT_TAG: u8 = b'B';
+
+thread_local! {
+    /// The buffer `with_written` writes into, kept between calls.
+    static WRITTEN: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Write content into this thread's kept buffer after the blob tag, and
+/// call `f` with its id and its bytes (E674): one pass to encode, none to
+/// copy it for hashing, and no allocation once the buffer has grown.
+pub(crate) fn with_written<T>(write: impl FnOnce(&mut Vec<u8>), f: impl FnOnce(Id, &[u8]) -> T) -> T {
+    // Taken out while in use, so a nested call gets a buffer of its own.
+    let mut buf = WRITTEN.with(|b| std::mem::take(&mut *b.borrow_mut()));
+    buf.clear();
+    buf.push(CONTENT_TAG);
+    write(&mut buf);
+    let out = f(Id::of(&buf), &buf[1..]);
+    // A buffer grown past 16 MiB is let go rather than kept.
+    if buf.capacity() <= 16 << 20 {
+        WRITTEN.with(|b| *b.borrow_mut() = buf);
+    }
+    out
+}
+
 /// Content identity: BLAKE3 of an object's canonical encoding. No fallbacks.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Id([u8; 32]);
@@ -21,14 +46,20 @@ impl Id {
         const CONTIGUOUS: usize = 256 << 10;
         if bytes.len() <= CONTIGUOUS {
             let mut buf = Vec::with_capacity(bytes.len() + 1);
-            buf.push(b'B');
+            buf.push(CONTENT_TAG);
             buf.extend_from_slice(bytes);
             return Id(*blake3::hash(&buf).as_bytes());
         }
         let mut h = blake3::Hasher::new();
-        h.update(b"B");
+        h.update(&[CONTENT_TAG]);
         h.update(bytes);
         Id(*h.finalize().as_bytes())
+    }
+
+    /// `of_content` of the bytes `write` appends (E674), hashed where they
+    /// are written: for a caller that would encode a value only to hash it.
+    pub fn of_content_written(write: impl FnOnce(&mut Vec<u8>)) -> Id {
+        with_written(write, |id, _| id)
     }
 
     pub fn from_bytes(bytes: [u8; 32]) -> Id {
@@ -39,14 +70,15 @@ impl Id {
         &self.0
     }
 
-    /// By table, not `format!` per byte: every object path of a store on
-    /// disk is named by it (E713).
+    /// The id as 64 lowercase hex characters: written straight into one
+    /// string (E672), where a formatted string per byte cost about 1.5 us
+    /// on every step ref name and file path.
     pub fn to_hex(&self) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut s = String::with_capacity(64);
         for b in self.0 {
-            s.push(HEX[usize::from(b >> 4)] as char);
-            s.push(HEX[usize::from(b & 15)] as char);
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 15) as usize] as char);
         }
         s
     }
@@ -87,6 +119,16 @@ impl FromStr for Id {
 #[cfg(test)]
 mod tests {
     use super::Id;
+
+    /// Hex is two lowercase digits a byte, and reads back as the same id.
+    #[test]
+    fn hex_reads_back() {
+        let id = Id::of(b"hex");
+        let want: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(id.to_hex(), want);
+        assert_eq!(id.to_string().parse::<Id>().unwrap(), id);
+        assert_eq!(Id::from_bytes([0xff; 32]).to_hex(), "f".repeat(64));
+    }
 
     /// Both hashing paths give the id of the blob encoding.
     #[test]

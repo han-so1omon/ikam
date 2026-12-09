@@ -301,6 +301,27 @@ pub struct Repo<S: Store> {
     pub graph_update: crate::graph::compute::UpdateOptions,
     /// E454 `pagerank_kept`: the last graph's adjacency and PageRank results.
     pub(crate) graph_kept: std::sync::Mutex<Option<crate::graph::compute::Kept>>,
+    /// E671: while a step batch is open (`Repo::step_batch`), the step
+    /// refs filed since it opened, written together when it closes.
+    pub(crate) step_batch: Option<crate::stepcache::StepBatch>,
+    /// Keep up to this many step lookups (a step ref's name with its
+    /// record, decoded) for the life of the handle, so a lookup made or a
+    /// step filed before reads no ref and decodes no record again (E673).
+    /// The step cache writes each ref once and never moves it, so a kept
+    /// lookup stays right while its record is stored; one whose record is
+    /// gone is looked up again, and gc drops them all. Every lookup the
+    /// handle keeps is dropped at once when the limit is reached; 0 keeps
+    /// none. Default 65,536 (a few hundred bytes each).
+    pub step_keep: usize,
+    /// Move step refs with [`Store::set_refs_later`] (E677): on a store
+    /// that keeps them in order without a sync (the pack store's ref log
+    /// or later log) or in memory until then (the pack store with ref
+    /// files, E684) they are made durable by its next sync, ref move or
+    /// close, and a crash before then loses them (their results are
+    /// computed again); every other store moves them durably at once, as
+    /// when off. Off by default.
+    pub step_sync_later: bool,
+    pub(crate) step_kept: std::sync::Mutex<HashMap<String, (Id, crate::object::Run)>>,
     /// Keep up to this many bytes of contents read, rebuilt ones included,
     /// across reads (E294). 0, the default, keeps none. A content's bytes
     /// never change for its id and are checked against it before they are
@@ -404,6 +425,16 @@ pub struct Repo<S: Store> {
     /// a full repack, the only pass that finds slices and templates.
     /// Plans a caller proposes (hints) are still tried.
     pub plain_hot_writes: bool,
+    /// Store every new content as it is, uncompressed, with no search and
+    /// no plan a caller proposes, and leave it out of the write-time slice
+    /// index and sketches, so a later write's search does not find it
+    /// (E680). Off by default. On, a write costs its copy into the store
+    /// (a 128 KB value: about 15 us in memory, where compressing it cost
+    /// about 750 us and indexing it about 400 us); compressing it is left
+    /// to the cold pass (`repack_incremental`, E268) and a full repack, as
+    /// with `plain_hot_writes`. For values written to be read back soon or
+    /// never, such as compute's cut values for a check in parts.
+    pub raw_hot_writes: bool,
     /// With a `seed_scope`, the most seed entries the index may hold
     /// before it is dropped (E383); 0, the default, keeps every content
     /// written for the life of the handle. With a scope the index holds
@@ -565,6 +596,10 @@ impl<S: Store> Repo<S> {
             graph_result_layout: Default::default(),
             graph_update: Default::default(),
             graph_kept: Default::default(),
+            step_batch: None,
+            step_keep: 65_536,
+            step_sync_later: false,
+            step_kept: Default::default(),
             read_cache: 0,
             group_cache: 0,
             groups: Default::default(),
@@ -580,6 +615,7 @@ impl<S: Store> Repo<S> {
             object_templates: true,
             plain_db_events: false,
             plain_hot_writes: false,
+            raw_hot_writes: false,
             seed_index_max: 0,
             lean_ledger: false,
             object_contexts: false,
@@ -792,6 +828,14 @@ impl<S: Store> Repo<S> {
         self.store
     }
 
+    /// Make everything written so far durable ([`Store::sync`]): an open
+    /// step batch's refs are written first, and step refs moved later
+    /// ([`Repo::step_sync_later`], E677) are made durable with the rest.
+    pub fn sync(&mut self) -> Result<(), Error> {
+        self.flush_step_batch()?;
+        self.store.sync()
+    }
+
     pub(crate) fn ledger(&self) -> Result<LedgerRef<'_>, Error> {
         {
             let got = self.ledger.read().unwrap_or_else(|e| e.into_inner());
@@ -987,6 +1031,7 @@ impl<S: Store> Repo<S> {
         }
         r.read_weight = self.read_weight;
         r.read_cache = self.read_cache;
+        r.step_keep = self.step_keep;
         r.refresh_ledger = self.refresh_ledger;
         r.lean_ledger = self.lean_ledger;
         r.cache = self.cache.clone();
@@ -1007,6 +1052,7 @@ impl<S: Store> Repo<S> {
         r.object_templates = self.object_templates;
         r.plain_db_events = self.plain_db_events;
         r.plain_hot_writes = self.plain_hot_writes;
+        r.raw_hot_writes = self.raw_hot_writes;
         r.graph_result_layout = self.graph_result_layout;
         r.graph_update = self.graph_update;
         r.exact_short_search = self.exact_short_search;
@@ -1254,6 +1300,23 @@ impl<S: Store> Repo<S> {
         match Object::decode(&encoded)? {
             Object::Blob(_) => Err(Error::WrongKind(*id)),
             obj => Ok(obj),
+        }
+    }
+
+    /// Content stored as it is ("B", as `raw_hot_writes` stores it) read
+    /// without hashing it (E683), for a caller that compares every byte it
+    /// relies on with values it computes itself, so that bytes of another
+    /// content can only make it fall back to a verified path. `None` when
+    /// the content is not stored as it is (compressed by a cold pass or a
+    /// repack, derived, or not here): read it with `read_content`.
+    pub fn read_unhashed(&self, id: &Id) -> Result<Option<Vec<u8>>, Error> {
+        match self.store.read(id) {
+            Ok(mut encoded) if encoded.first() == Some(&b'B') => {
+                encoded.remove(0);
+                Ok(Some(encoded))
+            }
+            Ok(_) | Err(Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 

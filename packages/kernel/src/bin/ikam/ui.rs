@@ -17,6 +17,7 @@ use crate::{ask, corpus, json as jsonfmt, mcp, serve, text, viewspec};
 const PREVIEW: usize = 256 * 1024;
 
 pub fn handle(live: &Mutex<Live>, req: &Request) -> Response {
+    STUDIO.with(|s| s.set(live.lock().unwrap().studio));
     let route = req.path.trim_start_matches('/');
     let (name, rest) = route.split_once('/').unwrap_or((route, ""));
     let result = match (req.method.as_str(), name) {
@@ -53,7 +54,27 @@ pub fn handle(live: &Mutex<Live>, req: &Request) -> Response {
         ("GET", "log") => log_page(&mut live.lock().unwrap()),
         ("GET", "stats") => stats_page(&live.lock().unwrap()),
         ("GET", "view") => return view_route(live, req),
+        ("GET", "views") => {
+            let mut l = live.lock().unwrap();
+            if !l.view_specs {
+                return Response::text(404, VIEWS_OFF);
+            }
+            let (set, frame) = view_query(req);
+            return crate::linked::route(&mut l, req, &set, frame);
+        }
+        ("GET", "linked") => return linked_page(live, req),
         ("GET", "design") => return design_route(live, req),
+        ("GET", "studio") => {
+            let l = live.lock().unwrap();
+            if !l.studio {
+                return Response::text(404, crate::studio::OFF);
+            }
+            return crate::studio::page(
+                &req.param("open").unwrap_or_default(),
+                may_write(),
+                l.render_tools,
+            );
+        }
         ("GET", "api") => return api(live, rest, req),
         ("POST", "api") => return api(live, rest, req),
         _ => return Response::text(404, "no such page"),
@@ -79,6 +100,8 @@ thread_local! {
     /// and run its maintenance (repack). A host sets both for each call
     /// from the user's role; outside a host the one user does both.
     static RIGHTS: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((true, true)) };
+    /// E615: whether the studio is on, so the nav links it.
+    static STUDIO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// E608: run `f` with the nav linking the shares page when `owner`.
@@ -132,6 +155,11 @@ pub fn page(title: &str, body: &str) -> Vec<u8> {
     } else {
         ""
     };
+    let studio = if STUDIO.with(|o| o.get()) {
+        " · <a href=\"studio\">studio</a>"
+    } else {
+        ""
+    };
     let shared = if HOSTED.with(|o| o.get()) {
         " · <a href=\"shared\">shared with us</a>"
     } else {
@@ -139,7 +167,7 @@ pub fn page(title: &str, body: &str) -> Vec<u8> {
     };
     format!(
         "<!doctype html><meta charset=utf-8><base href=\"/\"><meta name=viewport content=\"width=device-width\"><title>{t}</title><style>{}{EXTRA}</style>\
-<nav><a href=\"./\">files</a> · <a href=\"log\">changes</a> · <a href=\"stats\">store</a>{shares}{shared}\
+<nav><a href=\"./\">files</a> · <a href=\"log\">changes</a> · <a href=\"stats\">store</a>{studio}{shares}{shared}\
 <form action=\"search\"><input name=q placeholder=\"search text\"></form>\
 <form action=\"ask\"><input name=q placeholder=\"ask a question\" size=30></form></nav><h1>{t}</h1>{body}<script>{SCRIPT}</script>",
         serve::STYLE,
@@ -696,6 +724,9 @@ fn api(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
             }
             ("GET", "tools") => json(mcp::tool_list_for(live.lock().unwrap().render_tools)),
             (_, t) if t.starts_with("tool/") => tool(live, &t["tool/".len()..], req),
+            (_, t) if t.starts_with("studio/") => {
+                return Ok(crate::studio::api(live, &t["studio/".len()..], req));
+            }
             ("POST", "commit") => {
                 // E360: `?message=` names the commit.
                 let mut l = live.lock().unwrap();
@@ -723,7 +754,7 @@ fn api(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
 const VIEWS_OFF: &str = "view specs are off; start ikam live with --view-specs (E560)";
 
 /// `set.KEY=VALUE` pairs of a query (a page's sliders), and `frame=N`.
-fn view_query(req: &Request) -> (Vec<(String, String)>, Option<usize>) {
+pub(crate) fn view_query(req: &Request) -> (Vec<(String, String)>, Option<usize>) {
     let mut set = Vec::new();
     for kv in req.query.split('&') {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
@@ -737,7 +768,7 @@ fn view_query(req: &Request) -> (Vec<(String, String)>, Option<usize>) {
 }
 
 /// A View file's text and its version (the id its WebDAV ETag gives).
-fn view_text(l: &mut Live, path: &str) -> Result<(String, String), String> {
+pub(crate) fn view_text(l: &mut Live, path: &str) -> Result<(String, String), String> {
     match l.stat(path)? {
         Some((Kind::File, id)) => String::from_utf8(l.read(&id)?.to_vec())
             .map(|t| (t, id.to_hex()))
@@ -802,6 +833,33 @@ fn view_route(live: &Mutex<Live>, req: &Request) -> Response {
     r.unwrap_or_else(|e| Response::text(422, e))
 }
 
+/// E910: `linked?path=A&path=B...[&frame=N][&set.KEY=V]...[&sel.S.VIEW=C]...`:
+/// views drawn side by side, sharing the selections they name; a drag or a
+/// click on one redraws the views it reaches through `views`.
+fn linked_page(live: &Mutex<Live>, req: &Request) -> Response {
+    let mut l = live.lock().unwrap();
+    if !l.view_specs {
+        return Response::text(404, VIEWS_OFF);
+    }
+    let r = (|| -> Result<Response, String> {
+        let paths = crate::linked::paths_of(req)?;
+        let clauses = viewspec::clauses_from(&req.query)?;
+        let (set, frame) = view_query(req);
+        let views: Vec<(String, String)> = paths.iter().map(|p| (p.clone(), p.clone())).collect();
+        let body = crate::linked::grid(
+            &mut l,
+            "",
+            &views,
+            &set,
+            frame,
+            &clauses,
+            "Drag across a chart to select a range, or click a legend entry; the views that read the selection are drawn again.",
+        );
+        Ok(html("Linked views", &body))
+    })();
+    r.unwrap_or_else(|e| Response::text(422, e))
+}
+
 /// E604: the first spec of a new view at `path` over the data file `data`.
 fn new_view(l: &mut Live, path: &str, data: &str) -> Result<String, String> {
     // E609: or over a file another project shares, as the host read it.
@@ -860,7 +918,7 @@ fn view_page(
                 let labels = Json::Arr(d.frames.iter().map(|f| Json::Str(f.clone())).collect());
                 c += &format!(
                     "<label>replay <input type=range id=frame min=0 max={} value={} data-labels=\"{}\" oninput='redraw()'> \
-<span id=framelabel>{}</span></label>",
+<span id=framelabel>{}</span></label> <button type=button id=play onclick='play()'>Play</button>",
                     d.frames.len() - 1,
                     d.frame,
                     esc(&labels.encode()),
@@ -963,6 +1021,21 @@ function sets() {
 async function redraw() {
   const r = await fetch('view?path=' + encodeURIComponent(VIEW) + '&as=svg&' + sets());
   document.getElementById('chart').innerHTML = r.ok ? await r.text() : '<p>' + r.status + '</p>';
+}
+// E890: step the replay slider through its frames, one drawing at a time.
+let playing = false;
+async function play() {
+  const f = document.getElementById('frame'), b = document.getElementById('play');
+  if (playing) { playing = false; return; }
+  playing = true; b.textContent = 'Pause';
+  if (+f.value >= +f.max) f.value = 0;
+  while (playing) {
+    await redraw();
+    await new Promise(r => setTimeout(r, 100));
+    if (+f.value >= +f.max) break;
+    f.value = +f.value + 1;
+  }
+  playing = false; b.textContent = 'Play';
 }
 async function preview() {
   const r = await fetch('api/view?path=' + encodeURIComponent(VIEW) + '&' + sets(),
@@ -1405,6 +1478,14 @@ mod tests {
         l.apply(vec![
             Op::Put("data/s.csv".into(), b"month,units\njan,4\nfeb,9\n".to_vec()),
             Op::Put("views/sales.yaml".into(), view.as_bytes().to_vec()),
+            Op::Put(
+                "views/steps.yaml".into(),
+                view.replace(
+                    "  knob:\n    top: {key: y.max, min: 10, max: 100}\n",
+                    "  replay: {field: month}\n",
+                )
+                .into_bytes(),
+            ),
         ])
         .unwrap();
         let live = Mutex::new(l);
@@ -1421,6 +1502,13 @@ mod tests {
             p.contains("<svg")
                 && p.contains("class=knob")
                 && p.contains("<title>Units by month</title>")
+                && !p.contains("id=play")
+        );
+        // E890: a replay has a Play button beside its slider.
+        let steps = page("/view?path=views/steps.yaml");
+        assert!(
+            steps.contains("id=frame") && steps.contains("id=play"),
+            "{steps}"
         );
         // E602: the page's script names the file as JavaScript, not as an
         // attribute (where `&quot;` would end the script before it starts),

@@ -954,12 +954,31 @@ pub struct PackOptions {
     /// then a ref file written, synced and renamed). A format addition: a
     /// store written this way keeps its refs only in its packs, and code
     /// without this option does not see them.
+    ///
+    /// E676: the store's own mode wins. A store that logs its refs (it has
+    /// a `REFLOG` marker, or a `refs.snap` from before E676) is opened with
+    /// the log whatever this says. A store that keeps refs as files and is
+    /// opened with this on moves to the log once: each ref file becomes a
+    /// record in the pack, synced, then the marker is written and synced, so
+    /// a crash part way leaves the files in charge and the next open starts
+    /// again. The ref files are left as they were, unread from then on.
     pub ref_log: bool,
     /// E175: a Bloom filter beside each sealed index (`.flt`) and lazy
     /// checkpoint (`.cflt`), held in memory, so a lookup searches on disk
     /// only the packs that may hold the id. Filters are derived files: one
     /// that is missing or fails its hash is rebuilt from its index at open.
     pub filters: bool,
+    /// E678: on a store that keeps its refs as files, refs moved with
+    /// [`Store::set_refs_later`] (the step cache's, whose loss in a crash
+    /// costs only work done again) are records in the pack after the
+    /// objects they name, in place of a file each, made durable with the
+    /// pack's next sync, as with the ref log (E677). Their records end with
+    /// a byte that code before E678 does not parse, so it skips them and
+    /// keeps every ref it knows as a file. The store's own mode wins: a
+    /// store with a `LATERLOG` marker is opened with it. A name kept this
+    /// way stays a record: a durable move of it is a record and a sync. With
+    /// `ref_log` every ref is a record already, and this changes nothing.
+    pub later_log: bool,
 }
 
 /// E175: a Bloom filter over one index's ids (10 bits an id, 7 probes: about
@@ -1099,6 +1118,72 @@ fn parse_ref_body(b: &[u8]) -> Option<(String, Id)> {
 
 const SNAP_MAGIC: &[u8; 8] = b"ikamref1";
 
+/// E676: the file that marks a pack store as logging its refs (E172).
+const REFLOG: &str = "REFLOG";
+
+/// E678: the file that marks a pack store with ref files as logging its
+/// later refs, and holds where their records start (pack, offset).
+const LATERLOG: &str = "LATERLOG";
+/// E678: every later ref as of a point in the packs, as `refs.snap` is for
+/// the ref log; open replays the later records after it.
+const LATER_SNAP: &str = "later.snap";
+const LATER_MAGIC: &[u8; 8] = b"ikamlat1";
+/// E678: the last byte of a later ref record's body. Its body is a ref
+/// record's and one byte more, so code that parses only ref records
+/// (E172) skips it, and a ref record never parses as one.
+const LATER_KIND: u8 = b'L';
+
+/// E678: a later ref record's body.
+fn later_body(name: &str, new: &Id) -> Vec<u8> {
+    let mut b = ref_body(name, new);
+    b.push(LATER_KIND);
+    b
+}
+
+fn parse_later_body(b: &[u8]) -> Option<(String, Id)> {
+    let (&last, body) = b.split_last()?;
+    if last != LATER_KIND {
+        return None;
+    }
+    parse_ref_body(body)
+}
+
+/// E678: mark a store with ref files as logging its later refs from
+/// (pack, offset) on: written, synced and renamed into place, then the
+/// folder synced, before any later record is written.
+fn write_later_marker(root: &Path, pack: u32, off: u64) -> Result<(), Error> {
+    let mut out = LATER_MAGIC.to_vec();
+    out.extend_from_slice(&pack.to_le_bytes());
+    out.extend_from_slice(&off.to_le_bytes());
+    let h = blake3::hash(&out);
+    out.extend_from_slice(h.as_bytes());
+    let tmp = root.join("LATERLOG.tmp");
+    let mut f = File::create(&tmp)?;
+    f.write_all(&out)?;
+    f.sync_all()?;
+    fs::rename(&tmp, root.join(LATERLOG))?;
+    sync_dir(root)
+}
+
+/// Where a store's later records start; a marker that does not read back
+/// means from the first pack.
+fn read_later_marker(root: &Path) -> (u32, u64) {
+    let read = || -> Option<(u32, u64)> {
+        let b = fs::read(root.join(LATERLOG)).ok()?;
+        if b.len() != 8 + 4 + 8 + 32 || &b[..8] != LATER_MAGIC {
+            return None;
+        }
+        let (body, hash) = b.split_at(20);
+        if blake3::hash(body).as_bytes() != hash {
+            return None;
+        }
+        let pack = u32::from_le_bytes(body[8..12].try_into().ok()?);
+        let off = u64::from_le_bytes(body[12..20].try_into().ok()?);
+        Some((pack, off))
+    };
+    read().unwrap_or((0, 0))
+}
+
 /// E172: every ref as of a point in the packs (pack number, offset); open
 /// loads it and replays the ref records after that point. Losing it only
 /// means a longer replay: the records stay in the packs.
@@ -1151,6 +1236,12 @@ fn sync_dir(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// E684: how many refs moved with [`Store::set_refs_later`] a pack store
+/// with ref files keeps waiting in memory, by default, before it writes
+/// them as files without waiting for a sync ([`PackStore::set_waiting_refs`]
+/// sets another number).
+pub const WAITING_REFS: usize = 4096;
+
 pub struct PackStore {
     root: PathBuf,
     opts: PackOptions,
@@ -1159,6 +1250,12 @@ pub struct PackStore {
     base: Option<Box<Sealed>>, // boxed: a fanout is 1 KiB
     /// E172: refs, when they live in the packs.
     log_refs: BTreeMap<String, Id>,
+    /// E684: with ref files and no later log, refs moved with
+    /// [`Store::set_refs_later`] (the step cache's), waiting in memory to
+    /// be written as files at the next sync or close.
+    waiting: BTreeMap<String, Id>,
+    /// E684: how many may wait ([`WAITING_REFS`] unless set).
+    waiting_limit: usize,
     sealed: Vec<Sealed>, // oldest first; lookups go newest first
     active: File,
     active_no: u32,
@@ -1225,6 +1322,13 @@ impl PackStore {
             .open(root.join("LOCK"))?;
         lock.try_lock()
             .map_err(|_| Error::RefConflict("LOCK".into()))?;
+        // E676: a store that logs its refs is opened with the log.
+        let logged = root.join(REFLOG).exists() || root.join("refs.snap").exists();
+        let mut opts = opts;
+        opts.ref_log |= logged;
+        // E678: so is a store that logs its later refs.
+        let later_marked = root.join(LATERLOG).exists();
+        opts.later_log |= later_marked;
         let mut nos: Vec<u32> = fs::read_dir(root.join("packs"))?
             .filter_map(|e| {
                 e.ok()?
@@ -1293,7 +1397,10 @@ impl PackStore {
             .write(true)
             .open(&path)?;
         let mut log_refs = BTreeMap::new();
-        if opts.ref_log {
+        // E676: a store moving from ref files has no ref records but those a
+        // cut-short move left, which its files outrank: no scan of its packs.
+        let moving = opts.ref_log && !logged && !file_refs(&root)?.is_empty();
+        if opts.ref_log && !moving {
             let snap = read_snap(&root.join("refs.snap"));
             let (from_pack, from_off) = match snap {
                 Some((p, c, r)) => {
@@ -1302,17 +1409,31 @@ impl PackStore {
                 }
                 None => (0, 0),
             };
-            // Replay ref records after the snapshot, in pack order.
+            // Replay ref records after the snapshot, in pack order: later
+            // ref records too (E678), which are ref records here.
             for &n in nos.iter().filter(|&&n| n >= from_pack) {
                 let start = if n == from_pack { from_off } else { 0 };
                 let p = root.join(format!("packs/{n:08}.pack"));
-                scan_with(&p, start, HashMap::new(), Some(&mut log_refs))?;
+                scan_with(&p, start, HashMap::new(), Some(&mut log_refs), false)?;
             }
-            if log_refs.is_empty() && snap_missing_and_ref_files(&root) {
-                // A store that kept refs as files: carry them over.
-                for (name, id) in file_refs(&root)? {
-                    log_refs.insert(name, id);
+        }
+        // E678: with ref files, the later refs; a store moving to the ref
+        // log takes them along. Only later records count: a ref record in
+        // a store with ref files is what a cut-short move (E676) left.
+        if later_marked && (moving || !opts.ref_log) {
+            let (mp, mo) = read_later_marker(&root);
+            let snap = read_snap(&root.join(LATER_SNAP)).filter(|(p, c, _)| (*p, *c) >= (mp, mo));
+            let (from_pack, from_off) = match snap {
+                Some((p, c, r)) => {
+                    log_refs = r;
+                    (p, c)
                 }
+                None => (mp, mo),
+            };
+            for &n in nos.iter().filter(|&&n| n >= from_pack) {
+                let start = if n == from_pack { from_off } else { 0 };
+                let p = root.join(format!("packs/{n:08}.pack"));
+                scan_with(&p, start, HashMap::new(), Some(&mut log_refs), true)?;
             }
         }
         let base = match base_ckpt {
@@ -1341,6 +1462,8 @@ impl PackStore {
             opts,
             base,
             log_refs,
+            waiting: BTreeMap::new(),
+            waiting_limit: WAITING_REFS,
             sealed,
             active,
             active_no,
@@ -1353,6 +1476,12 @@ impl PackStore {
             ckpt_at: ckpt_end.min(good),
             _lock: lock,
         };
+        if store.opts.ref_log && !logged {
+            store.adopt_ref_files()?;
+        }
+        if store.later_log() && !later_marked {
+            write_later_marker(&store.root, store.active_no, store.flushed)?;
+        }
         // E179: a store killed before each 64 MiB checkpoint would otherwise
         // rescan an ever longer tail on every open. Save it now.
         if store.flushed - store.ckpt_at >= PACK_CKPT_BYTES {
@@ -1360,6 +1489,92 @@ impl PackStore {
             store.checkpoint()?;
         }
         Ok(store)
+    }
+
+    /// Whether this store keeps its refs as records in its packs (E172):
+    /// asked for, or the store's own mode (E676).
+    pub fn ref_log(&self) -> bool {
+        self.opts.ref_log
+    }
+
+    /// Whether this store keeps its refs as files and its later refs
+    /// ([`Store::set_refs_later`]) as records in its packs (E678): asked
+    /// for, or the store's own mode.
+    pub fn later_log(&self) -> bool {
+        !self.opts.ref_log && self.opts.later_log
+    }
+
+    /// The bytes of a later ref record (E678), appended after what is
+    /// buffered.
+    fn append_later_record(&mut self, name: &str, new: &Id) {
+        let body = later_body(name, new);
+        let marker = ref_marker();
+        let len = body.len() as u32;
+        self.buf.extend_from_slice(marker.as_bytes());
+        self.buf.extend_from_slice(&len.to_le_bytes());
+        self.buf.extend_from_slice(&body);
+        self.buf
+            .extend_from_slice(&crc(&marker, len, &body).to_le_bytes());
+    }
+
+    /// Every logged ref as of `(pack, covers)`: `refs.snap` with the ref
+    /// log, `later.snap` with the later log (E678), nothing otherwise.
+    fn write_ref_snap(&self, pack: u32, covers: u64) -> Result<(), Error> {
+        let name = if self.opts.ref_log {
+            "refs.snap"
+        } else if self.opts.later_log {
+            LATER_SNAP
+        } else {
+            return Ok(());
+        };
+        write_snap(&self.root.join(name), pack, covers, &self.log_refs)
+    }
+
+    /// E676: move a store's refs from files to the log, or mark a new store
+    /// as logging its refs. Every ref file becomes a record in the pack (a
+    /// file's value wins over a record a cut-short move left), the pack is
+    /// synced, and only then is the marker written and synced: until it is
+    /// there the files are in charge, and the next open does this again.
+    ///
+    /// E678: a store that logged its later refs holds them in `log_refs`
+    /// here; each outranks a file of its name, and every ref, later ones
+    /// too, is logged again as a ref record.
+    fn adopt_ref_files(&mut self) -> Result<(), Error> {
+        let files = file_refs(&self.root)?;
+        for (name, id) in &files {
+            check_ref_name(name)?;
+            self.log_refs.entry(name.clone()).or_insert(*id);
+        }
+        let all: Vec<(String, Id)> = self.log_refs.iter().map(|(n, id)| (n.clone(), *id)).collect();
+        for (name, id) in &all {
+            self.append_ref_record(name, id);
+        }
+        self.flush()?;
+        self.active.sync_data()?;
+        let path = self.root.join(REFLOG);
+        let mut f = File::create(&path)?;
+        f.write_all(b"refs are records in the packs (E172, E676)\n")?;
+        f.sync_all()?;
+        sync_dir(&self.root)?;
+        // A hint, as at a checkpoint: the next open replays from here.
+        write_snap(
+            &self.root.join("refs.snap"),
+            self.active_no,
+            self.flushed,
+            &self.log_refs,
+        )
+    }
+
+    /// The bytes of a ref record (E172), appended after what is buffered.
+    fn append_ref_record(&mut self, name: &str, new: &Id) {
+        let body = ref_body(name, new);
+        let marker = ref_marker();
+        let len = body.len() as u32;
+        self.buf.extend_from_slice(marker.as_bytes());
+        self.buf.extend_from_slice(&len.to_le_bytes());
+        self.buf.extend_from_slice(&body);
+        self.buf
+            .extend_from_slice(&crc(&marker, len, &body).to_le_bytes());
     }
 
     fn append(&mut self, id: Id, bytes: Option<&[u8]>) -> Result<(), Error> {
@@ -1390,9 +1605,71 @@ impl PackStore {
     }
 
     /// Make everything appended so far durable, and seal the pack if it is full.
+    /// Refs waiting to be written as files (E684) are written with it.
     pub fn sync(&mut self) -> Result<(), Error> {
+        if !self.waiting.is_empty() {
+            return self.write_ref_files(Vec::new());
+        }
         self.flush()?;
         self.active.sync_data()?;
+        self.maintain()
+    }
+
+    /// E684: how many refs moved with [`Store::set_refs_later`] may wait in
+    /// memory on a store with ref files before they are written without a
+    /// sync ([`WAITING_REFS`] by default). 0 writes them at once, durable
+    /// as they move, in one round of syncs a call.
+    pub fn set_waiting_refs(&mut self, limit: usize) {
+        self.waiting_limit = limit;
+    }
+
+    /// E684: write `refs` and every waiting ref as files, after the
+    /// objects they reach: what is buffered is written out, each ref's file
+    /// is written beside its name, one round of syncs makes the pack and
+    /// every file durable (`sync_files`: one `syncfs` on Linux), and then
+    /// each is renamed into place, so a ref is never on disk ahead of what
+    /// it names. A waiting ref that is not moved stays waiting.
+    fn write_ref_files(&mut self, refs: Vec<(String, Id)>) -> Result<(), Error> {
+        let (overridden, mut all): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.waiting)
+                .into_iter()
+                .partition(|(n, _)| refs.iter().any(|(m, _)| m == n));
+        let waited = all.len();
+        all.extend(refs);
+        let mut written: Vec<(File, PathBuf, PathBuf)> = Vec::with_capacity(all.len());
+        let mut moved = 0;
+        let result = (|| {
+            self.flush()?;
+            for (name, new) in &all {
+                let path = self.root.join("refs").join(name);
+                fs::create_dir_all(path.parent().unwrap())?;
+                let tmp = path.with_file_name(format!(
+                    "{}.lock",
+                    path.file_name().unwrap().to_string_lossy()
+                ));
+                let mut f = File::create(&tmp)?;
+                f.write_all(format!("{new}\n").as_bytes())?;
+                written.push((f, tmp, path));
+            }
+            let mut files: Vec<&File> = vec![&self.active];
+            files.extend(written.iter().map(|(f, _, _)| f));
+            crate::store::sync_files(&self.root, &files)?;
+            for (_, tmp, path) in &written {
+                fs::rename(tmp, path)?;
+                moved += 1;
+            }
+            Ok::<(), Error>(())
+        })();
+        if result.is_err() {
+            for (_, tmp, _) in &written[moved.min(written.len())..] {
+                let _ = fs::remove_file(tmp);
+            }
+            // What did not move keeps waiting, as before the call.
+            let unmoved = |n: &str| all.iter().position(|(m, _)| m == n).is_none_or(|i| i >= moved);
+            let back: Vec<_> = overridden.into_iter().filter(|(n, _)| unmoved(n)).collect();
+            self.waiting.extend(all.into_iter().take(waited).skip(moved).chain(back));
+            return result;
+        }
         self.maintain()
     }
 
@@ -1412,14 +1689,7 @@ impl PackStore {
         let bytes = self.active_idx_bytes()?;
         write_ckpt_bytes(&path, &bytes, self.flushed, self.opts.lazy_checkpoint)?;
         self.ckpt_at = self.flushed;
-        if self.opts.ref_log {
-            write_snap(
-                &self.root.join("refs.snap"),
-                self.active_no,
-                self.flushed,
-                &self.log_refs,
-            )?;
-        }
+        self.write_ref_snap(self.active_no, self.flushed)?;
         if self.opts.lazy_checkpoint
             && let Some((idx, fanout, _)) = open_ckpt_lazy(&path, self.flushed)
         {
@@ -1527,10 +1797,8 @@ impl PackStore {
     fn seal(&mut self) -> Result<(), Error> {
         let n = self.active_no;
         let idx = self.active_idx_bytes()?;
-        if self.opts.ref_log {
-            // Every ref so far, as of the start of the next pack.
-            write_snap(&self.root.join("refs.snap"), n + 1, 0, &self.log_refs)?;
-        }
+        // Every logged ref so far, as of the start of the next pack.
+        self.write_ref_snap(n + 1, 0)?;
         write_idx_bytes(&self.root.join(format!("packs/{n:08}.idx")), &idx)?;
         self.base = None;
         let _ = fs::remove_file(self.root.join(format!("packs/{n:08}.ckpt")));
@@ -1637,16 +1905,17 @@ impl PackStore {
                 at += n;
             }
         }
-        if self.opts.ref_log {
-            let marker = ref_marker();
-            for (name, new) in &self.log_refs {
-                let body = ref_body(name, new);
-                let len = body.len() as u32;
-                self.buf.extend_from_slice(marker.as_bytes());
-                self.buf.extend_from_slice(&len.to_le_bytes());
-                self.buf.extend_from_slice(&body);
-                self.buf
-                    .extend_from_slice(&crc(&marker, len, &body).to_le_bytes());
+        // E678: later refs are logged again too, as later records.
+        let logged: Vec<(String, Id)> = if self.opts.ref_log || self.opts.later_log {
+            self.log_refs.iter().map(|(n, id)| (n.clone(), *id)).collect()
+        } else {
+            Vec::new()
+        };
+        for (name, new) in &logged {
+            if self.opts.ref_log {
+                self.append_ref_record(name, new);
+            } else {
+                self.append_later_record(name, new);
             }
         }
         self.flush()?;
@@ -1654,14 +1923,7 @@ impl PackStore {
             self.active.sync_data()?;
             self.seal()?;
         }
-        if self.opts.ref_log {
-            write_snap(
-                &self.root.join("refs.snap"),
-                self.active_no,
-                0,
-                &self.log_refs,
-            )?;
-        }
+        self.write_ref_snap(self.active_no, 0)?;
         let packs = self.root.join("packs");
         sync_dir(&packs)?;
         for n in old_nos {
@@ -1894,7 +2156,7 @@ type PackIndex = HashMap<Id, (u64, u32)>;
 /// Read a pack's records from `start`, stopping at the first torn or
 /// corrupt one. Returns the index and the length of the good prefix.
 fn scan(path: &Path, start: u64, index: PackIndex) -> Result<(PackIndex, u64), Error> {
-    scan_with(path, start, index, None)
+    scan_with(path, start, index, None, false)
 }
 
 /// [`scan`], collecting ref records (E172) into `refs` in pack order
@@ -1904,6 +2166,7 @@ fn scan_with(
     start: u64,
     mut index: PackIndex,
     mut refs: Option<&mut BTreeMap<String, Id>>,
+    later_only: bool,
 ) -> Result<(PackIndex, u64), Error> {
     let mut f = File::open(path)?;
     let total = f.metadata()?.len();
@@ -1929,8 +2192,14 @@ fn scan_with(
             break;
         }
         if id == ref_marker() {
-            if let (Some(r), Some((name, to))) = (refs.as_deref_mut(), parse_ref_body(&body)) {
-                r.insert(name, to);
+            if let Some(r) = refs.as_deref_mut() {
+                // E678: a later ref record, or with `later_only` off a ref
+                // record (E172); the two bodies differ in length.
+                let rec = parse_later_body(&body)
+                    .or_else(|| if later_only { None } else { parse_ref_body(&body) });
+                if let Some((name, to)) = rec {
+                    r.insert(name, to);
+                }
             }
         } else {
             index.insert(id, (off, len));
@@ -2091,6 +2360,9 @@ impl PackStore {
 
 impl Drop for PackStore {
     fn drop(&mut self) {
+        if !self.waiting.is_empty() {
+            let _ = self.write_ref_files(Vec::new());
+        }
         let _ = self
             .flush()
             .and_then(|_| self.active.sync_data().map_err(Error::Io));
@@ -2294,6 +2566,11 @@ impl Store for PackStore {
         if self.opts.ref_log {
             return Ok(self.log_refs.get(name).copied());
         }
+        // E678: a later ref outranks a file of its name; E684: so does a
+        // ref waiting to be written as one.
+        if let Some(id) = self.log_refs.get(name).or_else(|| self.waiting.get(name)) {
+            return Ok(Some(*id));
+        }
         match fs::read_to_string(self.root.join("refs").join(name)) {
             Ok(s) => Ok(Some(s.trim().parse()?)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -2322,6 +2599,16 @@ impl Store for PackStore {
             self.log_refs.insert(name.to_string(), new);
             return self.maintain();
         }
+        if self.log_refs.contains_key(name) {
+            // E678: a later ref stays a record: one more, then a sync.
+            self.append_later_record(name, &new);
+            self.log_refs.insert(name.to_string(), new);
+            return self.sync();
+        }
+        if !self.waiting.is_empty() {
+            // E684: with the refs waiting, in one round of syncs.
+            return self.write_ref_files(vec![(name.to_string(), new)]);
+        }
         self.sync()?; // objects first, then the ref that reaches them
         let path = self.root.join("refs").join(name);
         fs::create_dir_all(path.parent().unwrap())?;
@@ -2336,17 +2623,123 @@ impl Store for PackStore {
         Ok(())
     }
 
+    /// E677: with the ref log, each ref's record follows what is buffered
+    /// (the objects it names among it) and waits for the next sync, durable
+    /// ref move or close, as [`PackStore::stage_ref`] (E177); a pack due to
+    /// be sealed or checkpointed is synced at once. Records are read back
+    /// in order up to the first bad one, so whatever of them reaches the
+    /// disk never names more than reached it before. With ref files and
+    /// the later log (E678) the same, as later records. With ref files
+    /// alone (E684) the refs wait in memory, where lookups and listings
+    /// find them, and are written as files with the next sync, durable ref
+    /// move or close, after the objects they name, in one round of syncs
+    /// for all; once [`PackStore::set_waiting_refs`]'s number of them wait
+    /// ([`WAITING_REFS`] by default), at once.
+    fn set_refs_later(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
+        let later = self.later_log();
+        for (name, expected, _) in refs {
+            check_ref_name(name)?;
+            if self.get_ref(name)? != *expected {
+                return Err(Error::RefConflict(name.clone()));
+            }
+        }
+        if !self.opts.ref_log && !later {
+            for (name, _, new) in refs {
+                self.waiting.insert(name.clone(), *new);
+            }
+            if self.waiting.len() >= self.waiting_limit {
+                return self.write_ref_files(Vec::new());
+            }
+            return Ok(());
+        }
+        for (name, _, new) in refs {
+            if later {
+                self.append_later_record(name, new);
+            } else {
+                self.append_ref_record(name, new);
+            }
+            self.log_refs.insert(name.clone(), *new);
+        }
+        // A seal or checkpoint names what precedes it, so it syncs first
+        // (as after a group flush, E177).
+        self.maintain_after_group()?;
+        if self.buf.len() >= 1 << 20 {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// E671: every expected value checked first; with the ref log, every
+    /// ref record after the objects and one sync for all; with ref files,
+    /// every ref's file written, one round of syncs for the objects and all
+    /// of them (`sync_files`, E684: the pack among them, where E671 synced
+    /// it first), then each renamed into place.
+    fn set_refs(&mut self, refs: &[(String, Option<Id>, Id)]) -> Result<(), Error> {
+        for (name, expected, _) in refs {
+            check_ref_name(name)?;
+            if self.get_ref(name)? != *expected {
+                return Err(Error::RefConflict(name.clone()));
+            }
+        }
+        if !self.opts.ref_log && refs.iter().any(|(n, _, _)| self.log_refs.contains_key(n)) {
+            // E678: later refs stay records, made durable by the sync the
+            // ref files take first (or one of their own); then the rest.
+            let (logged, files): (Vec<_>, Vec<_>) =
+                refs.iter().cloned().partition(|(n, _, _)| self.log_refs.contains_key(n));
+            for (name, _, new) in &logged {
+                self.append_later_record(name, new);
+                self.log_refs.insert(name.clone(), *new);
+            }
+            if files.is_empty() {
+                return self.sync();
+            }
+            return self.set_refs(&files);
+        }
+        if refs.len() < 2 {
+            return (refs.iter()).try_for_each(|(n, e, new)| self.set_ref(n, *e, *new));
+        }
+        if self.opts.ref_log {
+            let marker = ref_marker();
+            for (name, _, new) in refs {
+                let body = ref_body(name, new);
+                let len = body.len() as u32;
+                self.buf.extend_from_slice(marker.as_bytes());
+                self.buf.extend_from_slice(&len.to_le_bytes());
+                self.buf.extend_from_slice(&body);
+                self.buf
+                    .extend_from_slice(&crc(&marker, len, &body).to_le_bytes());
+            }
+            self.flush()?;
+            self.active.sync_data()?;
+            for (name, _, new) in refs {
+                self.log_refs.insert(name.clone(), *new);
+            }
+            return self.maintain();
+        }
+        // E684: objects first, then the refs that reach them, with any
+        // waiting, in one round of syncs.
+        self.write_ref_files(refs.iter().map(|(n, _, new)| (n.clone(), *new)).collect())
+    }
+
     fn refs(&self) -> Result<Vec<(String, Id)>, Error> {
         if self.opts.ref_log {
             return Ok(self.log_refs.iter().map(|(k, v)| (k.clone(), *v)).collect());
         }
-        file_refs(&self.root)
+        if self.log_refs.is_empty() && self.waiting.is_empty() {
+            return file_refs(&self.root);
+        }
+        // E678: files, each later ref in place of a file of its name; E684:
+        // and each waiting ref.
+        let mut all: BTreeMap<String, Id> = file_refs(&self.root)?.into_iter().collect();
+        all.extend(self.log_refs.iter().map(|(k, v)| (k.clone(), *v)));
+        all.extend(self.waiting.iter().map(|(k, v)| (k.clone(), *v)));
+        Ok(all.into_iter().collect())
     }
-}
 
-fn snap_missing_and_ref_files(root: &Path) -> bool {
-    !root.join("refs.snap").exists()
-        && fs::read_dir(root.join("refs")).is_ok_and(|mut d| d.next().is_some())
+    /// Every mode's later refs wait (E684: with ref files alone, in memory).
+    fn later_refs_wait(&self) -> bool {
+        true
+    }
 }
 
 /// Refs kept as files under `root/refs`, sorted by name.
@@ -2759,6 +3152,51 @@ pub mod hybrid {
 #[cfg(test)]
 mod pack_index_tests {
     use super::*;
+
+    /// E678: with ref files, open reads only later ref records: a ref
+    /// record a cut-short move to the ref log left (E676) never stands in
+    /// for a ref file, and code that reads only ref records (E172) skips
+    /// later ones, whose bodies are a byte longer.
+    #[test]
+    fn later_records_and_ref_records_do_not_mix() {
+        let id = |n: u8| Id::from_bytes([n; 32]);
+        let files = PackOptions {
+            lazy_checkpoint: true,
+            filters: true,
+            ref_log: false,
+            later_log: false,
+        };
+        let later = PackOptions { later_log: true, ..files };
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = PackStore::open_with(dir.path(), later).unwrap();
+        s.write(id(1), b"one").unwrap();
+        s.set_ref("heads/main", None, id(1)).unwrap();
+        // As a cut-short move would leave it: a ref record, files in charge.
+        s.append_ref_record("heads/main", &id(7));
+        s.write(id(2), b"two").unwrap();
+        s.set_refs_later(&[("steps/a/pinned".into(), None, id(2))])
+            .unwrap();
+        s.sync().unwrap();
+        drop(s);
+        let s = PackStore::open_with(dir.path(), later).unwrap();
+        assert_eq!(s.get_ref("heads/main").unwrap(), Some(id(1)));
+        assert_eq!(s.get_ref("steps/a/pinned").unwrap(), Some(id(2)));
+        drop(s);
+        let pack = dir.path().join("packs/00000000.pack");
+        let mut only_refs = BTreeMap::new();
+        scan_with(&pack, 0, HashMap::new(), Some(&mut only_refs), false).unwrap();
+        let mut only_later = BTreeMap::new();
+        scan_with(&pack, 0, HashMap::new(), Some(&mut only_later), true).unwrap();
+        assert_eq!(only_later.len(), 1);
+        assert_eq!(only_later.get("steps/a/pinned"), Some(&id(2)));
+        assert_eq!(only_refs.get("heads/main"), Some(&id(7)));
+        // The ref log reads both kinds.
+        assert_eq!(only_refs.get("steps/a/pinned"), Some(&id(2)));
+        assert!(parse_ref_body(&later_body("steps/a/pinned", &id(2))).is_none());
+        // A ref record whose id ends in the later byte is still not one.
+        let ends_in_l = Id::from_bytes([LATER_KIND; 32]);
+        assert!(parse_later_body(&ref_body("steps/a/pinned", &ends_in_l)).is_none());
+    }
 
     /// E384: a checkpoint and a seal written by merging the lazy checkpoint
     /// with the records after it hold the bytes a full in-memory copy gave,

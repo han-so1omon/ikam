@@ -141,6 +141,7 @@ fn pack_options(name: &str) -> Option<ikam_kernel::backends::PackOptions> {
             lazy_checkpoint: true,
             ref_log: true,
             filters: true,
+            later_log: false,
         },
         _ => return None,
     })

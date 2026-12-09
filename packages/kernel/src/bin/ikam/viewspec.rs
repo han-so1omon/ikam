@@ -104,6 +104,14 @@ const MARKS: &[&str] = &["line", "point", "bar", "area", "table"];
 const SCALE_TYPES: &[&str] = &["quantitative", "nominal", "ordinal"];
 const AGGREGATES: &[&str] = &["none", "sum", "mean", "count", "min", "max"];
 const LOADERS: &[&str] = &["csv", "tsv", "jsonl", "output"];
+/// E910: how a view writes a selection, how it reads one, and what reading
+/// does to rows outside it.
+const SELECT_AS: &[&str] = &["interval-x", "point"];
+const RULES: &[&str] = &["crossfilter", "intersect", "union"];
+const FILTER_MODES: &[&str] = &["filter", "highlight"];
+/// E910: clauses one request may carry, and values one point clause may name.
+const MAX_CLAUSES: usize = 64;
+const MAX_PICKED: usize = 1000;
 
 /// The keys of a `View`. `*` stands for one name; a trailing `*` for the
 /// rest of the key.
@@ -154,6 +162,11 @@ const VIEW_KEYS: &[(&str, T, &str)] = &[
         "the source the main layer draws (default: the only one)",
     ),
     ("mark", T::Word(MARKS), "line, point, bar, area or table"),
+    (
+        "label",
+        T::Text,
+        "the main layer's legend name (default: its y title, where there are other layers)",
+    ),
     ("x.field", T::Text, "the field across"),
     (
         "x.type",
@@ -180,6 +193,21 @@ const VIEW_KEYS: &[(&str, T, &str)] = &[
     ),
     ("color.field", T::Text, "one series per value of this field"),
     ("color.title", T::Text, "the legend title"),
+    (
+        "color.domain",
+        T::Texts,
+        "the color field's values (or layers' legend names) in color order: each keeps its palette place on every drawing; others come after (E905)",
+    ),
+    (
+        "order.field",
+        T::Text,
+        "line, area: join the points in this field's order (default: left to right)",
+    ),
+    (
+        "aspect",
+        T::Word(&["free", "equal"]),
+        "equal: a unit across is as long as a unit up, for shapes (default free)",
+    ),
     ("layer.*.data", T::Text, "the source this layer draws"),
     ("layer.*.mark", T::Word(MARKS), "this layer's mark"),
     ("layer.*.x.field", T::Text, "this layer's field across"),
@@ -190,6 +218,7 @@ const VIEW_KEYS: &[(&str, T, &str)] = &[
         "this layer's aggregate",
     ),
     ("layer.*.color.field", T::Text, "this layer's series field"),
+    ("layer.*.order.field", T::Text, "this layer's point order"),
     (
         "layer.*.label",
         T::Text,
@@ -234,6 +263,36 @@ const VIEW_KEYS: &[(&str, T, &str)] = &[
         T::Word(&["field", "versions"]),
         "field (default with replay.field) or versions: the data file's commits",
     ),
+    (
+        "select.*.as",
+        T::Word(SELECT_AS),
+        "E910: how this view writes the selection NAME: interval-x (a drag across a numeric x) or point (a click on a legend entry)",
+    ),
+    (
+        "select.*.field",
+        T::Text,
+        "the field the selection names (default: x.field for interval-x, color.field for point)",
+    ),
+    (
+        "filter.*.rule",
+        T::Word(RULES),
+        "E910: how this view reads selection NAME: crossfilter (every clause but its own, default), intersect (every clause) or union (any clause)",
+    ),
+    (
+        "filter.*.field",
+        T::Text,
+        "this view's field the clauses test (default: the field each clause names)",
+    ),
+    (
+        "filter.*.data",
+        T::Texts,
+        "the sources filtered (default: every source with the field)",
+    ),
+    (
+        "filter.*.mode",
+        T::Word(FILTER_MODES),
+        "filter (default): rows outside the selection leave; highlight: they stay, greyed; the axes stay either way",
+    ),
 ];
 
 /// Design tokens: key, type, default. A `Design` spec sets them, a view's
@@ -263,6 +322,29 @@ const TOKENS: &[(&str, T, &str)] = &[
     ("point.size", T::Num, "3"),
     ("bar.gap", T::Num, "0.2"),
     ("grid.show", T::Bool, "true"),
+    // E904: light (default) draws with the tokens above, dark with the
+    // dark.* ones, auto with both, following the page or the system.
+    ("scheme", T::Word(&["light", "dark", "auto"]), "light"),
+    ("dark.color.background", T::Text, "#1d1d1b"),
+    ("dark.color.text", T::Text, "#ecebe7"),
+    ("dark.color.muted", T::Text, "#a6a29a"),
+    ("dark.color.grid", T::Text, "#34332f"),
+    ("dark.color.axis", T::Text, "#6b6862"),
+    (
+        "dark.palette",
+        T::Texts,
+        "#6ea1f5 #f07a89 #47c1b1 #f2b54f #a98be0 #7dbf8f #e38fa8 #8aa8d6",
+    ),
+];
+
+/// E904: the tokens a scheme swaps; each has a `dark.` twin.
+const SCHEMED: [&str; 6] = [
+    "color.background",
+    "color.text",
+    "color.muted",
+    "color.grid",
+    "color.axis",
+    "palette",
 ];
 
 const OUTPUT_KEYS: &[(&str, T, &str)] = &[
@@ -460,7 +542,7 @@ pub fn design_tokens(live: &mut Live, path: &str) -> Result<Vec<Token>, String> 
                 Value::Bool(b) => b.to_string(),
                 v => texts_of(v).join(", "),
             },
-            colors: if k.starts_with("color.") || k == "palette" {
+            colors: if k.starts_with("color.") || k == "palette" || k.starts_with("dark.") {
                 texts_of(v)
             } else {
                 Vec::new()
@@ -555,16 +637,17 @@ impl Design {
             }
             (_, v) => v,
         };
-        if token.starts_with("color.") {
+        let base = token.strip_prefix("dark.").unwrap_or(token);
+        if base.starts_with("color.") {
             safe_color(&text_of(&v).unwrap_or_default()).map_err(|e| format!("{token}: {e}"))?;
         }
-        if token == "palette" {
+        if base == "palette" {
             let cs = texts_of(&v);
             if cs.is_empty() {
-                return Err("palette: give at least one color".into());
+                return Err(format!("{token}: give at least one color"));
             }
             for c in &cs {
-                safe_color(c).map_err(|e| format!("palette: {e}"))?;
+                safe_color(c).map_err(|e| format!("{token}: {e}"))?;
             }
         }
         if token == "font.family" {
@@ -596,6 +679,21 @@ impl Design {
 
     fn grid(&self) -> bool {
         matches!(self.tokens["grid.show"], Value::Bool(true))
+    }
+
+    /// E904: this design with its dark tokens in the light ones' places.
+    fn darkened(&self) -> Design {
+        let mut d = self.clone();
+        for k in SCHEMED {
+            d.tokens
+                .insert(k.to_string(), self.tokens[&format!("dark.{k}")].clone());
+        }
+        d
+    }
+
+    /// E904: drawn for both schemes, the page or the system choosing.
+    fn auto(&self) -> bool {
+        self.s("scheme") == "auto"
     }
 }
 
@@ -1720,6 +1818,8 @@ struct Layer {
     agg: String,
     color: Option<String>,
     label: Option<String>,
+    /// E890: join the points in this field's order (lines and areas).
+    order: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1732,6 +1832,8 @@ enum X {
 struct Series {
     layer: usize,
     name: String,
+    /// The color field's value it was drawn for (E905).
+    value: Option<String>,
     pts: Vec<(X, f64)>,
 }
 
@@ -1768,7 +1870,14 @@ fn layers(e: &BTreeMap<String, Value>, sources: &[String]) -> Result<Vec<Layer>,
             y: txt("y.field"),
             agg: txt("y.aggregate").unwrap_or_else(|| "none".into()),
             color: txt("color.field"),
-            label: None,
+            // E902: in a legend beside other layers, the main layer goes by
+            // its label, else its y title, not by its internal name.
+            label: txt("label").or_else(|| {
+                (!names.is_empty() && !e.contains_key("color.field"))
+                    .then(|| txt("y.title"))
+                    .flatten()
+            }),
+            order: txt("order.field"),
         });
     }
     for n in names {
@@ -1784,6 +1893,7 @@ fn layers(e: &BTreeMap<String, Value>, sources: &[String]) -> Result<Vec<Layer>,
             agg: l("y.aggregate").unwrap_or_else(|| "none".into()),
             color: l("color.field"),
             label: l("label"),
+            order: l("order.field").or_else(|| txt("order.field")),
             name: n,
         });
     }
@@ -1827,9 +1937,11 @@ fn series(
     let xc = t.col(l.x.as_ref().unwrap(), &what)?;
     let yc = l.y.as_ref().map(|y| t.col(y, &what)).transpose()?;
     let cc = l.color.as_ref().map(|c| t.col(c, &what)).transpose()?;
+    // E902: the main layer's own name is not shown where its color field
+    // already names each series.
     let base = if many_layers || l.color.is_none() {
         l.label.clone().unwrap_or_else(|| {
-            if many_layers {
+            if many_layers && !(l.name == "main" && l.color.is_some()) {
                 l.name.clone()
             } else {
                 String::new()
@@ -1838,9 +1950,17 @@ fn series(
     } else {
         String::new()
     };
+    // E890: with an order field, rows are taken in its order (a number;
+    // rows without one keep theirs, last), and lines are not sorted by x.
+    let mut rows_in: Vec<usize> = (0..t.rows.len()).collect();
+    if let Some(oc) = l.order.as_ref().map(|o| t.col(o, &what)).transpose()? {
+        let key = |r: usize| t.get(r, oc).num().unwrap_or(f64::INFINITY);
+        rows_in.sort_by(|a, b| key(*a).total_cmp(&key(*b)));
+    }
     let mut order: Vec<String> = Vec::new();
+    let mut values: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut groups: BTreeMap<String, Vec<(String, X, Option<f64>)>> = BTreeMap::new();
-    for r in 0..t.rows.len() {
+    for r in rows_in {
         let xv = t.get(r, xc);
         let x = if numeric_x {
             match xv.num() {
@@ -1854,19 +1974,15 @@ fn series(
             }
         };
         let y = yc.and_then(|c| t.get(r, c).num());
-        let name = match cc {
-            Some(c) => {
-                let v = t.get(r, c).label();
-                if base.is_empty() {
-                    v
-                } else {
-                    format!("{base}: {v}")
-                }
-            }
+        let value = cc.map(|c| t.get(r, c).label());
+        let name = match &value {
+            Some(v) if base.is_empty() => v.clone(),
+            Some(v) => format!("{base}: {v}"),
             None => base.clone(),
         };
         if !groups.contains_key(&name) {
             order.push(name.clone());
+            values.insert(name.clone(), value);
         }
         let xk = match &x {
             X::Num(n) => format!("n{n}"),
@@ -1911,7 +2027,7 @@ fn series(
                 }
             }
         }
-        if numeric_x && matches!(l.mark, Mark::Line | Mark::Area) {
+        if numeric_x && l.order.is_none() && matches!(l.mark, Mark::Line | Mark::Area) {
             pts.sort_by(|a, b| match (&a.0, &b.0) {
                 (X::Num(p), X::Num(q)) => p.total_cmp(q),
                 _ => std::cmp::Ordering::Equal,
@@ -1919,6 +2035,7 @@ fn series(
         }
         out.push(Series {
             layer: li,
+            value: values.remove(&name).flatten(),
             name,
             pts,
         });
@@ -2006,6 +2123,17 @@ fn axis(
     }
 }
 
+/// E890: the two axes widened about their centres to one scale, units per
+/// pixel, the larger of the two; bounds fixed, ticks inside them.
+fn equalize(x: &Axis, y: &Axis, pw: f64, ph: f64) -> (Axis, Axis) {
+    let u = ((x.hi - x.lo) / pw).max((y.hi - y.lo) / ph);
+    let span = |a: &Axis, px: f64| {
+        let (c, half) = ((a.lo + a.hi) / 2.0, u * px / 2.0);
+        axis(c - half, c + half, Some(c - half), Some(c + half), false)
+    };
+    (span(x, pw), span(y, ph))
+}
+
 /// A number as short plain text, the same on every machine.
 fn plain(n: f64) -> String {
     if n.fract() == 0.0 && n.abs() < 1e15 {
@@ -2066,6 +2194,190 @@ pub struct Drawn {
     /// Each output source's dataflow: (source, stream or batch, segments
     /// folded for this drawing, segments in its log).
     pub flows: Vec<(String, String, usize, usize)>,
+    /// Drawn from more than the tree (a draft, a share, the commits).
+    pub outside: bool,
+}
+
+/// E910: what one view's brush or click chose: a clause of the selection
+/// `selection`, written by the view `client` (its path on the page).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clause {
+    pub selection: String,
+    pub client: String,
+    pub field: String,
+    pub pick: Pick,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pick {
+    /// Numbers from the first to the second, both kept.
+    Range(f64, f64),
+    /// Rows whose value is one of these.
+    Values(Vec<String>),
+}
+
+impl Pick {
+    fn holds(&self, c: &Cell) -> bool {
+        match (self, c) {
+            (Pick::Range(lo, hi), Cell::Num(n)) => lo <= n && n <= hi,
+            (Pick::Range(..), _) => false,
+            (Pick::Values(vs), c) => {
+                let l = c.label();
+                vs.contains(&l)
+            }
+        }
+    }
+}
+
+impl Clause {
+    /// The clause as the page sends it (`sel.SELECTION.CLIENT=` this).
+    pub fn json(&self) -> String {
+        let pick = match &self.pick {
+            Pick::Range(a, b) => ("range", Json::Arr(vec![Json::Num(*a), Json::Num(*b)])),
+            Pick::Values(vs) => (
+                "in",
+                Json::Arr(vs.iter().map(|v| Json::Str(v.clone())).collect()),
+            ),
+        };
+        Json::Obj(vec![
+            ("field".into(), Json::Str(self.field.clone())),
+            (pick.0.into(), pick.1),
+        ])
+        .encode()
+    }
+
+    fn canon(&self) -> String {
+        format!(
+            "{}\t{}\t{}\t{}",
+            self.selection,
+            self.client,
+            self.field,
+            self.json()
+        )
+    }
+}
+
+/// E910: the selections a page holds, sent with each request (the server
+/// keeps none), and which view on the page is being drawn.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Selection {
+    pub client: String,
+    pub clauses: Vec<Clause>,
+}
+
+fn selection_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 64
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// E910: the clauses of a query: each `sel.SELECTION.CLIENT=JSON`, the JSON
+/// `{"field": F, "range": [A, B]}` or `{"field": F, "in": [V, ...]}`.
+/// Other pairs are left alone.
+pub fn clauses_from(query: &str) -> Result<Vec<Clause>, String> {
+    let mut out: Vec<Clause> = Vec::new();
+    for kv in query.split('&') {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        let k = crate::http::decode(k, true);
+        let Some(rest) = k.strip_prefix("sel.") else {
+            continue;
+        };
+        let Some((selection, client)) = rest.split_once('.') else {
+            return Err(format!("{k}: give sel.SELECTION.VIEW"));
+        };
+        if !selection_name(selection) || client.is_empty() || client.len() > 512 {
+            return Err(format!("{k}: not a selection and a view"));
+        }
+        let what = format!("sel.{selection}");
+        let j = json::parse(&crate::http::decode(v, true)).map_err(|e| format!("{what}: {e}"))?;
+        let field = j
+            .get("field")
+            .and_then(|f| f.as_str())
+            .filter(|f| !f.is_empty())
+            .ok_or_else(|| format!("{what}: give a field"))?
+            .to_string();
+        let pick = match (j.get("range"), j.get("in")) {
+            (Some(r), None) => match r.as_arr() {
+                [Json::Num(a), Json::Num(b)] if a.is_finite() && b.is_finite() => {
+                    Pick::Range(a.min(*b), a.max(*b))
+                }
+                _ => return Err(format!("{what}: range is two numbers")),
+            },
+            (None, Some(vs)) => {
+                let vs: Vec<String> = vs
+                    .as_arr()
+                    .iter()
+                    .map(|v| match v {
+                        Json::Str(s) => Some(s.clone()),
+                        Json::Num(n) => Some(plain(*n)),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| format!("{what}: in is a list of values"))?;
+                if vs.is_empty() || vs.len() > MAX_PICKED {
+                    return Err(format!("{what}: in names 1 to {MAX_PICKED} values"));
+                }
+                Pick::Values(vs)
+            }
+            _ => return Err(format!("{what}: give range or in")),
+        };
+        out.retain(|c| !(c.selection == selection && c.client == client));
+        out.push(Clause {
+            selection: selection.to_string(),
+            client: client.to_string(),
+            field,
+            pick,
+        });
+        if out.len() > MAX_CLAUSES {
+            return Err(format!("more than {MAX_CLAUSES} selection clauses"));
+        }
+    }
+    Ok(out)
+}
+
+/// E910: a selection this view writes.
+#[derive(Clone, Debug)]
+struct Select {
+    name: String,
+    how: String,
+    field: String,
+    /// This view's own clause, drawn as its brush or its picked entries.
+    own: Option<Clause>,
+}
+
+/// E910: the names a view's keys give under `prefix` (`select.`, `filter.`).
+fn names_under(e: &BTreeMap<String, Value>, prefix: &str) -> BTreeSet<String> {
+    e.keys()
+        .filter_map(|k| {
+            k.strip_prefix(prefix)?
+                .split_once('.')
+                .map(|(n, _)| n.to_string())
+        })
+        .collect()
+}
+
+/// E910: the selections a View spec reads (`filter.*`) and writes
+/// (`select.*`), for a page to know which views a change reaches.
+pub fn selections_of(text: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    match Spec::parse(text) {
+        Ok(s) if s.kind == SpecKind::View => (
+            names_under(&s.entries, "filter."),
+            names_under(&s.entries, "select."),
+        ),
+        _ => (BTreeSet::new(), BTreeSet::new()),
+    }
+}
+
+/// E910: does this view read `selection` with a rule that takes in its own
+/// clause (intersect or union)?
+pub fn reads_own(text: &str, selection: &str) -> bool {
+    Spec::parse(text).is_ok_and(|s| {
+        s.entries
+            .get(&format!("filter.{selection}.rule"))
+            .and_then(text_of)
+            .is_some_and(|r| r != "crossfilter")
+    })
 }
 
 struct Prepared {
@@ -2084,6 +2396,13 @@ struct Prepared {
     knobs: Vec<Knob>,
     flows: Vec<(String, String, usize, usize)>,
     key: Id,
+    /// E910: each source a highlight filtered, as it was before (drawn
+    /// greyed under the rows kept), and the selections this view writes.
+    context: BTreeMap<String, Table>,
+    selects: Vec<Select>,
+    /// An input was read through a share, a draft or the commits: the
+    /// drawing is not named by the tree alone.
+    outside: bool,
 }
 
 /// `set`: key=value pairs (a page's sliders) laid over the spec's entries.
@@ -2113,6 +2432,7 @@ fn prepare(
     text: &str,
     set: &[(String, String)],
     frame: Option<usize>,
+    sel: &Selection,
 ) -> Result<Prepared, String> {
     let mut spec = Spec::parse(text).map_err(|e| e.to_string())?;
     if spec.kind != SpecKind::View {
@@ -2133,6 +2453,10 @@ fn prepare(
         if let Some(token) = k.strip_prefix("style.") {
             design.set(token, v.clone())?;
         }
+    }
+    // E904: a dark scheme draws with the dark tokens; auto keeps both.
+    if design.s("scheme") == "dark" {
+        design = design.darkened();
     }
     let names: BTreeSet<String> = e
         .keys()
@@ -2266,6 +2590,121 @@ fn prepare(
                 .collect();
         }
     }
+    // E910: each selection this view reads, compiled into a filter on its
+    // sources: the clauses its rule takes (crossfilter leaves out the
+    // view's own), every one held (intersect, crossfilter) or any (union),
+    // over the frame's rows; the axes keep every row (`all`).
+    let mut context: BTreeMap<String, Table> = BTreeMap::new();
+    let mut sel_canon = String::new();
+    for n in names_under(&e, "filter.") {
+        let g = |k: &str| e.get(&format!("filter.{n}.{k}"));
+        let rule = g("rule")
+            .and_then(text_of)
+            .unwrap_or_else(|| "crossfilter".into());
+        let highlight = g("mode").and_then(text_of).as_deref() == Some("highlight");
+        let field = g("field").and_then(text_of);
+        let data: Option<Vec<String>> = g("data").map(texts_of);
+        for d in data.iter().flatten() {
+            if !tables.contains_key(d) {
+                return Err(format!("filter.{n}.data: no source {d}"));
+            }
+        }
+        let clauses: Vec<&Clause> = sel
+            .clauses
+            .iter()
+            .filter(|c| c.selection == n && !(rule == "crossfilter" && c.client == sel.client))
+            .collect();
+        if clauses.is_empty() {
+            continue;
+        }
+        writeln!(
+            sel_canon,
+            "filter {n} {rule} {highlight} {field:?} {data:?}"
+        )
+        .unwrap();
+        for c in &clauses {
+            writeln!(sel_canon, "{}", c.canon()).unwrap();
+        }
+        let named = data.is_some() || field.is_some();
+        let targets: Vec<String> = data.unwrap_or_else(|| tables.keys().cloned().collect());
+        let mut any = false;
+        for t in targets {
+            let table = &tables[&t];
+            let mut tests: Vec<(usize, &Clause)> = Vec::new();
+            for c in &clauses {
+                let f = field.as_deref().unwrap_or(&c.field);
+                match table.columns.iter().position(|col| col == f) {
+                    Some(i) => tests.push((i, *c)),
+                    None if named => {
+                        return Err(format!("filter.{n}: source {t} has no field {f}"));
+                    }
+                    None => {}
+                }
+            }
+            if tests.is_empty() {
+                continue;
+            }
+            any = true;
+            if highlight {
+                context.entry(t.clone()).or_insert_with(|| table.clone());
+            }
+            let union = rule == "union";
+            let keep = |row: &Vec<Cell>| {
+                let hit =
+                    |(i, c): &(usize, &Clause)| c.pick.holds(row.get(*i).unwrap_or(&Cell::Empty));
+                if union {
+                    tests.iter().any(hit)
+                } else {
+                    tests.iter().all(hit)
+                }
+            };
+            let mut kept = table.clone();
+            kept.rows.retain(keep);
+            tables.insert(t, kept);
+        }
+        if !any && named {
+            return Err(format!("filter.{n}: no source to filter"));
+        }
+    }
+    let mut selects = Vec::new();
+    for n in names_under(&e, "select.") {
+        let g = |k: &str| e.get(&format!("select.{n}.{k}")).and_then(text_of);
+        let how = g("as").ok_or_else(|| format!("select.{n}: give as: interval-x or point"))?;
+        let main = &layers[0];
+        let field = match how.as_str() {
+            "point" => {
+                let c = main.color.clone().ok_or_else(|| {
+                    format!("select.{n}: point picks the color field's values; give color.field")
+                })?;
+                if let Some(f) = g("field").filter(|f| *f != c) {
+                    return Err(format!(
+                        "select.{n}: point picks the color field's values ({c}), not {f}"
+                    ));
+                }
+                c
+            }
+            _ => g("field")
+                .or_else(|| main.x.clone())
+                .ok_or_else(|| format!("select.{n}: give field"))?,
+        };
+        if main.mark == Mark::Table {
+            return Err(format!("select.{n}: a table writes no selection yet"));
+        }
+        let own = sel
+            .clauses
+            .iter()
+            .find(|c| c.selection == n && c.client == sel.client)
+            .cloned();
+        if let Some(c) = &own {
+            writeln!(sel_canon, "own {}", c.canon()).unwrap();
+        }
+        selects.push(Select {
+            name: n,
+            how,
+            field,
+            own,
+        });
+    }
     let mut knobs = Vec::new();
     let knob_names: BTreeSet<String> = e
         .keys()
@@ -2323,6 +2762,13 @@ fn prepare(
     for (n, id) in &ids {
         writeln!(canon, "{n}={id}").unwrap();
     }
+    if !sel_canon.is_empty() {
+        write!(canon, "E910\n{sel_canon}").unwrap();
+    }
+    // Drawn from more than the tree: a draft, a share, or the commits.
+    let outside = DRAFT.with(|d| d.borrow().is_some())
+        || ids.iter().any(|(n, _)| n.contains("share:"))
+        || over == "versions";
     let num = |k: &str, d: f64| match e.get(k) {
         Some(Value::Num(x)) if *x >= 40.0 && *x <= 8000.0 => *x,
         _ => d,
@@ -2348,6 +2794,9 @@ fn prepare(
             .collect(),
         key: Id::of(canon.as_bytes()),
         spec,
+        context,
+        selects,
+        outside,
     })
 }
 
@@ -2363,7 +2812,20 @@ pub fn draw(
     set: &[(String, String)],
     frame: Option<usize>,
 ) -> Result<Drawn, String> {
-    let p = prepare(live, text, set, frame)?;
+    draw_with(live, text, set, frame, &Selection::default())
+}
+
+/// E910: `draw` with a page's selections, as the view `sel.client` on it:
+/// the clauses its `filter.*` keys read filter its rows, and its own
+/// clauses of the selections it writes are drawn (a brush, picked entries).
+pub fn draw_with(
+    live: &mut Live,
+    text: &str,
+    set: &[(String, String)],
+    frame: Option<usize>,
+    sel: &Selection,
+) -> Result<Drawn, String> {
+    let p = prepare(live, text, set, frame, sel)?;
     let svg = if p.layers[0].mark == Mark::Table {
         table_svg(&p)?
     } else {
@@ -2377,21 +2839,98 @@ pub fn draw(
         frame: p.frame,
         knobs: p.knobs,
         flows: p.flows,
+        outside: p.outside,
     })
 }
 
-fn svg_open(p: &Prepared, w: f64, h: f64) -> String {
+/// The drawing's id, for its clip path and, with scheme auto, its colors.
+fn svg_id(p: &Prepared) -> String {
+    format!("v{}", &p.key.to_hex()[..10])
+}
+
+/// A class naming a color's role, drawn with scheme auto only (E904).
+fn role(p: &Prepared, class: &str) -> String {
+    if p.design.auto() {
+        format!(" class=\"{class}\"")
+    } else {
+        String::new()
+    }
+}
+
+fn svg_open(p: &Prepared, w: f64, h: f64, slots: &[usize]) -> String {
     let d = &p.design;
-    format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" \
-font-family=\"{ff}\" font-size=\"{fs}\" role=\"img\" aria-label=\"{t}\">\
-<rect width=\"{w}\" height=\"{h}\" fill=\"{bg}\"/>",
+    let mut out = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"{id} width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" \
+font-family=\"{ff}\" font-size=\"{fs}\" role=\"img\" aria-label=\"{t}\">",
+        id = if d.auto() {
+            format!(" id=\"i{}\"", svg_id(p))
+        } else {
+            String::new()
+        },
         w = f(w),
         h = f(h),
         ff = esc(&d.s("font.family")),
         fs = f(d.n("font.size")),
         t = esc(&p.title),
-        bg = esc(&d.s("color.background")),
+    );
+    if d.auto() {
+        out.push_str(&scheme_css(p, slots));
+    }
+    write!(
+        out,
+        "<rect width=\"{}\" height=\"{}\" fill=\"{}\"{}/>",
+        f(w),
+        f(h),
+        esc(&d.s("color.background")),
+        role(p, "ib")
+    )
+    .unwrap();
+    out
+}
+
+/// E904: with scheme auto, each color is drawn by its role's class: the
+/// light token as written, the dark one when the page says
+/// `data-theme="dark"` on its root, or when the system is dark and the page
+/// does not say light. Standing alone (opened, or in an `<img>`), the
+/// drawing follows the system. Colors are checked by `safe_color`, so none
+/// can leave the CSS value.
+fn scheme_css(p: &Prepared, slots: &[usize]) -> String {
+    let (d, k) = (&p.design, p.design.darkened());
+    let id = format!("#i{}", svg_id(p));
+    let (mut rules, mut vars) = (String::new(), String::new());
+    for (class, prop, var, token) in [
+        ("ib", "fill", "b", "color.background"),
+        ("it", "fill", "t", "color.text"),
+        ("im", "fill", "m", "color.muted"),
+        ("ig", "stroke", "g", "color.grid"),
+        ("ia", "stroke", "a", "color.axis"),
+        ("ix", "fill", "x", "color.axis"),
+    ] {
+        write!(
+            rules,
+            "{id} .{class}{{{prop}:var(--ikv-{var},{})}}",
+            d.s(token)
+        )
+        .unwrap();
+        write!(vars, "--ikv-{var}:{};", k.s(token)).unwrap();
+    }
+    let (light, dark) = (d.palette(), k.palette());
+    let mut seen = BTreeSet::new();
+    for &i in slots {
+        if !seen.insert(i) {
+            continue;
+        }
+        let (l, n) = (&light[i % light.len()], &dark[i % dark.len()]);
+        write!(
+            rules,
+            "{id} .f{i}{{fill:var(--ikv-{i},{l})}}{id} .s{i}{{stroke:var(--ikv-{i},{l})}}"
+        )
+        .unwrap();
+        write!(vars, "--ikv-{i}:{n};").unwrap();
+    }
+    format!(
+        "<style>{rules}@media (prefers-color-scheme:dark){{:root:not([data-theme=light]) {id},{id}:root{{{vars}}}}}\
+:root[data-theme=dark] {id}{{{vars}}}</style>"
     )
 }
 
@@ -2431,18 +2970,60 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
             every.extend(series(l, i, t, numeric_x, many)?);
         }
     }
+    // E910: the color value each of the main layer's series is drawn for,
+    // which a point selection picks.
+    let picks: BTreeMap<String, String> = every
+        .iter()
+        .chain(&shown)
+        .filter(|s| s.layer == 0)
+        .filter_map(|s| s.value.clone().map(|v| (s.name.clone(), v)))
+        .collect();
+    let point = p.selects.iter().find(|s| s.how == "point");
+    let picked = |name: &str| -> bool {
+        let Some(Select {
+            own:
+                Some(Clause {
+                    pick: Pick::Values(vs),
+                    ..
+                }),
+            ..
+        }) = point
+        else {
+            return true;
+        };
+        picks.get(name).is_none_or(|v| vs.contains(v))
+    };
     // Series names, in order, for colors and the legend.
-    let mut names: Vec<String> = Vec::new();
+    let mut found: Vec<(String, Option<String>)> = Vec::new();
     for s in every.iter().chain(&shown) {
-        if !names.contains(&s.name) {
-            names.push(s.name.clone());
+        if !found.iter().any(|(n, _)| *n == s.name) {
+            found.push((s.name.clone(), s.value.clone()));
         }
     }
+    // E905: with color.domain, a value's color is its place in the domain,
+    // the same on every drawing that names it (a layer without a color
+    // field goes by its legend name); series not in it come after, in
+    // order. The legend follows the same order.
+    let domain: Vec<String> = e.get("color.domain").map(texts_of).unwrap_or_default();
+    let mut next = domain.len();
+    let mut slotted: Vec<(usize, String)> = found
+        .into_iter()
+        .map(|(name, v)| {
+            let v = v.unwrap_or_else(|| name.clone());
+            let at = domain.iter().position(|d| *d == v);
+            let slot = at.unwrap_or_else(|| {
+                next += 1;
+                next - 1
+            });
+            (slot, name)
+        })
+        .collect();
+    slotted.sort_by_key(|(slot, _)| *slot);
+    let names: Vec<String> = slotted.iter().map(|(_, n)| n.clone()).collect();
+    let slots: Vec<usize> = slotted.iter().map(|(slot, _)| *slot).collect();
     let palette = d.palette();
-    let color_of = |name: &str| {
-        let i = names.iter().position(|n| n == name).unwrap_or(0);
-        palette[i % palette.len()].clone()
-    };
+    let slot_of = |name: &str| names.iter().position(|n| n == name).map_or(0, |i| slots[i]);
+    let color_of = |name: &str| palette[slot_of(name) % palette.len()].clone();
     let mut cats: Vec<String> = Vec::new();
     let (mut xlo, mut xhi, mut ylo, mut yhi) = (
         f64::INFINITY,
@@ -2471,14 +3052,14 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         .layers
         .iter()
         .any(|l| matches!(l.mark, Mark::Bar | Mark::Area));
-    let yaxis = axis(
+    let mut yaxis = axis(
         ylo,
         yhi,
         num("y.min"),
         num("y.max"),
         boolean("y.zero").unwrap_or(filled),
     );
-    let xaxis = numeric_x.then(|| {
+    let mut xaxis = numeric_x.then(|| {
         axis(
             xlo,
             xhi,
@@ -2513,12 +3094,9 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
     } else {
         ly - (pad + title_h) + fs + 10.0
     };
-    let ylabels: Vec<String> = yaxis
-        .ticks
-        .iter()
-        .map(|t| tick_text(*t, yaxis.decimals))
-        .collect();
-    let ylab_w = ylabels.iter().map(|s| text_w(s, fs)).fold(0.0, f64::max);
+    let labels =
+        |a: &Axis| -> Vec<String> { a.ticks.iter().map(|t| tick_text(*t, a.decimals)).collect() };
+    let mut ylabels = labels(&yaxis);
     let ytitle = txt("y.title")
         .or_else(|| p.layers[0].y.clone())
         .or_else(|| Some("count".into()))
@@ -2526,13 +3104,29 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
     let xtitle = txt("x.title")
         .or_else(|| p.layers[0].x.clone())
         .filter(|s| !s.is_empty());
-    let left = pad + if ytitle.is_some() { fs + 8.0 } else { 0.0 } + ylab_w + 8.0;
+    let left_of = |ls: &[String]| {
+        let ylab_w = ls.iter().map(|s| text_w(s, fs)).fold(0.0, f64::max);
+        pad + if ytitle.is_some() { fs + 8.0 } else { 0.0 } + ylab_w + 8.0
+    };
+    let mut left = left_of(&ylabels);
     let top = pad + title_h + legend_h + 4.0;
     let bottom = pad + fs + 8.0 + if xtitle.is_some() { fs + 8.0 } else { 0.0 };
     let right = pad + 8.0;
-    let (pw, ph) = (w - left - right, h - top - bottom);
+    let (mut pw, ph) = (w - left - right, h - top - bottom);
     if pw < 40.0 || ph < 40.0 {
         return Err("the view is too small for its axes and legend; raise width or height".into());
+    }
+    // E890: an equal aspect widens the axis with fewer units per pixel; the
+    // tick labels' width moves the plot's left edge, so twice.
+    if txt("aspect").as_deref() == Some("equal") {
+        for _ in 0..2 {
+            let Some(xa) = &xaxis else { break };
+            let (xa, ya) = equalize(xa, &yaxis, pw, ph);
+            (xaxis, yaxis) = (Some(xa), ya);
+            ylabels = labels(&yaxis);
+            left = left_of(&ylabels);
+            pw = w - left - right;
+        }
     }
     let sy = |v: f64| top + ph - (v - yaxis.lo) / (yaxis.hi - yaxis.lo) * ph;
     let band = if numeric_x {
@@ -2547,14 +3141,15 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         }
         _ => left,
     };
-    let clip = format!("v{}", &p.key.to_hex()[..10]);
+    let clip = svg_id(p);
     let (text_c, muted, grid, axis_c) = (
         esc(&d.s("color.text")),
         esc(&d.s("color.muted")),
         esc(&d.s("color.grid")),
         esc(&d.s("color.axis")),
     );
-    let mut out = svg_open(p, w, h);
+    let (kt, km, kg, ka) = (role(p, "it"), role(p, "im"), role(p, "ig"), role(p, "ia"));
+    let mut out = svg_open(p, w, h, &slots);
     write!(
         out,
         "<defs><clipPath id=\"{clip}\"><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/></clipPath></defs>",
@@ -2567,7 +3162,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
     if !p.title.is_empty() {
         write!(
             out,
-            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-weight=\"600\" fill=\"{text_c}\">{}</text>",
+            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-weight=\"600\" fill=\"{text_c}\"{kt}>{}</text>",
             f(pad),
             f(pad + ft),
             f(ft),
@@ -2579,7 +3174,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         if let Some(t) = &legend_title {
             write!(
                 out,
-                "<text x=\"{}\" y=\"{}\" fill=\"{muted}\">{}</text>",
+                "<text x=\"{}\" y=\"{}\" fill=\"{muted}\"{km}>{}</text>",
                 f(pad),
                 f(pad + title_h + fs),
                 esc(t)
@@ -2587,17 +3182,35 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
             .unwrap();
         }
         for (x, y, n) in &legend_items {
+            // E910: with a point selection, an entry of the main layer is
+            // a toggle; those not picked are dimmed.
+            let pick = point.zip(picks.get(*n));
+            if let Some((sel, v)) = pick {
+                write!(
+                    out,
+                    "<g class=\"ikam-pick\" data-ikam-sel=\"{}\" data-ikam-field=\"{}\" data-ikam-value=\"{}\" style=\"cursor:pointer\"{}>",
+                    esc(&sel.name),
+                    esc(&sel.field),
+                    esc(v),
+                    if picked(n) { "" } else { " opacity=\"0.35\"" }
+                )
+                .unwrap();
+            }
             write!(
                 out,
-                "<rect x=\"{}\" y=\"{}\" width=\"12\" height=\"12\" rx=\"2\" fill=\"{}\"/><text x=\"{}\" y=\"{}\" fill=\"{text_c}\">{}</text>",
+                "<rect x=\"{}\" y=\"{}\" width=\"12\" height=\"12\" rx=\"2\" fill=\"{}\"{}/><text x=\"{}\" y=\"{}\" fill=\"{text_c}\"{kt}>{}</text>",
                 f(*x),
                 f(y + fs - 10.0),
                 esc(&color_of(n)),
+                role(p, &format!("f{}", slot_of(n))),
                 f(x + 16.0),
                 f(y + fs),
                 esc(n)
             )
             .unwrap();
+            if pick.is_some() {
+                out.push_str("</g>");
+            }
         }
     }
     // Grid and axes.
@@ -2606,7 +3219,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         if d.grid() {
             write!(
                 out,
-                "<line x1=\"{}\" y1=\"{y}\" x2=\"{}\" y2=\"{y}\" stroke=\"{grid}\"/>",
+                "<line x1=\"{}\" y1=\"{y}\" x2=\"{}\" y2=\"{y}\" stroke=\"{grid}\"{kg}/>",
                 f(left),
                 f(left + pw),
                 y = f(y)
@@ -2615,7 +3228,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         }
         write!(
             out,
-            "<text x=\"{}\" y=\"{}\" text-anchor=\"end\" fill=\"{muted}\">{}</text>",
+            "<text x=\"{}\" y=\"{}\" text-anchor=\"end\" fill=\"{muted}\"{km}>{}</text>",
             f(left - 6.0),
             f(y + fs * 0.35),
             esc(label)
@@ -2629,7 +3242,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
                 if d.grid() {
                     write!(
                         out,
-                        "<line x1=\"{x}\" y1=\"{}\" x2=\"{x}\" y2=\"{}\" stroke=\"{grid}\"/>",
+                        "<line x1=\"{x}\" y1=\"{}\" x2=\"{x}\" y2=\"{}\" stroke=\"{grid}\"{kg}/>",
                         f(top),
                         f(top + ph),
                         x = f(x)
@@ -2638,7 +3251,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
                 }
                 write!(
                     out,
-                    "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"{muted}\">{}</text>",
+                    "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"{muted}\"{km}>{}</text>",
                     f(x),
                     f(top + ph + fs + 4.0),
                     esc(&tick_text(*t, a.decimals))
@@ -2655,7 +3268,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
                 }
                 write!(
                     out,
-                    "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"{muted}\">{}</text>",
+                    "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"{muted}\"{km}>{}</text>",
                     f(left + band * (i as f64 + 0.5)),
                     f(top + ph + fs + 4.0),
                     esc(c)
@@ -2666,7 +3279,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
     }
     write!(
         out,
-        "<line x1=\"{l}\" y1=\"{b}\" x2=\"{r}\" y2=\"{b}\" stroke=\"{axis_c}\"/><line x1=\"{l}\" y1=\"{t}\" x2=\"{l}\" y2=\"{b}\" stroke=\"{axis_c}\"/>",
+        "<line x1=\"{l}\" y1=\"{b}\" x2=\"{r}\" y2=\"{b}\" stroke=\"{axis_c}\"{ka}/><line x1=\"{l}\" y1=\"{t}\" x2=\"{l}\" y2=\"{b}\" stroke=\"{axis_c}\"{ka}/>",
         l = f(left),
         r = f(left + pw),
         t = f(top),
@@ -2676,7 +3289,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
     if let Some(t) = &xtitle {
         write!(
             out,
-            "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"{text_c}\">{}</text>",
+            "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"{text_c}\"{kt}>{}</text>",
             f(left + pw / 2.0),
             f(h - pad),
             esc(t)
@@ -2687,7 +3300,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         let (x, y) = (pad + fs, top + ph / 2.0);
         write!(
             out,
-            "<text x=\"{x}\" y=\"{y}\" text-anchor=\"middle\" transform=\"rotate(-90 {x} {y})\" fill=\"{text_c}\">{}</text>",
+            "<text x=\"{x}\" y=\"{y}\" text-anchor=\"middle\" transform=\"rotate(-90 {x} {y})\" fill=\"{text_c}\"{kt}>{}</text>",
             esc(t),
             x = f(x),
             y = f(y)
@@ -2702,6 +3315,56 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         d.n("point.size"),
         d.n("bar.gap").clamp(0.0, 0.9),
     );
+    // E910: rows a highlight left out, greyed under the rows it kept.
+    if !p.context.is_empty() {
+        let (kx, ka) = (role(p, "ix"), role(p, "ia"));
+        out.push_str("<g opacity=\"0.45\">");
+        for (i, l) in p.layers.iter().enumerate() {
+            let Some(t) = p.context.get(&l.data) else {
+                continue;
+            };
+            for s in series(l, i, t, numeric_x, many)? {
+                match l.mark {
+                    Mark::Line | Mark::Area => {
+                        if s.pts.is_empty() {
+                            continue;
+                        }
+                        let mut path = String::new();
+                        for (j, (x, y)) in s.pts.iter().enumerate() {
+                            write!(
+                                path,
+                                "{}{},{}",
+                                if j == 0 { "M" } else { "L" },
+                                f(sx(x)),
+                                f(sy(*y))
+                            )
+                            .unwrap();
+                        }
+                        write!(
+                            out,
+                            "<path d=\"{path}\" fill=\"none\" stroke=\"{axis_c}\"{ka} stroke-width=\"{}\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>",
+                            f(lw)
+                        )
+                        .unwrap();
+                    }
+                    Mark::Point | Mark::Bar => {
+                        for (x, y) in &s.pts {
+                            write!(
+                                out,
+                                "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{axis_c}\"{kx}/>",
+                                f(sx(x)),
+                                f(sy(*y)),
+                                f(pr)
+                            )
+                            .unwrap();
+                        }
+                    }
+                    Mark::Table => {}
+                }
+            }
+        }
+        out.push_str("</g>");
+    }
     // Bars of one x share the band, one slot per bar series.
     let bar_series: Vec<&Series> = shown
         .iter()
@@ -2709,6 +3372,15 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
         .collect();
     for s in &shown {
         let c = esc(&color_of(&s.name));
+        let (mut kf, mut ks) = (
+            role(p, &format!("f{}", slot_of(&s.name))),
+            role(p, &format!("s{}", slot_of(&s.name))),
+        );
+        // E910: a series a point selection did not pick is dimmed.
+        if s.layer == 0 && !picked(&s.name) {
+            kf.push_str(" opacity=\"0.25\"");
+            ks.push_str(" opacity=\"0.25\"");
+        }
         match p.layers[s.layer].mark {
             Mark::Line | Mark::Area => {
                 if s.pts.is_empty() {
@@ -2729,7 +3401,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
                     let (first, last) = (sx(&s.pts[0].0), sx(&s.pts[s.pts.len() - 1].0));
                     write!(
                         out,
-                        "<path d=\"{path}L{},{b}L{},{b}Z\" fill=\"{c}\" fill-opacity=\"0.25\" stroke=\"none\"/>",
+                        "<path d=\"{path}L{},{b}L{},{b}Z\" fill=\"{c}\"{kf} fill-opacity=\"0.25\" stroke=\"none\"/>",
                         f(last),
                         f(first),
                         b = f(base)
@@ -2738,7 +3410,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
                 }
                 write!(
                     out,
-                    "<path d=\"{path}\" fill=\"none\" stroke=\"{c}\" stroke-width=\"{}\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>",
+                    "<path d=\"{path}\" fill=\"none\" stroke=\"{c}\"{ks} stroke-width=\"{}\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>",
                     f(lw)
                 )
                 .unwrap();
@@ -2747,7 +3419,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
                 for (x, y) in &s.pts {
                     write!(
                         out,
-                        "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{c}\"/>",
+                        "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{c}\"{kf}/>",
                         f(sx(x)),
                         f(sy(*y)),
                         f(pr)
@@ -2772,7 +3444,7 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
                     let (y0, y1) = (sy(*y).min(base), sy(*y).max(base));
                     write!(
                         out,
-                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{c}\"/>",
+                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{c}\"{kf}/>",
                         f(x0),
                         f(y0),
                         f(bw.max(1.0)),
@@ -2784,7 +3456,61 @@ fn chart_svg(p: &Prepared) -> Result<String, String> {
             Mark::Table => {}
         }
     }
-    out.push_str("</g></svg>");
+    out.push_str("</g>");
+    // E910: an interval selection's area over the plot, with the scale a
+    // page needs to turn a drag into data (`data-ikam-px` pixels to
+    // `data-ikam-dx` values), and this view's own brush.
+    for sel in p.selects.iter().filter(|s| s.how == "interval-x") {
+        let Some(a) = &xaxis else {
+            return Err(format!(
+                "select.{}: interval-x needs numbers across (a quantitative x)",
+                sel.name
+            ));
+        };
+        write!(
+            out,
+            "<g class=\"ikam-select\" data-ikam-sel=\"{}\" data-ikam-as=\"interval-x\" data-ikam-field=\"{}\" \
+data-ikam-px=\"{} {}\" data-ikam-dx=\"{} {}\" data-ikam-py=\"{} {}\">",
+            esc(&sel.name),
+            esc(&sel.field),
+            f(left),
+            f(left + pw),
+            plain(a.lo),
+            plain(a.hi),
+            f(top),
+            f(top + ph)
+        )
+        .unwrap();
+        if let Some(Clause {
+            pick: Pick::Range(lo, hi),
+            ..
+        }) = &sel.own
+        {
+            let (x0, x1) = (
+                sx(&X::Num(*lo)).clamp(left, left + pw),
+                sx(&X::Num(*hi)).clamp(left, left + pw),
+            );
+            write!(
+                out,
+                "<rect class=\"ikam-brush\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{text_c}\"{kt} fill-opacity=\"0.08\" stroke=\"{axis_c}\"{ka} stroke-dasharray=\"4 3\"/>",
+                f(x0),
+                f(top),
+                f((x1 - x0).max(1.0)),
+                f(ph)
+            )
+            .unwrap();
+        }
+        write!(
+            out,
+            "<rect class=\"ikam-area\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"transparent\" style=\"cursor:crosshair\"/></g>",
+            f(left),
+            f(top),
+            f(pw),
+            f(ph)
+        )
+        .unwrap();
+    }
+    out.push_str("</svg>");
     Ok(out)
 }
 
@@ -2828,11 +3554,12 @@ fn table_svg(p: &Prepared) -> Result<String, String> {
         esc(&d.s("color.muted")),
         esc(&d.s("color.grid")),
     );
-    let mut out = svg_open(p, w, h);
+    let (kt, km, kg) = (role(p, "it"), role(p, "im"), role(p, "ig"));
+    let mut out = svg_open(p, w, h, &[]);
     if !p.title.is_empty() {
         write!(
             out,
-            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-weight=\"600\" fill=\"{text_c}\">{}</text>",
+            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-weight=\"600\" fill=\"{text_c}\"{kt}>{}</text>",
             f(pad),
             f(pad + ft),
             f(ft),
@@ -2853,7 +3580,7 @@ fn table_svg(p: &Prepared) -> Result<String, String> {
         };
         write!(
             out,
-            "<text x=\"{}\" y=\"{}\" text-anchor=\"{anchor}\" font-weight=\"600\" fill=\"{text_c}\">{}</text>",
+            "<text x=\"{}\" y=\"{}\" text-anchor=\"{anchor}\" font-weight=\"600\" fill=\"{text_c}\"{kt}>{}</text>",
             f(x),
             f(top + row_h - 6.0),
             esc(&fit(c))
@@ -2864,7 +3591,7 @@ fn table_svg(p: &Prepared) -> Result<String, String> {
         let y = top + row_h * (r as f64 + 1.0);
         write!(
             out,
-            "<line x1=\"{}\" y1=\"{y}\" x2=\"{}\" y2=\"{y}\" stroke=\"{grid}\"/>",
+            "<line x1=\"{}\" y1=\"{y}\" x2=\"{}\" y2=\"{y}\" stroke=\"{grid}\"{kg}/>",
             f(pad),
             f(w - pad),
             y = f(y)
@@ -2881,7 +3608,7 @@ fn table_svg(p: &Prepared) -> Result<String, String> {
             };
             write!(
                 out,
-                "<text x=\"{}\" y=\"{}\" text-anchor=\"{anchor}\" fill=\"{text_c}\">{}</text>",
+                "<text x=\"{}\" y=\"{}\" text-anchor=\"{anchor}\" fill=\"{text_c}\"{kt}>{}</text>",
                 f(x),
                 f(y + row_h - 6.0),
                 esc(&fit(&t.get(r, *c).label()))
@@ -2892,7 +3619,7 @@ fn table_svg(p: &Prepared) -> Result<String, String> {
     if more {
         write!(
             out,
-            "<text x=\"{}\" y=\"{}\" fill=\"{muted}\">{} more rows (table.rows)</text>",
+            "<text x=\"{}\" y=\"{}\" fill=\"{muted}\"{km}>{} more rows (table.rows)</text>",
             f(pad + 4.0),
             f(top + row_h * (shown as f64 + 2.0) - 6.0),
             t.rows.len() - shown
@@ -2911,7 +3638,7 @@ pub fn vega_lite(
     set: &[(String, String)],
     frame: Option<usize>,
 ) -> Result<String, String> {
-    let p = prepare(live, text, set, frame)?;
+    let p = prepare(live, text, set, frame, &Selection::default())?;
     if p.layers[0].mark == Mark::Table {
         return Err("a table has no Vega-Lite form; draw it as SVG".into());
     }
@@ -3023,18 +3750,48 @@ pub fn vega_lite(
             ("x".to_string(), Json::Obj(x)),
             ("y".to_string(), Json::Obj(y)),
         ];
-        match &l.color {
-            Some(c) => enc.push((
-                "color".into(),
+        if let Some(o) = &l.order {
+            enc.push((
+                "order".into(),
                 Json::Obj(vec![
+                    ("field".into(), s(o)),
+                    ("type".into(), s("quantitative")),
+                ]),
+            ));
+        }
+        match &l.color {
+            Some(c) => {
+                let mut color = vec![
                     ("field".into(), s(c)),
                     ("type".into(), s("nominal")),
                     (
                         "title".into(),
                         s(&txt("color.title").unwrap_or_else(|| c.clone())),
                     ),
-                ]),
-            )),
+                ];
+                // E905: the domain first, then the values it leaves out.
+                let mut domain: Vec<String> =
+                    e.get("color.domain").map(texts_of).unwrap_or_default();
+                if !domain.is_empty() {
+                    for t in &p.all[&l.data] {
+                        let at = t.col(c, "color.field")?;
+                        for r in 0..t.rows.len() {
+                            let v = t.get(r, at).label();
+                            if !domain.contains(&v) {
+                                domain.push(v);
+                            }
+                        }
+                    }
+                    color.push((
+                        "scale".into(),
+                        Json::Obj(vec![(
+                            "domain".into(),
+                            Json::Arr(domain.iter().map(|v| s(v)).collect()),
+                        )]),
+                    ));
+                }
+                enc.push(("color".into(), Json::Obj(color)));
+            }
             None if p.layers.len() > 1 => enc.push((
                 "color".into(),
                 Json::Obj(vec![(
@@ -3532,6 +4289,57 @@ mod tests {
         );
     }
 
+    /// E890: a shape (a circle traced by angle, so x goes back) is joined in
+    /// its order field's order, and with an equal aspect a unit across is as
+    /// many pixels as a unit up.
+    #[test]
+    fn draws_a_shape_in_order_and_to_scale() {
+        let mut rows = String::from("s\tx\ty\n");
+        for k in 0..=12 {
+            let a = k as f64 * std::f64::consts::PI / 6.0;
+            rows += &format!("{k}\t{}\t{}\n", a.cos(), a.sin());
+        }
+        let view = "apiVersion: ikam/v1\nkind: View\nspec:\n  source:\n    ring:\n      \
+            from: file:data/ring.tsv\n  mark: line\n  x: {field: x}\n  y: {field: y}\n  \
+            order: {field: s}\n  aspect: equal\n";
+        let mut l = live("shape", &[("data/ring.tsv", &rows)]);
+        let d = draw(&mut l, view, &[], None).unwrap();
+        let path = d.svg.split("<path d=\"").nth(1).unwrap();
+        let xy: Vec<(f64, f64)> = path[..path.find('"').unwrap()]
+            .split(['M', 'L'])
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let (a, b) = p.split_once(',').unwrap();
+                (a.parse().unwrap(), b.parse().unwrap())
+            })
+            .collect();
+        assert_eq!(xy.len(), 13);
+        let (xs, ys): (Vec<f64>, Vec<f64>) = xy.iter().cloned().unzip();
+        let span = |v: &[f64]| {
+            v.iter().cloned().fold(f64::MIN, f64::max) - v.iter().cloned().fold(f64::MAX, f64::min)
+        };
+        // It starts at angle 0, the rightmost point, and closes on itself.
+        assert_eq!(xs[0], xs.iter().cloned().fold(f64::MIN, f64::max));
+        assert!((xs[0] - xs[12]).abs() < 0.02 && (ys[0] - ys[12]).abs() < 0.02);
+        assert!((span(&xs) - span(&ys)).abs() < 0.1, "{xy:?}");
+        // Free, the default, stretches it to the plot; without an order the
+        // points are joined left to right.
+        let free = draw(&mut l, &view.replace("  aspect: equal\n", ""), &[], None).unwrap();
+        assert_ne!(free.svg, d.svg);
+        let sorted = draw(
+            &mut l,
+            &view.replace("  order: {field: s}\n", ""),
+            &[],
+            None,
+        )
+        .unwrap();
+        let p = sorted.svg.split("<path d=\"").nth(1).unwrap();
+        let first: f64 = p[1..p.find(',').unwrap()].parse().unwrap();
+        assert_eq!(first, xs.iter().cloned().fold(f64::MAX, f64::min));
+        let vl = vega_lite(&mut l, view, &[], None).unwrap();
+        assert!(vl.contains("\"order\":{\"field\":\"s\""), "{vl}");
+    }
+
     #[test]
     fn replays_a_files_commits() {
         let view = format!("{VIEW}  replay: {{over: versions}}\n");
@@ -3559,6 +4367,127 @@ mod tests {
         );
         let now = draw(&mut l, &view, &[], None).unwrap();
         assert_eq!(now.frames.last().unwrap(), "now (not committed)");
+    }
+
+    #[test]
+    fn a_main_layer_goes_by_its_label_or_y_title_in_a_legend() {
+        let tsv = "s\tv\tlim\n0\t1\t3\n1\t2\t3\n";
+        let view = "apiVersion: ikam/v1\nkind: View\nspec:\n  source:\n    t:\n      from: file:t.tsv\n  \
+            mark: line\n  x: {field: s}\n  y: {field: v, title: inner face (%)}\n  layer:\n    \
+            limit:\n      mark: line\n      y: {field: lim}\n      label: crushing limit\n";
+        let mut l = live("legend", &[("t.tsv", tsv)]);
+        // The y title is the axis title; a second one is the legend's.
+        let titles = |svg: &str| count(svg, ">inner face (%)<");
+        let d = draw(&mut l, view, &[], None).unwrap();
+        assert_eq!(titles(&d.svg), 2, "{}", d.svg);
+        assert!(d.svg.contains(">crushing limit<") && !d.svg.contains(">main<"));
+        let named = view.replace("  mark: line\n  x:", "  label: strip\n  mark: line\n  x:");
+        let named = draw(&mut l, &named, &[], None).unwrap();
+        assert!(named.svg.contains(">strip<"), "{}", named.svg);
+        assert_eq!(titles(&named.svg), 1);
+        // Alone, the main layer has no legend, as before.
+        let alone = view.split("  layer:").next().unwrap().to_string();
+        assert_eq!(titles(&draw(&mut l, &alone, &[], None).unwrap().svg), 1);
+    }
+
+    #[test]
+    fn a_scheme_draws_light_dark_or_both() {
+        // E904: light (the default) as before; dark with the dark.* tokens;
+        // auto with both, by role, the page or the system choosing.
+        let tsv = "s\tv\tpart\n0\t1\ta\n1\t2\ta\n0\t2\tb\n1\t3\tb\n";
+        let view = "apiVersion: ikam/v1\nkind: View\nspec:\n  source:\n    t:\n      from: file:t.tsv\n  \
+            mark: line\n  x: {field: s}\n  y: {field: v}\n  color: {field: part}\n";
+        let mut l = live("scheme", &[("t.tsv", tsv)]);
+        let set = |v: &str| [("style.scheme".to_string(), v.to_string())];
+        let light = draw(&mut l, view, &[], None).unwrap().svg;
+        assert!(light.contains("fill=\"#ffffff\"") && light.contains("stroke=\"#2f6fdd\""));
+        assert!(!light.contains("<style>") && !light.contains("class="));
+        let said = draw(&mut l, view, &set("light"), None).unwrap().svg;
+        assert!(said.contains("stroke=\"#2f6fdd\"") && !said.contains("class="));
+        let dark = draw(&mut l, view, &set("dark"), None).unwrap().svg;
+        assert!(dark.contains("fill=\"#1d1d1b\"") && dark.contains("stroke=\"#6ea1f5\""));
+        assert!(dark.contains("fill=\"#ecebe7\"") && !dark.contains("#2f6fdd"));
+        let auto = draw(&mut l, view, &set("auto"), None).unwrap().svg;
+        // Light as written, so a reader without CSS still sees it.
+        assert!(auto.contains("fill=\"#ffffff\" class=\"ib\""), "{auto}");
+        assert!(auto.contains("stroke=\"#2f6fdd\" class=\"s0\""));
+        assert!(auto.contains("fill=\"#d1495b\" class=\"f1\""));
+        let id = &auto[auto.find(" id=\"").unwrap() + 5..][..12];
+        assert!(auto.contains(&format!("#{id} .it{{fill:var(--ikv-t,#1f2328)}}")));
+        assert!(auto.contains(&format!(
+            "@media (prefers-color-scheme:dark){{:root:not([data-theme=light]) #{id},#{id}:root{{--ikv-b:#1d1d1b;"
+        )));
+        assert!(auto.contains(&format!(":root[data-theme=dark] #{id}{{--ikv-b:#1d1d1b;")));
+        assert!(auto.contains("--ikv-1:#f07a89;"));
+        // A design or the view gives the dark colors, checked as colors are.
+        let mine = view.replace(
+            "  mark:",
+            "  style.dark.palette: [\"#ffaa00\", \"#00aaff\"]\n  mark:",
+        );
+        let d = draw(&mut l, &mine, &set("dark"), None).unwrap().svg;
+        assert!(d.contains("stroke=\"#ffaa00\"") && d.contains("stroke=\"#00aaff\""));
+        let bad = view.replace(
+            "  mark:",
+            "  style.dark.color.text: \"red\\\" onload=\\\"x\"\n  mark:",
+        );
+        let e = draw(&mut l, &bad, &[], None).unwrap_err();
+        assert!(e.contains("dark.color.text"), "{e}");
+        assert!(draw(&mut l, view, &set("dusk"), None).is_err());
+    }
+
+    #[test]
+    fn a_color_domain_keeps_each_values_color_on_every_drawing() {
+        // E905: a part has its color whichever parts a drawing shows.
+        fn drawn(l: &mut Live, file: &str, domain: &str) -> String {
+            let view = format!(
+                "apiVersion: ikam/v1\nkind: View\nspec:\n  source:\n    t:\n      from: file:{file}\n  \
+                 mark: line\n  x: {{field: s}}\n  y: {{field: v}}\n  color: {{field: part{domain}}}\n"
+            );
+            draw(l, &view, &[], None).unwrap().svg
+        }
+        // The legend swatch drawn before a part's name.
+        fn swatch(svg: &str, part: &str) -> String {
+            let at = svg.find(&format!(">{part}</text>")).unwrap();
+            let r = svg[..at].rfind("<rect").unwrap();
+            let f = r + svg[r..].find("fill=\"").unwrap() + 6;
+            svg[f..f + 7].to_string()
+        }
+        let one = "s\tv\tpart\n0\t1\theld\n1\t2\theld\n0\t2\tstrip\n1\t3\tstrip\n";
+        let two = "s\tv\tpart\n0\t2\tstrip\n1\t3\tstrip\n0\t1\tform\n1\t1\tform\n";
+        let mut l = live("domain", &[("one.tsv", one), ("two.tsv", two)]);
+        // Without one, colors go by order of appearance, and move.
+        let (a, b) = (drawn(&mut l, "one.tsv", ""), drawn(&mut l, "two.tsv", ""));
+        assert_ne!(swatch(&a, "strip"), swatch(&b, "strip"));
+        let dom = ", domain: [strip, held, form]";
+        let (a, b) = (drawn(&mut l, "one.tsv", dom), drawn(&mut l, "two.tsv", dom));
+        assert_eq!(swatch(&a, "strip"), "#2f6fdd");
+        assert_eq!(swatch(&b, "strip"), "#2f6fdd");
+        assert_eq!(swatch(&a, "held"), "#d1495b");
+        assert_eq!(swatch(&b, "form"), "#2a9d8f");
+        // The legend follows the domain.
+        assert!(a.find(">strip<").unwrap() < a.find(">held<").unwrap());
+        // Values it leaves out come after it, in order.
+        let c = drawn(&mut l, "one.tsv", ", domain: [form]");
+        assert_eq!(swatch(&c, "held"), "#d1495b");
+        assert_eq!(swatch(&c, "strip"), "#2a9d8f");
+        // A layer without a color field goes by its legend name.
+        let layered = "apiVersion: ikam/v1\nkind: View\nspec:\n  source:\n    t:\n      from: file:one.tsv\n    \
+             f:\n      from: file:two.tsv\n  data: t\n  mark: line\n  x: {field: s}\n  y: {field: v}\n  \
+             color: {field: part, domain: [strip, held, \"the form\"]}\n  layer:\n    f:\n      data: f\n      \
+             mark: line\n      x: {field: s}\n      y: {field: v}\n      label: the form\n";
+        let g = draw(&mut l, layered, &[], None).unwrap().svg;
+        assert_eq!(swatch(&g, "the form"), "#2a9d8f", "{g}");
+        assert_eq!(swatch(&g, "strip"), "#2f6fdd");
+        // Vega-Lite gets the same order.
+        let view = format!(
+            "apiVersion: ikam/v1\nkind: View\nspec:\n  source:\n    t:\n      from: file:one.tsv\n  \
+             mark: line\n  x: {{field: s}}\n  y: {{field: v}}\n  color: {{field: part{dom}}}\n"
+        );
+        let vl = vega_lite(&mut l, &view, &[], None).unwrap();
+        assert!(
+            vl.contains("\"scale\":{\"domain\":[\"strip\",\"held\",\"form\"]}"),
+            "{vl}"
+        );
     }
 
     #[test]
@@ -4004,5 +4933,249 @@ mod tests {
         let e = draw(&mut l, &VIEW.replace("mark: line", "mark: pie"), &[], None).unwrap_err();
         assert!(e.contains("pie is not one of"), "{e}");
         assert!(is_view(VIEW.as_bytes()) && !is_view(b"apiVersion: ikam/v1\nkind: Build\n"));
+    }
+
+    /// E910: a page's selections, as the view `client` on it.
+    fn on_page(client: &str, query: &str) -> Selection {
+        Selection {
+            client: client.into(),
+            clauses: clauses_from(query).unwrap(),
+        }
+    }
+
+    /// Every group the drawing opens, it closes.
+    fn svg_parses(svg: &str) -> bool {
+        svg.starts_with("<svg")
+            && svg.ends_with("</svg>")
+            && count(svg, "<g ") + count(svg, "<g>") == count(svg, "</g>")
+    }
+
+    const BRUSH: &str = "  select:\n    along: {as: interval-x}\n";
+
+    fn reading(how: &str) -> String {
+        format!("{VIEW}  filter:\n    along: {{{how}}}\n")
+    }
+
+    /// E910: clauses come from `sel.SELECTION.VIEW=JSON` pairs; a newer
+    /// clause of the same selection and view replaces the older.
+    #[test]
+    fn selection_clauses_parse_from_the_query() {
+        let q = "path=a&sel.along.v%2Fa.yaml=%7B%22field%22%3A%22deflection%22%2C%22range%22%3A%5B3.5%2C1%5D%7D\
+&sel.pick.v/b.yaml={\"field\":\"sample\",\"in\":[\"a\",2]}\
+&sel.along.v/a.yaml={\"field\":\"deflection\",\"range\":[0,2]}&set.style.scheme=auto";
+        let c = clauses_from(q).unwrap();
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert_eq!(
+            (c[0].selection.as_str(), c[0].client.as_str(), &c[0].pick),
+            (
+                "pick",
+                "v/b.yaml",
+                &Pick::Values(vec!["a".into(), "2".into()])
+            )
+        );
+        assert_eq!(
+            (c[1].selection.as_str(), c[1].client.as_str(), &c[1].pick),
+            ("along", "v/a.yaml", &Pick::Range(0.0, 2.0))
+        );
+        // A range is kept low to high, and the JSON goes back as it came.
+        let r = clauses_from("sel.along.v={\"field\":\"x\",\"range\":[3.5,1]}").unwrap();
+        assert_eq!(r[0].pick, Pick::Range(1.0, 3.5));
+        assert_eq!(
+            clauses_from(&format!("sel.along.v={}", r[0].json())).unwrap(),
+            r
+        );
+        for (bad, why) in [
+            (
+                "sel.along={\"field\":\"x\",\"range\":[1,2]}",
+                "sel.SELECTION.VIEW",
+            ),
+            (
+                "sel.a%20b.v={\"field\":\"x\",\"range\":[1,2]}",
+                "not a selection",
+            ),
+            ("sel.along.v={\"field\":\"x\",\"range\":[1]}", "two numbers"),
+            ("sel.along.v={\"field\":\"x\"}", "range or in"),
+            ("sel.along.v={\"range\":[1,2]}", "give a field"),
+            ("sel.along.v={\"field\":\"x\",\"in\":[]}", "1 to"),
+            (
+                "sel.along.v={\"field\":\"x\",\"in\":[null]}",
+                "list of values",
+            ),
+            ("sel.along.v=not json", "sel.along"),
+        ] {
+            let e = clauses_from(bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        let many: Vec<String> = (0..=MAX_CLAUSES)
+            .map(|i| format!("sel.along.v{i}={{\"field\":\"x\",\"range\":[1,2]}}"))
+            .collect();
+        assert!(
+            clauses_from(&many.join("&"))
+                .unwrap_err()
+                .contains("more than")
+        );
+    }
+
+    /// E910: a view that reads a selection is drawn with only the rows its
+    /// clauses hold; the view that wrote one draws its scale and its brush;
+    /// a view that names no selection is drawn as before, to the byte.
+    #[test]
+    fn a_brush_filters_the_views_that_read_it() {
+        let mut l = live("linked", &[("data/curves.tsv", CURVES)]);
+        let q = "sel.along.v/w.yaml={\"field\":\"deflection\",\"range\":[1,3.5]}";
+        let reader = reading("rule: crossfilter");
+        let plain = draw(&mut l, &reader, &[], None).unwrap();
+        assert_eq!(points(&plain.svg), vec![4, 4]);
+        let d = draw_with(&mut l, &reader, &[], None, &on_page("v/r.yaml", q)).unwrap();
+        assert_eq!(points(&d.svg), vec![2, 2]);
+        assert_ne!(d.key, plain.key);
+        let same = draw_with(&mut l, &reader, &[], None, &Selection::default()).unwrap();
+        assert_eq!((same.svg, same.key), (plain.svg.clone(), plain.key));
+        // A clause of a selection it does not read changes nothing.
+        let other = "sel.other.v/w.yaml={\"field\":\"deflection\",\"range\":[1,3.5]}";
+        let d = draw_with(&mut l, &reader, &[], None, &on_page("v/r.yaml", other)).unwrap();
+        assert_eq!(d.key, plain.key);
+        let none = draw(&mut l, VIEW, &[], None).unwrap();
+        let with = draw_with(&mut l, VIEW, &[], None, &on_page("v/x.yaml", q)).unwrap();
+        assert_eq!((none.svg, none.key), (with.svg, with.key));
+        assert!(
+            !plain.svg.contains("ikam-"),
+            "no selection markup when none is named"
+        );
+
+        // The writer: its area, with the scale a page turns a drag into
+        // data with, and its own brush; another view's is not drawn on it.
+        let writer = format!("{VIEW}{BRUSH}");
+        let w = draw_with(&mut l, &writer, &[], None, &on_page("v/w.yaml", q)).unwrap();
+        assert_eq!(count(&w.svg, "class=\"ikam-select\""), 1);
+        assert!(
+            w.svg.contains(
+                "data-ikam-sel=\"along\" data-ikam-as=\"interval-x\" data-ikam-field=\"deflection\""
+            ),
+            "{}",
+            w.svg
+        );
+        assert!(w.svg.contains("data-ikam-dx=\"0 "), "the x axis' own range");
+        assert_eq!(count(&w.svg, "class=\"ikam-brush\""), 1);
+        assert_eq!(count(&w.svg, "class=\"ikam-area\""), 1);
+        assert_eq!(points(&w.svg), vec![4, 4]);
+        let o = draw_with(&mut l, &writer, &[], None, &on_page("v/o.yaml", q)).unwrap();
+        assert_eq!(count(&o.svg, "ikam-brush"), 0);
+        assert!(svg_parses(&w.svg));
+
+        // Crossfilter leaves the writer's own clause out; intersect and
+        // union take it in.
+        let both = format!("{writer}  filter:\n    along: {{rule: crossfilter}}\n");
+        let d = draw_with(&mut l, &both, &[], None, &on_page("v/w.yaml", q)).unwrap();
+        assert_eq!(points(&d.svg), vec![4, 4]);
+        let inter = both.replace("crossfilter", "intersect");
+        let d = draw_with(&mut l, &inter, &[], None, &on_page("v/w.yaml", q)).unwrap();
+        assert_eq!(points(&d.svg), vec![2, 2]);
+        assert!(!reads_own(&both, "along") && reads_own(&inter, "along"));
+        let along = BTreeSet::from(["along".to_string()]);
+        assert_eq!(selections_of(&both), (along.clone(), along.clone()));
+        assert_eq!(selections_of(VIEW), (BTreeSet::new(), BTreeSet::new()));
+
+        // Union: rows any clause holds; intersect: rows every clause holds.
+        let two = "sel.along.v/a.yaml={\"field\":\"deflection\",\"range\":[0,0.5]}\
+&sel.along.v/b.yaml={\"field\":\"deflection\",\"range\":[4,5]}";
+        let u = draw_with(
+            &mut l,
+            &reading("rule: union"),
+            &[],
+            None,
+            &on_page("v/r.yaml", two),
+        )
+        .unwrap();
+        assert_eq!(points(&u.svg), vec![2, 2]);
+        let i = draw_with(
+            &mut l,
+            &reading("rule: intersect"),
+            &[],
+            None,
+            &on_page("v/r.yaml", two),
+        );
+        assert_eq!(points(&i.unwrap().svg), Vec::<usize>::new());
+    }
+
+    /// E910: a highlight keeps every row in view, the ones its clauses do
+    /// not hold greyed under the ones they do.
+    #[test]
+    fn a_highlight_greys_the_rows_left_out() {
+        let mut l = live("highlight", &[("data/curves.tsv", CURVES)]);
+        let q = "sel.along.v/w.yaml={\"field\":\"deflection\",\"range\":[1,3.5]}";
+        let h = reading("mode: highlight, data: [run]");
+        let d = draw_with(&mut l, &h, &[], None, &on_page("v/r.yaml", q)).unwrap();
+        assert_eq!(
+            points(&d.svg),
+            vec![4, 4, 2, 2],
+            "the context first, then the kept rows"
+        );
+        assert_eq!(count(&d.svg, "<g opacity=\"0.45\">"), 1);
+        assert!(svg_parses(&d.svg));
+        let plain = draw(&mut l, &h, &[], None).unwrap();
+        assert_eq!(count(&plain.svg, "<g opacity=\"0.45\">"), 0);
+        // Named sources and fields are checked.
+        let e = draw_with(
+            &mut l,
+            &reading("data: [nope]"),
+            &[],
+            None,
+            &on_page("v/r.yaml", q),
+        )
+        .unwrap_err();
+        assert!(e.contains("no source nope"), "{e}");
+        let e = draw_with(
+            &mut l,
+            &reading("field: nope"),
+            &[],
+            None,
+            &on_page("v/r.yaml", q),
+        )
+        .unwrap_err();
+        assert!(e.contains("has no field nope"), "{e}");
+        let e = draw(&mut l, &reading("mode: fade"), &[], None).unwrap_err();
+        assert!(e.contains("filter.along.mode"), "{e}");
+    }
+
+    /// E910: a point selection makes the legend's entries toggles; a pick
+    /// dims the series it leaves out, and filters the views that read it.
+    #[test]
+    fn a_legend_pick_dims_and_filters() {
+        let mut l = live("pick", &[("data/curves.tsv", CURVES)]);
+        let picker = format!("{VIEW}  select:\n    which: {{as: point}}\n");
+        let d = draw(&mut l, &picker, &[], None).unwrap();
+        assert_eq!(count(&d.svg, "class=\"ikam-pick\""), 2);
+        assert!(
+            d.svg.contains(
+                "data-ikam-sel=\"which\" data-ikam-field=\"sample\" data-ikam-value=\"a\""
+            )
+        );
+        assert_eq!(count(&d.svg, "opacity=\"0.25\""), 0);
+        let q = "sel.which.v/p.yaml={\"field\":\"sample\",\"in\":[\"a\"]}";
+        let d = draw_with(&mut l, &picker, &[], None, &on_page("v/p.yaml", q)).unwrap();
+        assert_eq!(count(&d.svg, "opacity=\"0.35\""), 1, "the entry not picked");
+        assert!(
+            count(&d.svg, "opacity=\"0.25\"") >= 1,
+            "the series not picked"
+        );
+        assert_eq!(points(&d.svg), vec![4, 4]);
+        let reader = format!("{VIEW}  filter:\n    which: {{rule: crossfilter}}\n");
+        let r = draw_with(&mut l, &reader, &[], None, &on_page("v/r.yaml", q)).unwrap();
+        assert_eq!(points(&r.svg), vec![4]);
+        // A point picks the color field's values.
+        let no_color = picker.replace("  color: {field: sample}\n", "");
+        let e = draw(&mut l, &no_color, &[], None).unwrap_err();
+        assert!(e.contains("give color.field"), "{e}");
+        let e = draw(
+            &mut l,
+            &picker.replace("as: point", "as: point, field: load"),
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert!(e.contains("not load"), "{e}");
+        let e = draw(&mut l, &picker.replace("as: point", "as: lasso"), &[], None).unwrap_err();
+        assert!(e.contains("select.which.as"), "{e}");
     }
 }

@@ -59,7 +59,15 @@ impl Tensor {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(6 + 8 * (self.shape.len() + self.data.len()));
+        let mut out = Vec::new();
+        self.encode_into(&mut out);
+        out
+    }
+
+    /// `encode`, appended to `out` (E674: a store's buffer, hashed where it
+    /// lies).
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.reserve(6 + 8 * (self.shape.len() + self.data.len()));
         out.extend_from_slice(MAGIC);
         out.push(F64);
         out.push(self.shape.len() as u8);
@@ -69,7 +77,6 @@ impl Tensor {
         for v in &self.data {
             out.extend_from_slice(&canon(*v).to_bits().to_le_bytes());
         }
-        out
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Tensor, Error> {

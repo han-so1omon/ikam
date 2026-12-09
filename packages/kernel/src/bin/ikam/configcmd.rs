@@ -139,6 +139,8 @@ fn pack_opts() -> PackOptions {
         lazy_checkpoint: true,
         ref_log: false,
         filters: true,
+        // E678: a store that logs its later refs is opened with the log.
+        later_log: false,
     }
 }
 

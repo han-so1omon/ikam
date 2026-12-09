@@ -20,23 +20,30 @@ mod dav;
 mod dbsearch;
 mod dbserve;
 mod dbviews;
+mod decompose;
 mod diskguard;
 mod explorer;
+mod flow;
+mod graphed;
 mod host;
 mod http;
 mod json;
+mod linked;
 mod live;
 mod mcp;
 mod mcpspec;
-mod render;
 mod netcmd;
+mod projectspec;
+mod render;
 mod searchspec;
 mod serve;
 mod servespec;
-mod viewspec;
+mod studio;
+mod studiospec;
 mod text;
 mod tokens;
 mod ui;
+mod viewspec;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -138,7 +145,8 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
        [--max-body BYTES] [--max-store BYTES] [--max-conns N] [--gc-every N]
        [--deferred-sync] [--no-object-templates] [--passage-index] [--keep-on-hangup]
        [--rank-files] [--file-vectors PREFIX] [--edit-journal] [--view-specs]
-       [--render-tools] [--render-hand-edits MODE] [--auth-fails N/m] [--spec FILE]
+       [--render-tools] [--render-hand-edits MODE] [--studio] [--studio-spec PATH]
+       [--auth-fails N/m] [--spec FILE]
                                    run REF (default main) as a live filesystem:
                                    WebDAV at http://127.0.0.1:PORT/dav/ (mount it
                                    in Finder: Go > Connect to Server), a web page
@@ -191,6 +199,16 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    --render-tools serves the render tools at
                                    /api/tool/ (as `mcp --render-tools`; E569,
                                    off); --render-hand-edits as for mcp.
+                                   --studio serves an editor for the project's
+                                   pages, fragments and graphs at /studio: pages
+                                   drawn live at device widths, words edited in
+                                   place and traced to their source, colours and
+                                   sizes as knobs, any graph as a diagram (E615,
+                                   off; chain edits need --render-tools); its
+                                   graph editor groups, searches and batch-edits
+                                   graphs of any size (E616-E618), and its kinds
+                                   of graph and lenses come from studio.yaml in
+                                   the tree or --studio-spec PATH (E619).
                                    --auth-fails N/m (needs IKAM_AUTH) lets each
                                    user name fail its password N times, then once
                                    each minute/N; past that it waits (429), the
@@ -617,6 +635,12 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
     if serve_opts.seed_index_max > 0 && !serve_opts.edit_index {
         return Err("--seed-index-max needs --edit-index (or --live)".into());
     }
+    if !packs && serve_opts.ref_log {
+        return Err("--ref-log is for a pack store: give --packs or --live".into());
+    }
+    if !packs && serve_opts.later_log {
+        return Err("--later-log is for a pack store: give --packs or --live".into());
+    }
     if packs && serve_opts.shared_store {
         return Err(
             "--shared-store is for a store on disk (FsStore), not --packs or --live".into(),
@@ -638,10 +662,18 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
     if packs {
         let opts = ikam_kernel::backends::PackOptions {
             lazy_checkpoint: true,
-            ref_log: false,
+            ref_log: serve_opts.ref_log,
             filters: true,
+            later_log: serve_opts.later_log,
         };
         let store = ikam_kernel::backends::PackStore::open_with(store_dir, opts).map_err(err)?;
+        if store.ref_log() != serve_opts.ref_log {
+            say!("{store_dir} logs its refs (E676): --no-ref-log does not move them back to files");
+        } else if !store.ref_log() && store.later_log() != serve_opts.later_log {
+            say!(
+                "{store_dir} logs its later refs (E678): --no-later-log does not move them back to files"
+            );
+        }
         serve_db(
             store,
             serve_opts,
@@ -673,11 +705,15 @@ fn db_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
 /// on `--packs`, `--plain-events`, `--no-object-templates`,
 /// `--concurrent-reads` and `--edit-index` (E356), and `--keep-search` and
 /// `--defer-kv` [`LIVE_DEFER_KV`] (E372), and `--seed-index-max`
-/// [`LIVE_SEED_INDEX_MAX`] (E385); naming any of them as well changes
-/// nothing. `defer_kv` and `seed_index_max` are the `--defer-kv` and
-/// `--seed-index-max` values, if given: each wins over the preset's, so
-/// `--defer-kv 0` turns deferring off and `--seed-index-max 0` leaves the
-/// seed index unbounded, and `--no-keep-search` turns kept search views off.
+/// [`LIVE_SEED_INDEX_MAX`] (E385), and `--ref-log` (E676); naming any of
+/// them as well changes nothing. `defer_kv` and `seed_index_max` are the
+/// `--defer-kv` and `--seed-index-max` values, if given: each wins over the
+/// preset's, so `--defer-kv 0` turns deferring off and `--seed-index-max 0`
+/// leaves the seed index unbounded, `--no-keep-search` turns kept search
+/// views off, and `--no-ref-log` keeps a store's refs as files (a store that
+/// logs its refs already keeps logging them). A pack store keeps its later
+/// refs (the step cache's) as records in its packs (E678) unless
+/// `--no-later-log` is given; with the ref log that is so already.
 fn db_flags(
     args: &mut Vec<String>,
     keep_counts: u32,
@@ -700,6 +736,10 @@ fn db_flags(
     let hnsw = take("--hnsw");
     let keep_search = take("--keep-search") || live;
     let keep_search = !take("--no-keep-search") && keep_search;
+    let ref_log = take("--ref-log") || live;
+    let ref_log = !take("--no-ref-log") && ref_log;
+    let later_log = take("--later-log") || packs;
+    let later_log = !take("--no-later-log") && later_log;
     let defer_kv = defer_kv.unwrap_or(if live { LIVE_DEFER_KV } else { 0 });
     let seed_index_max = seed_index_max.unwrap_or(if live { LIVE_SEED_INDEX_MAX } else { 0 });
     let shared_store = take("--shared-store");
@@ -726,6 +766,8 @@ fn db_flags(
         bm25_pack: 0,
         fold_idle: 0,
         auth_fails: None,
+        ref_log,
+        later_log,
     };
     (packs, log_requests, opts)
 }
@@ -774,6 +816,12 @@ struct DbServeOpts {
     /// E570: failed sign-ins each name may make (`--auth-fails`, a spec's
     /// `auth.fails`); none: not counted.
     auth_fails: Option<tokens::Rate>,
+    /// E676: a pack store's refs are records in its packs (E172), one sync
+    /// a commit; on in `--live`.
+    ref_log: bool,
+    /// E678: with ref files, a pack store's later refs (the step cache's)
+    /// are records in its packs; on with `--packs` and `--live`.
+    later_log: bool,
 }
 
 /// `db serve` on `store`; with `concurrent_reads` the store is shared, so
@@ -1398,6 +1446,10 @@ fn live_cmd(
     args.retain(|a| a != "--render-tools");
     let render_tools = args.len() != before;
     let hand_edits = render::HandEdits::take(&mut args)?.unwrap_or_default();
+    let before = args.len();
+    args.retain(|a| a != "--studio");
+    let studio = args.len() != before;
+    let studio_spec = take_flag(&mut args, "--studio-spec");
     let rank = mcp::RankFlags::take(&mut args)?;
     let before = args.len();
     args.retain(|a| a != "--public");
@@ -1453,6 +1505,10 @@ fn live_cmd(
     l.view_specs = view_specs;
     l.render_tools = render_tools;
     l.render_hand_edits = hand_edits;
+    l.studio = studio;
+    if let Some(p) = studio_spec {
+        l.studio_spec = p;
+    }
     if llm && !ask::key_available() {
         say!("--llm: ANTHROPIC_API_KEY is not set; questions will show sources only");
     }
@@ -1706,6 +1762,7 @@ fn db_squash(store_dir: &str, args: &[String]) -> Result<(), String> {
         lazy_checkpoint: true,
         ref_log: false,
         filters: true,
+        later_log: false,
     };
     let store = PackStore::open_with(store_dir, opts).map_err(|e| match e {
         ikam_kernel::Error::RefConflict(_) => {
@@ -1882,6 +1939,7 @@ mod tests {
             lazy_checkpoint: true,
             ref_log: false,
             filters: true,
+            later_log: false,
         };
         let mut repo = Repo::new(PackStore::open_with(&s, opts).unwrap());
         let mut db = repo.db_empty().unwrap();
@@ -1953,6 +2011,8 @@ mod tests {
             bm25_pack: 0,
             fold_idle: 0,
             auth_fails: None,
+            ref_log: true,
+            later_log: true,
         };
         let mut a = v(&["--live", "8752"]);
         assert_eq!(db_flags(&mut a, 0, None, None), (true, false, all));
@@ -1964,6 +2024,7 @@ mod tests {
             "--concurrent-reads",
             "--edit-index",
             "--keep-search",
+            "--ref-log",
         ]);
         assert_eq!(
             db_flags(&mut a, 0, Some(LIVE_DEFER_KV), Some(LIVE_SEED_INDEX_MAX)),
@@ -2006,6 +2067,8 @@ mod tests {
             bm25_pack: 0,
             fold_idle: 0,
             auth_fails: None,
+            ref_log: false,
+            later_log: false,
         };
         assert_eq!(db_flags(&mut a, 0, None, None), (false, false, off));
         // E357: `--plain-writes` is its own option, not part of `--live`.
@@ -2033,6 +2096,30 @@ mod tests {
         };
         assert_eq!(db_flags(&mut a, 0, None, None), (true, false, unkept));
         assert!(a.is_empty());
+        // E676: `--live` logs refs in the packs; `--no-ref-log` keeps files,
+        // and `--ref-log` turns the log on for `--packs`.
+        let mut a = v(&["--live", "--no-ref-log"]);
+        let files = DbServeOpts {
+            ref_log: false,
+            ..all
+        };
+        assert_eq!(db_flags(&mut a, 0, None, None), (true, false, files));
+        assert!(a.is_empty());
+        let mut a = v(&["--packs", "--ref-log"]);
+        let (packs, _, o) = db_flags(&mut a, 0, None, None);
+        assert!(packs && o.ref_log && a.is_empty());
+        let mut a = v(&["--packs"]);
+        assert!(!db_flags(&mut a, 0, None, None).2.ref_log);
+        // E678: `--packs` keeps later refs in the packs; `--no-later-log`
+        // keeps them as files.
+        let mut a = v(&["--packs"]);
+        assert!(db_flags(&mut a, 0, None, None).2.later_log);
+        let mut a = v(&["--packs", "--no-later-log"]);
+        let (packs, _, o) = db_flags(&mut a, 0, None, None);
+        assert!(packs && !o.later_log && a.is_empty());
+        let mut a = v(&["--later-log"]);
+        let (packs, _, o) = db_flags(&mut a, 0, None, None);
+        assert!(!packs && o.later_log && a.is_empty());
         let mut a = v(&["--live"]);
         let folded = DbServeOpts { defer_kv: 0, ..all };
         assert_eq!(db_flags(&mut a, 0, Some(0), None), (true, false, folded));

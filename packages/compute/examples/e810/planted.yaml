@@ -1,0 +1,18 @@
+# E810: calibrate the judge on planted data with known answers.
+# Every series is generated (planted.*), so no source is named. Targets
+# a1, b1, c1 have true drivers (a lag, a product, a forced double well);
+# n1 and n2 have none, so any discovery there is false. The specs beside
+# this one use it and set the loop's rules.
+apiVersion: ikam/v1
+kind: Template
+spec:
+  planted.seeds: 20
+  planted.n: 1500
+  planted.phi: 0.9
+  planted.effect: 1.0
+  hypotheses.forms: [expr, system, net]
+  hypotheses.rounds: 8
+  hypotheses.per_round: 6
+  judge.surrogates: 19
+  judge.alpha: 0.05
+  judge.wrap: anywhere

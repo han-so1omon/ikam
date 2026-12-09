@@ -56,7 +56,9 @@ pub fn pinned_float() -> Id {
 /// such as `ulp=4 abs=0 rel=1e-12`). Its output is a verdict, one line:
 /// `same`, `within ...` or `outside ...` with the largest ULP, absolute and
 /// relative differences. A pure builtin, so a verdict is a derivation, and
-/// a check is a step in the graph like the steps it checks.
+/// a check is a step in the graph like the steps it checks. With `skip=N`
+/// (E670) the first N bytes, a header such as a tensor's shape, must be
+/// equal and the rest is read as f64 values.
 pub fn within_f64() -> Id {
     builtin("within-f64/1")
 }

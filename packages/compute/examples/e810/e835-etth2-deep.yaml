@@ -1,0 +1,36 @@
+# E835: the loop's nets with two tanh layers, on hourly ETTh2 (CC BY-ND
+# 4.0, github.com/zhouhaoyi/ETDataset; fetched at lock time, checked
+# against its pin, not in this repository), with e835-ett-many.yaml's
+# loop settings otherwise: 60% of the rows to fit on, E829's level in
+# condition C, no surrogate searches (the yardstick is the same loop
+# with one-layer nets, on the same sealed rows).
+apiVersion: ikam/v1
+kind: Load
+spec:
+  source.etth2.from: file:url:https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTh2.csv#id=22984776f96be0aff05f8a983b845ffa6c11f45375112b1f00db0b4dd0a2c22e
+  source.etth2.as: series-csv
+  source.etth2.skip: [date]
+  source.etth2.at: etth2
+  source.etth2.every: 1
+  hypotheses.targets: [OT]
+  hypotheses.forms: [expr, system, net]
+  hypotheses.net.layers: 2
+  judge.surrogates: 0
+  hypotheses.lags: 24
+  hypotheses.seasonal: [24]
+  hypotheses.periods: [24]
+  hypotheses.harmonics: 2
+  hypotheses.pairs: all
+  hypotheses.finish: refine
+  hypotheses.max_terms: 6
+  judge.reference_lags: 24
+  split.skip: 49
+  split.train: 0.6
+  split.val: 0.2
+  hypotheses.repeats: 3
+  decision.kind: quantile
+  decision.over: 1
+  decision.under: 9
+  decision.loop: decision
+  decision.fit: decision
+  decision.smooth: 0.005

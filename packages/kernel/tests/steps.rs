@@ -179,6 +179,35 @@ fn within_bounds_ulp_abs_and_rel() {
 }
 
 #[test]
+fn within_skips_an_equal_header() {
+    // E670: a 6-byte header (a tensor's shape, say) before the values.
+    let mut repo = Repo::new(MemStore::default());
+    let x = 1.0f64;
+    let y = f64::from_bits(x.to_bits() + 3);
+    let with = |h: &[u8], v: &[f64]| [h, bytes(v).as_slice()].concat();
+    let first = repo.put_content(&with(b"head01", &[x, 2.0])).unwrap().id;
+    let now = repo.put_content(&with(b"head01", &[y, 2.0])).unwrap().id;
+    let other = repo.put_content(&with(b"head02", &[x, 2.0])).unwrap().id;
+    for (a, b, spec, word) in [
+        (first, now, "skip=6 ulp=3", "within ulp=3"),
+        (first, now, "skip=6 ulp=2", "outside ulp=3"),
+        (first, now, "ulp=3", "outside length"),
+        (first, other, "skip=6 ulp=3", "outside header 6"),
+        (first, now, "skip=99 ulp=3", "outside header 99"),
+    ] {
+        let s = repo.put_content(spec.as_bytes()).unwrap().id;
+        let v = repo
+            .apply(
+                func::within_f64(),
+                vec![Arg::Whole(a), Arg::Whole(b), Arg::Whole(s)],
+            )
+            .unwrap();
+        let text = String::from_utf8(repo.read_content(&v).unwrap()).unwrap();
+        assert!(text.starts_with(word), "{spec}: {text}");
+    }
+}
+
+#[test]
 fn gc_drops_runs_of_dead_outputs_with_their_inputs() {
     let mut repo = Repo::new(MemStore::default());
     let m = module(&mut repo, "dot");

@@ -209,25 +209,11 @@ impl Plan {
                 Op::MatMul => {
                     let (n, k) = (self.shapes[args[0]][0], self.shapes[args[0]][1]);
                     let m = self.shapes[args[1]][1];
-                    let (x, y) = (a(0), a(1));
-                    for r in 0..n {
-                        for c in 0..m {
-                            let mut s = 0.0;
-                            for t in 0..k {
-                                s += x[r * k + t] * y[t * m + c];
-                            }
-                            out[r * m + c] = canon(s);
-                        }
-                    }
+                    crate::eval::matmul_pinned(a(0), a(1), k, m, &mut out[..n * m]);
                 }
                 Op::Transpose => {
                     let (r, c) = (self.shapes[args[0]][0], self.shapes[args[0]][1]);
-                    let x = a(0);
-                    for i in 0..r {
-                        for j in 0..c {
-                            out[j * r + i] = x[i * c + j];
-                        }
-                    }
+                    crate::eval::transpose_into(a(0), r, c, &mut out[..r * c]);
                 }
             }
         }

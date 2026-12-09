@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Spring fleet plan</title>
+<style>{{theme}}</style>
+<style>
+* { box-sizing: border-box; }
+html { background: var(--canvas); }
+body { margin: 0; padding: 48px; font: 15px/1.6 var(--font); color: var(--ink); }
+.sheet { max-width: 860px; margin: 0 auto; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 44px 48px; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; }
+.mark { width: 24px; height: 24px; border-radius: 8px; background: var(--brand); display: inline-block; }
+.eyebrow { margin-top: 28px; color: var(--brand); font-weight: 600; font-size: 12px; letter-spacing: .05em; text-transform: uppercase; }
+h1 { font-size: 34px; letter-spacing: -.02em; line-height: 1.15; margin: 8px 0 24px; }
+h2 { font-size: 17px; margin: 28px 0 10px; }
+ul { margin: 0; padding: 0; list-style: none; counter-reset: s; }
+li { counter-increment: s; display: flex; gap: 14px; align-items: baseline; padding: 14px 0; border-top: 1px solid var(--line); }
+li::before { content: counter(s); flex: none; width: 28px; height: 28px; border-radius: 50%; background: var(--brand-soft); color: var(--brand); font-weight: 700; font-size: 13px; display: inline-flex; align-items: center; justify-content: center; }
+p { color: var(--muted); margin: 0; }
+</style></head>
+<body><main class="sheet">
+<div class="brand"><span class="mark"></span>Lakeside Bikes</div>
+<div class="eyebrow">Plan for spring</div>
+<h1>Three moves for a busier season</h1>
+{{next}}
+{{why}}
+</main></body></html>

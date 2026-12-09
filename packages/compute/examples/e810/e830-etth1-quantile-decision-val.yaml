@@ -1,0 +1,31 @@
+# E830: E829's spec (a level for OT an hour ahead (9 per degree short, 1
+# per degree over), condition C) with the sealed report's κ (a level's
+# offset, an alarm's cutoff) and the constant reference set on the
+# validation rows, the latest before the sealed ones, instead of the
+# train rows: OT averages 17.3 °C over the train rows and about 7 °C
+# after them. The loop, its searches and the corrected p are E829's.
+# Hourly ETTh1 (CC BY-ND 4.0, github.com/zhouhaoyi/ETDataset), fetched
+# at lock time and checked against its pin; not in this repository.
+apiVersion: ikam/v1
+kind: Load
+spec:
+  use: template:local:etth1.yaml
+  source.etth1.from: file:url:https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTh1.csv#id=4524af285372d6e26c7781753eb729366ea274ad2d77ff3549810dfa90a37eba
+  source.etth1.every: 1
+  hypotheses.lags: 24
+  hypotheses.seasonal: [24]
+  hypotheses.periods: [24]
+  hypotheses.harmonics: 2
+  hypotheses.pairs: all
+  hypotheses.finish: refine
+  hypotheses.max_terms: 6
+  judge.reference_lags: 24
+  split.skip: 49
+  hypotheses.repeats: 3
+  decision.kind: quantile
+  decision.over: 1
+  decision.under: 9
+  decision.loop: decision
+  decision.fit: decision
+  hypotheses.claims: ["analyst: OT: expr: OT@1 + OT@2 + OT@24 + HULL@1"]
+  decision.calibrate: val

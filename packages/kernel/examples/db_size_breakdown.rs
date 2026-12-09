@@ -92,6 +92,7 @@ fn main() {
         lazy_checkpoint: true,
         filters: true,
         ref_log: false,
+        later_log: false,
     };
     for (label, per) in [("batched", 2000usize), ("one", usize::MAX)] {
         let dir = std::env::temp_dir().join(format!("ikam-e231-{label}-{}", std::process::id()));

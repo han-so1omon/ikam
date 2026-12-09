@@ -48,9 +48,18 @@
 //!   answers 404, as if the share did not exist.
 //! - E560 (off): `view-specs NAME` draws NAME's files of kind View at
 //!   `view?path=` (as `ikam live --view-specs` does).
+//! - E900 (off): `project-page NAME [PATH]` has the explorer show NAME as
+//!   its Project spec at PATH (default `project.yaml`) says: its runs as
+//!   a gallery with a page each at `/projects/NAME/runs/RUN`, and its
+//!   source (`explorer.rs`, `projectspec.rs`).
 //! - E569 (off): `render-tools NAME` serves the render tools on NAME's
 //!   `/api/tool/` (as `ikam live --render-tools`): writers draw and edit
 //!   Render chains in the project; readers list a chain's nodes.
+//! - E615 (off): `studio NAME` serves the studio at NAME's `/studio`
+//!   (as `ikam live --studio`): one editor for its pages, fragments and
+//!   graphs. Its edits go through WebDAV, the render tools and
+//!   `POST /api/studio/graph`, so roles apply as they do there; readers
+//!   see it without controls that change anything.
 //! - E584: a Render spec drawn by `render` in a host may name `share:`
 //!   sources (`file:share:SOURCE/SHARE/PATH`): before the call takes the
 //!   project's lock, the host reads each through the project's shares,
@@ -196,7 +205,7 @@ use crate::http::{self, Request, Response};
 use crate::json::Json;
 use crate::live::{self, Live};
 use crate::tokens::{Bucket, Rate, Token};
-use crate::{dav, explorer, ui, viewspec};
+use crate::{dav, explorer, projectspec, ui, viewspec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
@@ -246,6 +255,12 @@ pub struct ProjectConfig {
     /// E583 (`render-hand-edits NAME MODE`): what a draw does with hand
     /// edits to its artifacts (default replace).
     pub hand_edits: crate::render::HandEdits,
+    /// E615 (`studio NAME`, off): the studio is served at `/studio`.
+    pub studio: bool,
+    /// E900 (`project-page NAME [PATH]`, off): the explorer shows the
+    /// project as the Project spec at PATH in its tree says (default
+    /// `project.yaml`).
+    pub project_page: Option<String>,
     /// E585 (`conns NAME N`, off): connections the project's requests hold
     /// at once.
     pub conns: Option<usize>,
@@ -403,6 +418,8 @@ impl Config {
                         view_specs: false,
                         render_tools: false,
                         hand_edits: crate::render::HandEdits::Replace,
+                        studio: false,
+                        project_page: None,
                         conns: None,
                         attribute: false,
                         edit_journal: false,
@@ -495,6 +512,21 @@ impl Config {
                 ["render-tools", name] => {
                     let i = project(&mut projects, name)?;
                     projects[i].render_tools = true;
+                }
+                ["studio", name] => {
+                    let i = project(&mut projects, name)?;
+                    projects[i].studio = true;
+                }
+                ["project-page", name, rest @ ..] if rest.len() <= 1 => {
+                    let i = project(&mut projects, name)?;
+                    let path =
+                        live::norm(rest.first().copied().unwrap_or(projectspec::DEFAULT_PATH));
+                    if path.is_empty() || path.split('/').any(|p| p == "..") {
+                        return Err(bad(
+                            "project-page NAME [PATH], a path in the project's tree",
+                        ));
+                    }
+                    projects[i].project_page = Some(path);
                 }
                 ["render-hand-edits", name, mode] => {
                     let i = project(&mut projects, name)?;
@@ -689,6 +721,9 @@ pub struct Project {
     pub title: Option<String>,
     pub about: Option<String>,
     pub links: Vec<Link>,
+    /// E900: the Project spec's path in the tree, when the explorer shows
+    /// the project by it.
+    pub project_page: Option<String>,
     /// E416 (`share-rank`): the BM25 index of each recently ranked share's
     /// scope, by the share's encoding (which names its commit and scope),
     /// newest last. `None`: shares do not rank.
@@ -1039,6 +1074,7 @@ impl Host {
             l.view_specs = p.view_specs;
             l.render_tools = p.render_tools;
             l.render_hand_edits = p.hand_edits;
+            l.studio = p.studio;
             l.attribute = p.attribute;
             if p.edit_journal {
                 // E591: commit what a killed host answered and left here.
@@ -1075,6 +1111,7 @@ impl Host {
                     title: p.title,
                     about: p.about,
                     links: p.links,
+                    project_page: p.project_page,
                     ranked: p.share_rank.then(|| Mutex::new(VecDeque::new())),
                     conns: p.conns,
                 },
@@ -1283,10 +1320,21 @@ impl Host {
         match req.path.as_str() {
             "/" => explorer::index(&open),
             path => match path.strip_prefix("/projects/") {
-                Some(name) => match open.iter().find(|(p, _)| p.name == name) {
-                    Some((p, r)) => explorer::project(p, *r),
-                    None => Response::text(404, "no such project"),
-                },
+                Some(rest) => {
+                    // E900: `/projects/NAME/runs/RUN` is one run's page.
+                    let (name, run) = match rest.split_once("/runs/") {
+                        Some((n, r)) => (n, Some(http::decode(r, false))),
+                        None => (rest, None),
+                    };
+                    match (open.iter().find(|(p, _)| p.name == name), run) {
+                        (Some((p, r)), None) => explorer::project(p, *r, &req),
+                        (Some((p, r)), Some(run)) if !run.is_empty() && !run.contains('/') => {
+                            explorer::run(p, *r, &run, &req)
+                        }
+                        (Some(_), Some(_)) => Response::text(404, "no such run"),
+                        (None, _) => Response::text(404, "no such project"),
+                    }
+                }
                 None => Response::text(404, "no such page"),
             },
         }
@@ -1558,6 +1606,25 @@ impl Host {
                     }
                     _ => return Ok(None),
                 }
+            }
+            // E910: the views a page of linked views draws, each by its path.
+            ("GET" | "HEAD", "/views" | "/linked") => {
+                let mut l = p.live.lock().unwrap();
+                if !l.view_specs {
+                    return Ok(None);
+                }
+                let mut texts = Vec::new();
+                for path in req.params("path").iter().take(crate::linked::MAX_VIEWS) {
+                    if let Ok(Some((Kind::File, id))) = l.stat(&live::norm(path))
+                        && let Some(t) = l
+                            .read(&id)
+                            .ok()
+                            .and_then(|b| String::from_utf8(b.to_vec()).ok())
+                    {
+                        texts.push(t);
+                    }
+                }
+                texts
             }
             ("POST", "/api/view") => {
                 if !p.live.lock().unwrap().view_specs {
@@ -3660,7 +3727,11 @@ mod tests {
         assert!(!list.contains("/projects/b") && !list.contains("Beta demo"));
         let (st, page) = text(h.handle(req("GET", ex, ar, "/projects/a", b"")));
         assert_eq!(st, 200);
-        assert!(page.contains("<h2>project</h2>") && page.contains("<h2>demo</h2>"));
+        assert!(
+            page.contains("<h2>project <span class=count>1</span></h2>")
+                && page.contains("<h2>demo <span class=count>1</span></h2>"),
+            "{page}"
+        );
         assert!(page.contains("your role: read"));
         assert_eq!(h.handle(req("GET", ex, ar, "/projects/b", b"")).status, 404);
         assert_eq!(h.handle(req("GET", ex, OB, "/projects/a", b"")).status, 404);
@@ -3707,6 +3778,414 @@ mod tests {
         assert_eq!(h.body_limit("explorer.example", "/"), Some(0));
         assert_eq!(h.body_limit("c.example-host", "/dav/x"), Some(1024));
         done(dirs);
+    }
+
+    #[test]
+    fn a_run_page_links_its_views_and_redraws_only_those_a_brush_reaches() {
+        // E910 (off unless a view names a selection): `runs.linked` draws
+        // tabs side by side; a drag on one asks `views` for the others.
+        let (h, dirs) = host_with(
+            "linkedviews",
+            "explorer explorer.example\nview-specs a\nproject-page a\n",
+        );
+        let ex = "explorer.example";
+        let ar = Some(("a-reader", "pw"));
+        let text = |r: Response| {
+            let kind = r
+                .headers
+                .iter()
+                .find(|(k, _)| k == "Content-Type")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            (
+                r.status,
+                kind,
+                String::from_utf8_lossy(&r.body).into_owned(),
+            )
+        };
+        let get = |path: &str| text(h.handle(req("GET", ex, ar, path, b"")));
+        let page = "apiVersion: ikam/v1\nkind: Project\nspec:\n  runs:\n    from: runs\n    \
+             picture: Shape=views/shape.yaml\n    views: [Numbers=views/numbers.yaml, Plain=views/plain.yaml]\n    \
+             linked: [Together=Shape, Numbers, Plain]\n";
+        let view = |extra: &str| {
+            format!(
+                "apiVersion: ikam/v1\nkind: View\nspec:\n  title: Shape\n  source:\n    s:\n      \
+                 from: file:runs/one/data/shape.tsv\n  mark: line\n  x: {{field: x}}\n  \
+                 y: {{field: y}}\n{extra}"
+            )
+        };
+        let shape = b"step\tx\ty\n1\t0\t0\n2\t1\t1\n3\t2\t1\n4\t3\t0\n";
+        let shape_view = view("  select:\n    along: {as: interval-x}\n");
+        let numbers_view = view("  filter:\n    along: {mode: highlight}\n");
+        let plain_view = view("");
+        put_files(
+            &h,
+            "a",
+            &[
+                ("project.yaml", page.as_bytes()),
+                ("runs/one/data/shape.tsv", shape),
+                ("runs/one/views/shape.yaml", shape_view.as_bytes()),
+                ("runs/one/views/numbers.yaml", numbers_view.as_bytes()),
+                ("runs/one/views/plain.yaml", plain_view.as_bytes()),
+            ],
+        );
+        let (st, _, one) = get("/projects/a/runs/one");
+        assert_eq!(st, 200, "{one}");
+        assert!(
+            one.contains("<a class=\"btn \" href=\"/projects/a/runs/one?tab=3\">Together</a>"),
+            "{one}"
+        );
+        let (st, _, tab) = get("/projects/a/runs/one?tab=3");
+        assert_eq!(st, 200, "{tab}");
+        assert!(
+            tab.contains("class=linked") && tab.contains("const LINK="),
+            "{tab}"
+        );
+        for (i, v) in ["shape", "numbers", "plain"].iter().enumerate() {
+            assert!(
+                tab.contains(&format!("id=lv-{i} data-path=\"runs/one/views/{v}.yaml\"")),
+                "{v}"
+            );
+        }
+        assert!(tab.contains("\"base\":\"/p/a/\""), "{tab}");
+        assert_eq!(tab.matches("class=\"ikam-select\"").count(), 1);
+        assert!(tab.contains("id=lclear disabled"));
+        // The page's selections come from its address, and are drawn.
+        let clause = "sel.along.runs%2Fone%2Fviews%2Fshape.yaml=%7B%22field%22%3A%22x%22%2C%22range%22%3A%5B0.5%2C2.5%5D%7D";
+        let (st, _, brushed) = get(&format!("/projects/a/runs/one?tab=3&{clause}"));
+        assert_eq!(st, 200);
+        assert_eq!(brushed.matches("class=\"ikam-brush\"").count(), 1);
+        assert_eq!(
+            brushed.matches("<g opacity=\"0.45\">").count(),
+            1,
+            "numbers greys"
+        );
+        assert!(!brushed.contains("id=lclear disabled"));
+        // The brush asks for the views it reaches: numbers reads `along`;
+        // shape wrote it and plain names no selection.
+        let paths = "path=runs/one/views/shape.yaml&path=runs/one/views/numbers.yaml&path=runs/one/views/plain.yaml";
+        let ask = format!(
+            "/p/a/views?{paths}&set.style.scheme=auto&{clause}&changed=along&by=runs/one/views/shape.yaml"
+        );
+        let counts = |body: &str| {
+            let done = body
+                .split("event: ikam-done\ndata: ")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{body}"));
+            let j = crate::json::parse(done.trim()).unwrap();
+            let n = |k: &str| match j.get(k) {
+                Some(crate::json::Json::Num(n)) => *n as usize,
+                other => panic!("{k}: {other:?}"),
+            };
+            (n("drawn"), n("cached"), n("skipped"))
+        };
+        let (st, kind, first) = get(&ask);
+        assert_eq!(st, 200, "{first}");
+        assert!(kind.starts_with("text/event-stream"), "{kind}");
+        assert!(
+            first.contains(
+                "event: datastar-patch-elements\ndata: selector #lv-1\ndata: mode inner\n"
+            )
+        );
+        assert!(!first.contains("#lv-0") && !first.contains("#lv-2"));
+        assert!(first.contains("data: elements <svg"), "{first}");
+        let (drawn, cached, skipped) = counts(&first);
+        assert_eq!((drawn + cached, skipped), (1, 2));
+        // The same brush again is taken from the cache, the same drawing.
+        let (_, _, again) = get(&ask);
+        assert_eq!(counts(&again), (0, 1, 2));
+        let patch = |b: &str| b.split("event: ikam-done").next().unwrap().to_string();
+        assert_eq!(patch(&first), patch(&again));
+        // As a cold draw of the view with the page's clauses.
+        {
+            let mut l = h.projects["a"].live.lock().unwrap();
+            let sel = viewspec::Selection {
+                client: "runs/one/views/numbers.yaml".into(),
+                clauses: viewspec::clauses_from(clause).unwrap(),
+            };
+            let auto = [("style.scheme".to_string(), "auto".to_string())];
+            let cold = viewspec::draw_with(&mut l, &numbers_view, &auto, None, &sel).unwrap();
+            assert!(patch(&first).contains(&cold.svg.replace('\n', "\ndata: elements ")));
+        }
+        // Without a change named, every view; with own=1, its writer too.
+        let (_, _, all) = get(&format!(
+            "/p/a/views?{paths}&set.style.scheme=auto&{clause}"
+        ));
+        assert!(all.contains("#lv-0") && all.contains("#lv-1") && all.contains("#lv-2"));
+        assert_eq!(counts(&all).2, 0);
+        let (_, _, own) = get(&format!("{ask}&own=1"));
+        assert!(own.contains("#lv-0") && own.contains("#lv-1") && !own.contains("#lv-2"));
+        // A clause that cannot be read, or no views, is refused.
+        assert_eq!(
+            get("/p/a/views?path=runs/one/views/shape.yaml&sel.along.x={").0,
+            422
+        );
+        assert_eq!(get("/p/a/views").0, 422);
+        let many: Vec<String> = (0..=crate::linked::MAX_VIEWS)
+            .map(|_| "path=runs/one/views/plain.yaml".to_string())
+            .collect();
+        assert_eq!(get(&format!("/p/a/views?{}", many.join("&"))).0, 422);
+        // A missing view says so in its place; the others are drawn.
+        let (st, _, gone) =
+            get("/p/a/views?path=runs/one/views/nope.yaml&path=runs/one/views/plain.yaml");
+        assert_eq!(st, 200);
+        assert!(
+            gone.contains("selector #lv-0") && gone.contains("no file runs/one/views/nope.yaml")
+        );
+        // The project's own page of linked views.
+        let (st, _, lp) = get(&format!("/p/a/linked?{paths}&{clause}"));
+        assert_eq!(st, 200, "{lp}");
+        assert!(lp.contains("class=linked") && lp.contains("\"base\":\"\""));
+        // A linked tab must name tabs the run has.
+        put_files(
+            &h,
+            "a",
+            &[(
+                "project.yaml",
+                page.replace("Numbers, Plain]", "Numbers, Nope]").as_bytes(),
+            )],
+        );
+        let (_, _, broken) = get("/projects/a");
+        assert!(
+            broken.contains("runs.linked: no tab \\\"Nope\\\"")
+                || broken.contains("runs.linked: no tab &quot;Nope&quot;"),
+            "{broken}"
+        );
+        done(dirs);
+        // Views off: no `views`.
+        let (h, dirs) = host_with(
+            "linkedviews-off",
+            "explorer explorer.example\nproject-page a\n",
+        );
+        let r = h.handle(req("GET", ex, ar, "/p/a/views?path=x.yaml", b""));
+        assert_eq!(r.status, 404);
+        done(dirs);
+    }
+
+    #[test]
+    fn a_project_page_shows_its_runs_and_where_each_came_from() {
+        // E900-E902 (off): `project-page a` reads a's project.yaml; its runs
+        // are cards, each run a page with its views and the spec it kept.
+        let (h, dirs) = host_with(
+            "projectpage",
+            "explorer explorer.example\nview-specs a\nproject-page a\n",
+        );
+        let ex = "explorer.example";
+        let ar = Some(("a-reader", "pw"));
+        let aw = Some(("a-writer", "pw"));
+        let text = |r: Response| (r.status, String::from_utf8_lossy(&r.body).into_owned());
+        let get = |who, path: &str| text(h.handle(req("GET", ex, who, path, b"")));
+        let page = "apiVersion: ikam/v1\nkind: Project\nspec:\n  title: Bends <lab>\n  \
+             about: Strips bent and let go.\n  runs:\n    from: runs\n    label: title\n    \
+             picture: Shape=views/shape.yaml\n    views: [Numbers=views/numbers.yaml]\n    \
+             table: data/summary.tsv\n    verdict: verdict\n    \
+             tones: [within=good, cracks=bad]\n    facts: [Stretch=stretch]\n    \
+             spec: spec.yaml\n    source: specs/{name}.yaml\n  source:\n    \
+             paths: [specs, project.yaml, missing]\n    mirror: https://example.org/repo\n";
+        let kept = |name: &str, steps: u32| {
+            format!(
+                "# kept\napiVersion: ikam/v1\nkind: Build\nmetadata:\n  name: {name}\n  \
+                 annotations:\n    made-from: specs/{name}.yaml\nspec:\n  title: \"Bend <{name}>\"\n  \
+                 steps: {steps}\n"
+            )
+        };
+        let now = |name: &str, steps: u32| {
+            format!(
+                "apiVersion: ikam/v1\nkind: Build\nmetadata:\n  name: {name}\nspec:\n  \
+                 steps: {steps}\n  title: Bend <{name}>\n"
+            )
+        };
+        let view = |run: &str, file: &str, replay: &str| {
+            format!(
+                "apiVersion: ikam/v1\nkind: View\nspec:\n  title: Shape\n  source:\n    s:\n      \
+                 from: file:runs/{run}/data/{file}\n  mark: line\n  x: {{field: x}}\n  \
+                 y: {{field: y}}\n{replay}"
+            )
+        };
+        let shape = b"step\tx\ty\n1\t0\t0\n2\t1\t1\n3\t2\t1\n";
+        let mut files: Vec<(String, Vec<u8>)> = vec![
+            ("project.yaml".into(), page.as_bytes().to_vec()),
+            ("specs/one.yaml".into(), now("one", 3).into_bytes()),
+            ("specs/two.yaml".into(), now("two", 4).into_bytes()),
+        ];
+        for (run, verdict) in [("one", "within both limits"), ("two", "outer face cracks")] {
+            let d = format!("runs/{run}");
+            let stretch = if run == "one" {
+                "1.2%"
+            } else {
+                "1.6% (limit 1.5%)"
+            };
+            let summary = format!("quantity\tvalue\nverdict\t{verdict}\nstretch\t{stretch}\n");
+            files.push((format!("{d}/spec.yaml"), kept(run, 3).into_bytes()));
+            files.push((format!("{d}/data/summary.tsv"), summary.into_bytes()));
+            files.push((format!("{d}/data/shape.tsv"), shape.to_vec()));
+            let replay = "  replay: {field: step}\n";
+            files.push((
+                format!("{d}/views/shape.yaml"),
+                view(run, "shape.tsv", replay).into_bytes(),
+            ));
+            files.push((
+                format!("{d}/views/numbers.yaml"),
+                view(run, "shape.tsv", "").into_bytes(),
+            ));
+        }
+        let refs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        put_files(&h, "a", &refs);
+        // The list takes the page's title and counts the runs.
+        let (st, list) = get(ar, "/");
+        assert_eq!(st, 200);
+        assert!(
+            list.contains("Bends &lt;lab&gt;") && list.contains("2 runs"),
+            "{list}"
+        );
+        // The gallery: a card per run, its verdict toned, its spec's drift.
+        let (st, g) = get(ar, "/projects/a");
+        assert_eq!(st, 200);
+        assert!(
+            g.contains("<h2>Runs <span class=count>2</span><span class=seg"),
+            "{g}"
+        );
+        assert!(g.contains("href=\"/projects/a/runs/one\"") && g.contains("Bend &lt;one&gt;"));
+        assert!(g.contains("<span class=\"badge good\">within both limits</span>"));
+        assert!(g.contains("<span class=\"badge bad\">outer face cracks</span>"));
+        assert_eq!(g.matches("spec changed since").count(), 1);
+        assert!(g.contains("<dt>Stretch</dt><dd>1.2%</dd>"));
+        // E904: each card's picture is drawn into the page for both
+        // schemes, and the page has its theme switch.
+        assert_eq!(
+            g.matches("<div class=pic aria-hidden=true><svg").count(),
+            2,
+            "{g}"
+        );
+        assert!(g.contains("@media (prefers-color-scheme:dark)") && g.contains(" class=\"it\""));
+        assert!(g.contains("<div class=theme role=group") && g.contains("localStorage"));
+        // E907: the same runs as one table to compare.
+        assert!(g.contains("<a aria-current=page href=\"/projects/a\">Cards</a>"));
+        let (st, t) = get(ar, "/projects/a?runs=table");
+        assert_eq!(st, 200);
+        assert!(
+            t.contains("<table class=runs>") && !t.contains("<div class=grid>"),
+            "{t}"
+        );
+        assert!(t.contains("<a aria-current=page href=\"/projects/a?runs=table\">Table</a>"));
+        assert!(
+            t.contains("<th scope=col class=n>Stretch</th>") && t.contains("<td class=n>1.2%</td>")
+        );
+        assert!(
+            t.contains("<th scope=row><a href=\"/projects/a/runs/two\">Bend &lt;two&gt;</a></th>")
+        );
+        // A fact's closing parenthetical stays whole, so a narrow column
+        // breaks before it.
+        assert!(t.contains("<td class=n>1.6% <span class=lim>(limit 1.5%)</span></td>"));
+        assert!(t.contains("<td>the same</td>") && t.contains("changed since</span></td>"));
+        // Spec keys appear only where the runs differ (the label key aside).
+        assert!(!t.contains("class=k>steps<") && !t.contains("class=k>title<"));
+        let pic = "/p/a/view?path=runs/one/views/shape.yaml&as=svg";
+        assert!(g.contains("href=\"/p/a/?dir=specs\"") && !g.contains(">missing<"));
+        assert!(g.contains("href=\"https://example.org/repo\""));
+        let (st, svg) = get(ar, pic);
+        assert!(st == 200 && svg.contains("<svg"), "{st} {svg}");
+        // A run: its picture drawn with Play, the spec it kept, and the spec
+        // as it is now; a reader may view it, a writer edit it.
+        let (st, one) = get(ar, "/projects/a/runs/one");
+        assert_eq!(st, 200, "{one}");
+        assert!(one.contains("<h1>Bend &lt;one&gt;</h1>") && one.contains("<svg xmlns"));
+        assert!(
+            one.contains("id=play") && one.contains("const VIEW=\"runs/one/views/shape.yaml\"")
+        );
+        assert!(one.contains("&set.style.scheme=auto&frame=") && one.contains("<style>#iv"));
+        assert!(one.contains("The same spec as specs/one.yaml now."));
+        assert!(one.contains("<dt>made-from</dt><dd>specs/one.yaml</dd>"));
+        assert!(one.contains("View the spec") && !one.contains("Edit the spec"));
+        let (_, w) = get(aw, "/projects/a/runs/one");
+        assert!(w.contains("href=\"/p/a/edit?path=specs/one.yaml\""));
+        let (st, tab) = get(ar, "/projects/a/runs/one?tab=1");
+        assert_eq!(st, 200);
+        assert!(
+            tab.contains("<a class=\"btn on\" href=\"/projects/a/runs/one?tab=1\">Numbers</a>")
+        );
+        assert!(tab.contains("<svg xmlns") && !tab.contains("id=play"));
+        let (_, first) = get(ar, "/projects/a/runs/one?frame=0");
+        assert!(
+            first.contains("max=2 value=0") && first.contains("id=framelabel>step 1<"),
+            "{first}"
+        );
+        let (_, two) = get(ar, "/projects/a/runs/two");
+        assert!(two.contains("specs/two.yaml has changed since this run."));
+        assert!(two.contains("<li>steps: 3 → 4</li>"), "{two}");
+        for bad in [
+            "/projects/a/runs/nope",
+            "/projects/a/runs/",
+            "/projects/a/runs/one%2Fx",
+        ] {
+            assert_eq!(get(ar, bad).0, 404, "{bad}");
+        }
+        assert_eq!(get(OB, "/projects/a/runs/one").0, 404);
+        // No folder of runs yet: the gallery says so.
+        put_files(
+            &h,
+            "a",
+            &[(
+                "project.yaml",
+                page.replace("from: runs", "from: none").as_bytes(),
+            )],
+        );
+        let (_, empty) = get(ar, "/projects/a");
+        assert!(empty.contains("No runs yet") && empty.contains("<span class=count>0</span>"));
+        // A spec it cannot read is named on the page; its runs are gone.
+        put_files(
+            &h,
+            "a",
+            &[(
+                "project.yaml",
+                b"apiVersion: ikam/v1\nkind: Project\nspec:\n  colour: red\n",
+            )],
+        );
+        let (st, broken) = get(ar, "/projects/a");
+        assert_eq!(st, 200);
+        assert!(
+            broken.contains("<div class=notice>project.yaml: "),
+            "{broken}"
+        );
+        assert_eq!(get(ar, "/projects/a/runs/one").0, 404);
+        done(dirs);
+        // Views off: the runs show, the pictures say what turns them on.
+        let (h, dirs) = host_with(
+            "projectpage-off",
+            "explorer explorer.example\nproject-page a\n",
+        );
+        put_files(&h, "a", &refs);
+        let (_, g) = text(h.handle(req("GET", ex, ar, "/projects/a", b"")));
+        assert!(
+            g.contains("view-specs a") && !g.contains("<svg xmlns"),
+            "{g}"
+        );
+        let (_, one) = text(h.handle(req("GET", ex, ar, "/projects/a/runs/one", b"")));
+        assert!(one.contains("view-specs a") && !one.contains("<svg xmlns"));
+        done(dirs);
+        // The config line: the default path, another, none outside the tree.
+        let owner = user("o", "pw");
+        let c =
+            |extra: &str| Config::parse(&format!("project a st\nuser a owner {owner}\n{extra}"));
+        assert_eq!(c("").unwrap().projects[0].project_page, None);
+        assert_eq!(
+            c("project-page a\n").unwrap().projects[0]
+                .project_page
+                .as_deref(),
+            Some("project.yaml")
+        );
+        assert_eq!(
+            c("project-page a /docs/page.yaml\n").unwrap().projects[0]
+                .project_page
+                .as_deref(),
+            Some("docs/page.yaml")
+        );
+        assert!(c("project-page a ../page.yaml\n").is_err());
+        assert!(c("project-page b\n").is_err());
+        assert!(c("project-page a x y\n").is_err());
     }
 
     #[test]
@@ -4831,7 +5310,11 @@ mod tests {
         ))
         .unwrap();
         assert!(c.projects[0].render_tools && !c.projects[0].view_specs);
+        assert!(!c.projects[0].studio);
         assert_eq!(c.projects[0].hand_edits, crate::render::HandEdits::Replace);
+        let c = Config::parse(&format!("project a st\nuser a owner {owner}\nstudio a\n")).unwrap();
+        assert!(c.projects[0].studio && !c.projects[0].render_tools);
+        assert!(Config::parse(&format!("project a st\nuser a owner {owner}\nstudio b\n")).is_err());
         let c = Config::parse(&format!(
             "project a st\nuser a owner {owner}\nrender-hand-edits a absorb\n"
         ))
@@ -6845,6 +7328,83 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        done(dirs);
+    }
+
+    #[test]
+    fn studio_follows_roles_and_is_off_unless_configured() {
+        let (h, dirs) = host_with("studio", "studio a\n");
+        for p in ["a", "b"] {
+            let mut l = h.projects[p].live.lock().unwrap();
+            let id = l.repo.put_content(b"alpha").unwrap().id;
+            let node = ikam_kernel::Node {
+                label: "a".into(),
+                target: ikam_kernel::Target::Content(ikam_kernel::Arg::Whole(id)),
+                edges: vec![],
+            };
+            let g = l.repo.put_graph(vec![node]).unwrap();
+            l.apply_edits(
+                vec![ikam_kernel::Edit::PutGraph {
+                    path: "notes/g.graph".into(),
+                    id: g,
+                }],
+                "a graph",
+            )
+            .unwrap();
+        }
+        let r = |m: &str, p: &str, who: &str, path: &str, body: &str| {
+            h.handle(req(
+                m,
+                &format!("{p}.example-host"),
+                Some((who, "pw")),
+                path,
+                body.as_bytes(),
+            ))
+        };
+        let text = |r: &Response| String::from_utf8_lossy(&r.body).into_owned();
+        // A reader gets the editor, told it may not write, and its views.
+        let page = r("GET", "a", "a-reader", "/studio", "");
+        assert_eq!(page.status, 200);
+        assert!(text(&page).contains("\"write\":false"), "{}", text(&page));
+        assert!(text(&r("GET", "a", "a-writer", "/studio", "")).contains("\"write\":true"));
+        let g = r(
+            "GET",
+            "a",
+            "a-reader",
+            "/api/studio/graph?path=notes/g.graph",
+            "",
+        );
+        assert_eq!(g.status, 200);
+        assert!(text(&g).contains("alpha"));
+        // A graph edit is a write.
+        let add = r#"{"path":"notes/g.graph","node":"b","text":"beta"}"#;
+        assert_eq!(
+            r("POST", "a", "a-reader", "/api/studio/graph", add).status,
+            403
+        );
+        let w = r("POST", "a", "a-writer", "/api/studio/graph", add);
+        assert_eq!(
+            (w.status, text(&w).as_str()),
+            (200, "added b in notes/g.graph")
+        );
+        // Project b has it off: the page and its calls answer nothing.
+        assert_eq!(r("GET", "b", "b-owner", "/studio", "").status, 404);
+        assert_eq!(
+            r("GET", "b", "b-owner", "/api/studio/project", "").status,
+            404
+        );
+        assert_eq!(
+            r("POST", "b", "b-owner", "/api/studio/graph", add).status,
+            404
+        );
+        let gb = r(
+            "GET",
+            "b",
+            "b-owner",
+            "/api/tool/read?path=notes/g.graph",
+            "",
+        );
+        assert!(!text(&gb).contains("beta"));
         done(dirs);
     }
 

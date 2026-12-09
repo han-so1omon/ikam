@@ -1610,6 +1610,45 @@ fn slots(op: &OpText, inputs: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// E615: where each slot's input lands in what a `slots` op draws: the
+/// slot's name, its byte range in the output and the range of its hole
+/// (`{{name}}`) in the template, in output order. `op` is the op's text and
+/// `inputs` its inputs in order, as `slots` takes them; a slot filled
+/// twice is listed twice. For the studio, which marks the part of a page
+/// each input drew and finds the template's own words.
+#[allow(clippy::type_complexity)]
+pub fn slot_spans(
+    op: &[u8],
+    inputs: &[Vec<u8>],
+) -> Result<Vec<(String, Range<usize>, Range<usize>)>, Error> {
+    let op = OpText::parse(op)?;
+    if op.name != "slots" {
+        return Err(op_err(format!("{}: not a slots op", op.name)));
+    }
+    if op.slots.len() != inputs.len() {
+        return Err(op_err("slots: one slot name per input"));
+    }
+    let t = template_slot(&op.slots)?;
+    let (mut at, mut tpl, mut out) = (0, 0, Vec::new());
+    for piece in slot_plan(&inputs[t], &op.slots)? {
+        match piece {
+            Piece::Lit(r) => {
+                at += r.len();
+                tpl = r.end;
+            }
+            Piece::Slot(k) => {
+                // The hole runs from where the literal before it ended to
+                // its closing braces.
+                let close = find(&inputs[t][tpl..], b"}}").map_or(tpl, |j| tpl + j + 2);
+                out.push((op.slots[k].clone(), at..at + inputs[k].len(), tpl..close));
+                at += inputs[k].len();
+                tpl = close;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// A template cut at its `{{slot}}` holes: literal byte ranges, and for
 /// each hole the index of the input in that slot.
 enum Piece {
@@ -2051,6 +2090,40 @@ fn svg_bars(op: &OpText, t: &Table) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_spans_place_each_input_and_its_hole() {
+        let op = op_text(
+            "slots",
+            &BTreeMap::new(),
+            &[
+                Input {
+                    slot: TEMPLATE.into(),
+                    node: "t".into(),
+                },
+                Input {
+                    slot: "a".into(),
+                    node: "x".into(),
+                },
+                Input {
+                    slot: "b".into(),
+                    node: "y".into(),
+                },
+            ],
+        );
+        let tpl = b"<p>{{a}} and {{ b }}, {{a}}</p>".to_vec();
+        let ins = vec![tpl.clone(), b"ONE".to_vec(), b"<i>2</i>".to_vec()];
+        let out = run_op(&[vec![op.as_bytes().to_vec()], ins.clone()].concat()).unwrap();
+        let spans = slot_spans(op.as_bytes(), &ins).unwrap();
+        assert_eq!(spans.len(), 3);
+        for (slot, o, t) in &spans {
+            let want: &[u8] = if slot == "a" { b"ONE" } else { b"<i>2</i>" };
+            assert_eq!(&out[o.clone()], want);
+            let hole = std::str::from_utf8(&tpl[t.clone()]).unwrap();
+            assert!(hole.starts_with("{{") && hole.ends_with("}}") && hole.contains(slot.as_str()));
+        }
+        assert!(slot_spans(b"md-html\n", &[]).is_err());
+    }
 
     fn op(text: &str, inputs: &[&str]) -> Result<String, Error> {
         let mut args = vec![text.as_bytes().to_vec()];

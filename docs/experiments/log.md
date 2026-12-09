@@ -12557,3 +12557,1849 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
   - Tests: the library's 116 and the binary's 188 pass (1 and 4 ignored stay ignored), the two new ones among them, and every integration suite; clippy reports nothing.
 - Verdict: kept, as an option, with the shipped default unchanged (`read.trees: short`). `whole` makes a listing after an ingest as fast as after a commit, at 0.3 to 1.3% more stored bytes on these stores; which way the default should go is the owner's choice.
 - Measure: as planned.
+
+### E670 compute-steps (compute's stored records as kernel steps instead of its own memo log)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / main 8bee982
+- Question: compute's stored evaluation (E431's `memo::eval_stored`, a record per node, and E452's `memo::eval_graph_stored`, a record per graph) logs `value = op(argument ids)` in a database of its own and checks reruns with its own code (E442's `check_bounded`). The kernel already has a platform-keyed step cache whose recorded steps are rerun and judged by check steps, with lineage back to the inputs (E428, E441, E443). Can compute file its records as kernel steps, as an option, and what does that cost in time, bytes and upkeep on each store, against today's memo?
+- Hypothesis: steps give the same ids and verdicts at no loss on `MemStore`, and bring a platform key, check steps and lineage the memo lacks; a ref per result may cost on disk stores, where each ref is synced.
+- Change (an option, off by default: `memo` is unchanged and stays the default):
+  1. `packages/compute/src/steps.rs`. `eval_steps`: one recorded step an op, whose function is the op's encoding stored as content (a constant's value and a slice's bounds are part of it), whose arguments are the argument values' ids, and whose platform and salt come from `StepOptions` (default `pinned`, since compute's arithmetic gives the same bits everywhere, and an empty salt; a new salt disowns every earlier result). `eval_graph_steps`: one step for a whole graph, function the graph's id, arguments its inputs in name order, output the list of output ids. `check_steps_bounded`: a rerun against the steps in which nodes no bound covers must give the same bits (else `Nondeterministic`, as E442) and an `Op::Within` node that moved is rerun through `Repo::rerun` with a `within-f64` check step, so its verdict is a stored derivation; the report is E442's `Report`. `Records` (`Memo`, the default, or `Steps(StepOptions)`) with `eval_recorded` and `eval_graph_recorded` chooses between the two from code, and `Records::from_spec` from a YAML build spec (E510): `compute.records` (`memo` or `steps`), `compute.steps.platform`, `compute.steps.salt`; unknown keys are refused.
+  2. Kernel: `within-f64` takes `skip=N`: the first N bytes (a tensor's shape header) must be equal and the rest is read as f64 values. Without it nothing changes.
+  3. `tests/steps.rs`, the kernel's `within_skips_an_equal_header`, `examples/e670_steps.rs`; E458's workloads moved to `examples/common/workloads.rs` for both examples (E458's output is unchanged); README.
+- Method (`examples/e670_steps.rs`; Linux cloud, 4 CPUs; median of 3 repetitions, and a second full pass gave the same pattern). E458's workloads (a loaded rod's gradient at n = 100 and 1,000, its Hessian-vector graph, the damped chain unrolled 1,000 steps into 25,011 nodes, a matrix stage, a mixed gradient), each a first run, an exact rerun, a checked rerun (`check` true) and a sweep in which one input changes a run, by four methods: memo per node (`eval_stored`), memo whole graph (`eval_graph_stored`), steps per node (`eval_steps`), steps whole graph (`eval_graph_steps`). Every method's output ids equal plain `eval`'s, and an exact rerun computes nothing (both asserted). The memo's database is committed (`db_commit`) after each run that adds records, so both keep their results across a restart. Stores: `MemStore` with default and with plain hot writes (E458); `FsStore`; `PackStore` with `db serve --packs`'s options (lazy checkpoint, filters, no ref log), the live configuration; and `PackStore` with the ref log as well (E172). Bytes on `MemStore` are the stored objects' lengths plus each ref's name and 32; on disk, the directory's growth. On disk the chain ran its last window only, without memo per node (hours there, as in E458). Bounded checks: E442's chain (`examples/float_bounds.rs`) with its sine forcing, unrolled 1,000 steps, three layouts of bounds, each recorded, checked exactly, and checked with bounds under pinned and under host arithmetic.
+
+- Results, a sweep run after one input changes, `MemStore`, default writes (us):
+
+| workload (nodes) | ops computed | memo per node | memo whole graph | steps per node | steps whole graph | steps vs memo, per node | steps vs memo, whole graph |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 9 | 14563 | 746 | 310 | 45 | 47x | 17x |
+| rod gradient n=100, phi sweep (37) | 24 | 32938 | 1238 | 917 | 64 | 36x | 19x |
+| rod HVP n=100, v sweep (75) | 31 | 40549 | 1175 | 995 | 54 | 41x | 22x |
+| rod gradient n=1000, load sweep (37) | 9 | 10741 | 956 | 666 | 159 | 16x | 6.0x |
+| rod gradient n=1000, phi sweep (37) | 24 | 38427 | 1610 | 3036 | 327 | 13x | 4.9x |
+| rod HVP n=1000, v sweep (75) | 31 | 55473 | 1392 | 3271 | 271 | 17x | 5.1x |
+| chain 1,000 steps, last window sweep (25011) | 1,889 | 3592061 | 3827 | 125851 | 3224 | 29x | 1.2x |
+| chain 1,000 steps, middle window sweep (25011) | 8,689 | 5443246 | 3945 | 314079 | 3511 | 17x | 1.1x |
+| chain 1,000 steps, first window sweep (25011) | 17,189 | 15745097 | 3988 | 533838 | 4205 | 29x | 0.9x |
+| matrix stage n=128, scale sweep (9) | 3 | 6962 | 7098 | 4582 | 6265 | 1.5x | 1.1x |
+| matrix stage n=128, matrix sweep (9) | 7 | 22933 | 8496 | 17620 | 7378 | 1.3x | 1.2x |
+| mixed gradient, k sweep (101) | 30 | 52027 | 1170 | 845 | 42 | 62x | 28x |
+
+- The same with plain hot writes:
+
+| workload (nodes) | ops computed | memo per node | memo whole graph | steps per node | steps whole graph | steps vs memo, per node | steps vs memo, whole graph |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 9 | 1981 | 283 | 267 | 34 | 7.4x | 8.3x |
+| rod gradient n=100, phi sweep (37) | 24 | 3580 | 299 | 565 | 44 | 6.3x | 6.8x |
+| rod HVP n=100, v sweep (75) | 31 | 5608 | 296 | 752 | 40 | 7.5x | 7.4x |
+| rod gradient n=1000, load sweep (37) | 9 | 2135 | 347 | 412 | 95 | 5.2x | 3.7x |
+| rod gradient n=1000, phi sweep (37) | 24 | 4167 | 396 | 973 | 144 | 4.3x | 2.8x |
+| rod HVP n=1000, v sweep (75) | 31 | 6010 | 350 | 1146 | 117 | 5.2x | 3.0x |
+| chain 1,000 steps, last window sweep (25011) | 1,889 | 1165424 | 3623 | 109352 | 3500 | 11x | 1.0x |
+| chain 1,000 steps, middle window sweep (25011) | 8,689 | 1575505 | 3221 | 271782 | 3272 | 5.8x | 1.0x |
+| chain 1,000 steps, first window sweep (25011) | 17,189 | 1844995 | 3285 | 481323 | 3024 | 3.8x | 1.1x |
+| matrix stage n=128, scale sweep (9) | 3 | 2085 | 6550 | 1598 | 6277 | 1.3x | 1.0x |
+| matrix stage n=128, matrix sweep (9) | 7 | 9671 | 6024 | 8618 | 6395 | 1.1x | 0.9x |
+| mixed gradient, k sweep (101) | 30 | 6222 | 291 | 802 | 37 | 7.8x | 7.9x |
+
+- `FsStore` (us; the chain is below):
+
+| workload (nodes) | ops computed | memo per node | memo whole graph | steps per node | steps whole graph | steps vs memo, per node | steps vs memo, whole graph |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 9 | 62465 | 21677 | 29758 | 5948 | 2.1x | 3.6x |
+| rod gradient n=100, phi sweep (37) | 24 | 158361 | 23837 | 67526 | 7170 | 2.3x | 3.3x |
+| rod HVP n=100, v sweep (75) | 31 | 191611 | 12864 | 81685 | 5227 | 2.3x | 2.5x |
+| rod gradient n=1000, load sweep (37) | 9 | 77715 | 23794 | 31184 | 6581 | 2.5x | 3.6x |
+| rod gradient n=1000, phi sweep (37) | 24 | 170645 | 22977 | 75951 | 7156 | 2.2x | 3.2x |
+| rod HVP n=1000, v sweep (75) | 31 | 210682 | 20014 | 96898 | 5570 | 2.2x | 3.6x |
+| matrix stage n=128, scale sweep (9) | 3 | 40239 | 29853 | 19636 | 13508 | 2.0x | 2.2x |
+| matrix stage n=128, matrix sweep (9) | 7 | 74975 | 30279 | 51830 | 13278 | 1.4x | 2.3x |
+| mixed gradient, k sweep (101) | 30 | 205934 | 21082 | 98635 | 3730 | 2.1x | 5.7x |
+
+- `PackStore` with `db serve --packs`'s options (lazy checkpoint, filters, no ref log): the live configuration (us):
+
+| workload (nodes) | ops computed | memo per node | memo whole graph | steps per node | steps whole graph | steps vs memo, per node | steps vs memo, whole graph |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 9 | 16884 | 1944 | 14286 | 694 | 1.2x | 2.8x |
+| rod gradient n=100, phi sweep (37) | 24 | 37466 | 3262 | 40883 | 874 | 0.9x | 3.7x |
+| rod HVP n=100, v sweep (75) | 31 | 48013 | 2057 | 50195 | 785 | 1.0x | 2.6x |
+| rod gradient n=1000, load sweep (37) | 9 | 13833 | 2707 | 15847 | 1627 | 0.9x | 1.7x |
+| rod gradient n=1000, phi sweep (37) | 24 | 40289 | 2995 | 43931 | 1531 | 0.9x | 2.0x |
+| rod HVP n=1000, v sweep (75) | 31 | 54653 | 2980 | 51781 | 1217 | 1.1x | 2.4x |
+| matrix stage n=128, scale sweep (9) | 3 | 8892 | 8664 | 10361 | 8314 | 0.9x | 1.0x |
+| matrix stage n=128, matrix sweep (9) | 7 | 24969 | 10194 | 29924 | 9467 | 0.8x | 1.1x |
+| mixed gradient, k sweep (101) | 30 | 57247 | 2253 | 48454 | 780 | 1.2x | 2.9x |
+
+- `PackStore` with the ref log on as well (E172) (us):
+
+| workload (nodes) | ops computed | memo per node | memo whole graph | steps per node | steps whole graph | steps vs memo, per node | steps vs memo, whole graph |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 9 | 14643 | 1204 | 1985 | 229 | 7.4x | 5.3x |
+| rod gradient n=100, phi sweep (37) | 24 | 34276 | 1906 | 5548 | 292 | 6.2x | 6.5x |
+| rod HVP n=100, v sweep (75) | 31 | 45876 | 1837 | 6063 | 216 | 7.6x | 8.5x |
+| rod gradient n=1000, load sweep (37) | 9 | 13704 | 1530 | 2626 | 508 | 5.2x | 3.0x |
+| rod gradient n=1000, phi sweep (37) | 24 | 36716 | 2381 | 8610 | 643 | 4.3x | 3.7x |
+| rod HVP n=1000, v sweep (75) | 31 | 53587 | 2059 | 10995 | 648 | 4.9x | 3.2x |
+| matrix stage n=128, scale sweep (9) | 3 | 7942 | 7366 | 6570 | 6867 | 1.2x | 1.1x |
+| matrix stage n=128, matrix sweep (9) | 7 | 26616 | 9400 | 22222 | 8028 | 1.2x | 1.2x |
+| mixed gradient, k sweep (101) | 30 | 55605 | 1739 | 6416 | 206 | 8.7x | 8.4x |
+
+- First run, exact rerun and checked rerun (`check`), `MemStore`, default writes (us):
+
+| workload | first run: memo node / memo whole / steps node / steps whole | exact rerun: same order | checked rerun: same order |
+| --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 1,616 / 227 / 1,164 / 70 | 559 / 8 / 110 / 9 | 588 / 12 / 190 / 13 |
+| rod gradient n=100, phi sweep (37) | 1,522 / 189 / 1,210 / 87 | 558 / 8 / 109 / 10 | 634 / 12 / 170 / 13 |
+| rod HVP n=100, v sweep (75) | 3,310 / 191 / 2,360 / 101 | 1,454 / 9 / 229 / 11 | 1,566 / 16 / 325 / 19 |
+| rod gradient n=1000, load sweep (37) | 2,658 / 325 / 2,718 / 218 | 540 / 11 / 109 / 13 | 642 / 30 / 288 / 32 |
+| rod gradient n=1000, phi sweep (37) | 4,486 / 514 / 3,319 / 340 | 571 / 14 / 124 / 16 | 737 / 34 / 320 / 38 |
+| rod HVP n=1000, v sweep (75) | 8,916 / 886 / 8,199 / 426 | 1,328 / 28 / 256 / 21 | 1,604 / 87 / 639 / 56 |
+| chain 1,000 steps, last window sweep (25011) | 1,268,370 / 3,681 / 491,334 / 3,203 | 1,173,236 / 85 / 93,640 / 98 | 1,112,451 / 3,106 / 141,090 / 3,030 |
+| chain 1,000 steps, middle window sweep (25011) | 1,063,192 / 3,939 / 505,856 / 3,755 | 1,110,195 / 93 / 92,721 / 105 | 1,120,212 / 3,479 / 142,492 / 3,230 |
+| chain 1,000 steps, first window sweep (25011) | 1,140,993 / 3,716 / 486,560 / 4,000 | 1,093,853 / 87 / 95,375 / 113 | 1,144,924 / 3,329 / 146,857 / 3,952 |
+| matrix stage n=128, scale sweep (9) | 17,534 / 7,810 / 17,001 / 7,691 | 117 / 68 / 115 / 75 | 6,913 / 6,225 / 6,919 / 6,620 |
+| matrix stage n=128, matrix sweep (9) | 16,772 / 7,684 / 17,314 / 7,685 | 109 / 77 / 112 / 80 | 6,286 / 6,136 / 6,905 / 6,448 |
+| mixed gradient, k sweep (101) | 3,096 / 168 / 1,844 / 74 | 1,961 / 9 / 306 / 12 | 2,043 / 22 / 420 / 22 |
+
+- The same on `PackStore` (live options):
+
+| workload | first run: memo node / memo whole / steps node / steps whole | exact rerun: same order | checked rerun: same order |
+| --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 2,690 / 1,107 / 50,426 / 2,058 | 616 / 22 / 286 / 47 | 640 / 18 / 373 / 39 |
+| rod gradient n=100, phi sweep (37) | 3,025 / 2,751 / 58,441 / 1,797 | 624 / 30 / 285 / 56 | 654 / 24 / 310 / 34 |
+| rod HVP n=100, v sweep (75) | 4,669 / 1,350 / 56,762 / 1,165 | 1,599 / 19 / 550 / 33 | 1,579 / 23 / 544 / 33 |
+| rod gradient n=1000, load sweep (37) | 4,902 / 1,572 / 59,345 / 2,195 | 641 / 34 / 315 / 41 | 802 / 63 / 418 / 57 |
+| rod gradient n=1000, phi sweep (37) | 5,757 / 2,383 / 54,933 / 2,032 | 681 / 47 / 288 / 41 | 840 / 76 / 370 / 62 |
+| rod HVP n=1000, v sweep (75) | 9,920 / 2,246 / 81,508 / 1,812 | 1,383 / 42 / 591 / 69 | 1,644 / 106 / 907 / 125 |
+| matrix stage n=128, scale sweep (9) | 19,002 / 9,338 / 32,083 / 10,192 | 153 / 95 / 158 / 138 | 6,035 / 6,064 / 6,751 / 6,237 |
+| matrix stage n=128, matrix sweep (9) | 21,271 / 8,905 / 26,808 / 11,846 | 168 / 117 / 159 / 152 | 6,485 / 6,240 / 6,241 / 6,916 |
+| mixed gradient, k sweep (101) | 4,362 / 1,578 / 92,956 / 1,367 | 2,011 / 33 / 799 / 40 | 1,999 / 34 / 924 / 45 |
+
+- Store growth and upkeep (bytes on `MemStore`; on `FsStore` the memo's bytes are the same and the steps' 0 to 13% fewer):
+
+| workload | store bytes a sweep run: memo node / memo whole / steps node / steps whole | refs a sweep run adds, steps per node | gc ms after the sweep, `MemStore`: memo node / steps node | gc ms, `FsStore`: memo node / steps node | list refs ms, `FsStore`, steps per node |
+| --- | --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 18,363 / 3,610 / 5,040 / 1,159 | 9 | 38 / 2 | 169 / 27 | 2.9 |
+| rod gradient n=100, phi sweep (37) | 44,042 / 4,324 / 12,605 / 1,706 | 24 | 92 / 4 | 343 / 57 | 8.7 |
+| rod HVP n=100, v sweep (75) | 56,315 / 3,705 / 14,294 / 1,162 | 31 | 109 / 5 | 340 / 75 | 12.2 |
+| rod gradient n=1000, load sweep (37) | 35,557 / 8,816 / 21,448 / 6,275 | 9 | 34 / 2 | 151 / 26 | 3.1 |
+| rod gradient n=1000, phi sweep (37) | 80,724 / 13,670 / 47,720 / 11,133 | 24 | 103 / 5 | 336 / 62 | 9.0 |
+| rod HVP n=1000, v sweep (75) | 90,254 / 7,883 / 47,294 / 5,426 | 31 | 124 / 6 | 417 / 74 | 11.8 |
+| chain 1,000 steps, last window sweep (25011) | 1,718,552 / 1,676 / 661,085 / 527 | 1,889 | 545 / 188 | (below) | (below) |
+| chain 1,000 steps, middle window sweep (25011) | 5,863,958 / 1,680 / 3,066,685 / 530 | 8,689 | 1369 / 538 | (below) | (below) |
+| chain 1,000 steps, first window sweep (25011) | 10,796,879 / 1,745 / 6,072,980 / 527 | 17,189 | 2424 / 1008 | (below) | (below) |
+| matrix stage n=128, scale sweep (9) | 244,601 / 2,198 / 240,732 / 354 | 3 | 4 / 1 | 32 / 8 | 0.5 |
+| matrix stage n=128, matrix sweep (9) | 501,202 / 6,754 / 494,732 / 4,833 | 7 | 7 / 2 | 51 / 14 | 1.1 |
+| mixed gradient, k sweep (101) | 52,172 / 3,163 / 10,099 / 618 | 30 | 128 / 6 | 449 / 73 | 11.6 |
+
+- The chain's last window on disk, memo whole graph / steps per node / steps whole graph (ms; one repetition):
+
+| store | first run | a sweep run | bytes a sweep run | list refs after the sweep | gc after the sweep |
+| --- | --- | --- | --- | --- | --- |
+| `FsStore` | 18.2 / 23,977 / 10.0 | 20.0 / 2,436 / 8.7 | 1,676 / 577,969 / 483 | 0.0 / 361 / 0.1 | 166 / 1,777 / 158 |
+| `PackStore`, live options | 9.0 / 15,995 / 23.6 | 5.1 / 1,459 / 4.8 | 2,396 / 721,209 / 643 | 0.0 / 240 / 0.0 | 7 / 672 / 6 |
+| `PackStore`, ref log | 4.6 / 4,343 / 4.5 | 3.4 / 503 / 3.4 | 2,483 / 883,663 / 729 | 0.0 / 3.6 / 0.0 | 6 / 412 / 6 |
+
+- Bounded checks, the chain unrolled 1,000 steps (`MemStore`, ms):
+
+| bounds | records | nodes | record | exact check | bounded, pinned | bounded, host | verdicts (same / within / outside) | kernel reruns (agree) | bytes the host check adds |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| per step, predicted x 1 | memo per node | 25001 | 1174.3 | 1073.3 | 913.8 | 974.4 | 217 / 783 / 0 | - | 0 |
+| per step, predicted x 1 | steps per node | 25001 | 523.2 | 158.8 | 116.4 | 160.7 | 217 / 783 / 0 | 783 (783) | 296153 |
+| final only, predicted x 1 | memo per node | 24002 | 1181.6 | 986.5 | 1005.5 | 1044.9 | 0 / 1 / 0 | - | 0 |
+| final only, predicted x 1 | steps per node | 24002 | 475.8 | 150.9 | 104.8 | 99.8 | 0 / 1 / 0 | 1 (1) | 379 |
+| final only, abs 1e-12 | memo per node | 24002 | 1199.6 | 981.6 | 997.8 | 1030.6 | 0 / 1 / 0 | - | 0 |
+| final only, abs 1e-12 | steps per node | 24002 | 503.7 | 149.9 | 106.3 | 111.0 | 0 / 1 / 0 | 1 (1) | 379 |
+
+- Findings:
+  1. Same answers. Every method gives plain `eval`'s ids; the bounded reports equal the memo's on all three layouts, and the kernel's `within-f64` verdict agrees with compute's on every bound that moved (783 of 783, 1 of 1, 1 of 1).
+  2. Per node, on `MemStore`: steps are 13 to 62x faster than the memo on the small graphs' sweeps, 17 to 29x on the chain's and 1.3 to 1.5x on the matrix stage's (whose ops dominate); exact reruns are 4.6 to 6.4x faster on the small graphs and 11 to 13x on the chain (1.17 s to 94 ms), and equal on the matrix stage; first runs are 0.97 to 2.6x. Most of the memo's cost is its database write through the content planner: with plain hot writes the memo is 5 to 9x faster on the small graphs and 3 to 9x on the chain, and steps are still 4 to 8x faster on the small graphs and 4 to 11x on the chain. A step is filed as soon as it is computed, so an op repeated inside a graph hits the second time; the memo writes its records after the graph, so it misses twice.
+  3. Whole graph: steps are faster on most sweeps on every store and within 6% on the rest (on `MemStore` 4.9 to 28x on the small graphs and 0.95 to 1.2x on the chain and the matrix stage, whose ops dominate; `FsStore` 2.2 to 5.7x; live `PackStore` 1.0 to 3.7x; with the ref log 1.1 to 8.5x), and store 1.2 to 6x fewer bytes a run. First runs are 0.93 to 3.2x on `MemStore`, 1.2 to 3.0x on `FsStore`, 0.9 to 1.8x with the ref log, and mixed on the live `PackStore` (0.5 to 1.5x; the chain's 9.0 ms against 23.6 ms).
+  4. Per node on disk, each step is a ref, and each ref is synced: on `FsStore` a file and an fsync, on `PackStore` without the ref log a sync, a temporary file, an fsync and a rename. On the live `PackStore` steps per node tie the memo on sweeps (0.8 to 1.2x) and are 8 to 21x slower on first runs of the rod and mixed graphs (the rod's 2.7 ms to 50 ms) and 1.3 to 1.7x on the matrix stage's; the chain's last window took 16 s on its first run, against 9 ms for the memo's whole-graph record. With the ref log a ref is a record in the pack and one sync: 4 to 9x faster than the memo on the rod and mixed sweeps and 1.2x on the matrix stage's, first runs 1.1 to 4.8x slower. `FsStore`: sweeps 1.4 to 2.5x faster, first runs 0.4 to 1.5x.
+  5. Refs grow: one a result computed, and the step cache has no pruning. A sweep run on the chain's first window adds 17,189 refs; listing refs after the last window's sweep took 361 ms on `FsStore` and 240 ms on the live `PackStore`. gc after the small graphs' sweeps is still 3.5 to 23x faster than after the memo's, and 1.8 s against 166 ms for a whole-graph record on the chain on `FsStore`.
+  6. Bounded checks are 6 to 10x faster with steps on the chain (an exact check 1.07 s to 159 ms; a bounded host check 974 ms to 161 ms), and recording 2.2 to 2.5x. The cost: a host check that moves values stores each moved bound's rerun and verdict (296,153 bytes for 783 bounds, 379 for one), where the memo's check writes nothing.
+  7. Differences to know: `Stats.dedup` is not counted for steps; the kernel counts -0 and +0 as 0 ULPs apart where compute counts 1, so compute's report decides and the kernel's verdict is kept beside it; a whole-graph step's output is the list of output ids, and if a value in it is ever missing the graph is computed again, as with the memo's whole-graph record.
+- Verdict: **kept as an option**, off by default (`Records::Steps`, or `compute.records: steps` in a build spec). Hypothesis confirmed on `MemStore` and for whole-graph records on every store; per-node steps on the live `PackStore` tie on sweeps and are up to 21x slower on first runs, so they are not a default there.
+- Owner's choices: (1) make steps the default for whole-graph records (`eval_graph_recorded`): faster on most sweeps on every store and within 6% on the rest, fewer bytes, a platform key and lineage, with first runs on the live `PackStore` mixed; (2) build a batched step write (a run's refs in one sync, as the ref log does) before per-node steps could be the default on the live store; (3) decide how step refs are pruned (none are today).
+- Checks: compute `cargo test --release` 52 pass (6 of them new); kernel `cargo test --release --features embed` 824 pass, 7 ignored, 0 failed (1 new); `cargo clippy --release --all-targets -- -D warnings` clean on compute and on the kernel (with `--features embed`); privacy scan clean. The fixed benchmark drives the library, whose default is unchanged, so it was not rerun.
+- Not done: batched step writes; pruning step refs; a dedup count for steps; E458's trace on steps (its traces stay in the memo database, and E458 was not rerun here); an Apple silicon run.
+- Run: from `packages/compute`: `cargo run --release --example e670_steps -- 3 checks`, `-- 3 hot`, `E670_SKIP=chain cargo run --release --example e670_steps -- 3 fs DIR` (and `packs DIR`, `packs-log DIR`), `E670_ONLY="last window" E670_METHODS=1,2,3 cargo run --release --example e670_steps -- 1 fs DIR` (and `packs`, `packs-log`); `cargo test --release --test steps`; from `packages/kernel`: `cargo test --release --test steps`.
+- Follow-up, 2026-12-03 (owner choices 1 and 2, decided): the owner chose to make steps the default, per node and whole graph, and asked that they be faster than the memo in every case. E671 makes `Records::default()` `Steps` (the memo stays, as `compute.records: memo`) and builds choice 2, a run's step refs written with one round of syncs; E672 to E675 cut what a step costs. Steps then beat the memo in every phase on every store, apart from ties where both sides run the same arithmetic or make the same single commit (E674, findings 6 and 7) and from per-node first runs on the live `PackStore`, where each step's ref is a file in a directory of its own (E674, finding 5). Choice 3, pruning, is still open.
+
+### E671 steps-default-batch (kernel steps as compute's default records; a run's step refs written together)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / E670 (e2d8baf)
+- Question: the owner chose to make E670's kernel steps compute's default records and asked that they be faster than today's memo in every case. E670's per-node steps write one ref a result, each synced on its own on disk stores (a file and an fsync on `FsStore`; a sync, a temporary file, an fsync and a rename on the live `PackStore`), which made first runs 8 to 21x slower than the memo on the live `PackStore`. Can a run's refs share one round of syncs?
+- Hypothesis: written together at the end of a run, with one sync for the objects and one round for the refs, per-node first runs on disk come down to the memo's or below, with no change on `MemStore`.
+- Change:
+  1. Kernel: `Store::set_refs(&[(name, expected, new)])`: each ref is a compare-and-swap as `set_ref`, every expected value is checked before any moves, and a store that syncs ref moves does it with as few syncs as it can. `FsStore`: one sync for the objects, every ref's lock taken and written, one round of syncs for all of them (`sync_files`: one `syncfs` on Linux; on Apple systems a plain fsync each and one full flush of the drive), then each renamed into place. `PackStore` with ref files: the same; with the ref log (E172): every ref record after the objects and one sync. `SharedStore` passes it on; other stores move refs one at a time (the default).
+  2. Kernel: `Repo::step_batch(f)` runs `f` with a step batch open: the step refs it files wait in memory, where lookups find them, and are written together when it returns, whether `f` succeeded or not (each result filed is complete). A batch inside a batch joins it; `gc` writes an open batch's refs first.
+  3. Compute: `Records::default()` is `Steps` (the memo stays, as `Records::Memo` or `compute.records: memo` in a build spec); `StepOptions.batch` (default on; `compute.steps.batch`) runs each `eval_steps`, `eval_graph_steps` and `check_steps_bounded` call inside a step batch. Off, each ref is written as the step is filed, as in E670.
+  4. Tests: kernel, the backends' contract moves several refs at once on every disk store (a stale expectation or a bad name moves none, and they survive a reopen); `a_step_batch_moves_its_refs_when_it_closes`, `a_step_batch_survives_a_reopen_on_disk_stores`; compute `records_come_from_a_build_spec` (the new keys and defaults) and `batch_and_plain_writes_change_speed_not_records` (every combination of the two gives the same ids and verdicts, and they survive a reopen of `FsStore` and `PackStore`).
+- Method, Results, Findings: below, with E674 (one benchmark, every change in turn).
+- Verdict: **kept**: steps are compute's default records and the batch is on by default; per-node first runs on disk 1.1 to 8.7x faster than E670's (E674 has the measurements).
+
+### E672 steps-step-costs (per-step costs: plain writes, one lookup, no write on an equal check)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / E671
+- Question: on `MemStore` E670's steps per node were already faster than the memo on sweeps and exact reruns, but first runs only 0.97 to 2.6x, and the whole-graph steps tied the memo on the chain and matrix stage. Where does a step's time go, and which of it can go?
+- Hypothesis: a step's value is planned by the content planner (slices and templates, E261) as all content is; the step cache looks a key up twice on a miss (`step_cached` looks, then files); a checked rerun that gives the same bits writes again; and ref names are formatted a byte at a time. Removing those makes first runs at least 2x faster than the memo's.
+- Change:
+  1. Compute: `StepOptions.plain_writes` (default on; `compute.steps.plain_writes`): while a run writes, the repo's `plain_hot_writes` (E261) is on, so step values are stored as they are, compressed, without the planner's search; the cold pass and repack still plan them. Off, each value is planned as any content is.
+  2. Kernel: `Repo::step_put(key, check, bytes)` files a recorded step's output without looking the key up first, for a caller that looked and missed; a result filed meanwhile is refused as `set_ref` refuses it, in a batch too. Compute files a miss with it. Test: `step_put_files_a_miss_without_a_second_lookup`.
+  3. Compute: a checked rerun (`check` true) whose bits equal the recorded ones writes nothing; an op's encoding (the step's function) is stored once a run.
+  4. Kernel: `Id::to_hex` writes the 64 characters straight into one string, where a formatted string a byte cost about 1.5 us on every step ref name and file path. Test: `hex_reads_back`.
+- Method, Results, Findings: below, with E674.
+- Verdict: **kept**: plain writes on by default; per-node first runs on `MemStore` 1.4 to 3.3x faster than E671's (E674).
+
+### E673 steps-kept-lookups (a repo handle keeps its step lookups)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / E672
+- Question: an exact rerun on steps reads a ref and decodes a `Run` record for every op (25,000 on E458's chain); the step cache writes each ref once and never moves it. Can a handle keep what it looked up?
+- Hypothesis: kept lookups make exact and checked reruns 1.5x faster or more where every op is a step, at a few hundred bytes a kept lookup.
+- Change: kernel `Repo::step_keep` (default 65,536; 0 keeps none): a handle keeps each step lookup it made or step it filed (the ref's name with its record, decoded), checked with `has` on the record before use, so a lookup whose record is gone is made again. `gc` drops them all; at the limit all are dropped at once. Test: `a_handle_keeps_its_step_lookups`.
+- Method, Results, Findings: below, with E674.
+- Verdict: **kept**: exact reruns per node 12 to 25x faster than the memo on `MemStore`, from E670's 4.6 to 13x (E674).
+
+### E674 steps-one-pass (values hashed where they are written; a batch's objects share its syncs)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / E673
+- Question: after E671 to E673 a first full measurement against the memo found three kinds of loss left: per-node first runs on `FsStore` (0.50 to 0.71x: `FsStore::open` syncs every object, and a step writes two, its value and its `Run` record, before the batch's refs), and whole-graph exact and checked reruns on the small graphs and the matrix stage (0.77 to 1.03x), where a run is little more than hashing its inputs and outputs. What is left to cut?
+- Hypothesis: a value is encoded to a buffer, copied with the blob tag to be hashed, and copied again to be stored; inputs and arguments are cloned to be read; a whole graph's input names are found by scanning its nodes on every run (25,011 on the chain). Encoding once, into a buffer the store hashes in place, reading values where they lie, keeping a graph's input names by its id, and letting a batch's object writes wait for its round of syncs, steps beat the memo in every phase on every store.
+- Change:
+  1. Kernel: `Id::of_content_written(write)` and `Repo::put_content_written(write)`: the value is written after the blob tag into a buffer the thread keeps and hashed where it lies; a value already stored costs no allocation. `Repo::step_put_stored(key, check, output)` files a stored output by its id (refused if it is not here).
+  2. Kernel: `Store::hold_writes(hold)`: `FsStore` holds object writes as `open_deferred` does (E227) until the next ref move, so a step batch's objects are made durable with its refs' round of syncs; released, what waits is made durable first. `Repo::step_batch` holds writes while it is open; a store opened deferred keeps its mode. Other stores keep the default, which does nothing (`PackStore` writes objects to its pack and syncs at a ref move already).
+  3. Compute: `Tensor::encode_into(buf)`; steps per node read inputs and arguments where they lie (no clones); a whole graph's input names are kept by its id (at most 256 graphs; the same id is the same graph); `check_steps_bounded` hashes values without copying them.
+  4. Tests: kernel `written_content_has_the_ids_of_put_content`, `step_put_stored_files_stored_content_only`, `a_step_batch_holds_object_writes_on_a_store_that_syncs_each`.
+- Method (`examples/e670_steps.rs`; Linux cloud, 4 CPUs; ext4 on a virtual disk). E670's workloads, phases and stores, with nine methods: memo per node, memo whole graph, steps per node and whole graph with every option off (E670), steps per node with `batch` alone (E671), with `batch` and `plain_writes` (E672), steps whole graph with `plain_writes` (E672), and steps per node and whole graph with the defaults (E671 to E674; E673 and E674 are not options). Every method's output ids equal plain `eval`'s, and an exact rerun computes nothing (both asserted). Three changes to E670's method, each because the first passes of this one misled:
+  1. Each default runs next to the memo of its kind in every repetition, first in even repetitions and second in odd ones, and is set against it by the median of each repetition's own ratio (memo time over steps time, above 1 steps are faster). On this machine a first run on disk swings 2 to 5x over minutes; medians of methods run minutes apart flipped signs between two passes. `MemStore` ran 3 repetitions, the disk stores 5, each method after a `sync`, so none pays for the one before it.
+  2. An exact and a checked rerun are each the mean of a run of them in a row (at least three, as many as take 5 ms, at most 10,000), where E670 timed one; a single rerun of a small graph is 30 to 60 us, near the clock's noise.
+  3. A new phase, a first run on a store in use: after the sweep, every input is changed (x 1.25 + 0.125), a new problem on a store that holds the sweep's records. E670's first run is on an empty store, the memo's best case, whose first commit writes a small database.
+  The memo's database is committed after each run that adds records, as in E670. On disk the chain ran its last window only, 3 repetitions, without memo per node (hours there, E458).
+- Results, steps with the defaults against the memo of its kind, `MemStore` (3 repetitions; the median of each repetition's memo time over steps time, above 1 steps are faster, * a loss; first in use: a first run on the store that holds the sweep's records):
+
+| workload | per node: first / first in use / exact / checked / sweep | whole graph: first / first in use / exact / checked / sweep |
+| --- | --- | --- |
+| rod gradient n=100, load sweep | 2.48 / 41.6 / 13.1 / 8.37 / 57.3 | 3.94 / 25.7 / 1.39 / 1.15 / 22.5 |
+| rod gradient n=100, phi sweep | 2.27 / 120 / 15.4 / 8.69 / 60.7 | 2.17 / 30.7 / 1.37 / 1.15 / 27.3 |
+| rod HVP n=100, v sweep | 2.28 / 89.5 / 18.9 / 10.6 / 78.3 | 2.77 / 33.8 / 1.51 / 1.15 / 31.6 |
+| rod gradient n=1000, load sweep | 2.94 / 32.2 / 12.3 / 4.31 / 31.1 | 2.27 / 11.1 / 1.24 / 1.08 / 9.59 |
+| rod gradient n=1000, phi sweep | 3.46 / 49.4 / 12.8 / 4.26 / 29.6 | 2.27 / 12.6 / 1.21 / 1.05 / 8.91 |
+| rod HVP n=1000, v sweep | 3.37 / 29.9 / 12.8 / 4.31 / 42.7 | 2.42 / 8.38 / 1.17 / 1.07 / 7.76 |
+| chain 1,000 steps, last window sweep | 2.92 / 15.4 / 23.2 / 14.0 / 42.1 | 1.09 / 1.39 / 11.3 / 1.02 / 1.13 |
+| chain 1,000 steps, middle window sweep | 3.08 / 18.2 / 23.7 / 13.5 / 23.2 | 1.07 / 1.34 / 10.6 / 1.10 / 1.18 |
+| chain 1,000 steps, first window sweep | 2.48 / 32.6 / 25.1 / 14.8 / 38.4 | 1.04 / 1.27 / 8.23 / 0.94* / 1.11 |
+| matrix stage n=128, scale sweep | 1.50 / 1.54 / 1.99 / 1.01 / 2.53 | 1.14 / 1.04 / 1.19 / 0.98* / 0.93* |
+| matrix stage n=128, matrix sweep | 1.36 / 2.15 / 1.58 / 1.00 / 2.28 | 1.17 / 1.41 / 1.17 / 1.02 / 1.34 |
+| mixed gradient, k sweep | 2.14 / 70.3 / 19.3 / 14.7 / 90.1 | 2.58 / 100 / 1.68 / 1.20 / 33.6 |
+
+- The same, `FsStore` (5 repetitions; cold: an exact rerun by a new handle after the sweep, as after a restart):
+
+| workload | per node: first / first in use / exact / checked / sweep / cold | whole graph: first / first in use / exact / checked / sweep / cold |
+| --- | --- | --- |
+| rod gradient n=100, load sweep | 1.32 / 4.79 / 7.22 / 5.88 / 4.91 / 145 | 4.40 / 4.55 / 0.99* / 1.24 / 5.63 / 4.16 |
+| rod gradient n=100, phi sweep | 2.78 / 8.70 / 8.49 / 5.89 / 6.10 / 231 | 4.07 / 5.46 / 1.31 / 1.52 / 8.12 / 3.19 |
+| rod HVP n=100, v sweep | 1.77 / 5.49 / 9.98 / 9.42 / 4.71 / 155 | 2.91 / 9.64 / 1.62 / 1.62 / 13.8 / 3.33 |
+| rod gradient n=1000, load sweep | 2.82 / 5.35 / 6.07 / 3.75 / 5.93 / 150 | 4.89 / 4.18 / 1.24 / 1.32 / 7.88 / 3.80 |
+| rod gradient n=1000, phi sweep | 2.41 / 8.05 / 3.74 / 2.31 / 5.36 / 232 | 3.74 / 8.54 / 1.15 / 0.97* / 7.85 / 3.55 |
+| rod HVP n=1000, v sweep | 2.52 / 5.03 / 8.76 / 4.44 / 6.20 / 162 | 3.95 / 8.23 / 1.21 / 1.14 / 9.29 / 3.41 |
+| matrix stage n=128, scale sweep | 1.83 / 2.06 / 2.94 / 1.41 / 3.15 / 179 | 2.04 / 2.52 / 1.22 / 1.02 / 2.68 / 1.83 |
+| matrix stage n=128, matrix sweep | 2.12 / 2.55 / 2.30 / 1.04 / 2.73 / 239 | 1.86 / 2.92 / 1.01 / 0.84* / 3.23 / 1.73 |
+| mixed gradient, k sweep | 1.82 / 3.49 / 7.61 / 7.21 / 4.75 / 151 | 4.16 / 6.23 / 1.25 / 1.34 / 11.3 / 3.53 |
+
+- The same, `PackStore` with the live options (refs as files, no ref log):
+
+| workload | per node: first / first in use / exact / checked / sweep / cold | whole graph: first / first in use / exact / checked / sweep / cold |
+| --- | --- | --- |
+| rod gradient n=100, load sweep | 0.25* / 0.76* / 15.6 / 8.11 / 1.87 / 55.5 | 1.03 / 1.75 / 1.52 / 1.30 / 1.56 / 23.0 |
+| rod gradient n=100, phi sweep | 0.32* / 3.02 / 16.1 / 9.46 / 1.77 / 82.4 | 1.54 / 2.08 / 1.41 / 1.21 / 2.64 / 21.1 |
+| rod HVP n=100, v sweep | 0.16* / 2.03 / 19.0 / 10.4 / 2.31 / 81.4 | 1.35 / 1.80 / 1.55 / 1.62 / 1.78 / 20.3 |
+| rod gradient n=1000, load sweep | 0.48* / 1.59 / 13.3 / 4.51 / 1.82 / 55.3 | 1.69 / 1.83 / 1.38 / 1.19 / 1.42 / 13.1 |
+| rod gradient n=1000, phi sweep | 0.57* / 3.20 / 12.5 / 4.73 / 1.86 / 99.9 | 1.93 / 2.06 / 1.27 / 1.46 / 1.88 / 10.4 |
+| rod HVP n=1000, v sweep | 0.55* / 1.70 / 16.4 / 4.80 / 2.92 / 81.6 | 2.35 / 1.71 / 1.32 / 1.25 / 2.17 / 11.5 |
+| matrix stage n=128, scale sweep | 0.89* / 1.25 / 2.03 / 1.00 / 1.33 / 141 | 1.12 / 1.22 / 1.34 / 1.08 / 1.15 / 1.43 |
+| matrix stage n=128, matrix sweep | 1.55 / 1.63 / 2.15 / 0.98* / 1.58 / 132 | 1.13 / 1.22 / 1.23 / 1.03 / 1.22 / 1.41 |
+| mixed gradient, k sweep | 0.17* / 1.49 / 20.3 / 14.0 / 4.09 / 69.2 | 2.50 / 3.55 / 2.03 / 1.52 / 2.55 / 19.5 |
+
+- The same, `PackStore` with the ref log (E172):
+
+| workload | per node: first / first in use / exact / checked / sweep / cold | whole graph: first / first in use / exact / checked / sweep / cold |
+| --- | --- | --- |
+| rod gradient n=100, load sweep | 1.84 / 21.6 / 16.6 / 9.37 / 28.5 / 70.2 | 1.28 / 11.1 / 1.62 / 1.41 / 5.62 / 26.9 |
+| rod gradient n=100, phi sweep | 2.33 / 70.2 / 21.3 / 12.2 / 37.9 / 153 | 1.14 / 7.96 / 1.55 / 1.34 / 6.21 / 24.5 |
+| rod HVP n=100, v sweep | 2.34 / 59.7 / 21.6 / 11.7 / 40.0 / 103 | 1.15 / 8.70 / 1.46 / 1.23 / 6.96 / 20.3 |
+| rod gradient n=1000, load sweep | 2.15 / 23.7 / 11.9 / 3.64 / 15.3 / 93.9 | 1.25 / 5.35 / 1.59 / 1.38 / 4.28 / 18.1 |
+| rod gradient n=1000, phi sweep | 2.24 / 39.7 / 13.4 / 4.93 / 21.4 / 159 | 1.29 / 6.98 / 1.25 / 1.11 / 4.20 / 13.4 |
+| rod HVP n=1000, v sweep | 2.72 / 24.4 / 15.8 / 5.54 / 26.1 / 160 | 1.57 / 4.15 / 1.16 / 1.07 / 3.88 / 12.8 |
+| matrix stage n=128, scale sweep | 1.47 / 1.68 / 2.28 / 0.99* / 2.28 / 197 | 0.95* / 1.30 / 1.08 / 0.91* / 1.14 / 1.28 |
+| matrix stage n=128, matrix sweep | 1.46 / 2.21 / 2.20 / 1.00 / 1.94 / 168 | 1.08 / 1.18 / 1.30 / 1.12 / 1.11 / 1.24 |
+| mixed gradient, k sweep | 1.92 / 44.2 / 22.5 / 15.7 / 50.4 / 106 | 0.89* / 15.7 / 1.74 / 1.17 / 6.89 / 18.4 |
+
+- `MemStore`, us, medians:
+
+| workload | first run: memo node / steps node / memo whole / steps whole | exact rerun: same order | checked rerun: same order | sweep run: same order |
+| --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 2,236 / 905 / 328 / 83 | 686 / 51 / 4 / 3 | 764 / 92 / 13 / 11 | 15,970 / 286 / 1,044 / 46 |
+| rod gradient n=100, phi sweep (37) | 1,587 / 745 / 147 / 68 | 562 / 36 / 3 / 2 | 606 / 69 / 7 / 8 | 31,749 / 523 / 972 / 37 |
+| rod HVP n=100, v sweep (75) | 3,301 / 1,166 / 188 / 62 | 1,436 / 65 / 4 / 3 | 1,520 / 131 / 16 / 11 | 45,775 / 515 / 1,034 / 33 |
+| rod gradient n=1000, load sweep (37) | 3,552 / 1,190 / 421 / 193 | 601 / 46 / 8 / 6 | 801 / 172 / 30 / 28 | 14,036 / 451 / 1,131 / 118 |
+| rod gradient n=1000, phi sweep (37) | 3,501 / 1,099 / 389 / 171 | 445 / 35 / 6 / 5 | 569 / 134 / 23 / 22 | 29,138 / 988 / 1,329 / 146 |
+| rod HVP n=1000, v sweep (75) | 8,721 / 2,586 / 657 / 369 | 1,254 / 91 / 13 / 12 | 1,605 / 372 / 54 / 56 | 48,619 / 1,439 / 1,378 / 179 |
+| chain 1,000 steps, last window sweep (25011) | 1,138,962 / 372,643 / 2,992 / 2,910 | 1,143,223 / 51,201 / 33 / 4 | 1,108,875 / 79,304 / 2,694 / 2,727 | 3,805,932 / 94,942 / 3,184 / 2,741 |
+| chain 1,000 steps, middle window sweep (25011) | 1,116,002 / 401,947 / 3,710 / 3,471 | 1,092,796 / 48,819 / 38 / 4 | 1,091,126 / 78,987 / 3,471 / 3,366 | 5,431,794 / 234,525 / 3,864 / 3,345 |
+| chain 1,000 steps, first window sweep (25011) | 1,077,162 / 424,373 / 3,768 / 3,262 | 1,100,657 / 43,820 / 33 / 4 | 1,183,527 / 75,956 / 3,392 / 3,287 | 15,667,730 / 408,133 / 3,879 / 3,489 |
+| matrix stage n=128, scale sweep (9) | 17,402 / 11,580 / 7,723 / 6,746 | 82 / 40 / 42 / 35 | 6,542 / 6,254 / 6,126 / 6,223 | 6,717 / 2,588 / 7,052 / 6,222 |
+| matrix stage n=128, matrix sweep (9) | 17,917 / 12,689 / 7,804 / 6,571 | 88 / 69 / 43 / 35 | 7,495 / 6,428 / 6,389 / 5,957 | 25,108 / 11,837 / 8,406 / 5,524 |
+| mixed gradient, k sweep (101) | 3,103 / 1,486 / 163 / 62 | 1,909 / 103 / 4 / 2 | 2,043 / 143 / 16 / 14 | 54,355 / 603 / 1,168 / 35 |
+
+- `PackStore`, live options, us, medians:
+
+| workload | first run: memo node / steps node / memo whole / steps whole | exact rerun: same order | checked rerun: same order | sweep run: same order |
+| --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 5,515 / 28,971 / 2,387 / 2,573 | 737 / 44 / 4 / 3 | 741 / 73 / 11 / 8 | 17,647 / 10,041 / 2,601 / 1,726 |
+| rod gradient n=100, phi sweep (37) | 4,233 / 12,789 / 2,635 / 1,500 | 597 / 37 / 4 / 3 | 651 / 69 / 9 / 9 | 35,578 / 19,373 / 2,702 / 1,173 |
+| rod HVP n=100, v sweep (75) | 7,201 / 50,872 / 2,577 / 1,909 | 1,696 / 85 / 5 / 4 | 1,737 / 151 / 17 / 13 | 48,010 / 22,583 / 2,588 / 1,424 |
+| rod gradient n=1000, load sweep (37) | 4,978 / 11,280 / 2,225 / 1,739 | 597 / 44 / 9 / 7 | 758 / 169 / 32 / 27 | 12,778 / 7,985 / 2,498 / 1,659 |
+| rod gradient n=1000, phi sweep (37) | 7,500 / 14,154 / 3,048 / 1,545 | 612 / 48 / 9 / 7 | 784 / 168 / 37 / 29 | 41,923 / 19,716 / 3,591 / 1,899 |
+| rod HVP n=1000, v sweep (75) | 12,695 / 22,055 / 3,796 / 1,680 | 1,444 / 88 / 16 / 12 | 1,749 / 368 / 60 / 50 | 57,296 / 18,178 / 3,232 / 1,532 |
+| matrix stage n=128, scale sweep (9) | 20,105 / 18,947 / 10,805 / 8,454 | 92 / 45 / 49 / 29 | 6,565 / 6,411 / 6,269 / 5,020 | 9,688 / 7,841 / 9,598 / 6,828 |
+| matrix stage n=128, matrix sweep (9) | 23,389 / 15,026 / 10,424 / 9,851 | 93 / 42 / 48 / 37 | 6,607 / 6,757 / 6,341 / 6,283 | 26,834 / 16,517 / 10,281 / 8,652 |
+| mixed gradient, k sweep (101) | 6,375 / 50,708 / 3,647 / 1,417 | 2,351 / 114 / 6 / 3 | 2,229 / 159 / 22 / 14 | 58,885 / 16,248 / 2,875 / 1,285 |
+
+- Each change in turn, first runs and sweep runs, us, medians (options off is E670; E671 adds the batch; E672 plain writes; the defaults add E673 and E674), `MemStore`:
+
+| workload | per node, first run: options off / E671 / E672 / defaults | per node, sweep: same order | whole graph, first run: options off / E672 / defaults | whole graph, sweep: same order |
+| --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 1,329 / 1,417 / 857 / 905 | 325 / 359 / 310 / 286 | 105 / 80 / 83 | 56 / 42 / 46 |
+| rod gradient n=100, phi sweep (37) | 840 / 850 / 516 / 745 | 610 / 621 / 396 / 523 | 65 / 54 / 68 | 46 / 35 / 37 |
+| rod HVP n=100, v sweep (75) | 2,093 / 2,377 / 1,223 / 1,166 | 977 / 961 / 655 / 515 | 101 / 79 / 62 | 57 / 42 / 33 |
+| rod gradient n=1000, load sweep (37) | 2,895 / 3,666 / 1,311 / 1,190 | 722 / 806 / 651 / 451 | 342 / 230 / 193 | 203 / 176 / 118 |
+| rod gradient n=1000, phi sweep (37) | 2,393 / 2,393 / 1,034 / 1,099 | 2,148 / 2,170 / 984 / 988 | 259 / 181 / 171 | 237 / 147 / 146 |
+| rod HVP n=1000, v sweep (75) | 7,846 / 7,078 / 2,360 / 2,586 | 3,084 / 3,068 / 1,489 / 1,439 | 454 / 272 / 369 | 262 / 158 / 179 |
+| chain 1,000 steps, last window sweep (25011) | 296,539 / 406,161 / 318,770 / 372,643 | 101,994 / 101,099 / 95,110 / 94,942 | 3,360 / 3,166 / 2,910 | 3,379 / 2,656 / 2,741 |
+| chain 1,000 steps, middle window sweep (25011) | 314,459 / 394,710 / 368,043 / 401,947 | 190,295 / 239,289 / 179,845 / 234,525 | 3,062 / 3,720 / 3,471 | 2,906 / 3,233 / 3,345 |
+| chain 1,000 steps, first window sweep (25011) | 366,084 / 369,314 / 353,176 / 424,373 | 347,970 / 406,495 / 385,541 / 408,133 | 3,794 / 3,142 / 3,262 | 3,358 / 2,892 / 3,489 |
+| matrix stage n=128, scale sweep (9) | 16,918 / 16,407 / 11,794 / 11,580 | 4,378 / 4,310 / 2,625 / 2,588 | 7,606 / 6,668 / 6,746 | 6,237 / 6,270 / 6,222 |
+| matrix stage n=128, matrix sweep (9) | 16,895 / 16,851 / 11,351 / 12,689 | 16,932 / 16,850 / 11,569 / 11,837 | 7,656 / 6,928 / 6,571 | 7,574 / 6,784 / 5,524 |
+| mixed gradient, k sweep (101) | 1,335 / 1,421 / 1,272 / 1,486 | 590 / 606 / 597 / 603 | 73 / 57 / 62 | 34 / 31 / 35 |
+
+- `FsStore`:
+
+| workload | per node, first run: options off / E671 / E672 / defaults | per node, sweep: same order | whole graph, first run: options off / E672 / defaults | whole graph, sweep: same order |
+| --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 133,339 / 85,490 / 87,768 / 55,268 | 31,976 / 18,041 / 18,814 / 15,271 | 10,849 / 8,657 / 6,702 | 6,987 / 5,128 / 4,427 |
+| rod gradient n=100, phi sweep (37) | 85,178 / 38,773 / 27,140 / 35,652 | 76,410 / 36,555 / 35,665 / 26,928 | 6,547 / 3,738 / 4,994 | 7,033 / 2,442 / 2,781 |
+| rod HVP n=100, v sweep (75) | 277,440 / 99,683 / 33,397 / 87,199 | 101,836 / 44,668 / 43,261 / 43,133 | 6,627 / 4,465 / 4,921 | 4,627 / 5,476 / 1,882 |
+| rod gradient n=1000, load sweep (37) | 110,768 / 37,911 / 39,593 / 45,931 | 32,822 / 16,664 / 20,142 / 13,947 | 6,983 / 4,211 / 4,096 | 7,221 / 6,045 / 3,012 |
+| rod gradient n=1000, phi sweep (37) | 84,284 / 72,041 / 56,672 / 37,042 | 94,660 / 42,325 / 40,242 / 32,028 | 9,072 / 5,597 / 3,624 | 8,697 / 6,307 / 2,548 |
+| rod HVP n=1000, v sweep (75) | 147,606 / 92,963 / 75,684 / 41,229 | 102,650 / 50,925 / 41,669 / 32,116 | 9,855 / 4,781 / 3,239 | 5,646 / 2,768 / 1,928 |
+| matrix stage n=128, scale sweep (9) | 53,500 / 30,863 / 16,835 / 28,916 | 20,704 / 14,927 / 12,370 / 14,069 | 13,237 / 12,116 / 14,587 | 11,538 / 10,529 / 11,957 |
+| matrix stage n=128, matrix sweep (9) | 33,146 / 25,830 / 17,378 / 19,514 | 48,942 / 32,369 / 29,425 / 30,447 | 14,116 / 10,685 / 10,407 | 12,634 / 10,863 / 11,175 |
+| mixed gradient, k sweep (101) | 237,273 / 156,688 / 157,942 / 124,119 | 100,845 / 42,478 / 47,831 / 44,198 | 15,626 / 7,118 / 3,931 | 8,278 / 5,441 / 2,301 |
+
+- `PackStore`, live options:
+
+| workload | per node, first run: options off / E671 / E672 / defaults | per node, sweep: same order | whole graph, first run: options off / E672 / defaults | whole graph, sweep: same order |
+| --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 53,280 / 31,294 / 30,069 / 28,971 | 16,121 / 9,402 / 10,310 / 10,041 | 3,149 / 2,834 / 2,573 | 1,602 / 1,419 / 1,726 |
+| rod gradient n=100, phi sweep (37) | 48,809 / 10,056 / 8,604 / 12,789 | 43,012 / 22,704 / 18,269 / 19,373 | 4,197 / 2,765 / 1,500 | 1,211 / 1,073 / 1,173 |
+| rod HVP n=100, v sweep (75) | 101,012 / 51,946 / 34,385 / 50,872 | 50,047 / 25,230 / 25,595 / 22,583 | 3,128 / 2,288 / 1,909 | 1,510 / 925 / 1,424 |
+| rod gradient n=1000, load sweep (37) | 39,117 / 11,759 / 18,451 / 11,280 | 14,203 / 5,474 / 4,944 / 7,985 | 2,843 / 2,033 / 1,739 | 1,249 / 1,210 / 1,659 |
+| rod gradient n=1000, phi sweep (37) | 57,624 / 15,317 / 17,827 / 14,154 | 46,752 / 23,324 / 22,851 / 19,716 | 3,247 / 2,890 / 1,545 | 1,554 / 1,285 / 1,899 |
+| rod HVP n=1000, v sweep (75) | 94,356 / 39,815 / 25,527 / 22,055 | 56,933 / 24,369 / 23,164 / 18,178 | 4,574 / 4,114 / 1,680 | 1,862 / 1,198 / 1,532 |
+| matrix stage n=128, scale sweep (9) | 27,044 / 21,830 / 21,396 / 18,947 | 10,712 / 9,023 / 7,672 / 7,841 | 9,551 / 10,706 / 8,454 | 7,639 / 8,663 / 6,828 |
+| matrix stage n=128, matrix sweep (9) | 31,413 / 19,617 / 17,564 / 15,026 | 31,142 / 22,400 / 16,150 / 16,517 | 9,939 / 10,138 / 9,851 | 9,188 / 9,142 / 8,652 |
+| mixed gradient, k sweep (101) | 136,075 / 48,434 / 57,239 / 50,708 | 53,273 / 25,394 / 27,199 / 16,248 | 4,368 / 3,254 / 1,417 | 1,030 / 1,343 / 1,285 |
+
+- `PackStore`, ref log:
+
+| workload | per node, first run: options off / E671 / E672 / defaults | per node, sweep: same order | whole graph, first run: options off / E672 / defaults | whole graph, sweep: same order |
+| --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep (37) | 7,664 / 1,673 / 1,076 / 1,330 | 2,124 / 568 / 544 / 571 | 514 / 604 / 658 | 206 / 230 / 271 |
+| rod gradient n=100, phi sweep (37) | 10,023 / 1,886 / 1,369 / 1,423 | 6,137 / 1,289 / 901 / 990 | 769 / 721 / 714 | 351 / 280 / 298 |
+| rod HVP n=100, v sweep (75) | 18,574 / 3,985 / 2,279 / 2,181 | 8,062 / 1,924 / 1,308 / 1,249 | 664 / 741 / 758 | 321 / 261 / 281 |
+| rod gradient n=1000, load sweep (37) | 10,114 / 3,477 / 1,862 / 2,077 | 3,172 / 1,161 / 1,123 / 922 | 721 / 792 / 879 | 506 / 420 / 524 |
+| rod gradient n=1000, phi sweep (37) | 12,036 / 3,744 / 2,686 / 2,149 | 9,494 / 3,744 / 2,481 / 1,963 | 1,032 / 1,000 / 937 | 824 / 741 / 628 |
+| rod HVP n=1000, v sweep (75) | 24,598 / 8,238 / 3,555 / 4,126 | 11,376 / 3,970 / 2,078 / 1,964 | 1,160 / 885 / 874 | 768 / 480 / 579 |
+| matrix stage n=128, scale sweep (9) | 21,985 / 19,007 / 13,586 / 13,163 | 6,428 / 5,820 / 4,854 / 3,614 | 9,922 / 8,058 / 7,803 | 6,755 / 6,837 / 6,797 |
+| matrix stage n=128, matrix sweep (9) | 21,596 / 19,318 / 11,968 / 13,626 | 22,587 / 20,726 / 13,082 / 13,308 | 8,565 / 7,942 / 8,112 | 8,455 / 7,600 / 7,657 |
+| mixed gradient, k sweep (101) | 21,408 / 2,465 / 2,031 / 2,135 | 6,370 / 1,260 / 1,238 / 1,223 | 910 / 802 / 1,040 | 245 / 230 / 280 |
+
+- The chain's last window on disk, 3 repetitions (memo per node is not run there; whole graph against the memo's whole graph): memo whole graph / steps per node / steps whole graph, ms, medians, and the ratio of steps whole graph to the memo's:
+
+| store | first run | first run, store in use | exact rerun | checked rerun | a sweep run | cold exact rerun | whole graph against the memo: first / in use / exact / checked / sweep / cold |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `FsStore` | 27.4 / 6,466 / 11.5 | 26.5 / 5,236 / 7.8 | 0.068 / 155 / 0.018 | 2.77 / 173 / 3.09 | 20.9 / 701 / 8.2 | 14.0 / 290 / 10.0 | 2.20 / 4.23 / 3.39 / 0.98* / 2.54 / 1.56 |
+| `PackStore`, live options | 36.5 / 7,290 / 8.0 | 5.9 / 6,598 / 5.2 | 0.040 / 42.4 / 0.005 | 2.95 / 75.8 / 3.63 | 4.9 / 857 / 5.5 | 3.9 / 227 / 4.2 | 4.56 / 1.12 / 9.73 / 0.94* / 0.92* / 0.99* |
+| `PackStore`, ref log | 5.9 / 470 / 5.4 | 6.2 / 517 / 3.5 | 0.059 / 55.7 / 0.005 | 3.61 / 94.5 / 3.37 | 5.1 / 98.2 / 3.8 | 4.7 / 148 / 2.9 | 0.97* / 1.42 / 11.2 / 1.01 / 1.21 / 1.37 |
+
+- Bounded checks, the damped chain unrolled 1,000 steps (`MemStore`, ms, one repetition):
+
+| bounds | records | nodes | record | exact check | bounded, pinned | bounded, host | verdicts (same / within / outside) | kernel reruns (agree) | bytes the host check adds |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| per step, predicted x 1 | memo per node | 25001 | 991.6 | 988.7 | 1069.1 | 1097.7 | 217 / 783 / 0 | - | 0 |
+| per step, predicted x 1 | steps per node, E670 | 25001 | 424.9 | 118.6 | 96.0 | 119.0 | 217 / 783 / 0 | 783 (783) | 296153 |
+| per step, predicted x 1 | steps per node, defaults | 25001 | 418.9 | 78.5 | 72.2 | 101.8 | 217 / 783 / 0 | 783 (783) | 296153 |
+| final only, predicted x 1 | memo per node | 24002 | 1091.9 | 1093.3 | 1122.4 | 1034.0 | 0 / 1 / 0 | - | 0 |
+| final only, predicted x 1 | steps per node, E670 | 24002 | 371.8 | 89.1 | 78.0 | 74.3 | 0 / 1 / 0 | 1 (1) | 379 |
+| final only, predicted x 1 | steps per node, defaults | 24002 | 399.4 | 77.9 | 67.1 | 64.0 | 0 / 1 / 0 | 1 (1) | 379 |
+| final only, abs 1e-12 | memo per node | 24002 | 1123.0 | 1025.8 | 1015.6 | 1115.7 | 0 / 1 / 0 | - | 0 |
+| final only, abs 1e-12 | steps per node, E670 | 24002 | 387.3 | 112.2 | 97.5 | 76.2 | 0 / 1 / 0 | 1 (1) | 379 |
+| final only, abs 1e-12 | steps per node, defaults | 24002 | 322.1 | 65.4 | 57.4 | 55.8 | 0 / 1 / 0 | 1 (1) | 379 |
+
+- Findings:
+  1. Same answers. Every method gave plain `eval`'s ids in every repetition on every store; the bounded checks' verdicts are the memo's on all three layouts, and the kernel's verdicts agree on every bound that moved (783 of 783, 1 of 1, 1 of 1). Records hold the same bytes as E670's (the plain writes change how a value is stored before the cold pass plans it, not what is stored).
+  2. On `MemStore`, steps with the defaults beat the memo in every phase but three near-ties. Per node: first runs 1.36 to 3.46x, first runs on a store in use 1.54 to 120x, exact reruns 1.58 to 25x, checked reruns 1.00 to 14.8x, sweeps 2.28 to 90x. Whole graph: first runs 1.04 to 3.94x, in use 1.04 to 100x, exact 1.17 to 11.3x, checked 0.94 to 1.20x, sweeps 0.93 to 33.6x. The three below 1 (the chain's first window checked, 0.94; the matrix stage's scale sweep checked and swept, 0.98 and 0.93) are whole-graph runs whose time is the same arithmetic on both sides (25,011 ops on the chain, three 128 x 128 products on the matrix stage), with the records under 3% of it; at 8 repetitions (E675) they came out 1.07, 1.00 and 1.14.
+  3. On `FsStore` per-node steps win every phase: first runs 1.32 to 2.82x (0.50 to 0.71x after E673), in use 2.06 to 8.70x, exact 2.30 to 9.98x, checked 1.04 to 9.42x, sweeps 2.73 to 6.20x, cold reruns 145 to 239x. Whole graph: first runs 1.86 to 4.89x, in use 2.52 to 9.64x, sweeps 2.68 to 13.8x, cold 1.73 to 4.16x, and exact reruns 0.99 to 1.62x, which E675 takes to 1.09 to 2.06x; checked reruns 0.84 to 1.62x (the same arithmetic on both sides, see 7).
+  4. On the live `PackStore` (refs as files) steps win every phase but per-node first runs. Per node: exact 2.03 to 20.3x, checked 0.98 to 14.0x, sweeps 1.33 to 4.09x, cold 55 to 141x, first runs on a store in use 1.25 to 3.20x except the rod gradient n = 100 load sweep (0.76x); first runs on an empty store lose on 8 of 9 workloads, 0.16 to 0.89x (1.55x on the matrix sweep). Whole graph wins every phase, 1.03 to 3.55x. E671 to E674 cut its per-node first runs 1.4 to 4.3x (the mixed gradient's 136 ms to 51 ms, the rod gradient n = 1000 load sweep's 39 ms to 11 ms), not enough.
+  5. Why per-node first runs still lose on the live `PackStore`: each new step is a ref file, and the step cache names refs `steps/<group>/<platform>`, so each is also a new directory. A first run of the rod gradient (n = 100, load sweep), traced with strace, makes 36 directories, opens 86 files, writes and renames 34 lock files, syncs the pack once and calls `syncfs` once: about 14 ms of file system calls (a directory about 0.12 ms, an open about 0.06 ms on this virtual disk), where the memo's first run writes its database to the pack and moves one ref. A store in use pays the same per step but the memo's database has grown, so steps win there. The ref log takes every ref file away (a record in the pack, one sync for all), and on it per-node steps win every phase: first runs 1.46 to 2.72x, in use 1.68 to 70x, exact 2.20 to 22.5x, checked 0.99 to 15.7x, sweeps 1.94 to 50x, cold 70 to 197x. Closing the gap without the ref log means storing a run's step refs together (one file or one pack record a run), a change to how step refs are kept on stores with ref files; not built here.
+  6. Whole-graph first runs on the `PackStore`s are one durable commit on each side (objects to the pack, one sync, one ref), so the ratio follows the disk: 1.03 to 2.50x on the live options here, 0.81 to 1.39x in E675's pass; 0.89 to 1.57x with the ref log. The chain's whole-graph sweep runs on the live store (0.92x, a commit each) are the same kind, and its cold rerun (0.99x) is a few ms on both sides.
+  7. Checked reruns compute every op again and compare, on both sides, and write nothing when the bits are equal (E672); where the ops dominate (the matrix stage, and whole graphs, which record no inner values to compare), steps and memo time the same arithmetic. Per node, steps' checked reruns win 4 to 16x where the graph has many small ops (each op is checked against its own record; the memo reads and writes its database).
+  8. The disk on this machine moved a first run's time 2 to 5x over minutes: the first two full passes, with methods run minutes apart, gave opposite signs on several disk first runs. Pairing each default with its memo in every repetition (the method's change 1) is what made the passes agree. `syncfs` makes a batch of files durable at once (90 files: 10.4 ms against 26.1 ms for an fsync each), as `FsStore`'s deferred mode does (E227); it also writes other programs' waiting data on the same file system.
+  9. Each change in turn: E671's batch cut per-node first runs on disk 1.1 to 8.7x (`FsStore` rod HVP n = 100, 277 ms to 100 ms; the ref log's mixed gradient, 21.4 ms to 2.5 ms); on `MemStore`, which syncs nothing, it gained nothing, and per-node first runs with the defaults were 11 to 28% slower than E670's on the chain and the mixed gradient (the chain's last window 296 ms to 373 ms, against the memo's 1,139 ms; 3 repetitions, with about 20% between passes) and 1.3 to 3x faster on the rest, a cost of the batch and the kept lookups that the reruns repay; E672's plain writes cut per-node first runs and sweeps 1.4 to 3.3x on `MemStore` (rod HVP n = 1000, 7.1 ms to 2.4 ms) and on disk; with E673 and E674, exact reruns per node went from E670's 4.6 to 6.4x on the small graphs and 11 to 13x on the chain to 12 to 19x and 23 to 25x on `MemStore`, and checked reruns per node from 0.91 to 7.9x to 1.00 to 14.8x.
+- Verdict: **kept**; steps with the defaults are compute's default records. Hypotheses: E671 confirmed on `FsStore` and with the ref log, and partly on the live `PackStore` (per-node first runs 1.2 to 4.9x faster, still slower than the memo); E672 confirmed (first runs on `MemStore` 1.36 to 3.46x, against E670's 0.97 to 2.6x); E673 confirmed (exact reruns per node 12 to 25x on `MemStore`); E674 partly confirmed: every phase on every store but the live `PackStore`'s per-node first runs (finding 5) and the ties of findings 6 and 7.
+- Owner's choices: (1) turn the ref log (E172) on for the live store: per-node steps then beat the memo in every phase (first runs 1.46 to 2.72x where they now lose 0.16 to 0.89x); it changes how that store keeps every ref, not only steps'; (2) or build a run's step refs as one record on stores with ref files, so the live store keeps its options; (3) pruning step refs, still open (E670's choice 3).
+- Checks: kernel `cargo test --release --features embed` 832 pass, 7 ignored, 0 failed (8 new across E671 to E674); compute `cargo test --release` 54 pass (2 new, and `records_come_from_a_build_spec` covers the new keys and the default); `cargo clippy --release --all-targets -- -D warnings` clean on compute and on the kernel (with `--features embed`); privacy scan clean.
+- Not done: storing a run's step refs together on ref-file stores; pruning step refs; skipping the batch on stores that sync nothing (`MemStore`, finding 9); checked reruns of recorded steps run in parallel; a per-file sync instead of `syncfs` for a machine shared with other programs; an Apple silicon run.
+- Run: from `packages/compute`: `cargo run --release --example e670_steps -- 3 checks`; `E670_SKIP=chain cargo run --release --example e670_steps -- 5 fs DIR` (and `packs DIR`, `packs-log DIR`); `E670_ONLY="last window" E670_METHODS=1,3,6,7,8 cargo run --release --example e670_steps -- 3 fs DIR` (and `packs`, `packs-log`); `cargo test --release`; from `packages/kernel`: `cargo test --release --features embed`.
+
+### E675 steps-kept-lists (a whole graph's output list kept by its id)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / E674
+- Question: in E674's pass the one phase where steps did not beat the memo on `FsStore` was the whole graph's exact rerun (0.99x on the rod gradient n = 100 load sweep, 1.01 to 1.62x on the rest): a rerun found its step, then read its output list from a file and decoded it to check each output was there, where the memo keeps its decoded database in memory. Can an exact rerun read no content?
+- Hypothesis: a list is content, so its id lists the same outputs in any repo; kept decoded by its id, an exact whole-graph rerun reads nothing and wins on every store.
+- Change: compute keeps whole graphs' decoded output lists by the list's id (one map for the process, at most 4,096 lists; past that all are dropped at once), filled when a whole-graph step is filed or checked or its list first read. An exact rerun that finds its list kept checks only that each output is here (`has`), and computes the graph again if one is gone, as before. Not an option: it changes no record and no answer. Test: `a_kept_output_list_still_needs_its_outputs` (an output deleted from the store under a kept list is computed again and stored).
+- Method: E674's benchmark, whole graph only (`E670_METHODS=1,8`: the memo's whole graph against steps whole graph with the defaults), without the chain: `MemStore` 8 repetitions, each disk store 6. Then E674's near-ties at 8 repetitions on `MemStore`: the chain's three windows and the matrix stage, memo and steps with the defaults, per node and whole graph (`E670_METHODS=0,1,7,8`).
+- Results, whole graph, steps with the defaults against the memo's whole graph (the median of each repetition's ratio, above 1 steps are faster, * a loss):
+
+| workload | `MemStore`: first / in use / exact / checked / sweep | `FsStore`: first / in use / exact / checked / sweep / cold | `PackStore`, live options: same order | `PackStore`, ref log: same order |
+| --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep | 3.75 / 32.8 / 1.61 / 1.17 / 22.8 | 5.34 / 8.32 / 1.88 / 1.27 / 11.7 / 4.05 | 1.39 / 1.66 / 2.28 / 1.30 / 1.26 / 23.4 | 1.54 / 8.88 / 2.13 / 1.34 / 5.22 / 26.5 |
+| rod gradient n=100, phi sweep | 2.88 / 31.5 / 1.63 / 1.19 / 28.2 | 3.53 / 11.1 / 1.74 / 1.40 / 11.6 / 4.25 | 0.96* / 1.36 / 2.49 / 1.59 / 1.42 / 25.1 | 1.31 / 9.25 / 2.11 / 1.22 / 6.87 / 32.6 |
+| rod HVP n=100, v sweep | 2.43 / 33.4 / 1.52 / 1.12 / 31.6 | 3.83 / 4.82 / 1.73 / 1.24 / 4.70 / 4.61 | 0.81* / 2.22 / 1.90 / 1.18 / 1.74 / 21.7 | 1.18 / 8.90 / 2.40 / 1.58 / 6.48 / 22.6 |
+| rod gradient n=1000, load sweep | 2.39 / 11.4 / 1.27 / 1.09 / 10.5 | 3.97 / 4.10 / 2.06 / 1.51 / 4.74 / 4.25 | 1.07 / 1.89 / 1.83 / 1.44 / 1.48 / 15.7 | 1.34 / 4.44 / 1.94 / 1.38 / 3.76 / 13.7 |
+| rod gradient n=1000, phi sweep | 2.56 / 12.3 / 1.24 / 1.05 / 8.81 | 3.29 / 4.61 / 2.02 / 1.16 / 5.12 / 4.56 | 0.97* / 1.90 / 1.53 / 1.12 / 1.61 / 11.4 | 1.45 / 4.75 / 1.49 / 1.17 / 4.25 / 10.8 |
+| rod HVP n=1000, v sweep | 2.36 / 8.87 / 1.18 / 1.19 / 9.46 | 2.93 / 7.83 / 1.09 / 0.91* / 5.03 / 3.89 | 0.89* / 1.78 / 1.10 / 1.04 / 1.61 / 12.6 | 1.21 / 3.84 / 1.32 / 1.09 / 4.27 / 12.3 |
+| matrix stage n=128, scale sweep | 1.15 / 1.27 / 1.21 / 0.99* / 1.14 | 1.94 / 4.33 / 1.37 / 1.03 / 3.91 / 1.97 | 1.03 / 1.39 / 1.06 / 0.78* / 1.13 / 1.42 | 1.04 / 1.39 / 1.62 / 1.01 / 1.19 / 1.47 |
+| matrix stage n=128, matrix sweep | 1.35 / 1.35 / 1.31 / 1.18 / 1.59 | 2.22 / 3.75 / 1.55 / 1.22 / 3.40 / 1.73 | 0.89* / 1.19 / 1.18 / 0.95* / 1.21 / 1.36 | 1.22 / 1.37 / 1.57 / 1.11 / 1.41 / 1.71 |
+| mixed gradient, k sweep | 2.87 / 117 / 2.03 / 1.18 / 39.1 | 3.88 / 6.00 / 1.56 / 1.34 / 8.35 / 3.21 | 0.81* / 3.41 / 2.21 / 1.30 / 1.89 / 22.4 | 1.30 / 15.7 / 2.86 / 1.48 / 6.20 / 22.1 |
+
+- Exact reruns, E674's pass to this one:
+
+| workload | exact rerun, E674's pass to this one: `MemStore` | `FsStore` | `PackStore`, live options | `PackStore`, ref log |
+| --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep | 1.39 to 1.61 | 0.99* to 1.88 | 1.52 to 2.28 | 1.62 to 2.13 |
+| rod gradient n=100, phi sweep | 1.37 to 1.63 | 1.31 to 1.74 | 1.41 to 2.49 | 1.55 to 2.11 |
+| rod HVP n=100, v sweep | 1.51 to 1.52 | 1.62 to 1.73 | 1.55 to 1.90 | 1.46 to 2.40 |
+| rod gradient n=1000, load sweep | 1.24 to 1.27 | 1.24 to 2.06 | 1.38 to 1.83 | 1.59 to 1.94 |
+| rod gradient n=1000, phi sweep | 1.21 to 1.24 | 1.15 to 2.02 | 1.27 to 1.53 | 1.25 to 1.49 |
+| rod HVP n=1000, v sweep | 1.17 to 1.18 | 1.21 to 1.09 | 1.32 to 1.10 | 1.16 to 1.32 |
+| matrix stage n=128, scale sweep | 1.19 to 1.21 | 1.22 to 1.37 | 1.34 to 1.06 | 1.08 to 1.62 |
+| matrix stage n=128, matrix sweep | 1.17 to 1.31 | 1.01 to 1.55 | 1.23 to 1.18 | 1.30 to 1.57 |
+| mixed gradient, k sweep | 1.68 to 2.03 | 1.25 to 1.56 | 2.03 to 2.21 | 1.74 to 2.86 |
+
+- E674's near-ties again, `MemStore`, 8 repetitions, steps with the defaults against the memo of its kind:
+
+| workload | per node: first / in use / exact / checked / sweep | whole graph: same order |
+| --- | --- | --- |
+| chain 1,000 steps, last window sweep | 3.69 / 16.5 / 24.6 / 16.3 / 44.6 | 1.10 / 1.47 / 11.4 / 1.04 / 1.20 |
+| chain 1,000 steps, middle window sweep | 3.09 / 20.2 / 24.6 / 14.9 / 24.8 | 1.07 / 1.26 / 9.60 / 1.04 / 1.17 |
+| chain 1,000 steps, first window sweep | 2.77 / 30.9 / 24.2 / 15.5 / 34.6 | 1.07 / 1.27 / 10.8 / 1.07 / 1.17 |
+| matrix stage n=128, scale sweep | 1.54 / 1.72 / 2.06 / 1.03 / 2.62 | 1.14 / 1.27 / 1.22 / 1.00 / 1.14 |
+| matrix stage n=128, matrix sweep | 1.53 / 2.03 / 2.07 / 1.03 / 2.07 | 1.15 / 1.29 / 1.22 / 1.00 / 1.26 |
+
+- Findings:
+  1. Exact whole-graph reruns now beat the memo on every store and workload: `FsStore` 1.09 to 2.06x (0.99 to 1.62x in E674's pass; the rod gradient n = 100 load sweep's rerun 9 us against the memo's 15), live `PackStore` 1.06 to 2.49x, ref log 1.32 to 2.86x, `MemStore` 1.18 to 2.03x.
+  2. At 8 repetitions the near-ties are ties or wins: the matrix stage's checked reruns 1.03x per node and 1.00x whole graph, the chain's whole-graph checked reruns 1.04 to 1.07x, its whole-graph first runs 1.07 to 1.10x. Both sides run the same arithmetic there; nothing in the records is left to cut.
+  3. Whole-graph first runs on the live `PackStore` lost here on 6 of 9 workloads (0.81 to 0.97x) and won on all 9 in E674's pass (1.03 to 2.50x): each side makes one durable commit, and the disk decides. The checked reruns' 0.78x (matrix stage, scale sweep, live `PackStore`) and 0.91x (rod HVP n = 1000, `FsStore`) were 1.08 and 1.14x in E674's pass and are 0.99 and 1.19x on `MemStore`: the same arithmetic, with the disk store's runs moving about 20% between passes.
+- Verdict: **kept**. Hypothesis confirmed for exact reruns; whole-graph first runs and checked reruns stay ties set by the disk and the arithmetic.
+- Checks: compute `cargo test --release` 54 pass (1 new); the kernel is unchanged from E674 (832 pass, 7 ignored); clippy clean on both; privacy scan clean.
+- Not done: as E674.
+- Run: from `packages/compute`: `E670_SKIP=chain E670_METHODS=1,8 cargo run --release --example e670_steps -- 8` and `-- 6 fs DIR` (and `packs DIR`, `packs-log DIR`); `E670_ONLY=chain E670_METHODS=0,1,7,8 cargo run --release --example e670_steps -- 8` (and `E670_ONLY=matrix`).
+
+### E676 live-ref-log (the live pack store logs its refs; the store's mode wins)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / E675
+- Question: E674 left one loss: compute's per-node steps on a first run on the live `PackStore` (`db serve --live`, refs as files) were 0.16 to 0.89x the memo, because each step ref is a new file in a new directory, and with the ref log (E172) they win 1.46 to 2.72x. The owner chose to turn the ref log on for the live store (E674's owner's choice 1). The live store holds refs as files today, and a store written with the log keeps its refs only in its packs, which a handle opened without the log does not see. Can the switch be made safely on a store in use, by any command that opens it?
+- Hypothesis: if the store, not the caller, decides how its refs are kept, and a store with ref files moves to the log once at its first open with it (each ref file written as a record and synced before the store is marked), no handle sees stale refs and no crash loses one; the move costs one read of the ref files.
+- Change:
+  1. Kernel: `PackStore::open_with` opens a store that logs its refs with the log whatever `PackOptions::ref_log` says: a store is logging once it has a `REFLOG` marker, or a `refs.snap` from before E676. `PackStore::ref_log()` says which mode a store is in.
+  2. Kernel: a store with ref files opened with the log moves its refs: every ref file becomes a ref record in the open pack, the pack is synced, then the `REFLOG` marker is written and synced (and its folder), then a snapshot. Until the marker is there the files are in charge: a crash part way leaves them so, and the next open with the log moves them again, their values after the records an earlier try left, so a file moved since wins. Moving skips the replay of every pack's records (a store with ref files has none but a cut-short move's). The ref files are left as they were and never read again. E172's move kept the files' refs in memory only, written as records when each next moved; a crash before the first checkpoint, after another ref's record, lost them (the replay found a record, so the files were not read again). A new store opened with the log is marked at once.
+  3. `ikam db serve`: `--live` turns on `--ref-log` (new; the pack store's refs are records in its packs); `--no-ref-log` turns it off for a store with ref files; with `--packs`, `--ref-log` turns it on; `--ref-log` without a pack store is refused. A store that logs its refs keeps logging them under `--no-ref-log`, and the server says so at start. `db squash` and every other handle follow the store's mode.
+  4. Tests: kernel `pack_store_moves_its_refs_to_the_log_once` (the move, a kill after it with no snapshot, a handle opened without the log seeing the log's refs, the files left unread, a move cut short before its marker with a ref file moved since, a new store marked at once); `db_flags` (`--live` has the ref log, `--no-ref-log`, `--packs --ref-log`).
+- Method: `examples/e676_ref_log_move.rs` (Linux cloud, 4 CPUs, ext4 on a virtual disk): a `PackStore` with ref files (E674's live options) holding N refs named as the step cache names them (`steps/<group>/<platform>`, a directory a ref), filed 1,000 at a time; then the first open with the log, the next open, and an open after a kill (snapshot removed, so the pack's records are replayed).
+- Results (ms, one run each):
+
+| refs | make with ref files (1,000 a sync round) | first open with the log (the move) | next open | open after a kill (replay) | refs after |
+| --- | --- | --- | --- | --- | --- |
+| 100 | 15.9 | 8.7 | 0.11 | 0.10 | 100 |
+| 1,000 | 59.8 | 25.0 | 0.22 | 0.47 | 1,000 |
+| 10,000 | 602.4 | 260.0 | 2.43 | 3.71 | 10,000 |
+| 50,000 | 4,142.5 | 1,248.9 | 10.00 | 20.27 | 50,000 |
+
+- Findings:
+  1. The move is one read of every ref file and one sync: 25 ms at 1,000 refs, 1.25 s at 50,000 (about 25 us a ref, the file reads), once; every later open reads the refs from the snapshot (10 ms at 50,000) or, after a kill, replays the pack's records (20 ms). Each of the 50,000 ref files had cost about 83 us to write in sync rounds of 1,000.
+  2. No ref is lost or stale (the new test): after the move a kill with no snapshot replays every ref; a handle opened without the log (as `db squash` and E674's live options open it) reads the log; a move cut short before its marker leaves the files in charge, and a ref file moved in between wins at the next move.
+  3. With the ref log on the live store, E674's one loss is gone: compute's per-node steps on a first run there are E674's ref log column, 1.46 to 2.72x the memo, in place of 0.16 to 0.89x. The ties E674 and E675 measured with the log stay: whole-graph first runs, one durable commit on each side, and checked reruns, the same arithmetic on each side.
+- Verdict: **kept**: `db serve --live` logs its refs; compute's per-node steps beat the memo on first runs there as on every other store (E674's ref log figures).
+- Checks: kernel tests 833 pass, 0 fail (7 ignored, `--release --features embed`); `cargo clippy --release --features embed --all-targets` clean; privacy scan clean.
+- Not done: a way back from the log to ref files (a store, once logging, stays so; `--no-ref-log` does not move refs back); the live store on the owner's machine is not moved here (it moves at its first start with this build).
+- Run: from `packages/kernel`: `cargo run --release --example e676_ref_log_move -- DIR 100 1000 10000 50000`.
+
+### E677 step-sync-later (a run's step refs wait for the ref log's next sync)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / E676
+- Question: with the ref log on the live pack store (E676), compute's steps beat the memo in every phase in E675's pass, but by little where each side makes one durable commit a run: a whole graph's first run (1.04 to 1.54x in E675, 0.89 to 0.97x on three workloads in E674's pass, the disk deciding). A step ref is a cache entry: losing it costs work done again, never a wrong answer. On the ref log a ref is a record after the objects it names, in one file, read back up to the first bad record. Can a run skip its sync there, so steps win first runs by more than the disk's swing?
+- Hypothesis: if a run's step refs are records that wait for the store's next sync (a sync, a durable ref move such as a commit, a seal, a checkpoint or the close, which the store pays anyway), a run on the ref log makes no sync itself; a crash before then loses its step refs and the objects buffered with them, never a ref ahead of its objects, and the next run computes them again. A whole graph's first run then costs the memo's run less its sync.
+- Change:
+  1. Kernel: `Store::set_refs_later` moves refs as `set_refs` does, for refs whose loss in a crash costs only work done again; by default it is `set_refs`, durable at once. `PackStore` with the ref log appends each ref's record after what is buffered and returns, as E177's `stage_ref` does; a pack due to be sealed or checkpointed is synced first, so an index or snapshot never names records that are not durable. `SharedStore` forwards it, and `Store::sync` makes such refs durable too.
+  2. Kernel: `Repo::step_sync_later` (off by default) has the step cache move step refs with `set_refs_later`, in a batch (E671) and out of one; `Repo::sync` writes an open batch's refs and syncs the store.
+  3. Compute: `StepOptions::sync_later`, the build-spec key `compute.steps.sync_later`, on by default; a run sets the repo's `step_sync_later` and puts it back after.
+  4. Tests: kernel `pack_store_set_refs_later` (a ref read at once; a copy of the folder as a kill would leave it has neither the ref nor the object buffered before it; after a sync, a durable ref move or a close both are there; a conflict refused; with ref files durable at once); compute `later_syncs_cost_a_kill_only_work_done_again` (per node and whole graph: after a kill the store passes fsck, no step ref is left and the rerun computes the same outputs; after the store's next sync every step ref is there and the rerun computes nothing; off, a run's step refs are durable at once) and the ref log added to `batch_and_plain_writes_change_speed_not_records`.
+  5. `examples/e670_steps.rs`: methods 7 and 8 are the new defaults; 9 and 10 are the defaults with `sync_later` off (E676's defaults); 2 to 6 keep it off, as measured before.
+- Method: E674's benchmark (Linux cloud, 4 CPUs, ext4 on a virtual disk) on `PackStore` with `db serve --live`'s options from E676 (lazy checkpoint, filters, ref log), 6 repetitions, without the chain (`E670_METHODS=0,1,7,8,9,10`): the memo per node and whole graph against steps with the new defaults and with durable step refs, each set against the memo of its kind by the median of each repetition's ratio. Then the chain's last window on the same store, whole graph (`E670_METHODS=1,8,10`), 3 repetitions. A steps run with the new defaults is timed without its records' sync, which the store's next sync pays; the memo's run includes its commit's sync, as a live server commits it. Store bytes on disk count what has been written out, so the new defaults' bytes read low while records wait in the buffer. Nothing changes on `MemStore`, `FsStore` or a pack store with ref files (`set_refs_later` is `set_refs` there), so they were not rerun.
+- Results, ref log, steps against the memo of its kind (median of each repetition's ratio; above 1, steps are faster):
+
+| workload | per node, defaults (E677): first / in use / exact / checked / sweep / cold | per node, durable step refs (E676): same order | whole graph, defaults (E677): same order | whole graph, durable step refs (E676): same order |
+| --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep | 4.47 / 44.4 / 18.3 / 9.27 / 86.2 / 95.4 | 1.56 / 16.9 / 15.8 / 11.1 / 16.6 / 82.8 | 11.7 / 43.7 / 2.10 / 1.25 / 43.1 / 23.5 | 1.24 / 3.23 / 2.29 / 1.32 / 3.10 / 28.3 |
+| rod gradient n=100, phi sweep | 4.10 / 148 / 16.6 / 9.45 / 60.7 / 170 | 1.78 / 57.0 / 17.0 / 8.58 / 25.8 / 170 | 11.1 / 58.4 / 2.15 / 1.27 / 55.9 / 22.3 | 1.27 / 3.95 / 2.17 / 1.35 / 3.56 / 20.2 |
+| rod HVP n=100, v sweep | 3.26 / 85.0 / 20.2 / 10.9 / 69.4 / 119 | 2.09 / 39.2 / 19.4 / 10.7 / 31.1 / 108 | 10.6 / 56.7 / 1.95 / 1.28 / 58.6 / 19.4 | 1.26 / 6.17 / 1.81 / 1.22 / 3.94 / 18.9 |
+| rod gradient n=1000, load sweep | 3.52 / 40.8 / 14.2 / 4.39 / 34.5 / 93.7 | 2.04 / 20.8 / 14.9 / 4.34 / 10.4 / 89.1 | 6.82 / 17.6 / 1.50 / 1.14 / 20.1 / 18.0 | 1.19 / 3.82 / 1.49 / 1.06 / 2.82 / 16.8 |
+| rod gradient n=1000, phi sweep | 4.42 / 66.6 / 16.6 / 4.79 / 32.1 / 145 | 2.60 / 34.0 / 14.1 / 4.36 / 14.9 / 146 | 6.67 / 15.2 / 1.88 / 1.57 / 16.3 / 11.7 | 1.79 / 3.29 / 2.01 / 1.62 / 2.89 / 8.54 |
+| rod HVP n=1000, v sweep | 4.51 / 31.9 / 15.1 / 4.44 / 40.1 / 121 | 3.17 / 19.5 / 12.9 / 4.12 / 20.1 / 126 | 5.52 / 14.2 / 1.35 / 1.13 / 17.8 / 12.7 | 1.24 / 2.94 / 1.28 / 1.04 / 2.74 / 11.8 |
+| matrix stage n=128, scale sweep | 1.75 / 2.20 / 2.50 / 1.09 / 3.53 / 218 | 1.42 / 2.22 / 3.42 / 1.32 / 2.67 / 223 | 1.36 / 1.78 / 1.31 / 1.08 / 1.38 / 1.79 | 1.11 / 1.34 / 1.27 / 1.08 / 1.19 / 1.70 |
+| matrix stage n=128, matrix sweep | 1.61 / 2.73 / 2.33 / 1.04 / 2.39 / 209 | 1.45 / 2.25 / 2.77 / 1.04 / 2.15 / 231 | 1.49 / 1.43 / 1.49 / 1.03 / 1.60 / 1.38 | 1.32 / 1.30 / 1.50 / 1.26 / 1.33 / 1.35 |
+| mixed gradient, k sweep | 2.51 / 68.3 / 19.6 / 13.4 / 78.7 / 96.7 | 1.95 / 45.7 / 24.9 / 17.2 / 39.4 / 115 | 10.7 / 145 / 2.74 / 1.28 / 81.7 / 20.6 | 1.18 / 8.84 / 3.18 / 1.55 / 3.52 / 21.6 |
+| chain unrolled 1,000 steps, last window (3 repetitions) | (memo per node not run on disk) | | 1.73 / 1.81 / 12.5 / 1.02 / 1.62 / 1.65 | 1.09 / 1.19 / 13.2 / 1.06 / 1.03 / 1.30 |
+
+- Whole-graph runs, us (median): a first run with the new defaults 113 to 318 on the rod and mixed workloads, against 1,075 to 1,378 with durable step refs and the memo's 1,238 to 1,696; the matrix stage 6,962 and 7,217 against the memo's 10,426 and 9,755; the chain's last window 2,829 against 4,973.
+- Findings:
+  1. Whole-graph first runs on the ref log are 5.52 to 11.7x the memo on the rod and mixed workloads, 1.36 and 1.49x on the matrix stage and 1.73x on the chain, where durable step refs gave 1.09 to 1.79x in this pass and 0.89 to 0.97x on three workloads in E674's: without its sync a whole-graph run takes a quarter to a tenth of its time with one, so the disk no longer decides.
+  2. Per-node first runs are 1.61 to 4.51x (1.42 to 3.17x durable); the sweep after one input changes 2.39 to 86.2x per node and 1.38 to 81.7x whole graph (2.15 to 39.4x and 1.03 to 3.94x durable); a first run on a store in use 2.20 to 148x per node and 1.43 to 145x whole graph.
+  3. Exact and checked reruns write nothing, so they sync nothing either way: exact reruns 1.31 to 2.74x whole graph (12.5x on the chain) and 2.33 to 20.2x per node; checked reruns 1.02 to 1.57x whole graph and 1.04 to 13.4x per node. The matrix stage's and the chain's checked reruns (1.02 to 1.09x) stay ties: each side runs the same arithmetic.
+  4. Every phase of every workload is above 1 with the new defaults on the ref log, and durable step refs were above 1 too in this pass (1.03x at the least). The case that still loses is a pack store with ref files (`db serve --packs` without `--ref-log`, or `--no-ref-log`): per-node first runs there are E674's 0.16 to 0.89x, each step ref a new file and folder, and E677 changes nothing there, since a ref file cannot be kept after its objects without a sync.
+  5. The cost: a crash before the store's next sync loses a run's step refs and the objects buffered with them, and the next run computes them again; no ref names a missing object (the new tests). The memo's records are a commit on a branch, with history, made durable when the server says it is; giving it the same wait would change what a commit promises, so it was left as it is.
+- Verdict: **kept**, on by default: on the ref log compute's steps beat the memo in every phase, by 5.5 to 11.7x on whole-graph first runs where the disk had decided; checked reruns stay ties at 1.02 to 1.09x where both sides run the same arithmetic.
+- Checks: kernel `cargo test --release --features embed` 834 pass, 7 ignored, 0 failed (1 new); compute `cargo test --release` 55 pass (1 new, and the ref log added to one); `cargo clippy --release --all-targets -- -D warnings` clean on compute and on the kernel (with `--features embed`); privacy scan clean.
+- Not done: pack stores with ref files (`--packs` alone) keep durable step refs; no bound on how long step refs wait in a server that seldom commits (they are written out at 1 MB and made durable at the next sync, commit, checkpoint, seal or close).
+- Run: from `packages/compute`: `E670_SKIP=chain E670_METHODS=0,1,7,8,9,10 cargo run --release --example e670_steps -- 6 packs-log DIR`; `E670_ONLY="last window" E670_METHODS=1,8,10 cargo run --release --example e670_steps -- 3 packs-log DIR`; `cargo test --release`; from `packages/kernel`: `cargo test --release --features embed`.
+
+### E678 later-log (plain pack stores log step refs in the pack, in place of a ref file each)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / E677
+- Question: on a pack store with ref files (`db serve --packs` without the ref log), compute's per-node steps lost first runs to the memo, 0.16 to 0.89x in E674: each step ref is a file and a folder (`steps/<group>/<platform>`), about 36 folders, 86 opens, 34 renames and a sync a first run of the rod, where the memo writes one commit. E676 and E677 left this store as it was. Can steps win every phase there too, with ref files kept where wanted?
+- Hypothesis: a step ref is a cache entry, so it need not be a file. If refs moved with `Store::set_refs_later` are records in the pack (as on the ref log, E172) while every other ref stays a file, a run's step refs cost one append and, with `sync_later` (E677), no sync of their own; the store keeps its ref files, and old readers see no new ref kind.
+- Change:
+  1. Kernel: `PackOptions::later_log` (off by default). On a pack store with ref files, refs moved with `set_refs_later` are later ref records in the pack: a ref record whose body ends in one kind byte, which a reader without E678 refuses by its length (and E678 refuses a plain ref record as a later one), so a ref-log move cut short (E676) never shadows a ref file. A synced `LATERLOG` marker gives the pack and offset the later records start from; `later.snap` keeps them at a checkpoint, seal or compaction, as `refs.snap` does on the ref log. A later ref outranks a ref file of the same name, and a durable `set_ref` or `set_refs` on a later name stays a record, synced at once. Later refs are durable at the store's next sync, durable ref move, seal, checkpoint or close; a crash before then loses them and the objects buffered with them, never a ref ahead of its objects. The store's mode wins: a store with the marker opens with the later log whatever the option says, and moving it to the ref log (E676) takes its later refs along.
+  2. Kernel: `Store::later_refs_wait` (true on a pack store with the ref log or the later log): with `step_sync_later` off, the step cache moves step refs there as later records and one sync, no ref file; a batch that filed nothing moves and syncs nothing (the first pass paid a sync on every exact rerun with durable step refs, 0.11 to 0.44x the memo, and was rerun).
+  3. `ikam db serve`: `--packs` turns the later log on; `--no-later-log` keeps ref files for step refs; `--later-log` without a pack store is refused; the server says so at start when the store's mode differs.
+  4. Tests: kernel `pack_store_later_log` (no ref file or folder for a later ref; a later ref outranks a file; a copy of the folder as a kill leaves it has neither the later refs nor the objects buffered before them; after a sync every one is there; the mode wins over the option; durable moves on later names; compaction; replay from the marker with `later.snap` removed; the move to the ref log keeps them, replayed with `refs.snap` removed; without the option `set_refs_later` writes a file) and `later_records_and_ref_records_do_not_mix`; `db_flags`; compute `later_syncs_cost_a_kill_only_work_done_again` and the reopened stores of `batch_and_plain_writes_change_speed_not_records` on the later log.
+  5. `examples/e670_steps.rs`: `packs` is `db serve --packs` with the later log, `packs-files` the same with ref files (E674's `packs`), `packs-log` the ref log.
+- Method: E677's benchmark on `PackStore` with `db serve --packs`'s options (lazy checkpoint, filters, ref files, later log), 6 repetitions, without the chain (`E670_METHODS=0,1,7,8,9,10`), each method against the memo of its kind by the median of each repetition's ratio; then the chain's last window, whole graph (`E670_METHODS=1,8,10`), 3 repetitions. Methods 7 and 8 are the defaults (step refs wait for the next sync); 9 and 10 have `sync_later` off (each run's step refs durable at its end, as later records and one sync). The memo is unchanged: its commit is a ref file and its sync, as before. Linux cloud, 4 CPUs, ext4 on a virtual disk. Then every store once more with the defaults against the memo (`E670_METHODS=0,1,7,8`, 6 repetitions, and the chain's last window whole graph, `E670_METHODS=1,8`, 3 repetitions): `MemStore`, `FsStore`, and `PackStore` with `db serve --packs`, `--packs --no-later-log` and `db serve --live`.
+- Results, `db serve --packs` (later log), steps against the memo of its kind (median of each repetition's ratio; above 1, steps are faster):
+
+| workload | per node, defaults: first / in use / exact / checked / sweep / cold | per node, durable step refs: same order | whole graph, defaults: same order | whole graph, durable step refs: same order |
+| --- | --- | --- | --- | --- |
+| rod gradient n=100, load sweep | 3.75 / 40.7 / 17.2 / 9.90 / 74.7 / 86.3 | 2.37 / 23.2 / 19.6 / 11.3 / 28.8 / 84.2 | 10.6 / 59.8 / 2.09 / 1.30 / 58.9 / 27.0 | 1.55 / 10.7 / 1.77 / 1.11 / 8.55 / 27.9 |
+| rod gradient n=100, phi sweep | 4.23 / 146 / 21.0 / 11.5 / 67.7 / 196 | 2.43 / 69.7 / 19.1 / 10.5 / 32.4 / 177 | 11.9 / 48.6 / 2.14 / 1.33 / 48.1 / 21.0 | 1.81 / 9.89 / 2.11 / 1.32 / 7.23 / 27.0 |
+| rod HVP n=100, v sweep | 3.04 / 70.8 / 22.4 / 11.6 / 66.9 / 127 | 2.43 / 43.8 / 22.5 / 11.8 / 39.9 / 125 | 8.98 / 51.0 / 1.85 / 1.23 / 55.9 / 23.7 | 1.75 / 13.0 / 1.83 / 1.19 / 10.7 / 26.9 |
+| rod gradient n=1000, load sweep | 4.14 / 35.6 / 14.5 / 4.79 / 33.1 / 87.2 | 2.76 / 20.8 / 15.8 / 4.80 / 17.1 / 99.5 | 6.80 / 18.9 / 1.49 / 1.12 / 21.2 / 17.9 | 1.75 / 5.59 / 1.43 / 1.16 / 5.76 / 18.1 |
+| rod gradient n=1000, phi sweep | 3.97 / 59.0 / 14.0 / 4.38 / 29.9 / 170 | 2.80 / 39.0 / 14.4 / 4.49 / 20.4 / 164 | 5.58 / 21.8 / 1.83 / 1.33 / 18.4 / 11.6 | 1.71 / 6.11 / 1.48 / 1.09 / 5.84 / 11.3 |
+| rod HVP n=1000, v sweep | 3.69 / 28.6 / 16.9 / 5.11 / 38.4 / 132 | 2.86 / 20.0 / 17.3 / 4.87 / 25.7 / 148 | 5.67 / 14.2 / 1.33 / 1.08 / 16.3 / 11.9 | 2.35 / 5.61 / 1.31 / 1.07 / 5.08 / 11.5 |
+| matrix stage n=128, scale sweep | 1.69 / 1.85 / 2.26 / 1.02 / 3.13 / 184 | 1.75 / 1.62 / 2.37 / 1.05 / 2.40 / 189 | 1.41 / 1.49 / 1.34 / 1.04 / 1.28 / 1.39 | 1.22 / 1.41 / 1.27 / 1.00 / 1.15 / 1.39 |
+| matrix stage n=128, matrix sweep | 1.70 / 2.26 / 2.22 / 1.03 / 2.25 / 202 | 1.51 / 1.92 / 2.26 / 1.06 / 2.11 / 200 | 1.48 / 1.53 / 1.55 / 1.16 / 1.59 / 1.64 | 1.12 / 1.37 / 1.27 / 0.89 / 1.35 / 1.39 |
+| mixed gradient, k sweep | 2.41 / 58.4 / 21.9 / 15.6 / 84.0 / 95.9 | 1.84 / 45.1 / 22.9 / 15.9 / 51.6 / 105 | 10.2 / 130 / 2.76 / 1.38 / 67.2 / 23.6 | 2.09 / 33.5 / 2.74 / 1.31 / 13.1 / 24.2 |
+| chain unrolled 1,000 steps, last window (3 repetitions) | (memo per node not run on disk) |  | 1.94 / 1.95 / 12.3 / 1.05 / 1.56 / 1.40 | 1.19 / 1.69 / 12.3 / 1.03 / 1.36 / 1.44 |
+
+- Runs, us (median): per-node first runs 729 to 2,747 on the rod and mixed workloads against the memo's 2,726 to 9,950, and 11,043 and 11,143 on the matrix stage against 19,259 and 18,379; whole-graph first runs 99 to 296 against 971 to 1,821, the matrix stage 6,534 and 6,381 against 8,926 and 9,033, the chain's last window 2,697 against 5,173.
+- Results, every store, steps with the defaults against the memo of its kind, the least and the most over the ten workloads (the chain whole graph only; `MemStore` has no cold phase):
+
+| store | per node: first / in use / exact / checked / sweep / cold | whole graph: same order |
+| --- | --- | --- |
+| `MemStore` | 1.48 to 3.52 / 1.71 to 120 / 1.86 to 19.9 / 1.01 to 13.8 / 2.09 to 87.9 / - | 1.11 to 3.06 / 1.29 to 107 / 1.18 to 12.4 / 1.01 to 1.25 / 1.12 to 37.9 / - |
+| `FsStore` | 1.46 to 3.29 / 1.94 to 9.35 / 1.90 to 10.8 / 0.87 to 8.89 / 2.40 to 7.02 / 134 to 245 | 1.93 to 4.59 / 2.41 to 10.9 / 1.28 to 4.65 / 0.98 to 1.38 / 2.65 to 12.6 / 1.07 to 3.84 |
+| `PackStore`, `db serve --packs` (later log, E678) | 1.77 to 4.07 / 1.98 to 117 / 2.26 to 24.1 / 1.08 to 14.0 / 2.27 to 83.0 / 85.2 to 195 | 1.45 to 13.1 / 1.50 to 149 / 1.25 to 9.61 / 0.92 to 1.62 / 1.41 to 88.6 / 1.38 to 27.9 |
+| `PackStore`, `--packs --no-later-log` (ref files) | 0.14 to 1.36 / 1.22 to 8.19 / 2.18 to 23.2 / 1.03 to 15.6 / 1.26 to 5.41 / 61.2 to 149 | 0.99 to 3.27 / 1.15 to 4.56 / 1.32 to 12.2 / 1.01 to 2.80 / 0.95 to 3.09 / 1.29 to 31.3 |
+| `PackStore`, `db serve --live` (ref log) | 1.71 to 4.17 / 2.10 to 135 / 2.19 to 22.5 / 1.05 to 13.5 / 2.27 to 108 / 86.0 to 214 | 1.22 to 8.63 / 1.38 to 145 / 1.29 to 12.8 / 1.02 to 1.30 / 1.26 to 70.7 / 1.41 to 31.6 |
+- Findings:
+  1. Per-node first runs on `db serve --packs` are 1.69 to 4.23x the memo, where E674 measured 0.16 to 0.89x with a ref file a step: the step refs are records in the pack, as on the ref log (1.61 to 4.51x in E677). With durable step refs (one sync at the run's end, no ref file) they are 1.51 to 2.86x.
+  2. Whole-graph first runs are 5.58 to 11.9x on the rod and mixed workloads, 1.41 and 1.48x on the matrix stage and 1.94x on the chain; 1.12 to 2.35x with durable step refs. The sweep after one input changes is 2.25 to 84.0x per node and 1.28 to 67.2x whole graph; a store in use 1.85 to 146x and 1.49 to 130x.
+  3. With the defaults every phase of every workload is above 1. The least are checked reruns: whole graph 1.04 to 1.38x, and per node 1.02 and 1.03x on the matrix stage, where each side runs the same arithmetic and the check writes nothing. With durable step refs the matrix stage's whole-graph checked reruns read 1.00 and 0.89x: a check takes the same code with or without `sync_later` (1.04 and 1.16x with the defaults in the same pass), so these are the spread of that arithmetic, as E675's 0.78 to 0.99x on other stores were.
+  4. The first pass found a sync on every exact rerun with durable step refs (an empty batch moved no ref and still synced the pack): 0.11 to 0.44x on exact and checked whole-graph reruns. A batch that filed nothing now returns before any move or sync; this applies to the ref log too.
+  5. Every store with the defaults (second table): every phase is above 1 on `MemStore`, on `db serve --live` and, but for one checked rerun, on `db serve --packs`. What is at or under 1 is of two kinds. Checked reruns, where the check is the graph's arithmetic run again on both sides: `FsStore`'s matrix stage 0.87 to 0.99x and the chain on `db serve --packs` 0.92x (1.05x in the first pass); their medians move by more than that between passes. And, with `--no-later-log`, per-node first runs at 0.14 to 0.73x and the chain's whole-graph first run and sweep at 0.99 and 0.95x, as E674: that option keeps a ref file a step.
+  6. The cost is E677's: a crash before the store's next sync loses a run's step refs and the objects buffered with them, and the next run computes them again. Only refs moved with `set_refs_later` (step refs) become later records; branches and the memo's commits stay ref files. A reader before E678 refuses later records and sees no step refs, so it computes them again.
+- Verdict: **kept**, on in `db serve --packs` (`--no-later-log` keeps ref files for step refs): per-node first runs there go from 0.16 to 0.89x the memo to 1.69 to 4.23x, and every phase but checked reruns (the same arithmetic on both sides) beats the memo on every store with the defaults.
+- Checks: kernel `cargo test --release --features embed` 836 pass, 7 ignored, 0 failed (1 new, and one internal); compute `cargo test --release` 55 pass (the later log added to two); `cargo clippy --release --all-targets -- -D warnings` clean on compute and on the kernel (with `--features embed`); privacy scan clean.
+- Not done: checked reruns stay bound by the arithmetic on every store; the lever left there is running a check's arithmetic on more cores (each node's step names its recorded inputs, so a per-node check can rerun nodes apart), tried next (E679). A store with later records is not moved back to ref files by `--no-later-log`.
+- Run: from `packages/compute`: `E670_SKIP=chain E670_METHODS=0,1,7,8,9,10 cargo run --release --example e670_steps -- 6 packs DIR`; `E670_ONLY="last window" E670_METHODS=1,8,10 cargo run --release --example e670_steps -- 3 packs DIR`; every store: `E670_SKIP=chain E670_METHODS=0,1,7,8 cargo run --release --example e670_steps -- 6` (and `fs DIR`, `packs DIR`, `packs-files DIR`, `packs-log DIR`) and `E670_ONLY="last window" E670_METHODS=1,8` with 3 repetitions on each; `cargo test --release`; from `packages/kernel`: `cargo test --release --features embed`.
+
+### E679 check-apart (a per-node check runs its heavy nodes on more cores)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / E678
+- Question: after E678 every phase of compute's per-node steps beats the memo on every store but checked reruns of the matrix stage, 0.87 to 1.21x across passes: a check runs the graph's arithmetic again, as the memo's check does, and three 128 by 128 products are most of it. Each node's step names the values it read, so a check need not wait for the node before it. Can a per-node check run its nodes apart and win there too?
+- Hypothesis: with every step found first, the heavy nodes can be computed at once on threads, each from the values its step recorded as inputs, and compared with their records in order afterwards; the first node in order whose bits differ is still the one reported, as a check one node at a time reports it, since every input a node read was checked at its own place before it.
+- Change:
+  1. Compute: `StepOptions::check_threads` (`compute.steps.check_threads`, 0 by default: every core) and `check_min_work` (`compute.steps.check_min_work`, 2^20 multiply-adds by default: a product of two 102 by 102 matrices). A per-node check with two or more nodes at or above the least work finds every node's step first under the recorded outputs, reads the heavy nodes' recorded inputs, computes the heavy nodes on up to that many threads (the heaviest first, each to the least loaded thread), then compares every node in order, computing the light ones there. With one thread, fewer than two heavy nodes, or a node with no step or no output here, the check runs one node at a time as before. A node's work is its product's rows by inner by columns, or the larger of what it reads and what it writes.
+  2. The core count is asked once per process: `available_parallelism` reads files on Linux, and a first pass that asked on every check cost the rod's 37-node checks about 20 us (0.8x of before); kept, it costs nothing measurable.
+  3. Tests: compute `checks_apart_judge_the_nodes_one_at_a_time_would` (a graph of three products checked apart and one at a time gives the same ids and hits; a check with nothing recorded records as before; a wrong value filed for the first product is refused there, apart and one at a time, not at a node it fed) and the build spec keys in `records_come_from_a_build_spec`.
+  4. `examples/e670_steps.rs`: method 11 is the per-node defaults with `check_threads: 1` (checks one node at a time, as before E679), set against the memo too.
+- Method: E678's benchmark, per node only (`E670_SKIP=chain E670_METHODS=0,7,11`, 6 repetitions), on `MemStore`, `FsStore`, `db serve --packs` and `db serve --live`, each method against the memo of its kind by the median of each repetition's ratio. Linux cloud, 4 CPUs, ext4 on a virtual disk.
+- Results, the matrix stage's per-node checked reruns against the memo (above 1, steps are faster):
+
+| store | scale sweep: apart / one at a time | matrix sweep: apart / one at a time |
+| --- | --- | --- |
+| `MemStore` | 1.98 / 1.14 | 1.59 / 1.04 |
+| `FsStore` | 1.91 / 1.21 | 1.99 / 1.10 |
+| `PackStore`, `db serve --packs` | 1.79 / 1.12 | 1.72 / 1.16 |
+| `PackStore`, `db serve --live` | 1.57 / 1.04 | 1.98 / 1.15 |
+
+- Runs, us (median): the matrix stage's per-node checks 3,863 to 4,431 against 6,162 to 6,979 one at a time and the memo's 6,794 to 7,736.
+- Results, every store, per-node steps with the defaults against the memo, the least and the most over the nine workloads (no chain; `MemStore` has no cold phase):
+
+| store | first / in use / exact / checked / sweep / cold |
+| --- | --- |
+| `MemStore` | 1.64 to 4.27 / 1.93 to 126 / 1.91 to 20.2 / 1.59 to 12.1 / 2.19 to 84.3 / - |
+| `FsStore` | 1.32 to 3.79 / 1.95 to 8.52 / 2.32 to 11.0 / 1.91 to 8.68 / 2.55 to 6.40 / 163 to 270 |
+| `PackStore`, `db serve --packs` | 1.63 to 5.55 / 2.20 to 136 / 2.25 to 22.4 / 1.72 to 14.9 / 2.29 to 83.5 / 83.3 to 181 |
+| `PackStore`, `db serve --live` | 1.66 to 4.28 / 1.79 to 151 / 2.27 to 22.0 / 1.57 to 12.4 / 2.78 to 88.2 / 81.1 to 197 |
+
+- Findings:
+  1. The matrix stage's per-node checks are 1.57 to 1.99x the memo on every store, where one node at a time gave 1.04 to 1.21x in the same pass (0.87 to 1.03x in E678's): the three products run at once and the check takes about the time of one product and the rest. Every phase of every per-node workload is now above 1 on every store with the defaults; the least is a first run on `FsStore`, 1.32x.
+  2. Graphs with no node at the least work (the rod, the mixed gradient) check one node at a time, as before; their checks read the same as with `check_threads: 1` within the spread of a pass.
+  3. The win is more cores, not the records alone: the memo's per-node records name their inputs too, and a memo check could run apart the same way. Steps are compute's records, so this is where it is done.
+  4. The cost is threads during a check (up to every core) and, for each heavy node, its recorded inputs read and decoded before it runs. A check that finds a difference reports the same node as before; nothing is written but what a check one node at a time writes.
+- Verdict: **kept**, on by default (`compute.steps.check_threads: 1` checks one node at a time).
+- Checks: compute `cargo test --release` 56 pass (one new); clippy and the kernel unchanged from E678.
+- Not done: a whole graph's step records only its outputs, so its check runs the graph's arithmetic in order on both sides and stays near a tie (1.0 to 1.4x in E678); a whole-graph run that also filed the values at a few cuts would let its check run parts apart, tried next (E680).
+- Run: from `packages/compute`: `E670_SKIP=chain E670_METHODS=0,7,11 cargo run --release --example e670_steps -- 6` (and `fs DIR`, `packs DIR`, `packs-log DIR`); `cargo test --release`.
+
+### E680 check-parts (a whole graph's check runs in parts on more cores)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / E679
+- Question: after E679 every per-node phase beats the memo on every store, but a whole graph's step records only its outputs, so its check runs the graph's arithmetic in order, as the memo's does, and stays near a tie (1.0 to 1.4x in E678; the matrix stage's scale sweep 1.00 to 1.23x in this pass's method 12). Can a whole graph's check use more cores too, with no phase of any store losing for it?
+- Hypothesis: a first run already computes every value. If it also files the values at a few cuts, where a later part of the graph reads an earlier one, a check can run the parts at once, each from the recorded values it reads, and compare each cut where it is computed: every value a part read is then the one a check in order computes, and any difference falls back to the check in order, which reports it as before. Filing must cost the first run little: no second step ref, few objects, and no compression on the hot path.
+- Change:
+  1. Compute: `StepOptions::check_parts` (`compute.steps.check_parts`, on). A whole graph's first run plans parts from its inputs' shapes (`sizes`, `Graph::shapes`'s rules without a vector a node): as many as the check's threads, each of `check_min_work` or more, cut where the nodes' running cost comes nearest each share (before or after the node that passes it). A value a later part reads is a cut, unless it reads only inputs and constants and costs less to compute than to file: that part computes it again. Fewer parts are tried while the cuts would cost more than `check_parts_percent` of the work (`compute.steps.check_parts_percent`, 10) at `check_parts_price` multiply-adds an element (`compute.steps.check_parts_price`, 16); none when even two would. Plans are kept by the graph's id, its inputs' shapes and the options (at most 256).
+  2. Compute: the first run keeps only the outputs and the cuts (`eval::eval_kept` with each value's last reader); constants are read from the graph, not copied. The cut values go, encoded, into one parts record (a head, the bounds, then each cut's node, length and value), stored as it is (`check_parts_raw`, on: kernel `Repo::raw_hot_writes`), and the graph's step names it with a note, so a run files one step ref and one more object.
+  3. Kernel: `Repo::step_put_noted` and `Run::note`: name and value pairs on a step's record (props named `note.`), not part of the key, not matched on a lookup, and not followed by gc. `Repo::raw_hot_writes` (off by default): new content is stored as it is, uncompressed, with no search, and left out of the write-time slice index and sketches; the cold pass or a repack compresses it.
+  4. Compute: a check with two or more threads reads the note, the record and its cuts, and runs the parts at once (worker 0 on the calling thread), each part from the inputs, the constants, the cuts and the cheap values it computes again; each cut is compared with its recorded bytes where its part computes it, and the outputs' list with the step's. Any difference, error, missing record (as after a gc) or bad record runs the check in order. `check_min_work` drops to 2^18 multiply-adds (2^20 in E679).
+  5. Tests: kernel `raw_writes_store_as_is_and_read_back` (off by default; raw puts store at least their bytes, read back, give the same ids, and a cold pass and a repack compress them; fsck clean) and `step_notes_read_back_and_keep_nothing`; compute `whole_graph_checks_in_parts_judge_the_graph_as_in_order` (a first run with parts files no more step refs and notes its parts; its checks give the same ids in parts, in order and on one thread; three parts with one cut and two values computed again; at the default percent the test's 6 by 6 products, about as costly to file as to multiply, file no parts; a wrong cut value is caught in its part and the check in order finds the step right; a note naming a missing record checks in order; a wrong output list is refused as in order) and the build spec keys in `records_come_from_a_build_spec`.
+  6. `examples/e670_steps.rs`: method 12 is the whole graph with `check_parts: false` (as before E680), set against the memo too; from E681 it runs next to method 8, after it on even repetitions and before it on odd ones (in this pass it always ran after 8).
+- Method: E679's benchmark, the whole graph (`E670_SKIP=chain E670_METHODS=0,1,7,8,12`, 6 repetitions, then the chain's last window, `E670_METHODS=1,8,12`, 3 repetitions), on `MemStore`, `FsStore`, and `PackStore` with `db serve --packs` (later log), `--packs --no-later-log` (ref files) and `db serve --live` (ref log), each method against the memo of its kind by the median of each repetition's ratio. Linux cloud, 4 CPUs, ext4 on a virtual disk.
+- Results, the matrix stage's whole-graph checked reruns against the memo (above 1, steps are faster), with parts / without (method 12, same pass):
+
+| store | scale sweep (products reused) | matrix sweep (nothing reusable) |
+| --- | --- | --- |
+| `MemStore` | 2.00 / 1.04 | 2.30 / 1.22 |
+| `FsStore` | 2.71 / 1.20 | 1.83 / 1.24 |
+| `PackStore`, `db serve --packs` | 1.76 / 1.05 | 1.94 / 1.09 |
+| `PackStore`, `--packs --no-later-log` | 2.01 / 1.00 | 2.44 / 1.04 |
+| `PackStore`, `db serve --live` | 2.90 / 1.13 | 2.17 / 1.05 |
+
+- Runs, us (median): the matrix stage's whole-graph checks 3,072 to 3,750 with parts, against 6,150 to 6,989 without and the memo's 6,166 to 8,447.
+- Results, every store, the whole graph with the defaults against the memo, the least and the most over the nine workloads and the chain's last window (`MemStore` has no cold phase):
+
+| store | first / in use / exact / checked / sweep / cold |
+| --- | --- |
+| `MemStore` | 1.11 to 3.40 / 1.28 to 102 / 1.24 to 8.87 / 1.12 to 3.23 / 1.10 to 42.9 / - |
+| `FsStore` | 1.97 to 4.51 / 2.42 to 12.1 / 1.32 to 3.28 / 1.05 to 2.71 / 2.94 to 12.1 / 1.25 to 4.65 |
+| `PackStore`, `db serve --packs` | 1.47 to 20.7 / 1.42 to 132 / 1.32 to 8.59 / 1.19 to 2.97 / 1.31 to 76.4 / 1.22 to 30.1 |
+| `PackStore`, `--packs --no-later-log` | 1.11 to 3.01 / 1.14 to 4.74 / 1.27 to 12.7 / 1.10 to 2.85 / 1.08 to 2.42 / 1.20 to 22.8 |
+| `PackStore`, `db serve --live` | 1.24 to 8.90 / 1.38 to 103 / 1.13 to 8.18 / 0.97 to 2.91 / 1.22 to 67.0 / 1.27 to 32.2 |
+
+- Findings:
+  1. The matrix stage's whole-graph checks are 1.76 to 2.90x the memo on every store, where the same graph without parts gave 1.00 to 1.24x in the same pass: its three products run at once, each from the recorded values it reads, and the check takes about the time of one product and the rest. Every whole-graph phase of the matrix stage is above 1 on every store.
+  2. The rod, the mixed gradient and the chain's window cost less than two parts of `check_min_work`, so they file no parts and check in order as before. Where no parts are filed a first run pays only for its plan's lookup: timed 600 times each, interleaved, the rod n=1000 first runs took 180.7 / 187.1 / 224.9 us with `check_parts` on and 179.4 / 186.3 / 223.1 us off. In this pass method 12 always ran right after method 8, on what 8 had warmed, so its first runs read up to 30% faster than 8's; E681 alternates them.
+  3. One phase stays near a tie: the rod HVP n=1000 checked rerun on the ref log, 0.97x with parts and 0.97x without. Its check is about 50 us, three fifths of it the same arithmetic on both sides and most of the rest hashing its inputs and outputs again; parts cannot help a graph that small (starting three threads costs this machine about 90 us). E681 takes that on.
+  4. The cost of parts: on a first run that files them, one more object holding the cut values (the matrix sweep's runs store about 262 KB more each, raw, until the cold pass or a repack compresses them; `check_parts_raw: false` compresses them as they are filed), and a check runs on up to every core. gc does not follow notes, so after a gc a check runs in order, as before E680.
+  5. Per-node steps on a pack store with ref files and no later log (`--packs --no-later-log`) still lose their first runs (0.14 to 1.40x: a ref file and a directory a step); every other phase there wins, and the later log, which `db serve --packs` uses by default, is the fix (E678). Every other per-node phase on every store is above 1.
+- Verdict: **kept**, on by default (`compute.steps.check_parts: false` files no parts).
+- Checks: kernel `cargo test --release` 838 pass (two new); compute 57 pass (one new); clippy as E681.
+- Not done: the parts record is not kept by gc (a note names it, and gc follows no notes); a step's lineage does not show it. A check of a graph under two parts' work runs in order.
+- Run: from `packages/compute`: `E670_SKIP=chain E670_METHODS=0,1,7,8,12 cargo run --release --example e670_steps -- 6` (and `fs DIR`, `packs DIR`, `packs-files DIR`, `packs-log DIR`), then `E670_ONLY="last window" E670_METHODS=1,8,12 ... -- 3` on each; `cargo test --release` in both crates.
+
+### E681 known-values (a whole graph's values, once hashed, are kept with their ids)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / E680
+- Question: after E680 every whole-graph phase beats the memo on every store but one, the rod HVP n=1000 checked rerun on the ref log (0.97x): a check of a graph that small takes about 50 us, three fifths of it the same arithmetic on both sides and most of the rest hashing its inputs and outputs again, as its first run did, and parts cannot help it. Can a rerun or a check skip that hashing, with no phase of any store losing for it?
+- Hypothesis: equal shape and data bits encode to equal bytes, so a value that matches one already hashed, bit for bit, has that value's id. A compare costs about a tenth of an encoding and a hash (a 1,000-element vector: encoding 1.1 us and hashing 3.8 us). If a whole graph's values are kept with their ids once hashed, a rerun and a check pay a compare for each, and a first run pays only for keeping them.
+- Change:
+  1. Compute: `StepOptions::known_bytes` (`compute.steps.known_bytes`, 32 MiB). A whole graph's inputs and outputs, once hashed, are kept in the process with their ids, for the store handle that hashed them, by a mark of their shape and bits (four lanes, about an element a cycle; at most four values a mark). A value that matches one of its handle's bit for bit takes its id, and is stored again only if the store no longer holds it (after a gc). Past the bytes given every kept value is dropped at once, a value of more than a quarter of them is not kept, and 0 keeps none.
+  2. A check's cut compare (E680) compares bits, not encodings: equal bits encode to the recorded bytes, and a NaN of another payload, which encodes as the canonical one, checks in order.
+  3. Only the store is asked whether it holds a known value's bytes. A first version asked the repo (`has_content`), which on a miss builds the repo's ledger by reading every object; values kept for one benchmark store and asked of the next made the chain's first runs on `FsStore` 10.1 ms with known values against 6.5 ms without. Keeping values per store handle also means one repo's speed never tells it what another in the same process hashed.
+  4. Tests: compute `known_values_take_the_ids_a_hash_gives` (reruns and checks with values kept, none kept and a 64-byte limit give the hash's ids; another repo hashes and stores its own; a value one bit apart is another step with the hash's outputs; a NaN of another payload finds the canonical one's step) and the build spec key in `records_come_from_a_build_spec`.
+  5. `examples/e670_steps.rs`: method 13 is the whole graph with `known_bytes: 0`, set against the memo too; methods 2 and 3 (the whole graph without the batch or the output list) also run without parts and known values, as before E680.
+- Method: E680's benchmark (`E670_SKIP=chain E670_METHODS=0,1,7,8,12,13`, 6 repetitions, then the chain's last window, `E670_METHODS=1,8,12,13`, 6 repetitions), on `MemStore`, `FsStore`, and `PackStore` with `db serve --packs` (later log), `--packs --no-later-log` (ref files) and `db serve --live` (ref log), each method against the memo of its kind by the median of each repetition's ratio; methods 8, 12 and 13 run in turn, in an order reversed on odd repetitions. Linux cloud, 4 CPUs, ext4 on a virtual disk.
+- Results, the rod and mixed gradients' reruns against the memo, with known values / without (method 13, same pass):
+
+| store | rod HVP n=1000 checked | checked, least to most | exact, least to most |
+| --- | --- | --- | --- |
+| `MemStore` | 1.51 / 1.17 | 1.51 to 2.34 / 1.09 to 2.06 | 2.31 to 5.38 / 1.21 to 2.07 |
+| `FsStore` | 1.57 / 1.20 | 1.48 to 2.05 / 1.20 to 2.06 | 1.80 to 4.30 / 1.46 to 2.71 |
+| `PackStore`, `db serve --packs` | 1.39 / 1.00 | 1.39 to 2.40 / 1.00 to 1.92 | 3.29 to 6.53 / 1.02 to 3.31 |
+| `PackStore`, `--packs --no-later-log` | 1.58 / 0.86 | 1.58 to 2.25 / 0.86 to 2.43 | 3.03 to 6.04 / 1.03 to 3.66 |
+| `PackStore`, `db serve --live` | 1.59 / 1.16 | 1.59 to 2.02 / 1.13 to 2.27 | 3.11 to 5.87 / 1.25 to 2.65 |
+
+- Results, every store, the whole graph with the defaults against the memo, the least and the most over the nine workloads and the chain's last window (`MemStore` has no cold phase):
+
+| store | first / in use / exact / checked / sweep / cold |
+| --- | --- |
+| `MemStore` | 1.15 to 4.73 / 1.26 to 91.4 / 2.31 to 9.70 / 1.51 to 3.49 / 1.14 to 41.1 / - |
+| `FsStore` | 2.02 to 4.94 / 2.75 to 11.2 / 1.80 to 4.30 / 1.48 to 3.28 / 2.79 to 13.4 / 1.14 to 4.45 |
+| `PackStore`, `db serve --packs` | 1.38 to 16.4 / 1.60 to 108 / 3.29 to 15.0 / 1.39 to 3.13 / 1.43 to 77.1 / 1.22 to 28.7 |
+| `PackStore`, `--packs --no-later-log` | 1.01 to 2.41 / 1.27 to 3.15 / 3.03 to 10.0 / 1.58 to 2.33 / 1.21 to 2.32 / 1.20 to 27.9 |
+| `PackStore`, `db serve --live` | 1.24 to 10.3 / 1.45 to 117 / 3.11 to 12.9 / 1.59 to 3.41 / 1.14 to 76.3 / 1.33 to 25.7 |
+
+- Findings:
+  1. The rod HVP n=1000 checked rerun, the one phase near a tie after E680, is 1.39 to 1.59x the memo on every store with known values, against 0.86 to 1.20x without them in the same pass. Over the rod and mixed gradients, checked reruns are 1.39 to 2.40x with them and 0.86 to 2.43x without, exact reruns 1.80 to 6.53x with and 1.02 to 3.66x without: a rerun of a small graph now pays a compare for each value where it paid an encoding and a hash.
+  2. Every whole-graph phase of every workload is above 1 on every store. The least are the matrix stage's, where the arithmetic is most of both sides' time: its first run on ref files without the later log, 1.01 (1.08 over 20 repetitions; there the parts record, about 262 KB stored raw, costs a store that syncs each run about 1 ms, and without parts the same run is 1.20), and its sweeps on `MemStore` and the ref log, 1.14. The chain's cold rerun on `FsStore` is also 1.14: a new handle has kept no values, so it hashes them as the memo does.
+  3. Known values cost a first run nothing that could be measured. In the table methods 8, 12 and 13 differ by up to 30% on a first run, one way and the other with the order they ran in; interleaved instead, the chain's last window on `FsStore` over 20 repetitions took 12.4, 12.3, 12.9 and 11.9 ms on a first run and 3.9, 4.0, 3.6 and 3.9 ms a sweep run, with parts and known values, known values only, parts only and neither.
+  4. Per-node steps (method 7) win every phase on every store but first runs on ref files without the later log (0.11 to 1.61x, a ref file and a directory a step), as in E680; the later log, which `db serve --packs` uses by default, is the fix (E678).
+- Verdict: **kept**, on by default (`compute.steps.known_bytes: 0` keeps none).
+- Checks: kernel `cargo test --release` 838 pass (unchanged); compute 58 pass (one new); clippy clean in both crates.
+- Not done: Known values are kept in the process only, so a new handle (a restart, the cold phase) hashes its values once again. On a store that syncs each run, a first run that files parts pays for the parts record's bytes (`check_parts_raw` stores them raw, `check_parts: false` files none).
+- Run: from `packages/compute`: `E670_SKIP=chain E670_METHODS=0,1,7,8,12,13 cargo run --release --example e670_steps -- 6` (and `fs DIR`, `packs DIR`, `packs-files DIR`, `packs-log DIR`), then `E670_ONLY="last window" E670_METHODS=1,8,12,13 ... -- 6` on each; `cargo test --release` in both crates.
+
+### E682 blocked-matmul (the pinned product gives the same bits five to eight times faster)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / E681
+- Question: after E681 every whole-graph phase beats the memo on every store, and the least margins are the matrix stage's, where both sides spend most of their time in the same products. `pinned` arithmetic sums each dot product in index order, one multiply and one add rounded apart, and the product summed one output at a time, reading a column of the right matrix one element a row apart. Can the product be made faster with every output's bits unchanged?
+- Hypothesis: the order that fixes the bits is each output's own sum over the inner index; nothing ties one output's sum to another's. Summing several outputs of a row side by side, each over the inner index in order with its multiply and add rounded apart, reads neighbours of the right matrix's rows, which stay in vector registers, and gives each output the same bits.
+- Change:
+  1. Compute: `eval::matmul_pinned`, shared by the interpreter and `plan::Plan`. Each row of the left matrix is summed against 16, then 8, then 4 columns at once, each output's sum in registers over the inner index in order, then made canonical as before; the last 1 to 3 columns are summed 4 rows at a time. Rust does not fuse a multiply and an add on its own, so each step rounds as the plain loop's does. No option: the arithmetic and its bits are unchanged, and `compute.steps.platform: pinned` keeps naming them.
+  2. Tests: compute `matmul_sums_in_index_order_bit_for_bit`: eleven shapes, from 1 by 1 and an empty inner dimension to 2 by 31 by 39, covering every width and remainder, with NaN, both infinities, both zeros, subnormals, 1e308 and 1/3 among the values, against a plain loop summing in index order, through the interpreter and a plan.
+- Method: products timed alone (the middle of five batches, 200 runs a batch for 128 by 128, the plain loop against the blocked one, whose outputs are asserted bit for bit equal), then E681's benchmark on the matrix stage and the mixed gradient (`E670_ONLY`, methods 0, 1, 7, 8, 12 and 13, 6 repetitions) on `MemStore` and `FsStore`. Linux cloud, 4 CPUs, ext4 on a virtual disk.
+- Results: the 128 by 128 product about 2,150 us plain and 260 to 410 us blocked over three runs (a 64 by 64 product 174 to 208 us and 33 to 77 us; 256 by 256, 16,049 and 2,270 us; a matrix by a vector, 1.1 to 1.3x). The matrix stage's checked reruns on `MemStore`, us (median), before (E681's pass) and after: the memo per node 6,885 and 6,565 to 1,219 and 1,645; the memo's whole graph 6,329 and 6,382 to 924 and 1,298 (scale sweep and matrix sweep).
+- Findings:
+  1. Every output keeps its bits and a square product runs five to eight times faster (a matrix by a vector, which reads each element of the matrix once, gains little); the matrix stage's checks take about a fifth of the time on both sides.
+  2. With the products that cheap, what steps pay besides them shows: on `MemStore` the matrix stage's per-node checks fell to 0.74 and 0.82x the memo (1.87 and 1.41x in E681's pass) and its whole-graph checks to 0.99 and 1.31x (2.34 and 1.89x); on `FsStore` the matrix sweep's per-node check to 0.95x. A per-node check read each recorded input with its hash and decompressed it (about 170 us a 128 KB value), and a whole graph's parts record was hashed when read. E683 takes these on.
+- Verdict: **kept** (no option: the same bits).
+- Checks: see E683, run with it.
+- Not done: products on threads at once barely run faster than one after another on this machine (three 128 by 128 products on three threads about 700 to 940 us, one alone about 300 to 400 us); the check that runs them apart (E679, E680) gains less than its threads suggest.
+- Run: from `packages/compute`: `E670_ONLY="matrix stage" E670_METHODS=0,1,7,8,12,13 cargo run --release --example e670_steps -- 6` (and `fs DIR`), the same with `E670_ONLY="mixed gradient"`; `cargo test --release --test engine`.
+
+### E683 raw-values (step values are stored as they are, and a per-node check reads the inputs it relies on without hashing them)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / E682
+- Question: with E682's product the matrix stage's checks lose on `MemStore`, per node 0.74 and 0.82x the memo and the whole graph's scale sweep 0.99x. A per-node check reads each value its steps recorded as an input, decompresses it and hashes it (about 169 us a 128 KB matrix, against about 300 us for the product it feeds), where the memo reads its values from memory; a first run compresses each value it stores (about 750 us a 128 KB value in memory), though floating point values compress little (about 5%). Can steps store and read their values for about the cost of a copy, with every value a check judges still compared with one it computes?
+- Hypothesis: a check that compares each recorded input, bit for bit, with the value it computes for that input's node, before it judges any node the input fed, needs no hash to trust those bytes: bytes of another value can only fail the compare and make it fall back to the check one node at a time. Stored as they are, a 128 KB value reads in about 20 us.
+- Change:
+  1. Kernel: `Repo::read_unhashed`, a content stored as it is ("B", as `raw_hot_writes` stores it) read without hashing it, `None` for one compressed by a cold pass or a repack, derived or not here.
+  2. Compute: `StepOptions::raw_values` (`compute.steps.raw_values`, on). Step values are stored as they are (`raw_hot_writes` for each value's write), as E680 stores cut values; the cold pass and a repack compress them later. A per-node check reads the values its heavy steps recorded as inputs with `read_unhashed`, falling back to `read_content` for any not stored as they are; in order, before a node is judged, each input read unhashed is compared bit for bit with the value the check computed for its node, and a mismatch makes the check judge the graph one node at a time, as before E679. Off, values are compressed as they are written and read with their hashes.
+  3. Compute: `StepOptions::op_prices` (`compute.steps.op_prices`, `tanh=90 exp=51 ln=42 sin=35 cos=35 sqrt=13`): what an element of an op's output costs, in multiply-adds of a product, for the ops that cost more than moving their bytes, as `pinned` arithmetic took on this machine. A per-node check (E679) puts a node on a thread of its own when it costs about as much as a product, and a whole graph's first run plans its parts (E680) by the same costs, so a `tanh` over 16,384 elements, which costs about two thirds of a 128 by 128 product, now runs beside the products instead of after them. The plan cache's key includes the prices.
+  4. Compute: a check run apart runs its first group of nodes on the calling thread (a thread costs about 55 us to start here), and a transpose moves 16 by 16 tiles (the interpreter and `plan::Plan` alike).
+  5. Tests: kernel `raw_writes_store_as_is_and_read_back` reads raw contents unhashed and gets `None` once the cold pass compresses them; compute `checks_apart_judge_the_nodes_one_at_a_time_would` gains a value tampered in the store (stored as it is, one byte changed, so `read_content` fails): the check judges the graph one node at a time and gives the right ids, and the same with `raw_values: false`; `transpose_moves_every_element` (ten shapes, from 0 by 4 to 128 by 128, the interpreter and a plan against a plain loop); the two build spec keys in `records_come_from_a_build_spec`.
+  6. `examples/e670_steps.rs`: methods 14 and 15 are per node and the whole graph with `raw_values: false`, set against the memo; methods 2 and 3 also run with it off.
+- Method: E681's benchmark with methods 14 and 15 (`E670_SKIP=chain E670_METHODS=0,1,7,8,12,13,14,15`, 6 repetitions, then the chain's last window, `E670_METHODS=1,8,12,13,15`, 6 repetitions), on `MemStore`, `FsStore`, and `PackStore` with `db serve --packs` (later log), `--packs --no-later-log` (ref files) and `db serve --live` (ref log); each method against the memo of its kind by the median of each repetition's ratio, 14 run next to 7 and 15 next to 8, in an order reversed on odd repetitions. Op prices on against off: every workload but the chain on `MemStore`, a first run and five checked reruns a store, 30 repetitions, the two interleaved. Linux cloud, 4 CPUs, ext4 on a virtual disk.
+- Results, the matrix stage's checked reruns against the memo (scale sweep / matrix sweep):
+
+| store | per node | per node, raw values off | whole graph | whole graph, raw values off |
+| --- | --- | --- | --- | --- |
+| `MemStore` | 1.61 / 1.40 | 0.98 / 0.93 | 1.26 / 1.40 | 1.39 / 1.40 |
+| `FsStore` | 1.30 / 1.70 | 0.70 / 1.05 | 1.45 / 1.70 | 1.67 / 1.53 |
+| `PackStore`, `db serve --packs` | 1.49 / 1.69 | 1.00 / 1.03 | 1.38 / 1.20 | 1.81 / 1.69 |
+| `PackStore`, `--packs --no-later-log` | 1.24 / 1.63 | 0.98 / 1.34 | 1.23 / 1.90 | 1.25 / 1.97 |
+| `PackStore`, `db serve --live` | 2.02 / 1.64 | 1.12 / 0.90 | 1.95 / 1.76 | 1.48 / 1.54 |
+
+- Results, every store, steps with the defaults against the memo of their kind, the least and the most over the nine workloads (and, for the whole graph, the chain's last window); `MemStore` has no cold phase:
+
+| store | per node: first / in use / exact / checked / sweep / cold | whole graph: first / in use / exact / checked / sweep / cold |
+| --- | --- | --- |
+| `MemStore` | 2.68 to 7.81 / 11.2 to 202 / 2.08 to 20.8 / 1.40 to 12.0 / 11.2 to 100 / - | 1.95 to 7.97 / 2.60 to 117 / 2.27 to 10.3 / 1.26 to 3.80 / 1.61 to 57.8 / - |
+| `FsStore` | 1.45 to 5.34 / 2.63 to 9.63 / 2.31 to 12.1 / 1.30 to 8.53 / 3.50 to 8.19 / 143 to 267 | 2.75 to 6.11 / 3.19 to 8.85 / 1.61 to 5.49 / 1.29 to 3.46 / 4.41 to 10.0 / 1.26 to 4.02 |
+| `PackStore`, `db serve --packs` | 2.95 to 8.78 / 11.8 to 203 / 2.31 to 22.0 / 1.49 to 14.4 / 13.2 to 110 / 77.9 to 177 | 2.44 to 24.3 / 3.40 to 135 / 2.92 to 11.6 / 1.20 to 3.57 / 2.67 to 111 / 1.83 to 30.8 |
+| `PackStore`, `--packs --no-later-log` | 0.16 to 1.98 / 2.34 to 4.65 / 2.22 to 21.8 / 1.24 to 14.1 / 2.00 to 4.89 / 54.6 to 160 | 1.01 to 2.91 / 1.38 to 4.39 / 2.57 to 10.3 / 1.23 to 3.93 / 1.34 to 3.26 / 2.18 to 30.3 |
+| `PackStore`, `db serve --live` | 3.48 to 13.3 / 11.2 to 218 / 2.69 to 26.3 / 1.64 to 12.3 / 14.0 to 115 / 87.4 to 185 | 2.16 to 13.1 / 2.92 to 136 / 3.35 to 10.7 / 1.67 to 3.30 / 1.99 to 88.5 / 1.96 to 35.5 |
+
+- Findings:
+  1. With raw values, per-node checks of the matrix stage are 1.24 to 2.02x the memo on every store, against 0.70 to 1.34x with them off in the same pass (E682's pass, before this change: 0.74 and 0.82x on `MemStore`). A check there reads the products' recorded inputs, 128 KB each, without decompressing and hashing them (about 20 us a value, against about 169 us), and compares each with the value it computes, which it needs for the next node anyway. Whole-graph checks of the matrix stage are 1.20 to 1.95x with the defaults.
+  2. Every phase of every workload, per node and whole graph, beats the memo with the defaults on `MemStore`, `FsStore`, `db serve --packs` and `db serve --live`. The least are checked reruns, where both sides run the same arithmetic: per node 1.30 (`FsStore`), whole graph 1.20 (`db serve --packs`), both on the matrix stage. Next come `FsStore`'s whole-graph cold rerun of the chain (1.26: a new handle has no known values, so it hashes them as the memo does, E681) and its per-node first runs (1.45, the disk's sync deciding).
+  3. On a pack store with ref files (`--packs --no-later-log`) per-node first runs stay 0.16 to 0.50x on the rod and mixed workloads (1.94 and 1.98x on the matrix stage), as in E678: that option files each step's ref as a file in a folder of its own, with a round of syncs a run (the rod gradient's phi sweeps: a first run about 30 ms, against 0.7 to 0.9 ms with the later log). Every other phase there is above 1, the whole graph's matrix-stage first run least (1.01).
+  4. Raw values make first runs faster as well (on `MemStore` 1.1 to 3.8x, per node and whole graph; on disk the sync decides), and cost room: values are not compressed or matched against similar ones when written, so a store holds 1.0 to 3.6 times the bytes (`MemStore`, after the sweep) until the cold pass or a repack. Op prices make the matrix stage's per-node checks about 10% faster (1,133 and 1,115 us against 1,277 and 1,241 us with every op priced by its bytes, 30 repetitions interleaved on `MemStore`) and change nothing measurable elsewhere.
+- Verdict: **kept**, on by default (`compute.steps.raw_values: false` compresses values as they are written; `compute.steps.op_prices` sets the prices, and an empty value prices every op by its bytes).
+- Checks: kernel `cargo test --release` (`--features embed`) 838 pass, 7 ignored (unchanged; `read_unhashed` added to `raw_writes_store_as_is_and_read_back`); compute 60 pass (one new, two cases and one key more); clippy clean in both crates.
+- Not done: per-node first runs with `--no-later-log` (a ref file a step, by that option's choice; the later log is the default on `--packs`). Products on threads at once still run little faster than one after another on this machine (E682), so a check's threads gain less than their count. Values stay uncompressed until the cold pass: a store that is never repacked keeps the larger size (`compute.steps.raw_values: false`).
+- Run: from `packages/compute`: `E670_SKIP=chain E670_METHODS=0,1,7,8,12,13,14,15 cargo run --release --example e670_steps -- 6` (and `fs DIR`, `packs DIR`, `packs-files DIR`, `packs-log DIR`), then `E670_ONLY="last window" E670_METHODS=1,8,12,13,15 ... -- 6` on each; `cargo test --release` in both crates.
+
+### E684 waiting-ref-files (on a pack store with ref files, step refs wait in memory and are written as files at the next sync)
+
+- Branch / parent: `claude/project-thread-1t4hs3` / E683
+- Question: on a pack store with ref files and no later log (`--packs --no-later-log`), compute's per-node first runs stay 0.16 to 0.50x the memo on the rod and mixed workloads (E683): each step ref is a ref file in a folder of its own, written, synced and renamed with each run, and a `syncfs` alone takes about 2.5 to 3 ms here, against about 1.2 ms for the memo's whole commit. Can step refs on such a store wait for the store's next sync, as they do on the ref log (E677) and the later log (E678), and still be ordinary ref files that readers before E678 see?
+- Hypothesis: a step ref's loss in a crash costs only work done again, so with `compute.steps.sync_later` (E677) it may wait in memory, where lookups and listings find it, and be written as a file at the next sync after the objects it names: a first run then writes no file and no folder.
+- Change:
+  1. Kernel: `PackStore` with ref files and no later log keeps refs moved with `Store::set_refs_later` waiting in memory. `get_ref` and `refs` see them (each in place of a file of its name). They are written as files at the next `sync`, durable ref move (`set_ref`, `set_refs`) or close, or at once when `PackStore::set_waiting_refs`'s number of them wait (`WAITING_REFS`, 4,096, by default; 0 writes each call's refs at once). The write is one round: what is buffered is written out, each ref's folder and file written beside its name, one `sync_files` for the pack and the files together (one `syncfs` on Linux, where E671's `set_refs` synced the pack first and then the files), then each renamed into place. A ref that a durable move renames over a waiting one takes the new value; a write that fails keeps what it did not move waiting. A crash before then loses the waiting refs, never a ref ahead of what it names. `Store::later_refs_wait` is now true on every pack store, so with `sync_later` off a run's step refs are made durable by `set_refs_later` and one sync, as on the later log.
+  2. Kernel tests: `pack_store_waiting_ref_files` (no file or folder until the sync, a kill before it loses the refs and their objects, the sync writes them after the objects, a durable move or batch writes the waiting ones with it and may move one that waits, close writes them, the limit writes them without a sync, and a limit of 0 writes at once); `pack_store_set_refs_later` and `pack_store_later_log` end with the new behavior of ref files.
+  3. `examples/e670_steps.rs`: each phase that writes is also timed with a sync of the store after it: the first run, the sweep (a run's mean with its share of one sync after the sweep) and the first run on a store in use. The `VS` lines add those three ratios after `synced`, and `LOSES-SYNCED` when one is below 1. gc and the cold rerun now find nothing waiting.
+- Method: E683's benchmark with the defaults against the memo (`E670_SKIP=chain E670_METHODS=0,1,7,8`, 6 repetitions, then the chain's last window, `E670_ONLY="last window" E670_METHODS=1,8`, 6 repetitions) on `MemStore`, `FsStore`, and `PackStore` with `db serve --packs` (later log), `--packs --no-later-log` (ref files) and `db serve --live` (ref log); each method against the memo of its kind by the median of each repetition's ratio. Then the deferred write timed apart (1,298 refs written at one sync, rod HVP n=100, per node) and `FsStore`'s mixed workload again with 10 repetitions. Linux cloud, 4 CPUs, ext4 on a virtual disk (mounted with online discard).
+- Results, per-node first runs on the pack store with ref files and on `db serve --packs`, against the memo (first run / first run and then a sync):
+
+| workload | `--packs --no-later-log` | `db serve --packs` |
+| --- | --- | --- |
+| rod gradient n=100, load sweep | 5.31 / 1.06 | 4.33 / 2.46 |
+| rod gradient n=100, phi sweep | 7.25 / 0.88 | 6.37 / 3.13 |
+| rod HVP n=100 | 6.73 / 0.23 | 4.17 / 2.80 |
+| rod gradient n=1000, load sweep | 7.37 / 0.19 | 6.53 / 3.39 |
+| rod gradient n=1000, phi sweep | 12.2 / 0.97 | 9.27 / 4.79 |
+| rod HVP n=1000 | 9.63 / 1.27 | 8.09 / 4.65 |
+| matrix stage, scale sweep | 7.98 / 2.94 | 8.10 / 4.16 |
+| matrix stage, matrix sweep | 12.0 / 3.60 | 11.4 / 4.08 |
+| mixed gradient | 6.85 / 0.40 | 3.52 / 2.52 |
+
+- Results, every store, steps with the defaults against the memo of their kind, the least and the most over the nine workloads (and, for the whole graph, the chain's last window), then the phases that write, each followed by a sync (first / sweep run / first run, store in use); `MemStore` has no cold phase:
+
+| store | per node: first / in use / exact / checked / sweep / cold | per node, synced | whole graph: first / in use / exact / checked / sweep / cold | whole graph, synced |
+| --- | --- | --- | --- | --- |
+| `MemStore` | 2.71 to 7.92 / 9.47 to 191 / 1.97 to 18.6 / 1.47 to 11.4 / 13.1 to 107 / - | 2.71 to 7.92 / 12.3 to 95.5 / 9.47 to 191 | 1.90 to 7.11 / 2.25 to 133 / 2.20 to 9.65 / 1.51 to 3.52 / 1.66 to 56.3 / - | 1.90 to 7.11 / 1.61 to 51.4 / 2.25 to 133 |
+| `FsStore` | 0.95 to 4.45 / 2.52 to 9.98 / 2.35 to 12.3 / 1.29 to 10.3 / 3.86 to 9.20 / 126 to 268 | 0.95 to 4.45 / 3.91 to 9.23 / 2.52 to 9.98 | 2.74 to 4.53 / 3.14 to 9.17 / 1.57 to 3.75 / 1.13 to 3.26 / 3.51 to 12.8 / 1.62 to 4.30 | 2.74 to 4.53 / 3.73 to 10.1 / 3.14 to 9.17 |
+| `PackStore`, `db serve --packs` | 3.52 to 11.4 / 14.2 to 173 / 2.25 to 27.9 / 1.51 to 14.7 / 12.4 to 115 / 78.3 to 170 | 2.46 to 4.79 / 8.45 to 100 / 6.54 to 75.6 | 2.94 to 17.4 / 3.84 to 91.7 / 3.07 to 10.5 / 1.43 to 3.27 / 3.35 to 110 / 1.65 to 40.7 | 1.64 to 2.94 / 2.75 to 59.3 / 2.05 to 17.9 |
+| `PackStore`, `--packs --no-later-log` | 5.31 to 12.2 / 13.6 to 132 / 2.22 to 24.7 / 1.40 to 16.6 / 15.9 to 91.8 / 63.6 to 125 | 0.19 to 3.60 / 2.27 to 7.31 / 1.05 to 3.42 | 3.17 to 53.5 / 3.90 to 75.6 / 3.20 to 10.2 / 1.32 to 3.54 / 2.73 to 111 / 1.80 to 35.4 | 1.32 to 6.97 / 2.27 to 16.1 / 1.61 to 4.21 |
+| `PackStore`, `db serve --live` | 3.30 to 10.6 / 12.1 to 227 / 1.95 to 20.9 / 1.53 to 14.1 / 13.4 to 130 / 108 to 172 | 2.23 to 5.06 / 9.61 to 104 / 7.17 to 90.3 | 2.25 to 12.7 / 3.07 to 89.0 / 2.76 to 14.1 / 1.45 to 4.14 / 1.97 to 103 / 2.27 to 34.9 | 1.13 to 2.07 / 1.94 to 50.5 / 1.90 to 16.9 |
+
+- Findings:
+  1. On a pack store with ref files, per-node first runs are 5.31 to 12.2x the memo, from 0.16 to 0.50x on the same workloads in E683: a run writes its objects and no ref file, folder or sync. Every phase of every workload on that store now beats the memo, per node and whole graph, and so does every phase on `MemStore`, `db serve --packs` and `db serve --live`.
+  2. The files cost what they cost before, at the next sync instead of in the run. Written at one sync, 1,298 step refs took 71 to 547 ms to make their folders and files, 27 to 38 ms to sync and 7 ms to rename (about 55 to 420 us a ref, against 17 us a ref in one run of a small program that made 750 of them alone, so the creates mostly wait on the disk). A first run followed at once by a sync therefore loses per node on five of nine workloads, the light ones (0.19 to 0.97x: about 40 step refs to make durable against the memo's one commit), and wins on the rest (1.06 to 3.60x). With the later log (`db serve --packs`, the default) the same synced first runs are 2.46 to 4.79x. A sweep run with its share of a sync wins on ref files too (2.27 to 7.31x per node), since a sync there writes many runs' refs in one round; without the sync before gc that this benchmark now takes, the refs waiting from the sweep made gc 1.8 to 6.4x slower than the memo's (30 to 1,087 ms).
+  3. `FsStore`'s per-node first run on the mixed workload read 0.95x in this pass (both about 160 ms; E684 changes nothing on `FsStore`), and 3.87x when run again alone with 10 repetitions (steps 40.7 ms, the memo 145 ms): a first run on disk there is the disk's, which swings 2 to 5x over minutes (E674). Every other phase on `FsStore` wins.
+  4. With `compute.steps.sync_later` off, a run's step refs on a pack store with ref files are made durable by one round of syncs a run, the pack and the files together, where E671 synced the pack first.
+- Verdict: **kept**. Step refs on a pack store with ref files wait for the next sync under `compute.steps.sync_later` (on by default); off, each run makes them durable. `PackStore::set_waiting_refs` bounds how many wait (0 writes at once).
+- Checks: kernel `cargo test --release` (`--features embed`) 839 pass, 7 ignored (one new); compute 60 pass; clippy clean in both crates.
+- Not done: a first run that must be durable at its end, per node, on light graphs, with ref files alone: each step ref is a folder and a file by that option's choice, and the later log (on with `--packs`) is the way to have both. The cost of making folders here depends on the disk (this one's creates wait on it); a Mac's or another disk's would read differently.
+- Run: from `packages/compute`: `E670_SKIP=chain E670_METHODS=0,1,7,8 cargo run --release --example e670_steps -- 6` (and `fs DIR`, `packs DIR`, `packs-files DIR`, `packs-log DIR`), then `E670_ONLY="last window" E670_METHODS=1,8 ... -- 6` on each; `cargo test --release` in both crates.
+### E615 studio (one editor for a project's pages, the fragments they are drawn from and the graphs that hold them)
+- Branch / parent: exp/615-render-editor / main 8bee982 (E566, E567, E568, E569)
+- Question: E566 to E569 made a page a render chain that agents edit through tools, and E560's view routes serve the pages, but a person could only look at the output or edit source files by hand. Can one editor in the browser, served by `ikam live` and a host, let a person work on the pages as a design tool lets them (see the page, change it where it shows, try a colour live, check it at phone width), with every change going to the fragment it came from, so the chain stays the page's source? And can the same editor open any graph and any file in the project, not only a chain's pages?
+- Found: what makes a design tool work, taken from Claude Design and its peers: the page itself is the place you edit (a live canvas, not a form); pointing at anything says what it is; a change shows at once and everywhere it applies; shared styles (colours, type, spacing) are knobs with a live preview and saved in one place; device widths; a check that catches what looks wrong (contrast); undo. Taken here: all of those. Not taken: conversation and comments in the editor (agents already edit through E569's tools), dragging and resizing elements, export.
+- Hypothesis: the chain already knows where every byte of a page came from (E567's slots and decomposed runs, the spec's `file:` sources and selects), so a click on a word can be traced to its source and an edit written there through the routes that already check roles (WebDAV, `/api/tool/render*`), and a draw redraws exactly the pages that read it. A thin page over that, with no new store format and no new write route but one for plain graphs, is enough for a design tool's core loop.
+- Change (off by default: `ikam live --studio`, a host's `studio NAME`):
+  - `src/bin/ikam/studio.rs`: `GET /studio` (the page; 404 while off) and `/api/studio/`: `project` (every page, graph, data file, note, design file and spec, and which chain draws which page), `graph?path=&spec=` (a graph's nodes, edges, kind: `chain`, `net` or `graph`, and for a chain the source file and select of each `src/` node, read from the spec that draws the same pages), `canvas?graph=&page=` or `?path=` (a page drawn with each run of words and each slot's output marked, so the page knows which fragment each word came from; the page sits in a frame whose policy turns scripts, forms and loads from other sites off), and `POST graph` (add, edit or remove one node of a graph that is not a chain; a chain is refused and pointed to `render_edit`, a net is checked to still read as a net). `POST graph` needs `X-Ikam` and in a host the write role.
+  - `artifacts::slot_spans`: where each input of a `slots` op lands in its output and where its hole is in the template.
+  - The page (`studio/studio.js`, `studio/studio.css`, built into the binary, no outside loads): a canvas of the page at 1280, 820 or 390 px, scaled to fit, with the page's own small-screen CSS; a strip of the chain's pages as live thumbnails; hover and click show a fragment's trail to its source (page, op, input, file and lines or row); double-click edits words in place, Enter saves to the source (a notes line, a CSV cell through `field`, a decomposed run through `render_edit`) and the pages that read it are drawn again and flash; Design: every custom property of the page's stylesheet (colours as swatches, fonts as typefaces, lengths as sliders), previewed in the page and the thumbnails while it moves and saved on release; a WCAG AA contrast check of every text on the page, listed with the failing pairs; Graph (any graph as a diagram, nodes edited in the inspector), Data (a CSV as a grid you type into) and Source (any file as text) views; undo and redo of saved edits (refused, with the reason, if the fragment changed since); Save version commits.
+  - A reader in a host gets every view and nothing that writes.
+- Checks: `studio::tests` (7): the page keeps its boot data inside the script; graph kinds; runs found as `markup::split` moves them; marks placed with the doctype first; off answers 404 to every call; a plain graph's nodes added, edited (edges kept), unchanged, removed, a missing node, a bad body and a missing graph refused, a write without `X-Ikam` 403; a chain's node refused with `render_edit` named. `host::studio_follows_roles_and_is_off_unless_configured`: a reader gets the page with `write: false` and the graph, its edit 403, a writer's 200, a project without the line 404 everywhere and nothing written. Host config reads `studio NAME` and refuses an unknown project. `artifacts::tests::slot_spans_place_each_input_and_its_hole`. Whole kernel suite with the branch: 809 passed, 0 failed, 7 ignored (93 groups); clippy `-D warnings` clean; privacy scan clean.
+- Result: on a fresh store of the demo project (7 files, a 23-node chain drawing 3 pages), release build, 4-core cloud container, over loopback, 7 runs each, median (min, max) in ms:
+
+  | call | ms | what it did |
+  |---|---|---|
+  | open: `project` | 1.0 (0.9, 3.9) | every page, graph, file and spec |
+  | open: `graph` | 1.4 (1.2, 1.7) | 23 nodes with sources and selects |
+  | open: `canvas` | 1.0 (0.8, 1.2) | the review page with every run and slot marked |
+  | save a line of notes, then `render` | 3.4 (2.5, 29.2) | 2 of 10 steps run, 1 page written |
+  | save one CSV cell, then `render` | 3.7 (3.4, 35.7) | 6 steps run, 2 pages written |
+  | save `--muted` in theme.css, then `render` | 3.7 (3.0, 20.9) | 3 steps run, 3 pages written |
+
+  The contrast check found 14 texts below AA with `--muted: #94a3b8` and none with `#5b6b80`. The walkthrough found five faults in the page, fixed here: the hover box stayed after the pointer left the canvas; a contrast row's swatch squeezed its text; reopening a chain went to its first page instead of the one last shown; the graph and data views lost their own header to the page tabs; page tabs could wrap.
+- Verdict: **kept as an option** (off; with it off, `/studio` and `/api/studio/` answer 404 and nothing else changes).
+- Not measured: the editor in a real browser by a person (the walkthrough below was drawn without one); the owner's judgement against Claude Design, which is the measure that counts; large chains (the demo has 23 nodes; E569's 2,009-node graph draws its diagram but was not timed here); two people editing at once (each save is a WebDAV write with `If-Match` or a render tool call, so the second of two clashing edits is refused, but the page does not yet show others' edits until it reloads).
+- Not done: comments and a conversation in the editor; moving and resizing elements by dragging; export (PDF, PNG); a colour picker of the editor's own (the browser's is used); fonts other than four system stacks.
+- Walkthrough: the real page and script were driven in jsdom against a real `ikam live --studio` on the demo project, with layout from WeasyPrint, 15 steps through the page's own events (clicks, double-clicks, typing, pointer drags), about two minutes of video. Not a screen capture: the cloud browser this run had cannot open a loopback or private address, and no browser was started from a shell. The times in its toasts include the drawing rig's own load, so they run higher than the table above.
+- Run: `cargo test --release --bin ikam studio`; the demo project and how to open it: `experiments/studio/README.md`; timings: start the demo as its README says, then `python3 -I experiments/studio/time_studio.py 8790 7` (times `/api/studio/project`, `graph` and `canvas`, and a WebDAV write followed by `render` for one line of notes, one CSV cell and one theme colour, each put back after).
+
+### E616 graph-view (a graph of any size sent to the editor in groups, and edited in batches that are checked and undone)
+- Branch / parent: exp/616-graph-editor / main 83e32ec (E615)
+- Question: E615's graph view sends a whole graph and draws it at once: 1,406 ms and 32 MB at 200,000 nodes, and a picture nobody can read past a few hundred boxes. Can the server send any graph as a view a person can work in, and take edits of every kind through one checked call, fast enough that an edit and its redraw feel immediate at 200,000 nodes?
+- Found: a survey of node editors (Houdini, Blender, Unreal, TouchDesigner, ComfyUI, Node-RED, Grasshopper), canvas tools (tldraw, Figma, Excalidraw, React Flow, yEd), knowledge-graph tools (Neo4j Bloom, Kumu, Gephi, Obsidian, Tana) and studies of layout and editing. The tools that stay usable on big graphs never draw them whole: they start from a search or an overview and open what is asked for (van Ham and Perer's degree of interest, Bloom's expand, Kumu's focus). About 200 nodes is where detailed tasks stop working (Yoghourdjian et al. 2018), and crossings are what hurts reading most (Purchase 1997). Ten mechanisms and where each stands are in `docs/plans/2026-12-04-graph-editor.md`.
+- Hypothesis: a graph's labels already form a tree (`vol003/para0412`), so grouping by label prefix, capping each group at a fan-out and the whole view at a number of boxes gives an overview that opens on request, and a cached index of the graph makes each view cheap.
+- Change (off by default: the studio's graph routes, under `ikam live --studio` or a host's `studio NAME`; with it off they answer 404):
+  - `src/bin/ikam/graphed.rs`: `GET /api/studio/view?path=&open=&shut=` (groups by the kind's `split`, each cut into at most `fan` boxes as ranges of labels, at most `items` boxes and `edges` edges, edges between groups summed with a count), `node` (one fragment with its lens, edges and up to `readers` readers), `find` (labels and text), `changes?since=` (what changed since a version), `POST batch` (`set`, `remove`, `rename`, `connect`, `disconnect`, `put`, `delete`; `create: true` makes the graph; answers the operations that undo it).
+  - A batch with the version the editor last saw is refused with 409 only if a node it touches was changed since; edits elsewhere go through. A node still read is removed only with `detach`, which drops the edges that read it. The graph's kind check runs before the commit (E619).
+  - The index (labels in order, readers, groups) is held per graph path, the last few kept.
+- Checks: `graphed::tests` (9 and an ignored bench): a wide graph sent as groups and ranges; a small graph shown open until a group is shut; one node in full and finding labels; a batch edits at once, answers its undo and patches the index; a batch against an old version refused only where it clashes; a node still read removed only with its edges; ordered inputs and kinds from the project spec; a net drawn by its arcs; a net must still read and a chain needs the render tools.
+- Result: release build, 4-core cloud container, through the server's own handler (no network), one run; a graph of N nodes in folders of 1,000, each reading the two before it:
+
+  | call | 2,000 nodes | 20,000 | 200,000 |
+  |---|---|---|---|
+  | view, first (index built) | 5.0 ms | 30 ms | 372 ms |
+  | view, index held | 0.27 ms | 1.9 ms | 36 ms |
+  | view with one folder open | 0.75 ms | 2.0 ms | 35 ms |
+  | one fragment (`node`) | 0.04 ms | 0.04 ms | 0.05 ms |
+  | `find` | 0.16 ms | 0.95 ms | 14 ms |
+  | batch of two edits, committed | 5.4 ms | 8.5 ms | 6.0 ms |
+  | view after the batch (index patched, E617) | 0.54 ms | 2.2 ms | 44 ms |
+  | `changes` since the version before the batch | 0.39 ms | 0.43 ms | 0.52 ms |
+  | answer size, view | 511 B | 3.2 KB | 8.7 KB |
+  | E615's whole graph, for comparison | 10.5 ms, 317 KB | 127 ms, 3.2 MB | 1,339 ms, 32 MB |
+
+  In the editor over loopback, on the demo's 20,000-node corpus, a view answered in about 8 to 17 ms and a fragment in 1 to 5 ms; making the corpus took two batches of 10,000 operations, each about 4 s.
+- Verdict: **kept as an option** (off with the studio).
+- Costs and limits: the first view of a graph reads all its nodes (372 ms at 200,000); later views use the held index. Groups come from labels, so a graph whose labels carry no structure (hashes) shows as ranges of labels in order, not by meaning. Held indexes are in memory, per server process.
+- Not done: groups by meaning (clusters, communities, degree of interest) where labels carry none; a renderer other than SVG (not needed while a view holds at most `items` boxes).
+- Run: `cargo test --release --bin ikam graphed`; timings: `cargo test --release --bin ikam bench_editor -- --ignored --nocapture`; the demo: `experiments/graph-editor/README.md`.
+
+### E617 graph-index-patch (the editor's index patched from a pruned diff after an edit, not rebuilt)
+- Branch / parent: exp/616-graph-editor / E616
+- Question: after an edit the graph has a new root, so E616's held index no longer fits it. Rebuilding it reads every node again (339 ms at 200,000 nodes on the E616 bench). Can the index be patched from what changed instead?
+- Change: when the held index's root differs from the graph's, `graph_diff_counted(old, new, prune)` (E249's walk, which skips the chunks two versions share unread) gives the nodes added, removed and changed, and `Index::patch` updates labels, readers and groups from them. The same diff answers `changes?since=`.
+- Result: on the E616 bench at 200,000 nodes, the first view after a batch of two edits: 44 ms patched (339 ms rebuilt, measured on the same bench before the patch was added); `changes` since the version before the batch, 0.52 ms. Smaller graphs in the E616 table.
+- Checks: `a_batch_edits_at_once_answers_its_undo_and_patches_the_index` (the patched index answers as a new one would).
+- Verdict: **kept** (part of the E616 option).
+- Run: as E616.
+
+### E618 graph-editor (the editor in the browser: groups opened on request, edits by gesture, every command in one list)
+- Branch / parent: exp/616-graph-editor / E616, E617, E619
+- Question: with views and batches on the server, can the editor itself make the common edits one gesture each, keep the picture stable across edits, and stay calm on a dense graph, for every kind of graph the store keeps (pages, data, nets, flows, knowledge links, a large corpus)?
+- Change (`src/bin/ikam/studio/graph.js`, `graph.css`, built into the binary, no outside loads; opened from the studio for any `.graph`):
+  - Layout: boxes in columns by depth, at most `rows` to a column, wrapping into bands of `wrap` columns (fewer where the board is too narrow to show that many at the `readable` zoom) so a long chain reads in lines; groups as stacks with a count; positions kept across edits, a box moved by hand stays where it was put; a graph of at most `open_below` nodes opens fully by itself and any group closes again from a chip.
+  - Reading: a side panel with the fragment in its lens (grid for a table with cells edited in place, markup, code, spec, JSON, net, text, the first bytes of binary), its edges, its readers, and the groups it is in; find (/); a minimap only when the graph is bigger than the screen; on a graph of more than 300 drawn edges the edges fade and only those of the chosen box, and its lineage (walked through nodes, not groups; only one step of it where it reaches more than 40 boxes), are drawn strongly.
+  - Editing: add (N, double-click, or let go of a wire on the canvas: pick a name and it is wired), connect by dragging from a box's port, put a node on a wire, remove (Shift: and the edges that read it), remove and reconnect its readers, rename (F2), copy and paste, reorder inputs, undo and redo of every batch, every command searchable in one list (Tab, Ctrl+K). For a net, a wire drawn between a place and a transition adds an arc (or one more of its weight), and removing an arrow takes the arc away.
+- Checks: driven in jsdom against a real `ikam live --studio` on the demo (`build_demo.py`), with layout from WeasyPrint, through the page's own events: 46 checks, all passing. They cover a small graph shown open and a group closed and opened again; each lens (a table as a grid, a page in a frame, a spec, a picture); bad JSON refused and good JSON saved; text saved, undone and redone; a link drawn, an added node, a rename and a removal, with the changes since opening marked; find; a net drawn by its 8 arcs, a wire that adds an output arc, a wire between two places refused, an arc taken away, and a transition naming a missing place refused by the net check; a `flow` with its inputs reordered; the 20,000-node corpus shown as 20 volumes, one opened, a paragraph found by its label, lighting only its own 3 edges of 890 drawn, with the board still filled to its edges. Stills of each kind of graph found eleven faults, fixed here: a hidden message still shown, box text running over, a minimap with nothing to show, a long chain 50 columns wide, a dense graph lit all over, a net drawn by its storage order, a net fitted to the board at a zoom too small to read, the same lens named on every box of a net (a box names its lens only where the boxes' lenses differ), a long lens name written over the box's name, a paragraph's lineage walked through groups so that it lit most of the corpus (the walk now stops at a group, and only the edges it walked are lit), and going to a node leaving half the board empty (centring now stops where the graph's edge meets the board's).
+- Verdict: **kept as an option** (off with the studio).
+- Not measured: a person using it; timed editing tasks scored by the keystroke-level model (insert, rewire, group, find).
+- Not done: collapsing a selection into a subgraph; editing inside a nested graph (read only now); bundled edges for dense graphs; the image lens showing the picture.
+- Run: the demo as `experiments/graph-editor/README.md` says.
+
+### E619 studio-spec (kinds of graph and lenses for fragments as YAML, with a project's own over the defaults)
+- Branch / parent: exp/616-graph-editor / E615
+- Question: E615 knew three kinds of graph (`chain`, `net`, `graph`) in code. The owner wants behaviour as config options, not code, and the editor to work for every type of artifact and fragment. Can a kind of graph (how it is recognised, grouped, ordered, checked, written and drawn) and a lens (how a fragment is shown and edited) be declared in YAML, with a project adding its own without a build?
+- Change: `src/bin/ikam/studiospec.rs` reads `studio/studio.yaml` (built into the binary, a Build spec with `studio.*` keys) and then the project's `studio.yaml` at the root of its tree, or the file `--studio-spec` names, over it: a key it sets replaces the default's, a kind or lens it names is added, `off: true` drops one.
+  - `kind.NAME`: `rank`, `head`, `roles`, `every`, `split`, `check` (`draw`, `net`, `net_graph`, `none`), `write` (`render`, `graph`), `order` (the edge label of the input at position i, as `in/{i:03}`), `links` (`stored`, or `net` / `net_graph`: arrows from the net's arcs, with weights, instead of the edges that only keep its order).
+  - `lens.NAME`: `ext`, `role`, `kind`, `sniff`, `binary`, `view`, `edit`, `language`; the lowest rank whose conditions all hold wins.
+  - `view`: `fan`, `items`, `edges`, `summaries`, `head`, `readers`, `open_below`, `rows`, `wrap`, `readable` (the smallest zoom, in percent, at which a box's text still reads).
+  - Defaults: kinds `chain`, `net`, `net_graph`, `semantic_links`, `graph`; 16 lenses. The demo's project spec adds a `flow` kind and a lens for its steps.
+- Checks: `studiospec::tests` (3): the defaults read and tell the kinds apart; a project spec adds, changes and drops kinds and lenses; lenses follow extension, role and content. An unknown key, a bad value or `links` without two roles is refused with its name.
+- Verdict: **kept as an option** (read only when the studio is on).
+- Not done: the kinds and checks the plan names for embedders, logs, op graphs, claims and specs; a spec kind of its own (`kind: Studio`) instead of a Build spec's keys.
+- Run: `cargo test --release --bin ikam studiospec`.
+
+### E620 graph-parts (a kind describes a part of a graph, so one graph holds many types)
+- Branch / parent: exp/616-graph-editor / E619
+- Question: the owner: "What do you mean “graph kinds”?", "Graphs are mixed-type, though". In E616 to E619 a kind described a whole graph, so a graph holding a net, a chain and plain data had to be read as plain. Can a kind describe a part of a graph instead, with each part checked and written as its own kind says?
+- Change: a part is a label folder whose labels fit a kind (`roles`, `head`, `every` as before, read under the folder), kinds tried by `rank`, a folder taken whole and parts never nested; nodes in no part read as the fallback kind (the first with neither `head` nor `every`). The view, the node panel and the palette follow each node's part (its roles, input order and where its arrows come from). A batch runs the check of every part it changes: a net part must still read as a net, a chain part is drawn again, and a chain part that reads a node outside it (as `src/^LABEL`) is drawn again when that node changes; all parts are written in one commit, and two parts writing one path are refused. A graph that is one part behaves as before. The net fragment reader takes a part's nodes without a graph of their own.
+- Checks: `studiospec::tests::one_graph_holds_parts_of_many_kinds`; `graphed::tests::one_graph_holds_a_net_a_chain_and_plain_data` (a chain made inside a graph that holds a net and a table draws `out/total.txt`; a part's misfit and a net that would not read are refused, nothing changed).
+- Verdict: **kept as an option** (with the studio, off by default).
+- Not done: nested parts; marking a part by an explicit pin instead of its folder (an owner's choice in `docs/plans/2026-12-04-graph-editor.md`).
+- Run: `cargo test --release --bin ikam -- graphed studiospec`.
+
+### E621 semantic-links (every node and edge carries a meaning, named or not)
+- Branch / parent: exp/616-graph-editor / E620
+- Question: the owner: "everything should have some type of semantic link, even if it’s not explicitly called that in the graph". Can every node and edge of a mixed graph read as a semantic link, from YAML, without changing what is stored?
+- Change: every node is `part_of` its part; each kind names the relation its edge labels stand for (`relations`, e.g. a chain's `in=reads`, a net's `next=then`), how a net's arcs read (`arcs: [in=consumes, out=produced_by]`), which labels it owns (`own`), and what each fragment is (`types`, e.g. `place`, `operation`). An edge whose label its part does not own is a free link that keeps its own name. `studio.semantics` sorts relations into `bind` (`reads`, `consumes`, `produced_by`: the target is an input when the graph is computed) and `watch` (`evidence`, `depends`, `stated_in`, `describes`: the source goes stale when the target changes). The view's links and a node's edges carry `rel`, `flow` (`bind`, `watch`, `none`) and `own`; a node carries `type` and `semantics`. The editor shows them in a "Means" section and on each edge and reader.
+- Checks: `graphed::tests::one_graph_holds_a_net_a_chain_and_plain_data` (a net's arcs read as `consumes` and `produced_by`, a chain's input as `reads`, a free `evidence` link as `watch`; a place's `part_of`).
+- Verdict: **kept as an option**.
+- Not done: relations for the kinds the plan has not built (embedders, logs, op graphs).
+- Run: `cargo test --release --bin ikam graphed`.
+
+### E622 decompositions (many ways to break a mixed graph down, scored side by side and swapped in YAML)
+- Branch / parent: exp/616-graph-editor / E621
+- Question: the owner: "Semantics is essentially the compression mechanism. Most compression algorithms seem to have one fixed way of breaking things down, but we should have the option to do many and ad-hoc including re-evaluating or inventing new ones". Can a graph be broken down many ways at once, each scored, with a new way added in YAML?
+- Change: `src/bin/ikam/decompose.rs`. A decomposition is a list of rules (`studio.decompose.NAME.by`), each cutting the groups the ones before made: `whole`, `node`, `part`, `type`, `ext`, `folder[:N]`, `component[:REL|REL]` (nodes joined by those relations), `store` (as the store keeps a graph today: fragments one by one, node lists in chunks); `max` cuts a group over that many bytes, `cut: ir` splits fragments into line templates and cells first, `level` is zstd's. Each is scored on packed bytes, bytes repacked when one node changes (on average) and bytes unpacked to read one part. `choose.pick` names the one in use, or `auto` takes the best on `weights`. Every decomposition is unpacked and compared node by node (label, bytes, fragment) before it is reported. `GET /api/studio/decompose?path=G` answers the scores; the editor's "Compare ways to pack this graph" shows them. Ten defaults.
+- Results (made-up mixed graph of 18,000 nodes, 996 KB as they are; release, 4-core cloud container): `store` 1,431 KB in 17,241 groups, 4.0 KB repacked an edit, 11.8 KB to read a part; `parts` (each part alone, the single-type baseline) 108 KB, 26.0 KB, 0.5 KB; `types` 70 KB, 26.2 KB, 6.3 KB; `types_ir` 68 KB, 24.6 KB, 7.1 KB; `types_64k` 192 KB, 11.3 KB, 6.9 KB; `parts_types` 131 KB, 26.0 KB, 0.6 KB; `linked` 505 KB, 0.3 KB, 5.6 KB; `whole` 65 KB on all three. No one decomposition is best on all three scores.
+- Checks: `decompose::tests` (2): rules cut groups and every pack round-trips; scores are weighed and a pick is swapped by name. `flow::tests::bench_mixed` asserts the round trip of every decomposition but `store`.
+- Verdict: **kept as an option** (scores only: the store still keeps graphs as `store`).
+- Not done: storing a graph by the chosen decomposition (an owner's choice); scoring on real stores; decompositions invented from the scores.
+- Run: `cargo test --release --bin ikam decompose`; `cargo test --release --bin ikam bench_mixed -- --ignored --nocapture`.
+
+### E623 flow (a mixed graph run as one computation: steps, values along links, effects as data)
+- Branch / parent: exp/616-graph-editor / E622
+- Question: the owner: "A mixed-type graph should be able to be packed efficiently and made into an efficient computational graph in the monadic sense". Can a graph of many types lower to one computation whose steps compose, whose values flow along its semantic links, whose effects are returned as values, and which after an edit runs only what changed?
+- Change: `src/bin/ikam/flow.rs`. Each part is a step: a chain part is drawn, a net part fires its pure, uncoloured transitions (the first enabled by name, up to `fires`) until none is enabled, anything else is a value; nodes in no part are a value step by first folder. A `bind` link to another step's node makes that step an input and its value flows along it: a chain reading a net's place reads its tokens as a `token,count` table. The write check of E620 reads a net's place the same way, so a chain that reads one is checked on what it will read. Steps run in dependency order; steps on a cycle fail; a failure skips only its dependents. Effects are data: `fired`, `waits` (an enabled `cmd`, `agent` or `human` transition, said again on every run while it waits), `drew`, `stale` (a `watch` link whose target's value changed), `failed`, `skipped`. A step is kept when none of its nodes is in the pruned diff since the last run and its inputs hash the same; a chain is redrawn from its last drawing. `studio.flow` (`on` false, `fires` 10000, `memo` true). `GET /api/studio/flow?path=G` answers the plan, and with `on` the run (steps, counts, what chains' outputs and nets' places came to, effects). The editor's "Run the graph as one computation" shows it.
+- Results (the same 18,000-node graph, three runs): lowered in 12 to 18 ms to 203 steps and 15,000 watches; first run 0.51 to 0.64 s. After one edit to one table: every part run again on its own (the single-type baseline) 25.7, 33.4, 32.5 ms, nothing marked stale; the flow 5.9, 8.6, 8.0 ms, 2 steps ran, 201 kept, 55 claims and notes marked stale. About 4 times faster, and only the flow says what went stale.
+- Checks: `flow::tests` (3): a mixed graph lowers to steps that bind and watch (order, binds, watches); values flow along binds and only what changed runs again (a chain sums a table and a net's place after it fires; nothing changed keeps every step; a table edit runs the data and the chain, the net is kept, both claims go stale; a bad table fails the chain and skips the note); a net that never settles fails and the spec reads. `graphed::tests::one_graph_holds_a_net_a_chain_and_plain_data` (a chain reading a net's place is written and draws the place's token count). The demo's `mixed/q3.graph` in the editor (56 browser checks).
+- Verdict: **kept as an option** (off by default; the demo's project spec turns it on).
+- Not done: running a waiting `cmd` or `agent` transition (an effect for the owner to approve); other schedulers; colours in place tables.
+- Run: `cargo test --release --bin ikam flow`; `cargo test --release --bin ikam bench_mixed -- --ignored --nocapture`.
+### E740 graph-layouts (how much would other graph layouts save on ikam's own graphs, and where do the bytes go?)
+
+- Branch / parent: claude/project-thread-sz4yyd / main 8bee982
+- Question: ikam stores every graph as one prolly tree of sorted, content-chunked nodes (E011, E045), with no reverse index, and versions share whole chunks. The survey in `docs/research/graph-structures.md` names the other layouts worth having: dictionary-coded CSR, gap coding, reordering, k²-trees, a reverse index, delta layers. On ikam's own graphs, how big is each, how fast does it answer a node's out- and in-edges, and how do versions cost under each scheme? And of a compact graph's bytes, how many are labels and how many adjacency?
+- Change: none to the kernel. A probe, `examples/e740_graph_layouts.rs`, builds two graphs at 40 commits spread evenly over main's first-parent history and stores each version in every layout:
+  - `links`: the bench's repo-graph pattern (`imports`, markdown `links`, Rust `uses`) over `packages` and `docs`, the same matcher as `bench.rs`. Path labels; edited between versions.
+  - `objects`: `packages` at each commit ingested into one store (`put_content`, so containers unpack to derivations) and committed; every object in the store is a node (labels are ids), every link an edge (labels are entry names, `tree`, `parent`, argument names). Append-only.
+  - Layouts: an edge list (zstd 19); prolly (`put_graph`, unique chunks as encoded, and each chunk alone with zstd 3); CSR over a node dictionary (front-coded labels, or 32 raw bytes for 64-hex ids) with 4-byte targets; CSR with gap-coded varint targets, in label, BFS, in-degree and random node orders; that plus a reverse (CSC) copy; a k²-tree (k = 2, rank per word) plus the dictionary and an edge-label stream. Each part is compressed with zstd 3.
+  - Versions: a snapshot each; prolly with chunks shared across versions; delta layers (added and removed nodes and edges as lines, zstd 19) with no rollup and with a full layer every 8; and one zstd 19 long-window frame of every version as a lower bound.
+  - Every layout and every version is decoded back and checked equal. Queries: 10,000 random nodes' out-edges and 1,000 nodes' in-edges, the fastest of at least 3 runs and 200 ms, in memory.
+- Result (a 4-core cloud Xeon; two runs gave the same bytes):
+
+  | latest version | links (489 nodes, 802 edges, 3 edge labels) | objects (6,686 nodes, 44,265 edges, 25,690 edge labels) |
+  |---|---|---|
+  | prolly, chunks as encoded (today) | 15,621 B, 5 chunks | 1,420,934 B, 195 chunks |
+  | prolly, each chunk zstd 3 | 8,251 | 844,028 |
+  | edge list, zstd 19 | 4,574 | 479,066 |
+  | CSR, 4-byte targets | 4,906 | 467,637 |
+  | CSR, gap coded: label, BFS, in-degree, random order | 4,595; 4,752; 4,722; 6,095 | 461,446; 446,730; 452,142; 461,284 |
+  | gap-coded CSR + reverse, label order | 5,443 (+18%) | 567,963 (+23%) |
+  | k²-tree + labels: label, BFS order | 4,359; 4,537 | 477,292; 447,351 |
+  | of gap-coded CSR (label order): node labels, edge-label names, edge-label ids, adjacency | 77%, 1%, 2%, 20% | 46%, 31%, 16%, 7% |
+  | out-edges of a node, µs: prolly from the store, prolly cached, CSR, k²-tree | 27.5, 0.35, 0.045, 0.32 | 67.8, 0.82, 0.06, 1.26 (BFS order) |
+  | in-edges of a node, µs: prolly scan, CSR scan, CSC, k²-tree | 0.88, 0.81, 0.026, 0.26 | 79, 16.6, 0.041, 1.27 |
+
+  | 40 versions | links bytes | read the latest | objects bytes | read the latest |
+  |---|---|---|---|---|
+  | a snapshot each (gap-coded CSR) | 187,691 | | 9,187,219 | |
+  | prolly, chunks shared (today), as encoded; each chunk zstd 3 | 292,734; 158,299 | 0.33 ms | 17,800,898; 10,867,179 | 29 ms |
+  | new chunks a version, mean (chunks in the latest graph) | 3 (5) | | 68 (195) | |
+  | delta layers, no rollup | 32,508 | 2.6 ms | 1,012,252 | 27 ms |
+  | delta layers, a full layer every 8 | 56,636 | 0.67 ms | 2,287,268 | 26 ms |
+  | one zstd 19 long-window frame (no random access) | 12,340 | | 521,506 | |
+
+  The `objects` store held 40 commits, 526 trees, 1,310 derivations and 3,614 content objects; the other nodes are link targets stored inside them.
+- What it shows:
+  - Labels are the bytes: 77% on `links`, 93% on `objects`. Adjacency is 7 to 20%, so gap coding, reordering and k²-trees move totals by 3 to 5%.
+  - Today's layout is 3.1 to 3.4x gap-coded CSR for one version, 1.8x once each chunk is compressed: labels as text in every chunk, 8-byte target keys on every edge, ids as 64 hex characters.
+  - Delta layers are 9.0x (links) and 17.6x (objects) smaller than shared prolly chunks as encoded, and 4.9x and 10.7x smaller than compressed chunks. On the append-only, hash-labelled `objects` graph, new nodes land in about a third of all chunks each version, and shared prolly ends up larger than a snapshot of every version.
+  - A reverse copy costs 18 to 23% and answers in-edges 30x (links) to 400x (objects) faster than a scan.
+  - A decoded CSR answers out-edges 8 to 14x faster than ikam's cached chunks.
+  - BFS order shortens adjacency 22 to 34% but breaks front coding of path labels (dictionary +10% on `links`); on id labels it saves 3%. A random order costs 33% on `links`.
+- Limits: small graphs (at most 6,686 nodes); in memory; the prolly sizes are chunks one by one, without repack's groups or dictionaries; the delta layers are text lines, untuned, and read through string sets.
+- Verdict: **measurement**. No kernel change. Supports G2 (delta layers) and G4 (dictionary-coded ids) in `docs/research/graph-storage.md`; proposes G5 to G8 and E741 to E748 in `docs/research/graph-structures.md`.
+- Run: from `packages/kernel`, `cargo run --release --example e740_graph_layouts -- 40 8bee982` (versions, then the commit whose history is sampled; default HEAD). A full git history is needed: `git fetch --unshallow`. JSON lines on stdout, counts on stderr. The shared graph code is in `examples/graph_corpus/mod.rs` (E749 uses it too); after moving it there the run gave the same bytes.
+
+### E749 graph-fragments (what does storing each node and edge on its own cost, and which projections over those fragments do a chunk's jobs?)
+
+- Branch / parent: claude/project-thread-sz4yyd / main 8bee982
+- Question: a graph chunk today is one stored record holding many nodes in label order. It does several jobs at once: one record and one compression frame for many items, membership (a version's root lists its chunks), lookup by label, and sharing between versions. Suppose instead each node and each edge is its own fragment, and every chunk-like job is a projection from the fragments: an index, and the groups it makes. What does storing fragments on their own cost, and which index groups best for each job?
+- Change: none to the kernel. A probe, `examples/e749_graph_items.rs`, on E740's two graphs and 40 versions (the shared graph code is now `examples/graph_corpus/mod.rs`).
+  - Fragments: a node is `N` + its label (`H` + 32 raw bytes for a 64-hex id); an edge is `E` + its source's id + its target's id + its label. A fragment's id is its content id, so a node's id is computed from its label.
+  - Stores, each a fresh PackStore with one commit per version, then repack and compaction: `chunks` (today's `put_graph`); `layers` (E740's change layers as content, a full layer every 8); `items/flat` (each fragment its own content, a version one tree naming every fragment it holds); `items/fanout` (that tree split 256 ways by id); `items/delta` (membership as the fragments added and removed, the whole list every 8).
+  - Projections built from the fragments: adjacency both ways (rebuilt, updated per version, stored); index groupings, each group one zstd 3 frame as a chunk is: `whole`, `hash` (buckets of fragment ids), `label` (label order cut into groups of about 256, like today's chunks), `time` (the version a fragment first appeared in), `directory` (links: the file's directory; objects: the first two parts of the tree path); a Bloom filter per group; a coarser level (links: directories; objects: first version) and a finer one (path segments; edge-label name segments).
+  - Every store's latest version is read back and checked, and every incremental update is checked equal to a rebuild.
+- Result (a 4-core cloud Xeon):
+
+  | 40 versions, on disk after repack | links bytes | records | read the latest | repack | objects bytes | records | read the latest | repack |
+  |---|---|---|---|---|---|---|---|---|
+  | chunks (today) | 60,175 | 231 | 0.7 ms | 0.7 s | 2,776,971 | 8,175 | 112 ms | 46 s |
+  | layers | 36,985 | 123 | 1.0 ms | 0.7 s | 743,521 | 155 | 35 ms | 37 s |
+  | fragments, one tree a version | 529,345 | 3,055 | 23 ms | 8.6 s | 11,618,925 | 51,134 | 1.7 s | 247 s |
+  | fragments, 256 subtrees | 783,747 | 4,727 | 39 ms | 10.4 s | 16,679,594 | 78,351 | 0.9 s | 336 s |
+  | fragments, membership as deltas | 506,202 | 3,013 | 22 ms | 8.6 s | 8,841,598 | 51,089 | 1.5 s | 154 s |
+
+  | adjacency projection, latest version | links (802 edges) | objects (44,265 edges) |
+  |---|---|---|
+  | rebuild in memory; update per version (mean edges changed) | 0.11 ms; 0.008 ms (46) | 2.7 ms; 0.20 ms (1,103) |
+  | rebuild from fragment records; from layers | 24 ms; 1.7 ms | 1,612 ms; 74 ms |
+  | stored copy, out-edges; both ways (zstd 3) | 4,674; 5,608 B | 449,962; 530,873 B |
+  | out-edges, µs: chunks from the store; projection; projection then fetch each edge fragment | 64; 0.13; 50 | 972; 0.27; 195 |
+  | in-edges, µs: chunk scan; projection | 0.86; 0.12 | 69; 0.28 |
+
+  Index groupings. "All versions" is every distinct group once, each compressed alone, before ikam's pack compression (which brought label-order chunks to 2.78 MB on `objects`, against 14.2 MB here):
+
+  | index | links: groups | latest | all versions | new groups a version | transfer a version | out-edges | objects: groups | latest | all versions | new groups a version | transfer a version | out-edges |
+  |---|---|---|---|---|---|---|---|---|---|---|---|---|
+  | whole | 1 | 7,685 | 236,354 | 0.8 | 5,752 | 31 µs | 1 | 808,043 | 14,127,128 | 1 | 360,658 | 973 µs |
+  | hash | 5 | 12,360 | 358,732 | 3.9 | 8,699 | 28 µs | 199 | 3,153,919 | 54,460,947 | 185 | 1,392,394 | 221 µs |
+  | label (today) | 6 | 8,186 | 127,082 | 2.6 | 2,927 | 16 µs | 190 | 1,254,739 | 14,234,870 | 67 | 362,227 | 15 µs |
+  | time | 33 | 10,938 | 39,668 | 1 | 708 | 11 µs | 40 | 1,021,913 | 1,021,913 | 1 | 24,627 | 42 µs |
+  | directory | 73 | 11,949 | 76,827 | 4.1 | 1,506 | 10 µs | 78 (largest 39,197) | 718,091 | 10,572,703 | 9.2 | 269,357 | 474 µs |
+
+  Out-edges through a group decompress it each time (no cache). Reading the latest version in bulk into the projection took 0.9 to 2.1 ms (links) and 52 to 72 ms (objects) under every index. A Bloom filter per group (10 bits a key) costs 1.6 to 1.9 KB (links) and 64 KB (objects) and adds 0.2 to 80 µs a lookup over an exact index, from false hits.
+
+  | levels | links | objects |
+  |---|---|---|
+  | coarser: groups, edges between them; summary + reverse | 73 directories, 77; 1,068 + 732 B | 40 first versions, 784; 6,811 + 32,706 B |
+  | what depends on a group: summary; scan | 0.001; 0.86 µs | 0.001; 56 µs |
+  | in-edges pruned by group; full scan (share scanned) | 0.38; 0.76 µs (40%) | 12.6; 17.2 µs (67%) |
+  | finer: strings into segments; plain labels; segment coded; inverted index | 489 into 560; 3,559; 4,681; 1,172 B | 25,690 into 30,029; 106,332; 175,107; 108,574 B |
+  | strings holding a segment: index; scan | 0.001; 60 µs | 0.001; 2,648 µs |
+
+- What it shows:
+  - A chunk holds many nodes because a record costs about 84 bytes on its own (40 bytes of framing and a 44-byte sealed index entry), and a version names each record with a 32-byte id, against about 64 bytes of content per fragment. One fragment a record makes the store 4.2x (objects) to 8.8x (links) bigger than chunks and 14 to 16x bigger than layers; repack is 5 to 13x slower and reading the latest version 15 to 33x slower. Splitting membership 256 ways makes it worse; membership as deltas saves 4 to 24%.
+  - Identity and storage separate cleanly. A fragment keeps its own id, computed from its content, while a record holds many fragments. Layers already do this: fragments grouped by the version they changed in, ids computed on read. They are the smallest store here, and the projection rebuilds from them 14 to 22x faster than from one record per fragment.
+  - The grouping index decides which job a chunk does well. Grouping by time shares best: 3.2x (links) and 14x (objects) fewer bytes over 40 versions than label order, and 4 to 15x less to transfer a version, because old groups never change. Directory gives the fastest out-edges on `links` and the smallest latest version on `objects`, but there one directory holds 77% of the fragments, so it needs a size cap. Label order (today) is the fastest lookup on `objects`. Hash buckets lose everywhere: every version touches nearly every bucket. One whole-graph group is the smallest single version on `links` and the worst for versions.
+  - The adjacency projection is cheap to keep: an update per version costs 0.008 to 0.2 ms and matches a rebuild. It answers out-edges 500x (links) to 3,600x (objects) faster than chunks read from the store; fetching each edge fragment after the lookup costs 50 to 195 µs, so the projection should hold what queries need.
+  - A coarser level pays for dependency questions (a 1 to 7 KB summary answers "what depends on this group" without a scan) and prunes in-edge scans by 27 to 50%. A finer level pays for queries, not bytes: segment coding is 32 to 65% bigger than plain labels, while a segment query becomes a lookup.
+- Limits: small graphs, one machine. Groups are compressed one by one, without ikam's frames and dictionaries across them, so the "all versions" bytes are upper bounds. Time grouping follows the order fragments were written, which suits append-mostly graphs. The directory grouping of `objects` has no size cap. Lookups through groups have no cache.
+- Verdict: **measurement**. No kernel change. Proposes G9 and G10 and E751 and E752 in `docs/research/graph-structures.md`.
+- Run: from `packages/kernel`, `TMPDIR=/path/to/scratch cargo run --release --example e749_graph_items -- 40 8bee982 [GRAPH] [PART]` (GRAPH `links`, `objects` or `all`; PART `stores`, `index` or `all`). A full git history is needed. The stores on `objects` take about 15 minutes.
+
+### E750 graph-generators (do abstract fragments that generate graph structure beat plain coding on ikam's graphs?)
+
+- Branch / parent: claude/project-thread-sz4yyd / main 8bee982
+- Question: a fragment can be abstract: a rule, model or transform that generates concrete fragments, so repeated or self-similar structure is stored once. A survey (in `docs/research/graph-structures.md`, "Abstract fragments") found which generator families fit an exact, versioned, content-addressed store: grammars (Re-Pair, straight-line programs, graph grammars), model plus residual (MDL summaries with corrections, templates), and edits of a similar fragment. Fractal (IFS) and stochastic generators reproduce statistics, not data. On ikam's own graphs, which ones beat plain coding, within one version and across 40?
+- Change: none to the kernel. A probe, `examples/e750_graph_generators.rs`, on E740's two graphs. The adjacency is each node's out-edges as (target, label), sorted by label then target; labels are coded the same way under every scheme and reported apart.
+  - `plain`: gap-coded varints, zstd 3 (and 19).
+  - `grammar`: approximate Re-Pair (up to 1,000 pairs replaced a round; rules used once inlined after). A rule is an abstract fragment that expands to a run of edges; the residual is each node's rule sequence.
+  - `template`: each node's label sequence as a shared template (the model); its targets as the residual.
+  - `delta`: a node as an edit (positions dropped, edges added) of an earlier node, the base found by tree path (`objects`) or by a MinHash sketch of its edges (16 hashes in 4 bands); kept only where smaller.
+  - Across versions: every version's adjacency in one grammar, so rules are shared between versions, against each version coded alone and one zstd 19 long-window frame.
+  - Every coding is decoded back and checked.
+- Result:
+
+  | latest version, adjacency bytes (zstd 3) | links (489 nodes, 802 edges) | objects (6,686 nodes, 44,265 edges) |
+  |---|---|---|
+  | labels, the same under every scheme (not counted below) | 3,574 | 340,124 |
+  | plain; zstd 19 | 992; 945 | 145,146; 136,064 |
+  | grammar (rules, edges a rule) | 1,050 (52, 2.9) | 166,027 (2,436, 4.6) |
+  | template (templates, nodes sharing one) | 973 (34, 97%) | 124,384 (1,132, 84%) |
+  | edit of an earlier node, base by tree path (nodes coded as edits) | | 141,176 (3.5%) |
+  | edit of an earlier node, base by MinHash | 1,063 (30%) | 143,172 (3.0%) |
+  | out-edges of a node through the grammar | 0.015 µs | 0.032 µs |
+
+  | 40 versions, adjacency bytes | links | objects |
+  |---|---|---|
+  | each version coded alone, zstd 3 | 38,439 | 2,478,011 |
+  | one grammar over all versions (rules) | 5,199 (668) | 236,335 (24,464) |
+  | one zstd 19 long-window frame (no random access) | 3,123 | 145,622 |
+
+- What it shows:
+  - Within one version only templates win: 2% on `links` and 14% on `objects`. Grammar rules lose 6 to 14% to plain zstd, and edits of similar nodes save at most 3% (and lose on `links`). zstd already finds repeats: an LZ77 copy from earlier bytes is a generator too, and no grammar is smaller than the LZ77 parse. An explicit model pays only where it separates structure that zstd cannot, as a template separates labels from targets.
+  - Across versions, rules shared between versions cut adjacency 7.4x (links) and 10.5x (objects) against coding each version alone, and keep random access per node. One long-window frame over the whole history is 1.6 to 1.7x smaller still, but is read whole.
+  - On these graphs the strongest generator is the history itself: each version is a small edit of the one before, which is what layers store (E740, E749).
+  - Labels are 78% (links) and 70% (objects) of a version's bytes, and no adjacency generator touches them. On `objects` most labels are ids, and an id is computed from its content: a generator with no residual, which E749's fragments already use.
+  - Fractal (IFS) coding was not tried: it is lossy, slow to encode and unstable under edits, and ikam's graphs are not self-similar in its sense.
+- Limits: approximate Re-Pair, not locally consistent, so rule numbers change between separately coded versions; adjacency only, not content; small graphs; path and MinHash bases looked at up to 8 candidates.
+- Verdict: **measurement**. No kernel change. Proposes G11 and G12 and E753 and E754 in `docs/research/graph-structures.md`.
+- Run: from `packages/kernel`, `cargo run --release --example e750_graph_generators -- 40 8bee982`. A full git history is needed. About 10 seconds.
+### E690 web-ingest (techniques from Firecrawl Local, Firecrawl's Alexandria, alexandria.org and similar to build into ikam)
+- Branch / parent: claude/project-thread-b3v1ws / main (8bee982)
+- Question: the owner asked to look into "Firecrawl local, Alexandria, and similar", then said what for: "Not necessarily to use with ikam although maybe but to incorporate ideas from those into ikam". ikam can pin a link by content id in a load spec, but ships no downloader, web loader or crawler; `ikam live` searches an HTML page's text with its tags, scripts and menus; PDFs and Office files are searched as flat text in 12-line windows. Which of these tools' techniques should ikam take in as spec options, and how is each measured?
+- Change: none in the kernel. `docs/research/web-ingest.md`, reworked around eight techniques, each a spec key off by default: T1 main text as a choice of E112's text runs (`keep.main: none | tags | main | density | container | shared`), T2 boilerplate as runs reached from half or more of a site's pages (ikam's own, from its dedup), T3 markdown as a render over the page's skeleton and runs, T4 a polite crawler whose frontier, validators and content ids are store content (`crawl.*`, `crawl.recrawl: conditional`), T5 fetch safety after redirects (`fetch.private: false`, from Firecrawl Local), T6 PDF and Office structure as markdown (`keep.structure`), T7 heading passages (`search.rows.cut`) and roaring filter sets, T8 Alexandria's discover, inspect and run steps over stored `kind: Template` specs through `ikam spec find/show/run` and `ikam mcp`. Sources: Firecrawl Local's README, manifest and `main.rs` (crate `firecrawl-local` 0.1.1, AGPL-3.0); Firecrawl's self-host docs; Firecrawl's Alexandria (hosted, paid per call, no open release); alexandria.org (MIT, roaring postings); spider (MIT); Trafilatura, Crawl4AI, Jina Reader (Apache-2.0); Docling, MarkItDown (MIT); Stract, Marginalia, Mwmbl (AGPL-3.0); Common Crawl; the article extraction benchmark (MIT). Ideas from all of them; code only from MIT or Apache-2.0 ones.
+- Result: what ikam lacks is not a crawler but what to keep of a page: its main text, a markdown view and the crawl's own state, each of which E112's runs and content ids make cheap. The tools themselves are optional: Firecrawl Local as an outside fetcher behind `fetch.via` (a separate program, cloud off), Trafilatura as the quality bar. Eight planned or partly measured experiments: E691 main-text methods (part one measured, see E691), E692 the `web` loader, E693 a `north/web` corpus with main text and markdown as renders, E694 recrawl and boilerplate dedup with a `warc` loader, E695 a developer index over heading passages, E696 roaring filter sets (low priority), E697 documents with structure scored against `north/tables` and `north/multiformat`, E698 a source catalog of templates.
+- Verdict: **measured** (reading, no change).
+- Not measured: Firecrawl Local's speed and output outside Firecrawl's own benchmark, and whether it builds on Apple silicon; how Firecrawl's indexes are built; `rs_trafilatura`'s license and quality outside the benchmark's README; Common Crawl's terms of use.
+
+### E691 web-extract (main-text methods for web pages, part one)
+- Branch / parent: claude/project-thread-b3v1ws / main (8bee982)
+- Question: which way of picking a page's main text should ikam's `keep.main` offer first (E690, T1 and T2), and how far are simple rules from the best extractors?
+- Hypothesis: container scoring comes within a few F1 points of Trafilatura; tag rules alone cut real text; `shared` (drop blocks on half or more of a site's pages) removes most boilerplate with no rules about tags.
+- Change: none in the kernel. `packages/kernel/experiments/web-extract/web_extract.py`: methods `text`, `tags`, `main`, `density`, `container`, `shared` and `shared-text` as standard-library prototypes over one forgiving HTML parse; Trafilatura and Firecrawl Local (cloud off, no browser, the same bytes served on 127.0.0.1) as references when present; the article extraction benchmark's measure reimplemented (4-word shingles, per-page normalised, mean precision and recall, F1 of the means); a polite crawler (robots.txt with crawl-delay, a rate per host, same path prefix, HTML only, pages named by content hash, conditional requests on a second run); `sites.txt`, six public seeds.
+- Result: scorer check on the benchmark's own `output/trafilatura.json`: F1 0.9575, precision 0.9383, recall 0.9775 (its README: 0.958, 0.938, 0.978). The 181 benchmark pages, one core of a cloud machine: `text` F1 0.672 (precision 0.507, recall 0.994, 105 pages a second), `tags` 0.784 (0.736, 0.839, 112), `main` 0.836 (0.795, 0.882, 112), `density` 0.819 (0.844, 0.795, 113), `container` 0.877 (0.892, 0.863, 102), Trafilatura 2.4.0 0.960 (0.942, 0.978, 70); bootstrap SD of F1 0.005 to 0.023. Container scoring is the best simple rule, 8 points behind Trafilatura; tag rules alone lose 16% of the article (recall 0.84). Trying light variants of container scoring on the same pages moved F1 by at most 0.01 (not kept: tuned on the test set).
+- Verdict: **partial**. Part two needs a machine with open network: Firecrawl Local on the same pages, a crawl of the six seeds by the harness and by Firecrawl Local (speed, memory), and every method on the crawled pages (size, boilerplate share, agreement with Trafilatura and Firecrawl Local), which is where `shared` is measured.
+- Not measured: `shared` and `shared-text` (the benchmark has one page per site); Firecrawl Local's main-content quality; speed on another machine; `rs_trafilatura`.
+- Run: `python3 -I web_extract.py aeb AEB_DIR OUT [--firecrawl BIN]` with a clone of github.com/scrapinghub/article-extraction-benchmark as AEB_DIR and Trafilatura 2.4.0 in the interpreter's packages; `score AEB_DIR AEB_DIR/output/trafilatura.json` for the check.
+### E660 harbor-smoke (can an outside eval harness run ikam's behaviors, and at what cost a trial?)
+
+- Branch / parent: claude/project-thread-qp254b / main 8bee982
+- Question: the owner asked whether ikam should use an eval engine such as Harbor or RELAI, or build one, to improve its behaviors continuously (`docs/research/2026-12-03-eval-engines.md`). Only the storage bench has a fixed command, scores, gates and a keep rule; search, the MCP tools and an agent's goals each have a one-off harness. Harbor (the Terminal-Bench harness, Apache-2.0) runs tasks that are plain directories with a verifier that writes named metrics. Can it run an ikam behavior with no model and no change to ikam, and what does a trial cost next to the same work on the host?
+- Hypothesis: a Harbor task directory can install ikam, run a search, and score it against a scan of the original bytes (ikam's own gate for search), with the oracle agent at 1.0 and `nop` at 0.0; a trial costs seconds of container work around milliseconds of ikam's. (Source: Harbor's task and verifier docs; E359's MCP timings.)
+- Change: `experiments/eval-engine/` (new): `ikam-search/`, a task in Harbor's format (`instruction.md`, `task.toml` with no network, `environment/Dockerfile` on ubuntu:24.04 with the ikam binary and a corpus, `solution/solve.sh`: `ikam commit` then `ikam search Petri`, `tests/test.sh`: recall, precision and F1 against `grep -rli` into `reward.json`); `prepare.sh` fills the build context with a release binary and this repository's notes (`docs/research`, `docs/plans`: 36 files, 588 KB, 10 mention the word); `harbor_times.py` reads each trial's phase times; `host_run.py` runs the same solution and check on the host. No kernel change.
+- Result (Harbor 0.27.0 from PyPI, `HARBOR_TELEMETRY=0`, local Docker 29.9, 4-core cloud machine; release binary of main 8bee982):
+
+  | | trials | reward (recall, precision, F1) | environment setup | agent | verifier | after the verifier | trial total |
+  |---|---|---|---|---|---|---|---|
+  | `oracle`, image built in the run | 3 | 1.0, 1.0, 1.0 each | 5.6, 12.2, 5.6 s | 0.4 to 0.5 s | 0.45 to 0.55 s | | 17.7, 24.6, 17.7 s (job 62 s) |
+  | `oracle`, image cached | 3 | 1.0, 1.0, 1.0 each | 5.4 to 5.6 s | 0.42 to 0.46 s | 0.47 to 0.53 s | 10.8 s each | 17.5 to 17.8 s (job 55 s) |
+  | `nop` | 1 | 0.0, 0.0, 0.0 | 5.5 s | 0 | 0.55 s | 10.9 s | 17.2 s |
+  | the same commit and search on the host (`host_run.py`, 5 runs) | 5 | 1.0, 1.0 each | | | | | 47.5 ms median |
+
+  The 10.8 s after the verifier is collecting artifacts and stopping the container [inf: about 10 s of it is Docker's stop timeout for a process that ignores SIGTERM; not checked]. A job's results are 67 files, 484 KB for the three jobs (trial configs, logs, `result.json`, the verifier's output).
+- Verdict: **measured**; H1 of the research note confirmed. Harbor ran ikam's search behavior with no model and no change to ikam, and its reward file carried several named metrics. A trial costs about 17.5 s, of which ikam's work and the check are under 1 s: about 370 times the 47.5 ms the same work takes on the host. Harbor fits behaviors where an agent works for minutes (an agent using ikam's tools), not checks of milliseconds, which ikam should run itself from the same task directories.
+- Planned (from the research note; numbers from E660 up are left free for this work, E615 and E640 are taken):
+
+  | id | what | needs |
+  |---|---|---|
+  | E661 eval-spec | a YAML eval spec (suites: tasks, runner, metrics, gates, tolerances) and a `cli` runner that runs Harbor-format task directories on the host, outside the kernel, on its step layer: trials as recorded steps through the step cache (E441, E443), scores as pure derivations; the same rewards as Harbor on E660's task, at a small fraction of the time; a second run with nothing changed is all cache hits, a changed scorer reruns only scoring | nothing |
+  | E662 eval-facts | each trial's `reward.json`, spec lock and trajectory committed as facts to the findings graph (E401); stored bytes over 30 repeated runs against the raw files and zstd; replay exact | E661 |
+  | E663 retrieval-suites | OfficeQA Pro V2 and FinanceBench as eval specs (runner `retrieval`); the same recall@k and MRR as E501 and E640 | E661; the data on the Mac |
+  | E664 regression-watch | an `eval.net` run on each merge to main: replay the merges of PRs 161 to 213 and count regressions flagged against the ones found by hand, and false alarms under the two-run rule | E661, E662 |
+  | E665 agent-suite | Claude Code or Codex in Harbor with ikam's MCP tools against plain file tools, 10 to 20 search-and-edit tasks from business cases: correct answers, tokens, time | a model API key and spend: the owner's yes |
+  | E666 reflective-proposer | a GEPA-style proposer that reads the findings' hints and metric deltas and proposes spec edits, against the catalog proposer and random, scored by E400's kept per test-hour | build specs read by the bench (E510); an LLM: the owner's yes |
+  | E667 pareto-keep | a Pareto archive over the suites' metrics as an option beside the keep rule: how many E400, E401 and later candidates are non-dominated | E661 to E663 |
+
+- Run: from `packages/kernel`, `cargo build --release --bin ikam`; `experiments/eval-engine/prepare.sh target/release/ikam`; with Harbor installed (`uv tool install harbor==0.27.0`) and Docker running, `HARBOR_TELEMETRY=0 harbor run -p experiments/eval-engine/ikam-search -a oracle -k 3 -n 1 -o JOBS --job-name oracle -y` (and `-a nop -k 1`); `python3 -I experiments/eval-engine/harbor_times.py JOBS/oracle`; `python3 -I experiments/eval-engine/host_run.py target/release/ikam experiments/eval-engine/ikam-search/environment/corpus WORK 5`.
+
+### E890 view-shapes (a view that draws a shape: points joined in their own order, at one scale, and a Play button)
+
+- Branch / parent: claude/project-thread-yw2ynz / main ea6cdd8 (E560 view specs)
+- Question: E560's views draw series against x: a line's points are sorted left to right and each axis is stretched to the plot. A simulation's state is often a shape (a rod's centerline, an outline traced by arc length), which doubles back in x and is only read right at equal scale; and a replay is read as motion, where E560 gives only a slider. Can a View draw a shape and play a run with two keys and a button, as options, so a project that writes TSV and view specs needs no code of its own?
+- Hypothesis: an `order.field` that sets the join order (and turns off the x sort), an `aspect: equal` that widens one axis about its centre to the other's units per pixel, and a Play button that steps the replay slider through its frames are enough; nothing changes for a view without them.
+- Change (`viewspec.rs`, `ui.rs`; behind `--view-specs` as E560):
+  - `order.field` and `layer.*.order.field`: rows are joined in the field's numeric order (rows without a number last, in their own order), and lines and areas are not sorted by x. Vega-Lite gets the same `order` encoding.
+  - `aspect: free | equal` (default free): with equal, both axes take the larger of the two units per pixel and are widened about their centres, ticks inside the new bounds; done twice, since the new y tick labels move the plot's left edge.
+  - The view page's replay slider has a Play button: it draws each frame from the current one to the last (restarting from the first when at the end), one drawing at a time, at least 100 ms apart, and reads Pause while playing.
+- Checks: `draws_a_shape_in_order_and_to_scale` (a circle traced by angle: joined in order from its rightmost point and closed, the same pixel span across and up with `aspect: equal`, a different drawing when free, joined left to right with no order field, and the `order` encoding in Vega-Lite); `view_specs_over_http` (a view with a replay has the slider and the Play button, one without has neither). `cargo test --release --bin ikam view`: 34 pass. Clippy `-D warnings` clean. Drawn end to end through `ikam host` from a folder of four simulation runs (E891): every shape view drew at one scale, and its replay played to the last frame in a browser-less check of each frame's SVG.
+- Verdict: **kept as an option** (keys absent: drawings unchanged; the button only shows with a replay).
+- Not measured: draw time of a shape with many thousand points per frame; Play in a real browser over a slow link (each frame is a full SVG fetch; frames are not prefetched); an `order.field` that is text (sorted as missing).
+- Run: `cargo test --release --bin ikam view`.
+
+### E891 explorer-own-projects (serve folders of your own beside the explorer demos)
+
+- Branch / parent: claude/project-thread-yw2ynz / E440 explorer, E890
+- Question: E440's `scripts/explorer-demo.sh` builds its demo stores from this repository; a folder of results made elsewhere (runs written as TSV and view specs) can only be served by editing the script or the host config by hand. Can the script take such folders as a setting, keep them current on each run, and draw their views, without letting a folder's own file change anything but its own project page?
+- Change (`scripts/explorer-demo.sh` only):
+  - `PROJECTS="NAME=DIR ..."`: each pair is checked (NAME a-z, 0-9, -; not a demo's name; DIR exists) and DIR is committed to `stores/NAME` on every run, so new results show as a new version.
+  - The host config gets `view-specs NAME` for each, and from `DIR/explorer.conf` only `title`, `about` and `link` lines naming NAME (users, hosts, shares and other projects' lines are left out).
+  - A check per `DIR/views/*.yaml`: `/p/NAME/view?path=...&as=svg` answers an SVG.
+- Result (cloud, release): with one folder of four runs and five view specs each, 56 of 56 checks passed (the 36 demo checks and 20 view checks); the project page shows the folder's title, about and links by group; a second run with changed results committed a new version and the views drew the new data.
+- Verdict: **kept** (nothing changes when `PROJECTS` is unset).
+- Not measured: a folder of many thousand files (commit time each run); folders that share names with later demos.
+- Run: `ROOT=DIR PROJECTS="name=/path/to/folder" bash packages/kernel/scripts/explorer-demo.sh` (add `SERVE=1` to leave the host running).
+### E790 messaging-design (messages, with alerts as one kind, kept in ikam and shown in the editor)
+
+- Branch / parent: claude/project-thread-9t2jau / main ea6cdd8
+- Question: the owner asked "Should we build notifications into ikam fully? Like expand the editor into a full interface area", then "Make it for communications/messaging in general, not just alerts", and "Perhaps chaotica can be useful for some of that in terms of using the interface features". `ikam watch` (E780 to E784, branch claude/project-thread-gfvmy5, not merged) sends alerts to a file, a command and an http POST, and keeps no record of them in ikam once sent. What would one messaging feature look like, built from what ikam already has?
+- Change: none to the kernel. `docs/plans/2026-12-05-messaging.md`:
+  - One model: a message is a fragment with its own content id and links (`from`, `to`, `in` a conversation, `reply`, `about` any node); conversations and principals (people, agents, jobs, checks, other projects) are nodes too. An alert, a run report, a chat line and a proposal from another project differ only by `kind`, which is config.
+  - State as nets: a delivery net per channel (queued, held, sent, failed; send and retry as `cmd` transitions) and an inbox net per recipient (unread, read, acked; acks are `human` transitions the scheduler never fires); mutes hold deliveries, never the inbox.
+  - Channels and routes as YAML config kept in the graph (`kind: Channel`, `kind: Route`, push services as templates), off until a project sets them; each delivery links to the route and config lock that sent it.
+  - Producers: watch checks and jobs, any net through a `send` effect, `follows` links and `watch` relations, people (`ikam msg send`, `POST /api/msg/send`), agents through `ikam mcp` tools and scoped tokens, other projects through shares.
+  - The interface: chaotica is a deployment of `ikam host`, so its features are the host's: the explorer (counts and a cross-project inbox), the studio (a Messages area beside pages and graphs, with views such as Alerts declared in `studio.yaml`), roles and scoped tokens, shares and proposals, attribution, rates. The kernel keeps messages, projections and nets; the binary adds `ikam msg`, `/api/msg/*` and the mcp tools; the host and studio add the area; deployments keep their own channels, addresses and routes outside this repository.
+  - Six choices left to the owner (storage default, how much of a body leaves on an outside channel, agent inboxes, cross-project messages unread or held, retention, inbound replies), and E791 to E799.
+- Verdict: **measured** as a design; nothing built. E791 measures the storage question; E792 to E799 are planned.
+
+### E791 message-store (where should a project keep its messages?)
+
+- Branch / parent: claude/project-thread-9t2jau / main ea6cdd8
+- Question: messages are written all day, a few a minute, and read as lists: a person's newest unread, one conversation, everything about one node, the open alerts. Which layout on ikam's store keeps them smallest and answers those lists fastest, and does it stay so as history grows?
+- Hypothesis: from E749 (fragments keep their own ids while records group them; time grouping shares best for append-mostly data; projections answer lookups far faster than chunks), one content record per tick with the lists as projections is smaller and faster than one graph or one database edited and committed per tick; a database record grows about 5 MB a day (E782).
+- Change: none to the kernel. `packages/kernel/examples/e791_message_store.rs`:
+  - Workload, deterministic: a week of one-minute ticks. Two outages a day (alert to two people, phone deliveries every 15 minutes while it lasts, an ack from one person 80% of the time, a recovery that replies to the alert; the last outage still open at the end); two jobs reporting each run (every 15 minutes and hourly, 5% failing) to an ops principal; 300 chat messages a day between 08:00 and 23:00 in 30 conversations (Zipf), among two people, three agents and another project, 30% about one of 200 file nodes, 70% replies; bodies are paragraphs of this repository's `docs` (40 to 1,200 bytes), with agents repeating five templates 10% of the time. Each recipient gets an unread mark; people read 90% of their messages after about two hours (not at night), agents at once, the other project after ten minutes. A message's bytes are a small header (kind, from, to, in, reply, about, time, title) and its body; its id is its content id; its key is time then id.
+  - Layouts, each written tick by tick: `jsonl` (a line per message and per state change, flushed each tick; lists scan the file); `db` (a kernel database, one `db_append` and one `db_commit` a tick: messages under `m/`, list keys `c/`, `a/`, `u/`, `o/`, state under `s/` and `d/`); `graph` (one graph edited and committed each tick: message nodes with `from`, `to`, `in`, `about`, `reply` edges and their bytes as payloads, the same list labels as inline nodes); `log` (each tick one content record holding its messages and state lines, a commit a tick; the four lists and each message's place in a record as projections in memory, written whole as a stored checkpoint every 6 hours; a start reads the checkpoint and replays the records after it); `log+index` (the same records; the lists as a graph whose entries point to a message's record and range, edited from pending edits once an hour; a start opens the index and replays at most an hour; reads merge the pending edits).
+  - Gates: after a reopen, and again after cleanup, every message reads back byte for byte and each of the four lists equals the one computed from the workload.
+  - Cleanup: repack then compaction; where repack fails, squash the history, collect and compact, as `ikam watch` does.
+- Result (4-core cloud machine; bodies from the `docs` folder of main ea6cdd8, 2,725 paragraphs. One week: 2,969 messages, 1,161,680 message bytes, 9,175 state changes, 4,609 ticks; lists of 50, 543, 111 and 1 messages; medians of 21 reads and of 5 starts, a start being a reopen and the first list):
+
+  | layout | on disk | after cleanup | cleanup | write a tick: median (first day, last day); p99 | start | newest 50 unread | a conversation | about a file | open alerts |
+  |---|---|---|---|---|---|---|---|---|---|
+  | jsonl | 2,223,688 | | | 0.001 ms; 0.005 ms | 13.0 ms | 13.0 ms | 13.1 ms | 13.0 ms | 13.0 ms |
+  | db | 78,203,774 | 10,880,051 | repack failed; squash, gc: 319 s | 7.33 ms (5.35, 9.10); 49 ms | 468 ms | 7.4 ms | 80.4 ms | 17.6 ms | 0.25 ms |
+  | graph | 33,801,729 | 18,884,943 | repack: 197 s | 5.24 ms (3.71, 6.33); 131 ms | 239 ms | 4.9 ms | 21.6 ms | 10.5 ms | 0.34 ms |
+  | log | 2,647,234 | 2,315,816 | repack: 21 s | 1.42 ms (1.38, 1.45); 4.6 ms | 9.1 ms | 0.21 ms | 2.4 ms | 0.45 ms | 0.002 ms |
+  | log+index | 6,158,987 | 6,636,029 | repack failed; compacted: 26 s | 1.40 ms (1.33, 1.41); 20 ms | 20.8 ms | 0.50 ms | 2.8 ms | 0.66 ms | 0.14 ms |
+
+  After cleanup (start; unread, conversation, about, open): db 17.5 ms; 8.0, 92, 19.3, 0.29 ms. graph 119 ms; 10.2, 50, 25.5, 2.1 ms. log 20.0 ms; 2.5, 32, 5.9, 0.035 ms. log+index 20.8 ms; 0.61, 3.5, 0.80, 0.16 ms.
+
+  Four weeks, the log layouts and jsonl only (11,873 messages, 4,675,120 message bytes, 36,594 state changes; lists of 50, 2,184, 452 and 1): jsonl 8,913,794 bytes, 52 ms a list. `log` 11,225,096 bytes (401 KB a day against 378 at a week), a tick 1.56 ms (1.46, 1.65), start 50 ms, lists 0.23, 13.6, 2.9 and 0.003 ms; repacked to 9,651,364 in 123 s, after which start 49 ms and lists 5.5, 233, 48 and 0.07 ms. `log+index` 29,953,998 bytes (1.07 MB a day against 0.88 at a week), a tick 1.52 ms (1.45, 1.51), p99 25 ms, start 148 ms, lists 1.2, 16.3, 4.5 and 0.17 ms; repack failed again, and compaction left 32,379,024 bytes in 147 s, after which start 117 ms and lists 1.3, 18.0, 4.2 and 0.21 ms.
+
+- What it shows:
+  - `log` is the smallest kernel layout: 1.2 times the jsonl file and 2.3 times the message bytes, against 12.8 (graph) and 29.5 (db) times its size before cleanup and 8.2 and 4.7 times after; the database layout wrote 11.2 MB a day, against E782's 5 MB for `ikam watch`'s smaller record. Its writes take 1.4 ms a tick and stay flat over the week and over four weeks; graph and database ticks grow about 70% from the first day of the week to the last, with p99 at 131 and 49 ms.
+  - It answers each list 9 to 170 times faster than the graph and database layouts, because the lists are projections in memory and only the listed messages are read from their records. The jsonl scan costs 13 ms for every list at a week and 52 ms at four.
+  - Its checkpoint is the whole projection every 6 hours, so its bytes per day grow 6% from one week to four and its start from 9 to 50 ms: a checkpoint of changes would remove both.
+  - `log+index` costs 2.3 times the log's bytes for lists another process can read from the store without replay. Its reads are 1.2 to 2.4 times the log's (open alerts aside, 0.14 ms), its hourly flush sets its p99 at 20 to 25 ms, and its start, meant to stay short, grew from 21 to 148 ms over four weeks [inf: opening a store with many more objects, the index's chunk versions; not traced].
+  - Repack failed on the kernel's nesting guard ("derivation cycle or nesting too deep", depth 256) on the database layout and on `log+index` after a week; a day (657 commits) repacked, and on an earlier run whose bodies included a draft of this note, `log+index` repacked too, so the failure depends on the data [inf: the re-plan chains thousands of near-identical versions of the same chunks; not traced]. After the failed repack, compaction left `log+index` 8% bigger than before. `ikam watch`'s record is the same shape as `db`, so it has to keep squashing (`watch.squash_every`) until repack handles long chains.
+  - Where repack worked, it made list reads 2 to 13 times slower (open alerts aside), because messages are then read from compressed records with no cache; at four weeks a conversation of 2,184 took 233 ms. A messages store should keep its newest records unpacked or read through a cache.
+- Limits: synthetic traffic at one rate, on one machine; one body set; reads have no read cache; the `graph` layout stores every list label as a node, which the design's projections would not need; the jsonl file is not fsynced, the stores are.
+- Verdict: **measured**. `msg.store: log` is the design's default, with `log+index` as a setting. Planned:
+
+  | id | what | needs |
+  |---|---|---|
+  | E792 msg-core | the kernel's `msg` module on the `log` store: send, conversations, projections checkpointed as changes rather than whole, a read cache for packed records, the inbox net, `ikam msg`; byte-exact read-back and projections equal to a rebuild | nothing |
+  | E793 channels-routes | Channel and Route config in the graph, the delivery net with retries and holds; a channel failing half its sends: delay, duplicates, nothing lost | E792 |
+  | E794 watch-messages | `ikam watch` alerts and runs as messages, with a per-run failure count option (`fail_after` counts checks today, so one failed run that a check sees twice fires); E784's phases replayed | E792, E793, the watch branch merged |
+  | E795 messages-area | the studio's Messages area and explorer counts in `ikam host`, views from `studio.yaml`; page timings on 100,000 messages | E792 |
+  | E796 mcp-messages | agents send and read through `ikam mcp` with scoped tokens, what they read marked as data | E792 |
+  | E797 cross-project | messages through shares into another project's inbox, held or accepted by route | E792, E793 |
+  | E798 follows | `follows` links and `watch` relations sending a notice when a followed node changes (E621, E623) | E792 |
+  | E799 inbound | replies from outside channels as messages | the owner's word |
+
+- Run: from the repository root, `git archive ea6cdd8 docs | tar -x -C /path/to/notes`; then from `packages/kernel`, `TMPDIR=/path/to/scratch cargo run --release --example e791_message_store -- 7 1 /path/to/notes/docs` (days, rate scale, the notes folder; a fourth argument runs one layout alone: `jsonl`, `db`, `graph`, `log` or `log+index`). The week takes about 25 minutes, most of it the database and graph cleanups; `-- 28 1 /path/to/notes/docs log` for four weeks.
+
+### E860 mcpfs-survey (what mcpfs and tools like it do, and what `ikam mcp` should take from them)
+
+- Branch / parent: claude/project-thread-q6r8yg / main ea6cdd8
+- Question: the owner asked to "Look into mcpfs and similar". OpenAI released mcpfs on Dec 1, 2026: MCP servers mounted as a read-only filesystem (Linux FUSE, or virtio-fs into a VM), resources and skills as files, tools as Bash commands. Other projects share the name, and many tools show agents files instead of tools, or files over MCP. What does each do, how, and which parts fit ikam's MCP server, I/O bindings and fragment graph?
+- Change: none in the kernel. `docs/research/mcpfs.md` (sources and mapping), `docs/plans/2026-12-06-mcpfs.md` (design, E862 to E868). Read: openai/mcpfs at 48b359f (README and the discovery, naming and budget code); airshelf/mcpfs, jeswin/mcpfs, PyPI `mcp-fs`, AnyEvent-MCP `mcp-fs`; the official filesystem server, mark3labs' server, fs-mcp, chuk-mcp-vfs; Turso AgentFS (spec v0.4), SurrealDB's filesystem view, AGFS, drive9, Airstore, Vercel just-bash and its bash-versus-SQL test, LangChain deepagents backends, mcp2cli, Anthropic's code-execution post; arXiv 2604.13536 (YoloFS), 2410.11843 (LSFS), 2508.00031, 2607.26637, 2512.05470, 2403.16971.
+- Result:
+  - mcpfs fits `ikam mcp` as it is: both protocol eras, skills through `resources/directory/read`, text tool results printed verbatim. Under it, every ikam tool becomes a command and ikam's skills become files, but no project file appears as a file: ikam lists no resources except skills. That is the one gap that matters, and the borrow that closes it is ikam's files at a commit as resources (`ikam://COMMIT/PATH`), which also gives any MCP client plain-file reads at a version.
+  - mcpfs reads the whole catalog at mount time, cuts calls off after 5 s and has no write path; ikam's working tree, explicit `commit`, `expect` and drafts already cover what YoloFS, deepagents and fs-mcp add for staged writes.
+  - Worth taking, each as a spec key off by default: the tree as resources (E862), a tool allow-list and annotations (E864), a call log in the store after AgentFS (E865), graphs and View results as directories after SurrealDB and Airstore (E866), structured tool output (E867).
+  - A third repository named mcpfs offers only a Windows executable download under another project's description; not used.
+- Verdict: **measured** (reading, no change).
+- Planned:
+
+  | id | what | needs |
+  |---|---|---|
+  | E862 tree-resources | `mcp.resources.tree: off \| head`, `mcp.resources.prefix`, `mcp.resources.max`: a commit's files as resources, the `ikam://{rev}/{+path}` template, commit-pinned reads with a long `ttlMs`, `work` with 0; byte-exact against `read` | a build of ikam |
+  | E863 mcpfs-mount | `ikam mcp --skills` under mcpfs over the `cases` fixtures: tools and skills, then E862's files with `cat` and `grep -r`; per-call overhead against direct JSON-RPC; which calls pass mcpfs's 5 s | the owner's yes to build and run mcpfs and ikam here |
+  | E864 tool-allow | `mcp.tools.allow` and tool annotations; `tools/list` bytes against today's | a build of ikam |
+  | E865 call-log | `mcp.log.calls: off \| ref`: each call as a record under `log/mcp/SESSION`; bytes against the commits it explains, time per call | a build of ikam |
+  | E866 graph-dirs | graph nodes and edges, and a View spec's result, as resource directories; E740's `links` graph read back equal | E862 |
+  | E867 structured-output | `mcp.output.structured`: `structuredContent` and `outputSchema` for list, status, history, diff, search; bytes against text | a build of ikam |
+  | E868 vm-mount | a commit served into a QEMU guest through mcpfs-virtiofs, read-only | E862, QEMU, the owner's yes |
+
+### E861 mcpfs-fit (how much of an ikam tree one mcpfs mount could hold)
+
+- Branch / parent: claude/project-thread-q6r8yg / E860
+- Question: mcpfs lists every resource when it mounts and fails the mount past 262,144 projected nodes or a 64 MiB catalog budget. If `ikam mcp` listed a commit's files as resources (E862), how many files would one mount hold, and does a project fit?
+- Hypothesis: one project at one commit fits with room to spare; a store of many projects or versions does not, so E862 lists one commit, or a prefix, and leaves the rest to the template (source: mcpfs `vfs/src/tree.rs`, `vfs/src/catalog_budget.rs` at 48b359f).
+- Change: `packages/kernel/experiments/mcpfs-fit/fit.py` (standard library): mcpfs's node rule ((components + 1) per path, twice on a named mount; matches its own unit test's numbers) and its byte charges (decoded `resources/list` page, entry, path key, tree nodes and child names) applied to a list of paths as `ikam://REV/PATH`. Two sizes are guesses (mcpfs's `Entry` 96 or 160 bytes, `Node` 64 or 128). Nothing is built or run.
+- Result (two runs, identical output):
+
+  | tree | files | mean depth | nodes (share of 262,144) | catalog bytes, low to high guess (share of 64 MiB) | bytes a file | most files a mount holds | binding limit |
+  |---|---|---|---|---|---|---|---|
+  | this repository at main ea6cdd8 | 2,618 | 5.43 | 24,690 (9.4%) | 5.75 to 6.10 MB (8.6 to 9.1%) | 2,195 to 2,331 | 26,180 | nodes |
+  | `tests/fixtures/cases` without PNGs | 815 | 2.14 | 5,003 (1.9%) | 1.69 to 1.80 MB (2.5 to 2.7%) | 2,079 to 2,213 | 30,155 to 31,785 | bytes |
+  | `packages/kernel/fixtures` | 243 | 2.0 | 1,460 (0.6%) | 0.49 to 0.52 MB (0.7 to 0.8%) | 2,010 to 2,139 | 31,347 to 33,291 | bytes |
+
+  With `uri` and `name` only (no `mimeType`, no `size`): 1,694 to 2,015 bytes a file, 35,045 to 39,609 files on the shallow trees, no change on the deep one (nodes bind). Most of a file's charge is mcpfs's allowance for a decoded JSON object (about 1.3 KB for four fields), not the strings. A named (multi-server) mount doubles the nodes: this repository then uses 18.8%.
+- Verdict: **measured** (an estimate from source); H1 of `docs/research/mcpfs.md` supported. A project's tree fits one mount at 1 to 10% of either limit; about 26,000 to 33,000 files is the ceiling for one listing, so E862 defaults `mcp.resources.max` to 20,000 and lists one commit. Dropping `mimeType` and `size` gains at most 18% and loses file sizes before open, so it is not worth it. E863 checks these numbers against a real mount.
+- Run: see `packages/kernel/experiments/mcpfs-fit/README.md`.
+
+### E863 mcpfs-mount (ikam's MCP server mounted through mcpfs, beside ikam's own WebDAV mount)
+
+- Branch / parent: claude/project-thread-q6r8yg / E860
+- Question: E860 read mcpfs and inferred that `ikam mcp` works under it today as tools and skills, with no project file shown as a file. Does it, on a real mount? What does a call through the mount cost against the same call sent directly, and do any of ikam's calls pass mcpfs's 5 s limit (H2, H4 of `docs/research/mcpfs.md`)? And, since ikam is a filesystem itself (the owner, Dec 6: "Also ikam is a filesystem"), how does its own WebDAV mount do on the same store on Linux?
+- Hypothesis: every tool answers through the mount as it does directly, for a few milliseconds of process start; skills appear as files, project files do not; some first calls on a larger store pass 5 s (source: mcpfs `vfs/src/mcp.rs` at 48b359f; E359's timings).
+- Change: `packages/kernel/experiments/mcpfs-mount/mount_check.py` (standard library) and its README. On the owner's yes ("Build and mount it"), in a cloud session only: OpenAI's mcpfs built at 48b359f (`cargo build --workspace --locked --release`, rustc 1.97.0), ikam built from this branch, Ubuntu's `fuse3` and `davfs2` 1.7.0 installed, Linux 6.18. The script ingests a folder into a new store and, each on its own copy of it, calls 10 read tools of `ikam mcp --skills` directly over JSON-RPC (5 times each), mounts the same server with `mcpfs-fusefs mount stdio:// MNT -- ikam ... mcp --skills` and runs the same calls as `MNT/tools/NAME '{json}'`, comparing output byte for byte, then 5 `write` and `commit` pairs both ways; with `--dav` it mounts `ikam live`'s `/dav/` with davfs2, reads every file back against the folder, greps it and writes one file through it. No kernel change.
+- Result (two runs per store; medians of the last 4 of 5 calls, ms; run 1 / run 2; `rank` was added for run 2):
+
+  | call | `cases`, 815 files: direct | through mcpfs | this repository's tree, 2,622 files: direct | through mcpfs |
+  |---|---|---|---|---|
+  | list | 0.06 / 0.05 | 4.64 / 4.52 | 0.06 / 0.06 | 3.99 / 4.04 |
+  | read, 200 B file | 0.05 / 0.05 | 3.92 / 4.68 | 0.05 / 0.05 | 3.88 / 4.26 |
+  | read, first 64 K of the largest text file (97 KB; 5.5 MB) | 0.41 / 0.40 | 5.55 / 5.64 | 2.21 / 2.53 (first 31, 40) | 6.66 / 7.28 (first 35, 37) |
+  | search | 0.66 / 0.73 | 5.21 / 5.53 | 4.29 / 5.99 | 7.91 / 9.75 |
+  | passages | 0.78 / 0.82 | 5.46 / 5.67 | 4.81 / 7.62 | 9.12 / 11.76 |
+  | rank | 0.17 (first 48) | 4.83 (first 53) | 0.33 (first 987) | 5.42 (first 893) |
+  | history, status, diff, drafts | 0.04 to 0.06 | 3.95 to 4.51 | 0.04 to 0.06 | 4.01 to 4.83 |
+  | write | 2.84 / 2.90 (first 86, 91) | 7.58 / 8.21 (first 99, 93) | 5.02 / 4.46 (first 2,455, 2,399) | 8.40 / 10.96 (first 2,145, 2,947) |
+  | commit | 0.86 / 0.95 | 5.23 / 5.38 | 1.35 / 1.00 | 4.86 / 5.80 |
+
+  - Every read call's output through the mount was byte-identical to the direct answer (38 of 38 comparisons); every call exited 0; named options work too (`tools/history --path P --limit 2`). The mount adds 4 to 5 ms a call; a bare `bash -c :` is 1.8 to 2.1 ms of it, the rest is the script's ioctls and the daemon. `tools/read --help` prints 832 bytes in 3.5 to 4.2 ms; each tool script is about 3.8 KB; `search commit` over the mount's catalog answers locally in about 4 ms.
+  - The mount holds 26 entries on both stores: `search`, `tools/` (17 scripts), `skills/ikam-store/SKILL.md` (byte-exact against the built-in skill) and `resources/skill/ikam-store/SKILL.md`. No project file is a file, so `grep -r` over the mount finds nothing and E861's catalog estimate could not be checked: that needs E862.
+  - No call passed 5 s, in either run, on either store. The slowest first calls were the first `write` on the 2,622-file tree (2.1 to 2.9 s) and the first `rank` (0.9 to 1.0 s). Starting `ikam mcp` on that tree takes 7.7 s (cases: 0.24 s) and the mount came up in 7.4 to 7.6 s: mcpfs gives start and discovery 120 s, not 5.
+  - The mount and the server stop cleanly: `fusermount3 -u`, daemon exit 0, the server's pending edits committed at exit as usual.
+  - ikam's own mount (`ikam live` and davfs2 on the same store): every file read back byte-exact by name (815 of 815 and 2,622 of 2,622, both runs); a full read took 0.69 to 0.90 s on `cases` (0.16 s again, from davfs2's cache) and 5.5 to 6.6 s on the tree (3.8 to 5.0 s again); a file written through the mount was in `main` after unmount (4 of 4). But no directory listed: `getdents64` returned EINVAL on every directory, so `ls` and `grep -r` saw nothing. A 40-line stub WebDAV server (one folder, one file, written for this check) gave the same EINVAL, so this is davfs2 1.7.0 on this VM's kernel, not ikam's `/dav/`. (A third-party WebDAV server was not installed to confirm it further.)
+  - Ingest: `cases` 14.2 s (stored 0.40 MB of 4.7 MB); the tree 8 min, most of it repack.
+- Verdict: **measured**. H2 supported: `ikam mcp` works under mcpfs unchanged, every tool a command with byte-identical answers for 4 to 5 ms a call, the built-in skill a file. H4 not supported at these sizes: nothing near 5 s on the business cases; the risk is a first `write` on a store several times this repository's tree. The mount shows ikam's tools, not ikam's files: as a filesystem, ikam is reachable through mcpfs only once E862 lists its tree as resources. ikam's own WebDAV mount gave every file and a committed write, but on Linux it depends on the WebDAV client (E869, E871).
+- Run: see `packages/kernel/experiments/mcpfs-mount/README.md`.
+
+### E869 ikam-fs-peers (ikam as a filesystem beside mcpfs, AgentFS, AGFS and the rest)
+
+- Branch / parent: claude/project-thread-q6r8yg / E860
+- Question: the owner, Dec 6, after E860: "Also ikam is a filesystem". E860 asked what `ikam mcp` should take from mcpfs as one server under one client. Taken as a peer filesystem instead, how does ikam compare with mcpfs, AgentFS, AGFS, chuk-virtual-fs, Airstore, SurrealDB's view and YoloFS, what could it offer as its own mount and as a filesystem over MCP, and what changes for E862 to E868?
+- Change: none in the kernel. `docs/research/mcpfs.md` gains a peer table and what follows from it, updated hypotheses (H2, H4 from E863; H7, H8 new) and a mapping row for a native mount; `docs/plans/2026-12-06-mcpfs.md` is rewritten around one tree served through every door. Read for it: ikam's own `packages/kernel/README.md` (live filesystem, WebDAV, `--public`, `--watch`) and `bin/ikam/dav.rs`; the sources of E860.
+- Result:
+  - Most peers are a projection with no store (mcpfs, Airstore, SurrealDB's view) or a store with no history (AgentFS, AGFS). ikam is a store with history, dedup, merge and search, and its doors are what it lacks: over MCP it shows no files (E862), its tree shows only the head (versions, drafts, views and graphs are not folders), and on Linux its WebDAV mount depends on the client (E863).
+  - mcpfs is one more client of ikam: a read-only door into Linux sandboxes and VMs that needs no ikam code. It is not a model for ikam's own mount.
+  - AgentFS is the nearest peer. ikam already has what AgentFS leaves as extension points; AgentFS has three things ikam lacks: a log of every tool call (E865), an overlay on a host folder with copy-up, and NFS on macOS with no kernel extension.
+  - What changes in the plan: one tree projection for every door (E870, new: `@/COMMIT/`, `@drafts/NAME/`, `@views/NAME/`, `@graphs/G/`, `@log/` as read-only directories, served by WebDAV and by E862's resources alike); E866 (graphs and views as directories) folds into it; E865's log becomes a folder in every door; E862 is framed as ikam's tree over MCP, its template `ikam://{rev}/{+path}` being `REV:PATH` as a URI; a native mount is planned (E871, new); E868 gains a writable route through E871. E864 and E867 are unchanged.
+- Verdict: **measured** (reading, no change).
+- Planned:
+
+  | id | what | needs |
+  |---|---|---|
+  | E870 tree-views | `tree.views`: versions, drafts, View results, graphs and the call log as read-only `@` directories, one projection for WebDAV and MCP; head walk unchanged within 5%, byte-exact against `ikam cat` | E862 for the MCP side |
+  | E871 native-mount | `ikam mount DIR`: the live tree through FUSE on Linux, optional dependency off by default; walk, full read, `grep -r`, write and commit against WebDAV and against mcpfs over E862 | a FUSE crate behind a feature; the owner's word before anything on the Mac |
+
+### E810 hypotheses (propose, infer, judge: hypotheses built from a graph's series, and how honestly they are judged)
+- Branch / parent: claude/project-thread-68gxne / main (ea6cdd8)
+- Question: the owner asked for hypotheses "constructed based on the data in the ikam graphs themselves", that "could be equations, systems, etc", or "abstract like a neural network", and "self-improving", with the improvement as configurable options. Can ikam propose such hypotheses from the series a graph holds, fit and run them with its own compute graph, refine them in a loop, and tell real structure from what the search manufactures? Plan: `docs/plans/2026-12-06-hypotheses.md`; reading: `docs/research/hypotheses.md`.
+- Hypothesis: (H1) a loop that keeps its best candidates on a reused validation window reports skill on series with no link to the target in most searches (Dwork et al. 2015, Blum and Hardt 2015); (H2) rerunning the whole search on surrogate data with the drivers shifted corrects this to about the nominal 5% (White 2000, Hansen 2005, Theiler et al. 1992); (H3) the loop finds planted structure of three kinds and the sealed window agrees; (H4) the Ladder keep rule overfits validation less than keeping any lower loss; (H5) an adaptive proposer finds as much with the same trials; (H6) on real data the honest judges disagree with the naive one.
+- Change: `packages/compute/src/hypo.rs` (new, `pub mod hypo`): a hypothesis is a target, a form and columns (`series@lag`, a transform `id|tanh|square|cube`, optionally times another lagged series); forms `expr` (linear in the columns), `system` (the target's change on its own state's powers and the columns, a discrete SINDy library), `net` (one tanh layer, width editable); each is an ikam-compute op graph fitted by Newton-CG on squared error plus ridge, nets seeded; `put` stores one as a graph object (`hypothesis` text, `model`, `theta`, `score`, `series/<name>` per series read, `parent`); `search` screens lagged series by correlation with the own-lag baseline's training residual (after PCMCI's conditioning on the target's past), starts one champion per form, edits (add, drop, lag, transform, product, width) under `keep: best|ladder` and `propose: fixed|adapt` (a count bandit over edit kinds that skips kinds that do not apply). `examples/e810_hypotheses.rs`: every setting a key of a locked spec (`hypotheses.*`, `split.*`, `judge.*`, `planted.*`), a `series-csv` loader that puts one graph node per column, planted data, the corrected p over `judge.surrogates` whole searches on shifted drivers (`judge.wrap: anywhere|test`, where a shifted series wraps), the sealed test window with Diebold-Mariano (HLN factor, Newey-West variance), each trial stored with its parent and each kept champion committed on `hypotheses/<data>/<target>/<seed>`. Specs in `examples/e810/`; `tests/hypo.rs` (5 tests: coefficients recovered, a system's levels, a net beating a line, a planted driver found, a stored hypothesis's parts). No kernel change.
+- Setup: windows in time order, 60% train, 20% validation (the loop's score), 20% sealed (read once, after the loop); every series standardized by its training rows. Skill = 1 - squared error / that of the target's own two lags. Budget per search: 3 starts, 8 rounds of 6 edits (51 fitted trials at most), at most 4 columns beyond the target's own. Planted data: 20 datasets of 1,500 rows; drivers x1..x6 and nulls n1, n2 AR(1) with phi 0.9; a1 = 0.5 a1@1 + 0.25 x1@2 + e; b1 = 0.5 b1@1 + 0.25 x2@1 x3@1 + e; c1 = c1@1 + 0.2 (c1@1 - c1@1^3) + 0.15 x4@1 + 0.2 e (a forced double well); n1, n2 have no driver. ETTh1 (oil temperature OT of an electricity transformer and six load series, 17,420 hourly rows, CC BY-ND 4.0, downloaded at lock time and checked against its pin, not in the repository), hourly and as daily means, 5 loop seeds each. A discovery: corrected p at most 0.05 against 19 surrogate searches; confirmed: also sealed DM p at most 0.05 with positive test skill. 4-core cloud machine, release build, four runs at once.
+- Result, planted, 20 datasets (searches: 20 per driven target, 40 null):
+
+  | settings | null: val skill > 0 | null: corrected p <= 0.05 | null: sealed p <= 0.05 | a1 (lag): driver found, exact lag | a1: corrected, confirmed | b1 (product): driver found | c1 (double well): confirmed, system form | val - test skill, null / a1 | test gain per validation gain over rounds, null / a1 / c1 |
+  |---|---|---|---|---|---|---|---|---|---|
+  | keep best, propose fixed | 40 | 4 | 0 | 20, 15 | 17, 6 | 1 | 20, 12 | 0.033 / 0.020 | -1.70 / 0.73 / 0.91 |
+  | keep ladder, propose fixed | 36 | 2 | 1 | 20, 12 | 19, 10 | 0 | 20, 17 | 0.018 / 0.011 | -0.64 / 0.91 / 0.94 |
+  | ladder, fixed, wrap in sealed rows | 36 | 2 | 1 | 20, 12 | 19, 10 | 0 | 20, 17 | 0.018 / 0.011 | -0.64 / 0.91 / 0.94 |
+  | keep ladder, propose adapt | 36 | 4 | 0 | 20, 10 | 19, 12 | 3 | 20, 11 | 0.018 / 0.016 | -0.66 / 0.81 / 0.91 |
+
+  The naive champion's validation skill on null targets averaged 0.010 to 0.013 (up to 0.045). Planted a1's skill is about 5%: the sealed window of 300 rows confirmed it in 10 to 13 of 20 searches, the corrected p in 17 to 19. A search costs 0.2 to 0.55 s (4 to 11 ms a trial at 895 training rows); a run of 100 searches with 19 surrogates each 9 to 15 minutes. A first adaptive run drew edit kinds that did not apply until a slot gave up (42 to 44 trials a search against 49 to 51); kinds that did not apply are now skipped within a slot, which leaves the fixed proposer's draws unchanged (its outputs are identical, checked on one dataset), and the table's adaptive row is the rerun.
+- Result, ETTh1 OT, 5 loop seeds, `judge.wrap: test` (`anywhere` in brackets):
+
+  | | searches with val skill > 0 | corrected p <= 0.05 | sealed p <= 0.05 | both | val skill | test skill | surrogate searches' median val skill |
+  |---|---|---|---|---|---|---|---|
+  | daily (725 rows) | 2 | 0 (0) | 0 | 0 | 0 to 0.014 | -0.001 to 0.003 | 0.000 to 0.014 (0.033 to 0.046) |
+  | hourly (17,420 rows) | 5 | 3 (2) | 3 | 1 (0) | 0.020 to 0.060 | 0.006 to 0.031 | 0.017 to 0.021 (0.014 to 0.020) |
+
+  Hourly champions were all expressions, three of five with the high useful load (HUFL) at lag 1 or 6. The one that passed both judges is the simplest: OT's last two hours and HUFL an hour earlier, test skill 0.031 (DM p below 0.001), no surrogate search as good on validation. The two with the highest validation skill (0.058 and 0.060, with four and three columns beyond OT's own) had test skill 0.006 and 0.027 and did not pass the sealed check; two others passed the sealed check (0.014, 0.019) but not the corrected p, so their gain over OT's own past is no larger than shifted loads give [inf: loads share OT's daily cycle, which shifted loads still carry at another phase; E821]. A search costs 3.4 to 11 s at 10,447 training rows. Daily: no search beat OT's own two days after correction, and three of five kept the baseline itself. With shifted series wrapping anywhere, a surrogate's jump falls inside the training or validation rows, and on daily OT (trending, seasonal) the surrogate searches found 3 to 5% validation skill against 0 to 1.4% with the jump in the sealed rows; on planted stationary data the placement changed the p of 37 of 100 searches and the verdict of one.
+- Storage: a search's 49 to 51 trials as hypothesis graphs (with the parents' links and the kept champions' commits) added 23 to 49 KB to the store, against 45 to 67 KB for the same graphs each in its own store: 23 to 51% shared, median 40% (model graphs of the same shape stored once; series referenced by content id, not copied).
+- Verdict: **measured**. H1 confirmed: the loop's own score called 34 to 40 of 40 null targets real. H2 confirmed: corrected p at most 0.05 on 2 to 4 of 40 null targets in each setting (4 of 40 is within chance of a 5% rate, P = 0.14), and 0 null targets passed both judges. H3 confirmed for a lag and a forced nonlinear system (the system form was the champion in 11 to 17 of 20), refuted for a pure product: the screen ranks single series, and a product of two independent drivers has no correlation with either, so the loop found b1's drivers in at most 3 of 20 searches. H4 confirmed: the ladder halved the validation-to-test gap on null targets (0.033 to 0.018) and on a1 (0.020 to 0.011), and the share of validation gains that held on the sealed window rose from 0.73 to 0.91 on a1; on null targets every setting's validation gains made the sealed window worse (-0.64 to -1.70), which is the overfitting signature. H5 inconclusive at 20 datasets: the adaptive proposer found b1's product in 3 searches against 0 and confirmed a1 in 12 against 10, at 4 null discoveries against 2. H6 confirmed: on hourly OT the naive judge backed 5 of 5 searches, the corrected p 3, the sealed window 3, both 1; on daily OT none. `judge.wrap: test` is the default from this entry on.
+- Not measured: phase-randomized surrogates; more than one target per search family (a false discovery rate across targets); series from collectors or decomposed documents (the collectors' data is on the owner's Mac); the improvement of the judge or of the fits themselves (planned below); search costs on another machine.
+- Planned:
+
+  | id | what | needs |
+  |---|---|---|
+  | E811 phase-surrogates | multivariate phase-randomized surrogates (Prichard and Theiler) beside shifts: false positives and power, with a shared seasonal cycle planted | nothing |
+  | E812 warm-fits | each edit's fit starts from its parent's parameters: time per trial at the same champions | nothing |
+  | E813 many-targets | every series a target at once, Benjamini-Hochberg over the corrected p | nothing |
+  | E814 graph-series | series views over a collector's graph (events per source per hour) and numbers in decomposed documents, as inputs to E810's loop | the collectors' data on the Mac: the owner's yes |
+  | E815 simple-champion | a champion picked by loss against complexity (PySR's score) and a net pruned toward an expression (KAN) | nothing |
+  | E816 proposer-priors | the proposer starts from which series and transforms were kept on other data | E813 |
+  | E817 process-hypotheses | Petri nets fitted to event logs as hypotheses, judged on held-out traces | E814 |
+  | E818 sequential-judge | the judge stops drawing surrogates once p is clearly above alpha, scored by E810's planted calibration | nothing |
+  | E819 improve-object | the loop's keys as a `kind: Improve` config object with score, split and sealed window fixed | E711 and E701 merged |
+  | E820 pair-screen | a screen over products of two lagged series, for b1-like structure | reading on interaction screening first |
+  | E821 seasonal-baseline | a baseline with time-of-day and day-of-week columns, so hourly drivers are judged beyond the daily cycle | nothing |
+
+- Run: from `packages/compute`, `cargo run --release --example e810_hypotheses -- examples/e810/SPEC.yaml` with SPEC one of `planted-best-fixed`, `planted-ladder-fixed`, `planted-ladder-fixed-wrap-test`, `planted-ladder-adapt`, `etth1-daily`, `etth1-daily-anywhere`, `etth1-hourly`, `etth1-hourly-anywhere` (the ETTh1 specs download the CSV with curl); one JSON line per search and a summary line per kind of target. `cargo test --release --test hypo`.
+
+### E820 pair-screen (a screen over products, so pure interactions are proposed)
+- Branch / parent: claude/project-thread-68gxne / E810 (a76c326a)
+- Question: E810's screen ranks single lagged series against the own-lag baseline's residual, and a product of two independent drivers is uncorrelated with either, so the loop found b1 = 0.5 b1@1 + 0.25 x2@1 x3@1 in 0 to 3 of 20 searches. Does screening products find it, at what cost in false finds?
+- Hypothesis: ranking products of two lagged series by their correlation with the residual puts x2@1 x3@1 in the pool and the loop then finds it in most searches, with null targets unchanged. Fan, Kong, Li and Lv (arXiv 1605.08933) screen by corr(X^2, Y^2) first, to avoid every pair; at b1's effect size that screen may be too weak.
+- Change: `hypotheses.pairs: none|all|square` (default none), `hypotheses.pair_keep` (products kept, 4), `hypotheses.pair_pre` (columns kept by the squared screen before pairing, 8); an added product keeps its own transform. New measures for every planted run from here on: `recovered` (every true column at its true lags, any transform; b1's as one product), `exact` (also no column beyond the target's own and no transform), and the oracle: the true model fitted on train and judged on the sealed rows the same way (`oracle_test`), the most any search could confirm there.
+- Setup: E810's planted data and settings (`keep: ladder`, `propose: fixed`, `judge.wrap: test`, 19 surrogate searches); 20 searches each on a1, b1, c1, 40 on n1, n2. Both checks: corrected p at most 0.05 and the sealed check.
+- Result:
+
+  | settings | a1: recovered, exact, both (oracle) | b1: recovered, exact, both (oracle) | c1: recovered, exact, both (oracle) | null: corrected, both |
+  |---|---|---|---|---|
+  | E810 (no pairs) | 12, 9, 10 (15) | 0, 0, 0 (12) | 18, 8, 20 (20) | 2, 0 |
+  | pairs: square | 12, 7, 13 (15) | 3, 1, 3 (12) | 18, 5, 20 (20) | 2, 0 |
+  | pairs: all | 12, 7, 11 (15) | 15, 8, 8 (12) | 17, 4, 19 (20) | 1, 0 |
+
+  Screening every pair costs about 0.02 s a search (15 candidates, 105 products, 895 rows); searches took 0.27 to 0.31 s against 0.30 to 0.40 s.
+- Verdict: **measured**. Confirmed for `all`: the product was recovered in 15 of 20 searches (from 0) and confirmed by both checks in 8, against 12 for the oracle; null targets unchanged (corrected 1 of 40, both 0). Refuted for `square` at this size: the squared screen found b1 in 3 of 20. Extra columns grew (c1 exact 8 to 4): E823.
+- Not measured: products of three series; screening cost with many series (pairs grow with the square of the candidates; 144 candidates on hourly ETTh1 make 10,296 products).
+
+### E822 own-past-screen (condition each candidate on its own past before screening)
+- Branch / parent: claude/project-thread-68gxne / E810
+- Question: E810 picked x1 at the wrong lag in 8 of 20 a1 searches (x1 is AR(1) with phi 0.9, so its neighbouring lags are nearly the same column). PCMCI's momentary conditional independence test (Runge et al. 2019) conditions a candidate on its own parents, which singles out the lag. Does conditioning each candidate on its own previous values before screening put the right lag first?
+- Hypothesis: a1's exact lag is recovered more often, nulls unchanged.
+- Change: `hypotheses.screen_past: N` (default 0): each lagged candidate is replaced, for ranking only, by its residual on its own N earlier values over the train rows.
+- Setup: as E820, without pairs, `screen_past: 1`. One more row of reach moves the windows by one row (later runs fix them with `split.skip`).
+- Result: a1 recovered 10 of 20 (12 without), exact 4 (9), both checks 12 (oracle 14 on these windows); b1 0; c1 recovered 17, both 20; null corrected 1 of 40, both 0.
+- Verdict: **refuted**. The screen ranks against the own-lag baseline's residual, which is not prewhitened the same way, so x1@3's innovation correlates with the residual through x1@2 and the wrong lag still ranks high. Lag choice moved to E823, which sets lags by the fit itself.
+
+### E823 refine-finish (set the champion's lags and transforms by train loss, drop columns by BIC)
+- Branch / parent: claude/project-thread-68gxne / E810
+- Question: champions carried neighbouring lags, transforms that a linear term would do, and extra columns (c1 exact 8 of 20 with 18 recovered; 4 with pairs). Does a finishing pass that refits the champion's structure on the train rows fix this without costing the sealed check?
+- Hypothesis: after the rounds, one coordinate pass over each free column's lag, its product partner's lag and its transform (keeping a change when train squared error falls), then backward elimination while the train BIC falls, raises `exact` on all three planted targets; the pass is kept only if validation loss is no worse by more than the paired standard error.
+- Change: `hypotheses.finish: none|refine` (default none), `hypo::refine`. New measure `ceiling`: the same refine applied to the true model; exact if the truth survives it, so the share of datasets in which the train rows single out the truth at all.
+- Setup: as E820, with and without `pairs: all`.
+- Result:
+
+  | settings | a1: recovered, exact, both (oracle) | b1: recovered, exact, both (oracle) | c1: recovered, exact, both (oracle) | null: corrected, both |
+  |---|---|---|---|---|
+  | refine | 16, 13, 10 (15) | 0, 0, 0 (12) | 19, 15, 20 (20) | 2, 0 |
+  | pairs all + refine | 14, 9, 10 (15) | 17, 10, 10 (12) | 20, 15, 20 (20) | 1, 0 |
+
+  Ceiling (truth survives refine): a1 14 of 20, b1 14, c1 20. The loss favours a neighbouring lag in 6 of 20 a1 datasets: for one, x1@3 had train squared error 571.1 against 573.2 for the true x1@2.
+- Verdict: **measured**. Confirmed for structure: c1 exact 4 to 15 (with pairs), b1 recovered 15 to 17, a1 12 to 14 (16 without pairs); confirmations unchanged (a1 10, b1 8 to 10, c1 20); nulls unchanged. a1's lag is limited by the data, not the loop: with 895 train rows and an effect of 0.25 on unit noise the truth itself loses its lag in 6 of 20 datasets (E827 doubles the effect).
+- Not measured: a bagged inclusion probability for each column (Ensemble-SINDy, arXiv 2111.10992) in place of the BIC.
+
+### E815 simple-champion (the simplest champion within a standard error of the best)
+- Branch / parent: claude/project-thread-68gxne / E810
+- Question: some champions were nets or systems holding the true columns, with weaker sealed skill than the expression with the same columns. Does preferring the fewest parameters among champions no worse than the best (the one-standard-error rule, Breiman et al. 1984), with each net and system also offered as an expression, raise confirmations?
+- Hypothesis: more expression champions, fewer columns, and both checks up on a1 and b1.
+- Change: `hypotheses.choose: best|simplest` (default best).
+- Setup: as E820 with `pairs: all`, with and without `finish: refine`.
+- Result: with `simplest`, expression champions on a1 18 of 20 (11 with `best`), b1 18 (9), null targets 36 of 40 (21). a1 recovered 10 (12 with best), both 10 (11); b1 recovered 14 (15), both 6 (8); with refine as well: a1 16, both 9; b1 18, both 8; c1 20, both 20; null corrected 2, both 0.
+- Verdict: **refuted** for confirmations: simpler champions were within a standard error on validation but lost sealed skill (b1 both 8 to 6). The option stays, off by default.
+
+### E821 seasonal-baseline (calendar columns, and a planted shared-cycle null)
+- Branch / parent: claude/project-thread-68gxne / E810
+- Question: a series that only shares the target's cycle predicts it, and a driver found that way is false. E810 inferred that circular shifts keep each series' cycle, so the corrected p already discounts it. Is that so on planted data, and do calendar columns in the baseline stop the loop proposing such a series?
+- Hypothesis: with a planted cycle shared by target s1 and series n3 (s1 = 0.5 s1@1 + sin(2 pi t / 24) + e; n3 = the same sine + AR(1) noise), the sealed check alone confirms n3 in some searches; the corrected p and both checks stay at the nominal rate; calendar columns stop n3 entering the champion.
+- Change: `hypotheses.periods` (calendar columns: sine and cosine of each period and `hypotheses.harmonics` harmonics, known ahead, in the baseline and every hypothesis, never screened or shifted), `hypotheses.seasonal` (further own lags in the baseline), `planted.season` (the shared-cycle null), and `hypotheses.targets` now selects planted targets.
+- Setup: 40 planted datasets with `planted.season: 24`, target s1 only, E825's settings (pairs all, refine; both p values reported); with and without `periods: [24]`, two harmonics.
+- Result: without calendar columns n3 entered the champion in 28 of 40 searches and the sealed check alone confirmed 7 of 40; the corrected p 1 of 40 (validation statistic) and 0 (cross-validated); both checks 0. With calendar columns n3 entered 5 of 40, sealed 0, corrected 3 (validation) and 1 (cross-validated), both 0.
+- Verdict: **measured**, confirmed: whole-search surrogates with shifted series carry the cycle at another phase and match a cycle-only driver, so no false discovery got past both checks either way; calendar columns keep the cycle out of the champions and are what to use when the cycle is a known calendar.
+- Not measured: day-of-week and other calendars on real data beyond ETTh1's daily cycle (E824).
+
+### E825 cv-statistic (the corrected p on cross-validated skill)
+- Branch / parent: claude/project-thread-68gxne / E823
+- Question: in E823 the loop's champion was the true model, and passed the sealed check, in searches where the corrected p was 0.15 to 0.65: validation skill over 298 rows is noisy, and the surrogate searches' best validation skill sometimes matched it. Does a statistic over more rows separate them better?
+- Hypothesis: the champion's blocked cross-validated skill over train and validation rows (5 contiguous blocks, each predicted by the champion's structure and the baseline's refitted on the other rows less the search's reach either side; Bergmeir, Hyndman and Koo 2018; h-block per Racine 2000), computed the same way on every surrogate search, raises corrected and confirmed discoveries on a1 and b1 with nulls at the nominal rate.
+- Change: `hypo::cv_skill`; `judge.statistic: val|cv` (default val) and `judge.folds` (5; 0 skips it); every run reports both p values from the same surrogate searches (`p_val`, `p_cv`).
+- Setup: as E823 with pairs all and refine; the same surrogate searches give both p values.
+- Result: corrected p at most 0.05, validation / cross-validated statistic: a1 16 / 17, b1 19 / 18, c1 20 / 20, null 1 / 5 of 40. Both checks: a1 10 / 11 (oracle 15), b1 10 / 10 (12), c1 20 / 20 (20), null 0 / 0. On the shared-cycle nulls (E821) 1 / 0 and 3 / 1 of 40. Searches with the statistic cost 1.5 to 3 times as long (10 more fits each).
+- Verdict: **refuted**. One more a1 confirmation is within noise, and the cross-validated statistic passed 5 of 40 null targets (P = 0.05 at a 5% rate; 6 of 120 with the shared-cycle nulls). The validation statistic stays the default.
+
+### E826 more-surrogates (39 surrogate searches)
+- Branch / parent: claude/project-thread-68gxne / E825
+- Question: with 19 surrogates the corrected p's floor is 0.05, so a single surrogate search as good as the real one rules a discovery out. Does 39 (floor 0.025, one match allowed at 0.05) recover the confirmations E825 lost?
+- Hypothesis: both checks rise on a1 and b1, nulls stay near 2 of 40.
+- Change: none beyond `judge.surrogates: 39` in a spec.
+- Setup: as E825.
+- Result: the real searches are the same (same champion in all 100), so only the p values move. Corrected p at most 0.05 (validation statistic), 19 / 39 surrogates: a1 16 / 17, b1 19 / 19, c1 20 / 20, null 1 / 2 of 40. Both checks: a1 10 / 11 (oracle 15), b1 10 / 10 (oracle 12), c1 20 / 20, null 0 / 0. The 100 searches took 9 min 22 s against 18 min 42 s. Of the 6 a1 datasets where the oracle passed the sealed check and the loop did not pass both, 5 failed the sealed check: the champion was not the truth (x1 at lag 1, a tanh of x1@2, the system form's own powers, or an extra column), and the one that failed only the corrected p (0.10) passed with 39.
+- Verdict: **refuted**. The corrected p is not what holds a1 and b1 below the oracle; the sealed check is, because the champion differs from the truth. 19 surrogates stay the default; 39 is a spec key for anyone who needs p below 0.05.
+
+### E827 effect-size (twice the planted effects)
+- Branch / parent: claude/project-thread-68gxne / E825
+- Question: E823's ceiling says the train rows single out a1's and b1's true lags in only 14 of 20 datasets at E810's effect sizes. Is the loop's shortfall on structure the data's, so that it closes when effects are larger?
+- Hypothesis: with `planted.effect: 2` (a1 0.5 x1@2, b1 0.5 x2@1 x3@1, c1 0.3 x4@1) recovered structure and both checks reach the oracle's counts.
+- Setup: as E825, `planted.effect: 2`.
+- Result:
+
+  | target | recovered | exact | corrected (val) | both | oracle | ceiling |
+  |---|---|---|---|---|---|---|
+  | a1 | 20 | 14 | 20 | 20 | 20 | 18 |
+  | b1 | 20 | 7 | 20 | 20 | 20 | 18 |
+  | c1 | 17 | 14 | 18 | 18 | 20 | 20 |
+  | null (40) | 0 | 0 | 1 | 0 | 0 | 0 |
+
+  The 2 c1 misses: a net with c1's own two lags won (validation skill 0.21 to 0.26 against the oracle's sealed 0.57 to 0.59) and neither the system nor the expression search reached x4 (only the drivers' effects are doubled; the double well is as in E810). A third holds x4@1 only inside products, so it is confirmed but not recovered.
+- Verdict: **measured**, confirmed for a1 and b1: at twice the effect the loop recovers and confirms both in every dataset, as many as the true model. Their shortfall at E810's effects is the data's (one train window of 895 rows); b1's extra columns survive the BIC (exact 7 of 20). Refuted for c1 at this size: 2 searches stuck in a net that left out the driver.
+- Not measured: why the system form missed x4 in those 2 datasets.
+
+### E824 etth-reference (hourly ETTh1 against standard references; the final settings once on ETTh2)
+- Branch / parent: claude/project-thread-68gxne / E810
+- Question: E810's hourly ETTh1 loop found OT's last two hours plus a load an hour earlier, with sealed skill 0.031. Is that good? Against what would someone use instead, and does the improved loop do better on a transformer it was never tuned on?
+- Hypothesis: (H1) the loop's champion matches a ridge regression on every series at lags 1 to 24 on the sealed rows, with a few columns instead of 168; (H2) with the improved settings it passes both checks in at least 4 of 5 seeds; (H3) the settings fixed on ETTh1 hold on ETTh2.
+- Change: `judge.reference_lags: N` reports two references on the sealed rows, each ridge fitted on train with its penalty picked on validation from a fixed grid: every series at lags 1..N (the standard autoregression with inputs) and the target's own lags 1..N alone; plus each one's and the champion's skill against the plain own-lag yardstick (OT's last two hours), and Diebold-Mariano p values both ways. `split.skip` fixes the windows across settings (49 rows here).
+- Setup: ETTh1 hourly as E810, windows fixed by `split.skip: 49` (10,422 train, 3,474 validation, 3,475 sealed rows); 5 loop seeds. E810's settings, and the improved settings: a day of lags for the loads, every pair screened, the refine finish, up to 6 columns, and a baseline of OT's last two hours, the same hour a day earlier and daily calendar columns with two harmonics, chosen among own-history baselines by validation skill alone (OT@1,2 0; with calendar columns 0.034; OT@1,2,24 0.016; OT@1..24 0.037; OT@1,2,24 with calendar columns 0.046). ETTh2: the improved settings, run once.
+- Result, ETTh1 hourly, OT, 5 seeds (skill on the sealed rows over OT's last two hours; references fixed across seeds):
+
+  | settings | corrected | sealed | both | champion columns | champion skill | all series, ridge (columns) | own lags, ridge (columns) | own ridge better than champion, DM p |
+  |---|---|---|---|---|---|---|---|---|
+  | E810's | 3 | 4 | 2 | 3 to 6 | 0.006 to 0.032 | -0.068 (168) | 0.036 (24) | 0.006, 0.012, 0.025, 0.40, 0.30 |
+  | improved | 0 | 0 | 0 | 8 to 10 | 0.040 to 0.046 | -0.035 (172) | 0.051 (28) | 0.13, 0.11, 0.007, 0.010, 0.13 |
+
+  Both checks under E810's settings: seeds 4 (OT@1, OT@2, MUFL@6, square(MUFL@6)·HULL@1, MUFL@1; 0.032) and 5 (OT@1, OT@2, HUFL@1; 0.031). Under the improved settings the baseline alone (OT@1, OT@2, OT@24 and the daily calendar columns) scores about 0.046 on the sealed rows, as on validation; the loads the loop adds gain 0.0003 to 0.006 on validation and lose 0.0003 to 0.007 on the sealed rows, with corrected p 0.25 to 0.70. The champion beats the all-series ridge in every seed (DM p below 0.001). A seed (its search and 19 surrogate searches) took about 2 minutes with E810's settings and about 6 with the improved ones, with other runs sharing 4 cores.
+- Result, ETTh2 hourly, OT, the improved settings run once (seeds 3 to 5 ran as separate processes with the same settings, to finish sooner; seed 3 also ran in the sequential run, which was then stopped, and matched in every field but stored bytes and time): every champion is a net (16 or 32 hidden units) on the baseline's own seven columns, with no load. Skill on the sealed rows over the baseline 0.19 to 0.23 (DM p below 0.0001), over OT's last two hours 0.37 to 0.40, against 0.261 for the ridge on OT's last day and the calendar (28 columns) and 0.253 for the ridge on every series (172); the champion beats both in every seed (DM p below 0.0001). Corrected p 0.20 to 0.80, because the surrogate searches found nets as good: a net on OT's own columns does not read the shifted series. Corrected 0, sealed 5, both 0. A seed took 6 to 20 minutes.
+- Verdict: **measured**. H1 confirmed: with 3 to 10 columns the champion beats a ridge on every series' last day (168 to 172 columns) in every seed; that ridge overfits the 10,422 train rows. H2 refuted: both checks passed in 2 of 5 seeds with E810's baseline and in none with the improved one. What E810 found on hourly ETTh1 (OT's last two hours and a load an hour before) is real against OT's last two hours, but OT's value a day earlier and the daily cycle predict more (0.046 against 0.032) and leave the loads nothing confirmed; a ridge on OT's last day and the calendar does 0.004 to 0.011 better than the loop's champions, significantly in 2 of 5 seeds. H3: the settings carried over to a transformer no setting was tuned on, where the champion beat both references by 0.11 to 0.15 in every seed; it found no driver there either, and the corrected p rightly said so, since it asks whether the other series help, not whether OT's own history is nonlinear. A judge for that second question needs surrogates of the target itself (phase-randomized, Theiler et al. 1992), which E811 would add.
+- Not measured: weekly calendar columns; the loads' own forecasts as known-ahead inputs (in ETT the loads are measured, not forecast); a longer train window.
+
+Bars set before the rounds, where they stand:
+
+| bar | target | after the rounds (E825 settings) | at twice the effect (E827) |
+|---|---|---|---|
+| B1 null false finds | n1, n2 both at most 2 of 40, corrected at most 4; shared cycle both at most 2 of 40 | met: both 0, corrected 1; shared cycle both 0 | met: both 0, corrected 1 |
+| B2 structure | a1 at least 18 of 20, b1 at least 16, c1 at least 18 | b1 17 and c1 20 met; a1 14 to 16 not met (the true model keeps its lag in 14) | a1 20, b1 20, c1 17 |
+| B3 confirmations | at least 90% of the oracle's | c1 20 of 20 met; a1 10 to 11 of 15, b1 10 of 12 not met | a1 20 of 20, b1 20 of 20, c1 18 of 20: met |
+| B4 real data | ETTh1 both in at least 4 of 5 seeds, within 0.01 of the ridge with far fewer columns | ridge comparison met; both checks not met (2 of 5, then 0); on ETTh2 the champion beat both references in 5 of 5, no driver | |
+
+The rounds stopped on the rule set with the bars: two rounds in a row (E815; then E825 and E826) moved no bar. What is left is the data's on planted a1 and b1 at E810's sizes (E823's ceiling, E827), and on ETTh1 the loads may simply add little beyond OT's own daily pattern.
+- Run: from `packages/compute`, `cargo run --release --example e810_hypotheses -- examples/e810/SPEC.yaml` with SPEC one of `e820-planted-pairs-all`, `e820-planted-pairs-square`, `e822-planted-mci`, `e823-planted-refine`, `e823-planted-pairs-refine`, `e815-planted-pairs-simplest`, `e815-planted-pairs-simplest-refine`, `e821-planted-season`, `e821-planted-season-calendar`, `e825-planted-pairs-refine-cv`, `e826-planted-pairs-refine-39`, `e827-planted-effect2`, `e824-etth1-hourly-reference`, `e824-etth1-hourly-improved`, `e824-etth2-hourly-final`. Every spec reads only what it names; the ETT files are fetched by URL and checked by content id. Unit tests: `cargo test --release --test hypo` (7 pass).
+
+### E828 decisions (a hypothesis judged by the decision it supports, fitted to it, stored with it as one graph)
+- Branch / parent: claude/project-thread-68gxne / E823 (13359ba8)
+- Question: the owner asked to "refactor how you're thinking about hypotheses": "It would be how well it suits an outcome or decision, which could be fit to a data set we have sensors or historical data over", "graph-native", "Like how a neural network is essentially a hypothesis over some predicted data", and "Keep in mind that ikam can be read and manipulated by an ai system". Until E828 every hypothesis was judged by its squared error, which is right only when the prediction itself is what gets used. Can a hypothesis be judged by the cost of the decision it supports (a level, an alarm), fitted to that decision, and stored with the decision and the outcomes it is judged on as one graph that anyone, or any agent, can judge again? And can a person's or an agent's stated hypothesis be judged the same way? Plan: `docs/plans/2026-12-06-hypotheses.md`, "Decisions and outcomes"; reading: `docs/research/hypotheses.md` (Gneiting 2011; Ben Bouallègue, Pinson and Friederichs 2015; decision-focused learning; performative prediction).
+- Hypothesis: (H9) on a planted target whose spread, not its mean, follows a driver, a loop judged by a level's cost finds that driver and a loop judged by squared error does not, with null targets at the nominal rate; (H10) with the loop keeping by the decision's cost, fitting each hypothesis to the decision's own loss (not least squares with κ set afterwards) raises value on the sealed rows; (H11) a right stated claim is confirmed by the sealed rows and a wrong one is not; a stored verdict recomputed from the stored graph alone matches the one reported.
+- Change: `packages/compute/src/hypo.rs`: `Decision` (`error`; `quantile` with costs `over` and `under`, best at the `under / (under + over)` quantile; `alarm` with costs `act` and `miss` for an event above `level`, best acting when the event's chance is above `act / miss`), `Fit` (`error`: least squares, then κ, a level's offset or an alarm's cutoff, set on the train rows; `decision`: the decision's own loss smoothed over a kink of width `decision.smooth` in the target's train spreads, a pinball loss for a level and a cost-weighted log loss for an alarm), `Decide`; `decision_graph` builds model, action and cost as one op graph; `fit_decide`, `costs`, `constant_costs`, `perfect_costs`, `value` (Richardson's relative value: 1 for perfect foresight, 0 for the best constant action on the train rows); under a decision fit the residual screen ranks against the loss's gradient at the baseline (a score test) and the refine finish uses that loss with a BIC for it; `put_with` stores `decision`, `rule`, `kappa`, `by` (the author) and an `outcome` edge to the target's series pinned by content id; `rejudge` recomputes the costs from the stored graph alone; `Hypothesis::claim` reads `author: target: form: column + column`. `examples/e810_hypotheses.rs`: keys `decision.kind`, `decision.over`, `decision.under`, `decision.act`, `decision.miss`, `decision.level`, `decision.fit`, `decision.loop` (what the loop keeps by: decision cost or squared error), `decision.smooth`, `hypotheses.claims` (each fitted and judged as the champion is, stored under `claims/<data>/<target>/<seed>/<i>`, compared with the champion by Diebold-Mariano both ways), `hypotheses.candidates: all|linked` (only series the target links to; loader key `links`) and `planted.spread`. With the defaults (`decision.kind: error`) every reported field matches E823's except the lock id and stored bytes, which depend on the key list (checked on smoke specs). `tests/hypo.rs`: 7 new tests, 14 in all.
+- Setup: E823's settings (pairs all, refine finish, ladder keep, 19 surrogate searches, shifts wrapping in the sealed rows), 20 planted datasets of 1,500 rows with `planted.spread: 0.5`: h1 = 0.5 h1@1 + 0.3 x5@1 + exp(0.5 x6@1) e, so x5 moves h1's mean and x6 its spread (x6 is AR(1) with phi 0.9, so h1's spread ranges about tenfold); n1 and n2 have no driver. Two decisions about h1 one step ahead: a level costing 9 per unit short and 1 per unit over (best at h1's conditional 0.9 quantile), and an alarm costing 1 to raise and 5 for a missed exceedance of h1's train 0.9 quantile. Three conditions: A keeps and fits by squared error, κ set on train afterwards (the loop as in E823); B keeps by the decision's validation cost, fits by least squares; C keeps by cost and fits to the decision. Every judge scores the decision's cost: skill against the baseline (h1's own two lags, fitted the condition's way), the corrected p, the sealed Diebold-Mariano test; value against the best constant action. Oracle: the true columns (h1@1, h1@2, x5@1, x6@1) in a linear expression, fitted the condition's way. Two claims in every run: `analyst: h1: expr: h1@1 + x5@1 + x6@1` (right) and `agent: n1: expr: n1@1 + x6@1` (wrong). 4-core cloud machine, release build, up to 8 runs at once.
+- Result, a level (9 short, 1 over), 20 searches on h1 and 40 on n1, n2 per condition:
+
+  | condition | h1: x6 found | x5 found | corrected | sealed | both | oracle sealed | value (oracle) | null: corrected, both | right claim sealed | wrong claim sealed |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | A: keep and fit by squared error | 0 | 17 | 17 | 9 | 9 | 9 | 0.204 (0.206) | 2, 0 | 8 | 1 |
+  | B: keep by cost, fit by least squares | 4 | 13 | 7 | 5 | 3 | 9 | 0.203 (0.206) | 1, 0 | 8 | 1 |
+  | C: keep by cost, fit to the decision | 20 | 11 | 19 | 15 | 15 | 18 | 0.278 (0.294) | 1, 0 | 18 | 0 |
+
+- Result, an alarm (1 to act, 5 for a miss, event above h1's train 0.9 quantile):
+
+  | condition | h1: x6 found | x5 found | corrected | sealed | both | oracle sealed | value (oracle) | null: corrected, both | right claim sealed | wrong claim sealed |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | A: keep and fit by squared error | 0 | 17 | 17 | 1 | 1 | 1 | 0.291 (0.315) | 2, 1 | 1 | 1 |
+  | B: keep by cost, fit by least squares | 5 | 5 | 0 | 1 | 0 | 1 | 0.291 (0.315) | 2, 0 | 1 | 1 |
+  | C: keep by cost, fit to the decision | 9 | 2 | 4 | 1 | 1 | 2 | 0.312 (0.332) | 0, 0 | 2 | 1 |
+
+  Under A the corrected p is on squared error (the loop's own score) and the sealed check on the decision's cost. A's loop found x5, which moves h1's mean, in 17 of 20 datasets and x6 in none, and its level passed the sealed check in 9, as many as the true columns fitted the same way. Fitting to the level's pinball loss put x6 in every champion (10 expressions, 8 systems, 2 nets) and raised value from 0.204 to 0.278; the champion's level cost 11% less than its baseline's on the sealed rows (the true columns 13%), against 1.5% under A. Keeping by the decision's cost while fitting by least squares (B) moved little: x6 in 4 of 20, value 0.203. The right claim under C passed the sealed check in 18 of 20 and beat the loop's champion in 7 (Diebold-Mariano p at most 0.05; the champion never beat it): it is the true columns less h1@2, and some champions carried extra columns. The alarm is weak on 300 sealed rows (about 33 events): the true columns passed the sealed check in 1 or 2 of 20, so its counts say little beyond the direction of x6 (0, 5, 9 of 20) and value (0.291, 0.291, 0.312).
+
+  Every stored champion, judged again from its graph alone (`rejudge`), gave the reported sealed costs exactly: 360 of 360. A search took 0.3 to 1.1 s (the decision fit about twice least squares).
+- Verdict: **measured**. H9 confirmed for a level: judged and fitted by the level's cost, the loop found x6 in 20 of 20 datasets and confirmed it with both checks in 15 (the true columns 18), where squared error found it in none; null targets stayed at the rate (corrected 1 to 2 of 40 in every condition, both checks 0 to 1). H10 confirmed: what matters is the fit, not what the loop keeps by: B added nothing over A (value 0.203 against 0.204, both checks in 3 against 9), C raised value by 0.074, to within 0.016 of the true columns. For an alarm the direction is the same and the sealed rows too few to confirm. H11 confirmed: the right claim passed the sealed check in 18 of 20 under C (8 under A and B), the wrong one in at most 1 of 20 under any condition, and 360 of 360 stored champions judged again from the graph alone gave the reported costs. The default stays `decision.kind: error`; for a decision, `decision.fit: decision` is the setting to use, with its smoothing checked against the target's residual (E831).
+- Not measured: an alarm or level about more than one step ahead; decisions with a solver inside (a schedule, a route: SPO+, Elmachtoub and Grigas); agents writing claims through MCP or the mounted filesystem rather than a spec line (the claim text is the same); a learned model loaded from the store (an embedder, a candle model) as a form; what happens when acting on a hypothesis changes the series it is judged on (performative prediction).
+
+### E829 etth-decisions (E828's decisions on hourly ETTh1)
+- Branch / parent: claude/project-thread-68gxne / E828, E824
+- Question: under squared error, no load added confirmed skill to OT's own history and daily cycle on hourly ETTh1 (E824). Does judging and fitting hypotheses by a decision about OT change the answer?
+- Hypothesis: (H12) under a level's cost the loop keeps a champion that E824's loop did not and that adds confirmed value over OT's own history; an alarm likewise.
+- Change: `decision.event: level|rise` (default level): an alarm's event is the outcome above its level, or with `rise` the target's rise from its last value above the train quantile of rises; the outcome and the prediction both become rises, so the decision graph is unchanged (`Decide::frame`). Found while setting up: OT averages 17.3 °C over the train rows, 7.0 over the validation rows and 7.7 over the sealed rows, so the train 0.9 quantile of OT is never crossed after the train rows and a level alarm costs nothing whatever it does.
+- Setup: E824's improved settings (baseline OT@1, OT@2, OT@24 and the daily calendar with two harmonics; a day of lags for the loads; pairs all; refine; up to 6 columns; windows fixed by `split.skip: 49`: 10,422 train, 3,474 validation, 3,475 sealed rows), 3 loop seeds, 19 surrogate searches each. A level for OT an hour ahead, 9 per degree short and 1 per degree over; an alarm for OT rising within the hour by more than the train 0.9 quantile of hourly rises (1.13 °C), 1 to raise and 5 to miss (the event on 10% of train rows, 4.5% of validation rows, 3.6% of sealed rows). Conditions A and C as in E828 (A's loop is E824's, so A's champions are the same for both decisions). Claim: `analyst: OT: expr: OT@1 + OT@2 + OT@24 + HULL@1`.
+- Result, the level, cost per row in OT's train spreads on the sealed rows:
+
+  | condition, seed | columns beyond the baseline | corrected p | sealed DM p | champion | its baseline |
+  |---|---|---|---|---|---|
+  | A 1 | MUFL@1 | 0.40 | 0.99 | 0.1456 | 0.1450 |
+  | A 2 | tanh(MUFL@1), tanh(MUFL@1)·MULL@3 | 0.70 | 1.0 | 0.1451 | 0.1450 |
+  | A 3 | square(MULL@1), square(MULL@1)·MUFL@1, LUFL@22 | 0.25 | below 0.001 | 0.1421 | 0.1450 |
+  | C 1 | square(MUFL@10), its product with MUFL@9 and with LUFL@24, square(MUFL@9), tanh(LUFL@23) | 0.05 | below 0.001 | 0.1742 | 0.1833 |
+  | C 2 | tanh(MULL@16), its product with HUFL@5, tanh(MULL@17)·LUFL@24, tanh(LUFL@24), tanh(LUFL@23), square(MUFL@8) | 0.05 | below 0.001 | 0.1674 | 0.1833 |
+  | C 3 | tanh(LUFL@23), LUFL@24, MUFL@5·MUFL@23 | 0.25 | below 0.001 | 0.1785 | 0.1833 |
+
+  Both checks: C seeds 1 and 2; A none. The claim did not beat its baseline in either condition (skill -0.042 and -0.015). The references fitted each condition's way: under A the ridge on every series costs 0.1446 and on OT's own day 0.1436; under C 0.1712 and 0.1831. The best constant level set on the train rows costs 2.635 on the sealed rows (OT is about 10 °C cooler there), so every value is 0.93 to 0.95 and says nothing. A seed (its search and 19 surrogate searches) took 6 to 13 minutes with up to 8 runs sharing 4 cores.
+- Result, the alarm on a rise (never acting costs 0.178 a row on the sealed rows, the best constant action; perfect foresight 0.036):
+
+  | condition | champion cost, seeds 1 to 3 | value | its baseline | corrected p |
+  |---|---|---|---|---|
+  | A | 0.200, 0.181, 0.187 | -0.153, -0.016, -0.058 | 0.180 | 0.40, 0.70, 0.25 |
+  | C | 0.241, 0.205, 0.178 | -0.435, -0.183, 0.000 | 0.221 | 0.05, 0.10, 1.0 |
+
+  C's seed 3 champion is a net that never acts. Seeds 2 and 3 under C beat their own baseline on the sealed rows (DM p 0.0006 and below 0.001) and still cost no less than never acting.
+- Verdict: **measured**, H12 not settled here. Under C both checks passed for loads in 2 of 3 seeds, where A (E824's loop) confirmed none; but A's least-squares baseline with its offset set on train cost less on the sealed rows (0.145) than any C champion (0.167 to 0.179), so C's gain is over a weaker baseline of its own. E830 and E831 find why. No alarm beat never acting: the event is three times rarer on the sealed rows than on the train rows, so cutoffs set on train act too often (Unknowns, base-rate shift).
+
+### E830 calibrate-recent (κ and the best constant set on the validation rows)
+- Branch / parent: claude/project-thread-68gxne / E829
+- Question: OT drifts (it averages 17.3 °C over the train rows and about 7 °C after them) and the alarm's event rate falls threefold. Does setting κ (a level's offset, an alarm's cutoff) and the best constant action on the validation rows, the latest before the sealed ones, give E829's alarms value, and do E829's load confirmations survive it?
+- Hypothesis: the alarms reach positive value; the confirmed loads keep their gain.
+- Change: `decision.calibrate: train|val` (default train), for the sealed report only: the loop, its searches, its champions and the corrected p are E829's.
+- Setup: E829's specs with `decision.calibrate: val`: the level under A and C, the alarm under A and C, 3 seeds each.
+- Result, the level (cost per row on the sealed rows):
+
+  | condition | champion, seeds 1 to 3 | its baseline | sealed DM p | both checks |
+  |---|---|---|---|---|
+  | A | 0.1221, 0.1231, 0.1228 | 0.1231 | 0.004, 0.13, 0.067 | 0 (seed 1's corrected p is 0.40) |
+  | C | 0.1247, 0.1275, 0.1247 | 0.1229 | 0.99, 1.0, 0.96 | 0 |
+
+  C's offsets set on the validation rows are -0.076 to -0.089: the decision-fitted levels sat about 0.08 of OT's train spread too high there, A's 0.078 to 0.080 above the least-squares fit (against 0.125 on train). The best constant, the validation rows' 0.9 quantile, costs 0.706 (2.635 set on train). The ridge on OT's own day costs 0.1217 (A), the least of all; on every series 0.1240.
+- Result, the alarm: values -0.298, -0.071, -0.085 under A (its baseline -0.06) and -0.073, -0.175, 0.000 under C (E829: -0.435, -0.183, 0.000). The ridge on every series, with its cutoff set on the validation rows, is the only alarm that costs less than never acting: value 0.027 (A) and 0.073 (C), not tested further.
+- Verdict: **measured**. For the level, refuted: with offsets set on recent rows every decision-fitted champion costs more than its baseline and no search passes both checks; E829's loads were correcting a level that the drift, and the fit's smoothing (E831), had left too high, which a recent offset does as well. For the alarm, refuted: recalibration moves the decision-fitted champions toward never acting, not past it. `decision.calibrate: val` is the setting for a series that drifts; train stays the default. The lesson for the judges: both checks compare a hypothesis with its own baseline fitted the same way, so a shared miscalibration that a hypothesis happens to correct passes both.
+
+### E831 narrow-smoothing (a decision fit's kink smoothed over a tenth of the width)
+- Branch / parent: claude/project-thread-68gxne / E829, E830
+- Question: on hourly ETTh1 the decision-fitted baseline cost more on the sealed rows (0.183) than least squares with an offset (0.145), and its offset on the validation rows was -0.08, where on planted data the decision fit was the better one (E828). `decision.smooth` is in the target's train spreads, and OT's one-hour residual is about a tenth of its spread (the least-squares offset at the 0.9 quantile is 0.125), so at 0.05 the softened kink spans most of a residual. The minimum of the smoothed loss is where the soft share of rows above the level is 0.1, which a wide softening reaches only with the level too high. Is that the gap?
+- Hypothesis: with `decision.smooth: 0.005` the decision-fitted baseline costs no more than least squares with an offset; whether loads then add value is open.
+- Change: none (`decision.smooth` in a spec).
+- Setup: E829's level under C with `decision.smooth: 0.005`, 3 seeds, κ set on train and on the validation rows (E830).
+- Result (cost per row on the sealed rows; the least-squares baseline costs 0.1450 with its offset set on train and 0.1231 on the validation rows):
+
+  | κ set on | seed | columns beyond the baseline | corrected p | sealed DM p | champion | its baseline |
+  |---|---|---|---|---|---|---|
+  | train | 1 | square(HUFL@10), tanh(LUFL@23) | 0.05 | below 0.001 | 0.1390 | 0.1445 |
+  | train | 2 | tanh(MULL@10) | 0.05 | below 0.001 | 0.1390 | 0.1445 |
+  | train | 3 | tanh(LUFL@23), tanh(MULL@10), tanh(LUFL@23)·HUFL@12 | 0.05 | below 0.001 | 0.1356 | 0.1445 |
+  | validation | 1 | as above | 0.05 | 1.0 | 0.1298 | 0.1250 |
+  | validation | 2 | as above | 0.05 | 0.93 | 0.1256 | 0.1250 |
+  | validation | 3 | as above | 0.05 | 1.0 | 0.1280 | 0.1250 |
+
+  The offsets set on the validation rows are -0.025 to -0.032 (E830, at 0.05: -0.076 to -0.089). The corrected p and the champions are the same with κ set either way, since κ is set for the sealed report only.
+- Verdict: **measured**. The smoothing was the gap: at 0.005 the decision-fitted baseline costs 0.1445, as least squares with an offset does (0.1450), and its offset on recent rows shrinks from about -0.08 to -0.03; what is left is the drift. With κ set on train, loads 10 to 12 hours earlier passed both checks in 3 of 3 seeds; with κ set on the validation rows every one of them costs more than its baseline. H12 refuted on hourly ETTh1: once a level is calibrated on recent rows, no load adds confirmed value for this decision, as E824 found for squared error, and the least-squares level with a recent offset (0.123) and the ridge on OT's own day (0.122) are as good as anything the loop found. `decision.smooth` stays 0.05 (on planted h1 the residual is most of the spread, so 0.05 is already narrow there; not rerun); on a series whose one-step residual is small against its spread, set it to a few hundredths of that residual.
+- Not measured: the smoothing scaled by the least-squares residual's spread instead of the target's (a better default, E832 below); a train window weighted toward recent rows; weekly calendar columns.
+- Planned:
+
+  | id | what | needs |
+  |---|---|---|
+  | E832 residual-smoothing | `decision.smooth` in units of the least-squares fit's residual spread, so one default holds on planted data and on ETTh1 | nothing |
+  | E833 recent-fit | fit and κ weighted toward the latest train rows, against recalibration alone, on ETTh1 and ETTh2 | nothing |
+  | E834 agent-claims | claims written by an agent through MCP or the mounted filesystem (E860 and up), judged as E828's are, with the write permissions they need | PR 223 |
+  | E835 learned-form | a model graph read from the store (an embedder, a candle model) as a hypothesis's form, fitted and judged by a decision | nothing |
+  | E836 acting-changes-data | a planted series that the alarm's action changes (performative prediction): verdicts on rows after acting against rows the action could not reach | nothing |
+
+- Run: from `packages/compute`, `cargo run --release --example e810_hypotheses -- examples/e810/SPEC.yaml` with SPEC one of `e828-planted-quantile-mse`, `e828-planted-quantile-error-fit`, `e828-planted-quantile-decision`, `e828-planted-alarm-mse`, `e828-planted-alarm-error-fit`, `e828-planted-alarm-decision`, `e829-etth1-quantile-mse`, `e829-etth1-quantile-decision`, `e829-etth1-alarm-mse`, `e829-etth1-alarm-decision`, `e830-etth1-quantile-mse-val`, `e830-etth1-quantile-decision-val`, `e830-etth1-alarm-mse-val`, `e830-etth1-alarm-decision-val`, `e831-etth1-quantile-decision-smooth`, `e831-etth1-quantile-decision-smooth-val`. The ETTh1 specs run 3 seeds in one process; these runs ran one seed a process (the same specs with `hypotheses.repeats: 1` and `hypotheses.seed`), up to 8 at once on 4 cores. Unit tests: `cargo test --release --test hypo` (14 pass).
+
+### E833 recent-fit (every fit and κ weighted toward the latest train rows, against recalibration alone)
+- Branch / parent: claude/project-thread-68gxne / E830, E831
+- Question: OT on hourly ETTh1 drifts (17.3 °C over the train rows, about 7 °C after them). E830 and E831 corrected for it after the loop: κ and the best constant set on the validation rows, for the sealed report only, while every fit still weighted a train row from a year earlier as much as the last one. Is a fit that weights recent rows more (exponential forgetting) as good as that recalibration, does it add to it, and does it change what the loop keeps? On ETTh2, run with the same settings, does the validation pick leave it off?
+- Hypothesis: (H13) with the half-life picked on the validation rows, a level fitted toward recent rows costs on the sealed rows about what recalibration alone does (0.123 on ETTh1), and the two together cost less than either; on ETTh2 the validation rows pick little or no weighting. A probe of the baselines alone, run before the loop runs, already showed recalibration alone at least as good for the baseline; the runs add the loop's champions and its judges.
+- Change: `packages/compute/src/hypo.rs`: `Decide::halflife` (rows; 0, the default, weights every row alike) and `recent(n, halflife)`, weights 2^(-k/H) for a row k rows before the last, scaled to mean 1. Under it every fit (least squares, the smoothed decision loss, nets and systems), κ set on the fit's rows (a weighted quantile for a level, a weighted cost for an alarm's cutoff), the best constant action and the refine finish's train criterion weight their rows; the refine finish's BIC counts Kish's effective rows, (Σw)²/Σw². The rule text stores `halflife: H` when H is above 0, so a stored hypothesis is judged again with its weighting. `examples/e810_hypotheses.rs`: key `decision.halflife`, a list: with more than one, each is tried on the loop's baseline and the one whose baseline costs least on the validation rows is used for the run (`halflife_val` reports each); the sealed rows are never read for it. κ set again on the validation rows (`decision.calibrate: val`) weights them alike. With κ set on train, a run with a decision also reports its sealed costs with κ and the constant set again on the validation rows (`val_cal`), since the search does not depend on κ; so one run gives both. With the defaults every reported field matches E828's on its planted specs (checked on two specs, one dataset, no surrogates). `tests/hypo.rs`: one new test (recent rows move a weighted fit; `halflife` parses back), 15 in all.
+- Setup: E831's ETTh1 specs (E824's improved baseline and windows: 10,422 train, 3,474 validation, 3,475 sealed rows; pairs all; refine; up to 6 columns; 19 surrogate searches; 3 loop seeds), the level an hour ahead (9 per degree short, 1 per degree over), conditions A (keep and fit by squared error, κ set after) and C (keep by cost, fit to the smoothed pinball loss, `decision.smooth: 0.005`), `decision.halflife: [0, 168, 720, 2160, 8760]` (none, a week, a month, a quarter, a year of hours). The same four specs on ETTh2 (pinned by content id), which no setting here was tuned on. Claim on ETTh1: `analyst: OT: expr: OT@1 + OT@2 + OT@24 + HULL@1`. One seed a process, up to 8 at once on 4 cores.
+- Result, ETTh1, the level, cost per row on the sealed rows (E830 and E831 are the same settings unweighted):
+
+  | condition | half-life picked | κ set on | baseline | champions, seeds 1 to 3 | corrected p | sealed DM p | unweighted: baseline; champions |
+  |---|---|---|---|---|---|---|---|
+  | A | 2,160 (a quarter) | train | 0.1394 | 0.1386, 0.1395, 0.1388 | 0.40, 0.60, 0.35 | below 0.001, 0.72, 0.062 | 0.1450; 0.1456, 0.1451, 0.1421 |
+  | A | 2,160 | validation | 0.1228 | 0.1229, 0.1232, 0.1224 | | 0.86, 0.94, 0.27 | 0.1231; 0.1221, 0.1231, 0.1228 |
+  | C | 168 (a week) | train | 0.1338 | 0.1313, 0.1313, 0.1327 | 0.85, 0.85, 0.90 | 0.015, 0.004, below 0.001 | 0.1445; 0.1390, 0.1390, 0.1356 |
+  | C | 168 | validation | 0.1294 | 0.1313, 0.1302, 0.1291 | | 0.97, 0.85, 0.097 | 0.1250; 0.1298, 0.1256, 0.1280 |
+
+  The validation rows' baseline cost by half-life (none, a week, a month, a quarter, a year): A 0.1509, 0.1487, 0.1473, 0.1467, 0.1497; C 0.1504, 0.1417, 0.1570, 0.1576, 0.1514. Effective rows (Kish) out of 10,422: 485 at a week, 5,808 at a quarter. Columns beyond the baseline: A square(HULL@3) and its product with HUFL@4; square(MULL@3); square(HULL@1) and tanh(HULL@1) times HUFL@1 and HUFL@4 (the last two in a system form). C square(MUFL@15); MUFL@15; tanh(MUFL@13). Both checks in none of the 6 searches either way. The ridge on OT's own day, fitted the same way, costs 0.1373 (A) and 0.1316 (C) with κ on train, 0.1212 and 0.1288 with κ on the validation rows (E830: 0.1217); the ridge on every series costs 0.1382 and 0.1246 under A and about 0.25 under C, where its 172 columns have 485 effective rows. The claim costs 5% (A) and 16% (C) more than its baseline (E829: 4%, 1.5%).
+- Result, ETTh2, the level (no setting was tuned on it): the validation rows picked no weighting under both conditions (A 0.1013 unweighted against 0.1028 at a year and more for shorter ones; C 0.0858 against 0.0864), so these runs are E824's ETTh2 settings judged by the level.
+
+  | condition | κ set on | baseline | champions, seeds 1 to 3 | forms | corrected p | sealed DM p |
+  |---|---|---|---|---|---|---|
+  | A | train | 0.1161 | 0.1016, 0.1014, 0.0992 | net16, net16, net32 on the baseline's columns | 0.20, 0.60, 0.25 | below 0.001 in each |
+  | A | validation | 0.1182 | 0.1054, 0.1041, 0.1025 | | | below 0.001 in each |
+  | C | train | 0.0889 | 0.0876, 0.0813, 0.0804 | net4 with HUFL@4·MUFL@8 and HUFL@4 squared; net32, net32 on the baseline's columns | 0.95, 0.25, 0.10 | 0.13, below 0.001, below 0.001 |
+  | C | validation | 0.0889 | 0.0875, 0.0818, 0.0805 | | | 0.13, below 0.001, below 0.001 |
+
+  Fitted to the level, the baseline costs 23% less than least squares with its offset (0.0889 against 0.1161) and the best champion 19% less (0.0804 against 0.0992). The ridges, fitted the same way: OT's own day 0.1120 (A) and 0.0871 (C); every series 0.1107 and 0.0884. Recalibration on ETTh2 raises A's costs 2 to 4% and leaves C's within 0.0005.
+
+  A seed took 8 to 72 minutes on ETTh1 and 27 to 107 on ETTh2 (nets fitted to the level are the slow ones), up to 8 at once on 4 cores.
+- Verdict: **measured**. H13 refuted on ETTh1 and confirmed on ETTh2. Weighted toward recent rows, with κ left on train, the level does part of recalibration's work: the baseline's sealed cost falls from 0.1450 to 0.1394 (A) and 0.1445 to 0.1338 (C), 26% and 55% of the way to recalibration alone (0.1231, 0.1250). Together they do no better: A 0.1228 against 0.1231, and C worse, 0.1294 against 0.1250. The half-life is picked by the validation cost with κ on train, so it is chosen to do recalibration's job; when recalibration does that job too, what is left of a one-week half-life is its cost, 485 effective rows. On ETTh2 the validation rows left weighting off, and recalibration there cost A 2 to 4%: neither correction is free, and which to use is itself a choice that should be made on rows that did not set it. What changed in the loop: under C the corrected p no longer confirms a load (0.85 to 0.90, against 0.05 in every E831 seed), so the drift no longer passes the loop's own judge, though with fewer effective rows the search also has less power; the sealed check with κ on train still prefers loads 13 to 15 hours earlier. The level that costs least on ETTh1 is still the ridge on OT's own day with a recent offset (0.1212). A second result: on ETTh2 fitting to the level is worth 19 to 23%, where on ETTh1 it was worth nothing once the smoothing was narrow (E831); the winning hypotheses there are nets on OT's own columns, as under squared error (E824). The defaults stay: `decision.halflife: [0]`, `decision.calibrate: train`.
+- Not measured: refitting and recalibrating as rows arrive (rolling origin, the deployment both corrections approximate); choosing between κ on train and on the validation rows on a split of the validation rows; the alarm under weighting; half-lives picked by the champion rather than the baseline.
+- Planned:
+
+  | id | what | needs |
+  |---|---|---|
+  | E832 residual-smoothing | `decision.smooth` in units of the least-squares fit's residual spread | nothing |
+  | E834 agent-claims | claims written by an agent through MCP or the mounted filesystem (E860 and up), judged as E828's are | PR 223 |
+  | E835 learned-form | a model graph read from the store (an embedder, a candle model) as a hypothesis's form, fitted and judged by a decision; nets deeper than one layer | nothing |
+  | E836 acting-changes-data | a planted series that the alarm's action changes (performative prediction) | nothing |
+  | E837 rolling-origin | refit and recalibrate as rows arrive: each sealed month judged by hypotheses fitted on every row before it, with the choice of κ and half-life made on the month before | nothing |
+
+- Run: from `packages/compute`, `cargo run --release --example e810_hypotheses -- examples/e810/SPEC.yaml` with SPEC one of `e833-etth1-quantile-mse-recent`, `e833-etth1-quantile-decision-recent`, `e833-etth2-quantile-mse-recent`, `e833-etth2-quantile-decision-recent`; these runs ran one seed a process (the same specs with `hypotheses.repeats: 1` and `hypotheses.seed`). Unit tests: `cargo test --release --test hypo` (15 pass).
+
+### E835 stored-model (a model kept in ikam, read back from the graph as a hypothesis's form, fitted and judged by a decision; nets deeper than one layer)
+- Branch / parent: claude/project-thread-68gxne / E828, E833
+- Question: a fitted hypothesis is a model, and ikam can keep one: its op graph, its parameters and the hypothesis that made it. Can a model kept in the graph be used as a hypothesis on other data, read back from the store rather than rebuilt, and judged by the same decision, judges and sealed check as the loop's own? When rows are few, does a model fitted on related data (another draw of the same process; the other transformer) beat the same model fitted on those rows alone, and does the judge reject a stored model of the wrong thing? Separately: do the loop's nets gain from a second layer?
+- Hypothesis: (H14) with 10% of the rows to fit on, a stored model of the right process, frozen or with a head, costs about what the true model does and less than the same net fitted from scratch; with 60% the gap closes; a stored model of another target never passes the sealed check. On ETT, a model of one transformer's oil temperature helps the other's when the other has five weeks of rows. (H15) Two-layer nets lower the loop's champion cost on hourly ETTh2, where E833's winners were nets.
+- Change: `packages/compute/src/hypo.rs`: `Learned`, a model kept as its own graph object (nodes `model`, `theta`, `hypothesis`, and `source`, the stored fit it came from), always in the raw series' units; `Learned::in_units(from, to)` bakes the affine maps between two standardizations into the model graph (inputs moved for plain columns, the output moved back, gain only for a system), so a model fitted on one dataset reads another's columns exactly (a test round-trips a net and a system to 1e-9). `Form::Stored(Use)` makes a stored model a hypothesis's form: `frozen` fits a gain and offset on its output (2 parameters), `head` adds a linear term over the claim's columns, `tune` also refits the model's own parameters. Each is penalized toward the stored model, not toward zero (L2-SP: the penalty is l2‖θ − θ_stored‖² with the start at the stored model, gain 1 and offset 0), so the stored model is the prior and the rows only move it. A hypothesis that uses a stored model links to it (`learned` node), and `put_with` stores the model first if it is not stored yet; `get` reads it back. `Form::Net { hidden, layers }` stacks tanh layers (`net8x2`); a one-layer net is unchanged. Every fit without a stored model is bit-exact with E833 (below). `examples/e810_hypotheses.rs`: `models.fit` (`name <- dataset: target: form: columns`, the dataset a loaded one or `planted-N`) fits each model by least squares on its dataset's rows before the sealed ones (`models.train`, default split.train + split.val; `models.iters` Newton-CG iterations), stores it under `models/<name>` and reads it back from the graph before any search; a claim `stored.<name>.<frozen|head|tune>` uses it, moved into the run's units. A claim on a model fitted on the dataset being run is skipped, since it would have seen those validation rows. `claims.l2`: each claim is fitted at every penalty in the list and keeps the one whose fit costs least on the validation rows (default: `hypotheses.l2` alone). `hypotheses.net.layers` sets the loop's net depth. Each claim reports its model, parameters, penalty, validation and sealed cost, and its cost judged again from the graph alone. `tests/hypo.rs`: three new tests (a two-layer net fits what a line cannot; a stored model is a hypothesis on few rows, a wrong one is worse, a large penalty holds `tune` at the stored model, stored claims round-trip with their model; units round-trip), 18 in all.
+- Disclosed: the units adapter and `claims.l2` were added after a smoke run of the planted 10% spec (the same draws) with one penalty (1e-4) and models standardized per dataset: there `tune` was as bad as a net from scratch and c1's frozen claim lost to its baseline (skill −0.88 and −1.60 in two draws), because each draw's standardization differs from the one the model was fitted in. Both changes are corrections that use no sealed rows (the units are exact; the penalty is chosen on the validation rows), but the planted few-row numbers below were seen once before them. The ETT specs, the planted 60% spec and the deep-net spec were written before any of their claims ran.
+- Setup, planted (E810's generator, 1,500 rows a draw, condition C: keep and fit by the level's cost, 9 per unit short and 1 over, `decision.smooth` 0.05; 19 surrogate searches; pairs all; refine): before any search, a net8 is fitted to each of a1 (a lagged driver), b1 (a product) and c1 (a forced double well) on draw 99, 1,343 rows, over the true columns plus the target's two lags (41 to 49 parameters), and stored. On ten other draws, with 10% of the rows to fit on (149 train, 298 validation, 1,046 sealed) and with 60% (895, 298, 300), six claims per target: the right stored model frozen, with a head, tuned; the same net8 fitted on the draw's rows alone (`scratch`); a wrong stored model (fitted to another target: c1's for a1, a1's for b1, b1's for c1) frozen and with a head over the target's own lags. `claims.l2: [1e-4, 1e-3, 0.01, 0.1, 1]`. Specs `e835-planted-few`, `e835-planted-many`.
+- Result, planted: mean skill on the sealed rows over ten draws (1 minus cost over the baseline's), in brackets the draws where the sealed check (Diebold-Mariano, p at most 0.05) prefers the claim to the baseline:
+
+  | target | rows | stored frozen | stored head | stored tune | net8 from scratch | wrong frozen | wrong head | loop's champion | true model |
+  |---|---|---|---|---|---|---|---|---|---|
+  | a1 | 10% | +0.017 (2) | +0.017 (5) | −0.041 (0) | +0.015 (2) | −0.303 (0) | −0.051 (0) | +0.007 (2) | +0.015 (6) |
+  | b1 | 10% | +0.004 (1) | −0.037 (1) | −0.072 (0) | −0.048 (0) | −0.176 (0) | −0.023 (0) | −0.000 (0) | −0.014 (2) |
+  | c1 | 10% | **+0.198 (10)** | +0.190 (10) | +0.197 (10) | +0.090 (8) | −2.43 (0) | −0.035 (0) | +0.053 (6) | +0.192 (10) |
+  | a1 | 60% | +0.008 (1) | +0.025 (4) | −0.003 (1) | +0.018 (3) | −0.253 (0) | −0.004 (1) | +0.011 (2) | +0.023 (5) |
+  | b1 | 60% | −0.018 (1) | −0.012 (2) | −0.029 (0) | −0.014 (0) | −0.188 (0) | −0.005 (0) | +0.004 (0) | +0.029 (4) |
+  | c1 | 60% | +0.200 (10) | +0.197 (10) | +0.200 (10) | +0.189 (10) | −2.50 (0) | −0.011 (0) | +0.168 (9) | +0.200 (10) |
+
+  On c1 with 149 rows, the frozen stored model beats the net from scratch and the loop's champion in 10 of 10 draws and matches the true model (at or above it in 5 of 10); with 895 rows it is a coin toss against both (5 of 10). a1 and b1 carry little a level can use at this effect size (E810's sizes; the true model's skill is −0.014 to +0.029), and there the stored model is within noise of the true one. The sealed check preferred a wrong stored model to the baseline once in 120 claims (a head over a1's own lags, with 895 rows); frozen, a wrong model costs 18% to 250% more than the baseline. `tune` is the worst right claim on a1 and b1 with few rows (−0.04, −0.07) even at the penalty the validation rows pick (0.1 in 18 of 20): refitting 41 to 49 parameters on 149 rows costs more than the prior saves.
+- Setup, ETT (hourly ETTh1 and ETTh2, CC BY-ND 4.0, pinned by content id; E829's level, 9 per degree short and 1 over, condition C, `decision.smooth: 0.005`, E824's baseline and windows, no surrogate searches: the claims are stated before the run, the loop is a yardstick): before any search, a net8 over OT's last two hours, OT a day earlier and the two useful loads an hour before (89 parameters) is fitted to each transformer's OT on its rows before the sealed ones and stored in degrees; on the other transformer, claims use it frozen, with a head, tuned. Beside them: the same net8 from scratch, a two-layer net8x2 (161 parameters) and a linear expression on the same columns. Few rows: 868 train rows (5%, about five weeks), 3,474 validation, 13,029 sealed; the models fitted on each transformer's first 4,342 rows. Many rows: E824's 10,422, 3,474, 3,475; the models fitted on the first 13,896. The other transformer's model covers the same calendar weeks as the run's train and validation rows, never its sealed ones. Specs `e835-ett-few`, `e835-ett-many`.
+- Result, ETT, cost per row on the sealed rows (in the run's train-spread units, so few and many are not comparable; the stored-model claims are the same in every seed, the nets from scratch start from the seed):
+
+  | run | baseline | OT's own day (ridge) | frozen | head | tune | net8 from scratch | net8x2 | linear | loop's champions, seeds 1 to 3 |
+  |---|---|---|---|---|---|---|---|---|---|
+  | ETTh1, 5%, ETTh2's model | 0.686 | 0.649 | 0.464 | **0.389** | 0.679 | 2.28 to 2.74 | 1.97 to 2.20 | 0.744 | 0.625, 0.650, 1.282 |
+  | ETTh2, 5%, ETTh1's model | **0.233** | 0.221 | 1.170 | 0.312 | 1.429 | 0.761 to 0.824 | 0.853 to 0.902 | 0.362 | 3.672, 0.340, 3.200 |
+  | ETTh1, 60%, ETTh2's model | 0.1445 | 0.1454 | 0.1734 | 0.1495 | 0.1534 | 0.1676 to 0.1732 | 0.1673 to 0.1755 | 0.1480 | **0.1390, 0.1390, 0.1356** |
+  | ETTh2, 60%, ETTh1's model | 0.0889 | 0.0870 | 0.2504 | 0.0891 | **0.0819** | 0.0859 to 0.0913 | 0.0843 to 0.0848 | 0.0890 | 0.0876, 0.0813, 0.0804 |
+
+  With five weeks of ETTh1, ETTh2's model with a head costs 43% less than the baseline on the sealed rows (p below 0.001), but on the validation rows it costs more (0.454 against 0.411), so a choice made there would have kept the baseline: the gain is real on the sealed rows and invisible beforehand. On five weeks of ETTh2 nothing beats its baseline; ETTh1's model with a head is the least bad of the fitted claims, and every net fitted on those rows alone costs three to four times the baseline. With 60% of the rows, ETTh2's model does not help ETTh1, while on ETTh2 the net tuned from ETTh1's model is the best claim on both the validation (0.0783) and sealed rows (0.0819, 8% below the baseline, p below 0.001), below the same net started from scratch in each of three seeds (0.0859, 0.0913, 0.0883) and within 2% of the best loop champion (0.0804): a stored model as a starting point. 432 of 432 claims cost the same judged again from the graph alone. Without surrogate searches, the loop's champion on five weeks of ETTh2 cost 14 to 16 times its baseline in 2 of 3 seeds after beating it on validation, an overfit that the corrected p, off in these runs, is there to catch.
+- Setup, deeper nets: E833's ETTh2 condition C (60% rows, κ on train, no weighting, which E833's validation rows picked) with `hypotheses.net.layers: 2`, no surrogate searches, one seed a process (spec `e835-etth2-deep`, `hypotheses.repeats: 1`, `hypotheses.seed` 1 to 3). Yardstick: the same loop with one layer, the ETTh2 lines of `e835-ett-many`.
+- Result, deeper nets: champions cost 0.0800, 0.0814, 0.0801 with two layers (net32x2, net16x2, net32x2, 417 to 1,345 parameters, fitted by the same Newton-CG) against 0.0876, 0.0813, 0.0804 with one (net4 with a load, net32, net32), 3% less on average, all on OT's own columns and the calendar; seed 1 stopped at a one-layer net4 with a load and found a two-layer net on OT alone (validation skill 0.057 to 0.140). Seeds 2 and 3 are level. Each seed took 1.4 to 3.6 times as long (84 to 990 s of search). As claims, net8x2 on five columns beats net8 in 3 of 3 seeds on ETTh2 (0.0843 to 0.0848 against 0.0859 to 0.0913), and on ETTh1 in 1 of 3.
+- Check: the one-layer loop with no stored model reproduces E833 exactly: ETTh1 baseline 0.1445 and champions 0.1390, 0.1390, 0.1356; ETTh2 baseline 0.0889 and champions 0.0876, 0.0813, 0.0804.
+- Verdict: **measured**. H14 confirmed on planted data and partly on ETT: a model kept in ikam is a hypothesis like any other, stored once, read back from the graph, fitted and judged by the decision, its verdict recomputed from the graph. On few rows it is a strong prior when it is the right model (c1: the true model's skill from 149 rows, where a net from scratch gets half of it), its advantage gone by 895 rows, and a wrong one is rejected by the sealed check; on real data it helped ETTh1 with five weeks of rows but in a way the validation rows could not see, and as a starting point it gave the best ETTh2 claim with many rows. Tuning a stored model on very few rows overfits even with the penalty toward it. H15 confirmed weakly: two layers lowered ETTh2's champion cost 3% on average, from one seed's escape, at up to 3.6 times the search time. Defaults stay: no stored models, one-layer nets.
+- Not measured: a model imported from outside (candle weights, safetensors, an embedder) loaded into the op graph as a stored model; a stored model choosing itself into the loop (the loop proposing stored models as forms, not only claims); choosing between a stored model and the baseline on rows that would show a transfer like ETTh1's; stored models judged by an alarm.
+- Planned:
+
+  | id | what | needs |
+  |---|---|---|
+  | E832 residual-smoothing | `decision.smooth` in units of the least-squares fit's residual spread | nothing |
+  | E834 agent-claims | claims written by an agent through MCP or the mounted filesystem, judged as E828's are | nothing (PR 223 merged) |
+  | E836 acting-changes-data | a planted series that the alarm's action changes (performative prediction) | nothing |
+  | E837 rolling-origin | refit and recalibrate as rows arrive, with κ and the half-life chosen on the month before | nothing |
+  | E838 imported-model | a model's weights loaded by a spec (`load from here like this`: safetensors from candle, an embedder) into the op graph and stored, then claimed as E835's are | a weights loader in `ikam_compute` |
+  | E839 stored-forms | the loop proposes stored models as forms (frozen, head, tune) beside its own, so the corrected p covers choosing one | nothing |
+
+- Run: from `packages/compute`, `cargo run --release --example e810_hypotheses -- examples/e810/SPEC.yaml` with SPEC one of `e835-planted-few`, `e835-planted-many`, `e835-ett-few`, `e835-ett-many`, `e835-etth2-deep` (these runs ran the last one seed a process). Unit tests: `cargo test --release --test hypo` (18 pass).
+
+### E900 project-page (a project's runs as a gallery and its source, from a Project spec)
+
+- Branch / parent: claude/run-gallery / main 05b1f00, E890 and E891 (claude/project-thread-yw2ynz)
+- Question: E891 serves a folder of runs beside the demos, but its project page is a list of links: to see a run you open its views one at a time, nothing says how each run turned out, and nothing says whether a run still matches the spec it was made from. The owner asked for a gallery of runs, a page per run, and the runs and their source as one project. Can a project say in YAML how its runs show and where its source is, with no code of its own?
+- Hypothesis: one `kind: Project` spec, read where it is shown, can name the runs' folder and, by path inside each run, its picture, its views, a table of results, the row that is its verdict and how verdicts are toned, the rows shown as facts, the spec it kept and where that spec lives now; plus the folders that are its source and a mirror.
+- Change (off unless the host config says `project-page NAME`):
+  - `spec.rs`: `kind: Project`, read where it is shown and not locked, as View, Design and Output.
+  - `projectspec.rs`: the keys `title`, `about`; `runs.from`, `runs.heading`, `runs.label` (a key of the run's kept spec), `runs.picture`, `runs.views` (`Label=path` lists), `runs.table`, `runs.verdict`, `runs.tones` (`word=good|warn|bad|neutral`, first match wins, case ignored), `runs.facts` (`Label=row`), `runs.spec`, `runs.source` (`{name}` is the run's folder); `source.heading`, `source.about`, `source.paths`, `source.mirror` (http or https only). Unknown keys, paths that leave the tree and `runs.*` keys without `runs.from` are refused.
+  - `host.rs`: `project-page NAME [PATH]` (PATH default `project.yaml`, inside the project's tree).
+  - `explorer.rs`: the project page reads the spec: a card per folder in `runs.from`, sorted, with its picture drawn by the project's own view route, its label, its verdict as a toned badge, its facts, and a "spec changed since" badge when the spec at `runs.source` now differs from the one the run kept (kind, uses and keys; layout, comments and metadata ignored); then the source folders and files as chips and the mirror. Pictures need `view-specs NAME`; without it the page says which line turns them on. A spec that does not read is named on the page in place of the gallery. The projects list takes the spec's title and counts the runs.
+  - `scripts/explorer-demo.sh` and `explorer-demo.py`: a folder with a `project.yaml` gets `project-page NAME`; a folder that is a git checkout is served as git keeps it (tracked files and new files not ignored) plus the runs folder its `project.yaml` names, so build output stays out; a check per run page (200, one drawing).
+- Checks: `a_project_page_shows_its_runs_and_where_each_came_from` (list title and run count; cards, badges by tone, drift on one card only, facts, picture URL that answers an SVG, source chips with a missing path left out, mirror; run pages and tabs; 404 for a missing run, an empty name, a name with a slash and another project's user; an empty runs folder; an unreadable spec named on the page; pictures off without `view-specs`; the config line's default, a path, and refusals); `projectspec` tests (every key, refusals, table rows). The explorer's earlier test now expects counts beside its link groups.
+- Result (cloud, release): a private project of four simulation runs and its source, served by `explorer-demo.sh` with the other demos: 45 of 45 checks, including the gallery with no notice and each run page drawn; editing a run's spec through the project's files marked that card and named the changed key on its run page.
+- Verdict: **kept as an option** (nothing changes without `project-page`).
+- Not measured: a project with hundreds of runs (each card reads its table and spec, and each picture is a full drawing per page view); a browser on a phone.
+- Run: `cargo test --release --bin ikam project_page projectspec`; `ROOT=DIR PROJECTS="name=/path/to/checkout" SERVE=1 bash packages/kernel/scripts/explorer-demo.sh`.
+
+### E901 run-page (one run: its views as tabs with Play, and the spec it was made from)
+
+- Branch / parent: claude/run-gallery / E900
+- Question: a run is several views and a spec. Can one page show its numbers, let you switch views and play the replay, and say beside them what made the run and whether that has changed?
+- Change (`explorer.rs`, `/projects/NAME/runs/RUN[?tab=N][&frame=F]`, with `project-page` on):
+  - The run's facts as tiles; the picture and `runs.views` as tabs; the chosen view drawn on the server, so the page reads without scripts; with a replay, a Play button and a slider that redraw frames through the project's view route, and `frame=F` to open at a step (the last by default).
+  - Beside it, "Made from": whether `runs.source` is the same spec now, has changed (up to eight changed keys as `key: was → now`, then a count), or is missing; the kept spec's metadata annotations (such as which spec and commit made it); the kept spec as text; Edit the spec for the write and owner roles, View for readers; and the run's files.
+- Checks: in `a_project_page_shows_its_runs_and_where_each_came_from`: Play only on a view with a replay, the tab marked, `frame=0` opening at the first step, the same and changed states, the changed key listed, and the Edit or View button by role.
+- Verdict: **kept as an option** (with E900).
+- Not measured: Play over a slow link (each frame is a full SVG fetch, nothing prefetched).
+
+### E902 explorer-look (one look for the explorer's pages)
+
+- Branch / parent: claude/run-gallery / E440, E900
+- Question: the owner found the explorer "not very friendly" and asked that it be good "like from Claude design". What would a plain, calm look for its pages be, without a framework or scripts?
+- Change: `explorer.rs` `STYLE`: colour, type and spacing tokens with a dark set under `prefers-color-scheme`; a header with the breadcrumbs; cards, badges, tabs, stat tiles, panels and chips; a two-column grid that becomes one column on a narrow screen; a Search button beside the search field; link groups with counts. `viewspec.rs`: in a view with several layers the main layer is no longer called by its internal name `main` in the legend: where its colour field names the series nothing is added, else it goes by the new `label` key, else by its y title (on for every view).
+- Checks: the stills below; the explorer tests; `a_main_layer_goes_by_its_label_or_y_title_in_a_legend`; the other view tests unchanged.
+- Result: stills of the projects list, the gallery, run pages (a step of the replay, tabs, a results table) and the changed-spec state, drawn from the served HTML without a browser (scripts not run).
+- Verdict: **kept**; the owner judges the look.
+- Not measured: the dark set and phone widths in a browser.
+
+### E903 explorer-practice (what others write about galleries, dark modes and chart colours)
+
+- Branch / parent: claude/run-gallery / E902
+- Question: the owner asked that the explorer follow the best practice people write about on the web, in blogs and on GitHub, and that it have a dark mode. What do design systems, dark-mode write-ups, chart style guides and experiment trackers agree on, and which of it fits the explorer?
+- Method: read, not run. Four reading passes, each on the pages themselves: dark-mode practice (Figma's dark mode write-up, GitLab's dark-mode rollout notes, LogRocket's dark-mode practices, Primer's colour overview, Radix's scale guide); theme switches and SVG in dark pages (Chrome's dark-mode toggle guide, brandur.org's dark-mode notes, the "avoid flickering" note on dev.to, ctrl.blog on SVG and dark mode, MDN on `prefers-color-scheme`, WebKit bug 199134); chart colours (data.europa.eu's dark-mode and categorical colour guides, Datawrapper's colours for data vis style guides, Datadog's consistent colour palette, Elastic EUI's chart theming); galleries and run lists (Simple Thread on cards, PatternFly's card view, GNOME's grid views, Baymard on dashboard cards, Databricks on MLflow's experiments page, Aim's UI overview, Toptal on empty states). Two pages could not be read (Apple's HIG page and Adobe Spectrum returned no content).
+- Findings (where several sources agree):
+  - A theme switch has three states: the system's (nothing stored), light and dark. Two states is "by far the most common" mistake (brandur.org). Keep the choice in the browser, set it on the root in a small blocking script before the page draws so it does not flash, keep `color-scheme` right for form controls and scroll bars, and let the page read with scripts off.
+  - Dark is its own set of colours, not an inversion: surfaces a few steps apart rather than black, lighter for raised surfaces, muted rather than saturated accents, borders by shade, and role-named tokens shared by both sets (Figma, Primer, GitLab, Radix).
+  - An SVG in an `<img>` cannot see the page's switch: an embedded `prefers-color-scheme` follows the system in Firefox and Chromium (Safari not confirmed), never a page toggle. Drawing it into the page (inline) is the way a toggle reaches it.
+  - Charts take a dark palette of their own, not the light one inverted (EUI, data.europa.eu, Datawrapper); grid, axis and text each get their own grey; grey is for context ("the most important color", Datawrapper); a category that recurs keeps its colour everywhere (Datadog, Datawrapper); at most about seven categories, red used sparingly.
+  - Contrast: 4.5:1 for text, 3:1 for graphics and controls (WCAG 1.4.3, 1.4.11), in both sets; a visible focus ring.
+  - Galleries: one subject per card, the same placement and type on every card, a picture used the same way on each; a grid or table switch where people compare details (GNOME, MLflow); compare runs by the parameters that differ between them (Aim) with everything about one run on its page; empty states say what, why and what next.
+- Applied: E904 (three-state theme; views drawn for both schemes, inline), E905 (a fixed colour per category, grey for context), E906 (contrast fixes, focus rings), E907 (a table to compare runs). Not applied, as ideas: pinning a baseline run, filtering runs, a colour-blind check of each design.
+- Verdict: **kept** as the reasoning for E904 to E907.
+
+### E904 explorer-dark (a dark mode for the explorer and the views it draws)
+
+- Branch / parent: claude/run-gallery / E902, E903
+- Question: E902 had a dark set under `prefers-color-scheme`, but no switch, white boxes behind every picture, and pictures that stayed light. Can the page and its pictures follow one switch (system, light, dark) with no flash, and can a view's dark colours be configuration rather than code?
+- Change:
+  - `viewspec.rs`: design tokens `scheme` (`light`, the default and the drawing as before; `dark`; `auto`) and dark twins `dark.color.background`, `dark.color.text`, `dark.color.muted`, `dark.color.grid`, `dark.color.axis`, `dark.palette`, checked as colours are. `dark` draws with the twins. `auto` draws the light colours as attributes (so a reader without CSS sees the light drawing) and gives each colour a role class (`ib`, `it`, `im`, `ig`, `ia`, `f0`, `s0`, ...) and the drawing an id and a `<style>`: each role reads a custom property with its light colour as the fallback, and the dark values are set when the page root says `data-theme="dark"`, or when the system is dark and the root does not say light. Standing alone (opened, or in an `<img>`) the drawing follows the system. A design or a view's `style.*` sets any of it.
+  - `explorer.rs`: a switch in the header (system, light, dark; icon buttons with labels, `aria-pressed`, hidden without scripts, kept in step across tabs by the `storage` event); the choice in `localStorage` as `ikam-theme`, set on the root by a blocking script in the head; `<meta name=color-scheme>`; the dark tokens written once (a macro) and used both under the system query and under `data-theme="dark"`; pictures sit on the surface colour, not white. The explorer draws every view with `style.scheme: auto`: the cards' pictures are drawn into the page (they were `<img>`, which a switch cannot reach), as is the run page's view, and Play fetches each frame with `set.style.scheme=auto`.
+- Checks: `a_scheme_draws_light_dark_or_both` (light unchanged and without classes; dark colours; auto's attributes, classes, id, both rules and the dark values; a dark palette set by the view; a bad dark colour refused; an unknown scheme refused); the project page test (two inline pictures with the auto style, the switch and its script, Play's URL).
+- Result (cloud, release): the private four-run project of E900 in the demo, 45 of 45 checks; stills of the gallery and a run page in light and dark (WeasyPrint lays out the page's own theme rules but not a drawing's custom properties, so for the dark stills only, the capture script resolves each drawing's style as a browser would for the chosen theme).
+- Verdict: **kept**. The default view drawing is unchanged (`scheme: light`); the explorer's pages draw with `auto`.
+- Not measured: the switch in each browser (Safari's handling of a system change while a page is open); pages with very many drawings (each carries its own small style).
+
+### E905 fixed-category-colours (a value keeps its colour on every drawing)
+
+- Branch / parent: claude/run-gallery / E902, E903
+- Question: colours went by order of appearance, so in a gallery the same category took a different colour card to card wherever a run lacked an earlier category. Can a view say which colour each value gets?
+- Change: View key `color.domain`: the colour field's values in colour order (a layer without a colour field goes by its legend name): each takes the palette colour at its place in the list on every drawing, whatever else the drawing has; values not listed follow, in order. The legend follows the same order, and the Vega-Lite form gets the order as its colour scale's domain. With a design's palette in the same order, a project names its categories' colours in its own YAML, light and dark, grey for context included.
+- Checks: `a_color_domain_keeps_each_values_color_on_every_drawing` (without a domain a value's colour moves between two drawings; with one it stays; the legend in domain order; unlisted values after it; a layer by its label; the Vega-Lite domain).
+- Result: in the private project's gallery, each of six categories has one colour on all four cards (it had moved on two of them).
+- Verdict: **kept as an option** (no change without `color.domain`).
+
+### E906 explorer-contrast (text and graphics contrast, focus)
+
+- Branch / parent: claude/run-gallery / E902, E903
+- Question: do the explorer's and the views' colours meet 4.5:1 for text and 3:1 for graphics in both sets?
+- Measured (WCAG relative luminance): ink and muted text pass in both sets; the faint text (file kinds, sub-labels, spec comments) did not: light #98948b was 3.0 on white and 2.8 on the page, dark #76736c 3.6 on the surface. Status badges pass in both. The views' default light palette on white: amber #e9a03b is 2.2 and teal #2a9d8f 3.3; the others pass 3:1. The new dark palette is 6.0 to 9.2 on the dark surface; dark grid 1.3 (as light's grid, kept faint on purpose), dark axis 3.0, dark muted text 6.6.
+- Change: faint text #6f6b63 light (4.6 or more on every light surface), #949088 dark (4.5 or more on every dark one); a focus ring on every focusable element (`:focus-visible`, the accent colour, 2px). The default light palette is left as it is (changing it changes every existing drawing); a design that needs 3:1 for each colour sets its own palette (as the private project's design does).
+- Verdict: **kept**; the default palette's amber is noted, not changed.
+
+### E907 runs-table (the runs as one table to compare)
+
+- Branch / parent: claude/run-gallery / E900, E903
+- Question: cards are good for seeing runs, poor for comparing them. Can the gallery switch to a table that compares runs the way experiment trackers do?
+- Change (`explorer.rs`, with `project-page` on): a Cards and Table switch beside the runs' heading (`?runs=table`). The table: a row per run with its label (linked to its page), its verdict badge, its facts, then the keys of its kept spec whose values differ between the runs (the label key aside; "not set" where a run lacks one), then whether its spec has changed since. Scrolls sideways when it does not fit, with the run's name kept in view (a sticky first column); a fact's closing parenthetical, such as "(limit 1.50%)", is kept whole and quieter, so a narrow column breaks before it; a long spec key may break after a dot.
+- Checks: in `a_project_page_shows_its_runs_and_where_each_came_from`: the switch marks the page shown; the table's rows, facts (a parenthetical kept whole), verdicts and spec states; keys that are the same in every run, and the label key, are not columns.
+- Result: the private project's four runs give 13 columns (3 facts, 7 spec keys); at 1280 wide all but the last two fit, and the run names stay in view while it scrolls.
+- Verdict: **kept as an option** (with E900).
+- Not measured: many runs (no sorting or paging yet).
+
+### E908 genui-survey (what generative UI frameworks and protocols do, and what fits ikam)
+
+- Branch / parent: claude/interactive-views / E903, E566 to E569
+- Question: the owner wants more interactivity: real queries and real rendering, with new artifact chains made or existing ones edited in ikam as needed, and asked what the generative UI ("gen UI") frameworks offer. What do they do, and which of their ideas fit a system whose artifacts are YAML specs drawn by a Rust server?
+- Method: read, not run; each project's own spec, docs or README first, articles second. A2UI v1.0 (a2ui.org specification; Google's developer blog on v0.9 and v1.0; the repository README); AG-UI (docs.ag-ui.com: events, generative UI specs, the Rust SDK page; the repository); CopilotKit's generative UI overview; MCP Apps (SEP-1865 on modelcontextprotocol.io, the ext-apps specification dated 2026-01-26, the MCP blog post of 2025-11-21; mcpui.dev; OpenAI's Apps SDK UI guide); Vercel AI SDK (generative user interfaces, stream protocol, the RSC migration note) and Vercel Labs json-render (repository); Thesys C1 (legacy docs) and OpenUI (README, docs); LangChain's React and declarative generative UI docs; assistant-ui's generative UI doc; Tambo and llm-ui (repositories); Microsoft Adaptive Cards (templating, Universal Action Model). Practice: three practitioner write-ups (dev.to "generative UI is three things", HackerNoon "ship generative UI without letting the LLM write React", tianpan.co "generative UI production discipline") and OpenAI's lessons from building ChatGPT apps. One page could not be read (a2ui.org's data-flow page is now a redirect).
+- Findings:
+  - Three kinds of gen UI: an agent picks among ready components (controlled), an agent writes a spec that a renderer draws from a fixed catalogue (declarative: A2UI, json-render, OpenUI, Adaptive Cards), or an agent writes markup or code (open-ended: MCP Apps' iframe, LangGraph's components). The declarative kind is what the projects ship for anything stateful; write-ups report generated code usable about half the time and recommend catalogues of 20 to 50 components.
+  - The specs are flat: a list of elements joined by id with one root (A2UI `updateComponents`, json-render `root` plus `elements`), data bound by path rather than inlined (A2UI JSON Pointer, Adaptive Cards `${}` templates kept apart from the data, MCP Apps' tool result apart from its `ui://` resource). Real data need not pass through the model.
+  - Every one validates against its catalogue before drawing (A2UI `catalogId` with allowed parents and children and named error codes; json-render `validateSpec` and `autoFixSpec`; OpenUI typed component libraries) and hands the issues back to the model to fix.
+  - Edits and streaming are patches: json-render's SpecStream and AG-UI's state deltas are RFC 6902 JSON Patch lines; json-render generates its edit prompts (patch, merge, diff) from the catalogue; assistant-ui streams JSON Patch.
+  - Actions come back as typed events naming a verb from a closed set with the element and context (A2UI `action{name, surfaceId, sourceComponentId, context}`, Adaptive Cards `Action.Execute{verb, data}` answered with a new card, MCP Apps `tools/call` from the view to app-only tools). Write-ups: deterministic verbs belong in code, not the model; confirm risky ones outside the generated view; a button can be wired to the wrong verb without anything failing.
+  - Transport is SSE or JSONL in most (AG-UI, AI SDK UI, json-render), JSON-RPC over postMessage in MCP Apps. Rust: community AG-UI and A2UI crates exist; the main runtimes are React (CopilotKit, LangGraph, assistant-ui, AI SDK).
+  - Versioning generated UI is open: A2UI renamed its wire messages twice between v0.8 and v1.0.
+- Fits ikam: (1) a catalogue the Rust server checks, as ikam's view keys already are for a View (E560), widened to a page of elements; (2) specs that name queries, not data, as a View names its sources; (3) every edit, a person's or an agent's, a JSON Patch against a spec version, checked, drawn, and kept as the chain's next version (E569's `render_edit` does this for one node); (4) typed actions with verbs the catalogue declares, run by the server; (5) optionally, a view served as an MCP App (`ui://` HTML from `ikam mcp`), since ikam already draws HTML and SVG on the server.
+- Does not fit: React-only runtimes, markup or code written by a model and run as is, hosted generation, a new DSL.
+- Verdict: **reference** for E910 to E913.
+
+### E909 interactive-query-survey (how interaction becomes a real query, and how pages are patched)
+
+- Branch / parent: claude/interactive-views / E908
+- Question: how do query-driven visualisation systems and server-driven pages turn a brush, filter, click or edit into a real query and an updated page, and which of their models fit a server that holds the data and draws the views?
+- Method: read, not run. Mosaic (idl.uw.edu: what is Mosaic, core, spec format, an example; the 2024 TVCG paper; the repository; the `duckdb-server` crate's docs), Vega-Lite parameters and selections and the Vega View API, VegaFusion (site, repository, the runtime's docs), Observable Framework (loaders, reactivity, its Mosaic page) and Observable Plot (interactions), Evidence (queries; its blog on Universal SQL), FINOS Perspective (repository, virtual servers, the guide), htmx (docs, the 4.0 release notes), Datastar (backend requests, signals, SSE events; the Rust crate's source), Phoenix LiveView, Turbo Streams, Leptos server functions, Altair on large data and vl-convert. Mosaic's Rust server page on GitHub could not be read; its crate's docs were.
+- Findings:
+  - Mosaic: a brush or a toggle writes a clause into a named selection; the selection's rule (single, union, intersect, crossfilter) turns clauses into a filter for each view that names it (`filterBy: $brush`), so every interaction is a query. A coordinator caches results by query text, merges the queries of one animation frame, keeps only the latest, and builds pre-binned indexes for brushing. Its spec is YAML or JSON (`params: {brush: {select: crossfilter}}`, `select: intervalX, as: $brush`). The queries run in DuckDB, in the browser or on a server.
+  - Vega-Lite: selections are params used in filters and conditional encodings, run in the browser; the View API can pass a brush to a server and take rows back. VegaFusion splits a Vega spec between server and browser and recomputes only what a changed signal reaches, cached by fingerprint.
+  - Perspective: the view's configuration is the query; `save()` and `restore()` make the UI's state a config. Updates stream as deltas.
+  - Observable Plot has no brushing or incremental redraw; Observable Framework and Evidence query at build time or in the browser.
+  - Server-driven pages: htmx swaps server-rendered fragments (several at once with out-of-band swaps; 4.0 morphs). Datastar sends the page's signals with each request and answers with an SSE stream of `patch-elements` (morphed by id, SVG included) and `patch-signals`; the server holds no session; a Rust SDK exists. LiveView and Turbo reuse the server's templates for every patch; LiveView keeps a process per page.
+- Fits ikam: selections in the View spec that add a filter to each linked view's source (as `source.*.where` does for equality today, widened to ranges and sets); a coordinator in the host that redraws only the linked views, merges and drops superseded requests, and caches by spec, selection and data version; the server's SVG carrying its scales as data attributes so a small script maps a brushed pixel extent to data values; patches of server-drawn fragments by id over SSE or plain responses; the state of a page as a spec (Perspective), so saving it is an edit to the chain.
+- Does not fit: query engines in the browser (the data is in ikam), build-time snapshots, adopting Mosaic or VegaFusion whole, a WASM front end, a process per page.
+- Verdict: **reference** for E910 to E913.
+
+### E910 linked-views (a brush on one view redraws the views that read it, from the tree's data)
+
+- Branch / parent: claude/interactive-views / E908, E909
+- Question: can views drawn together share a selection, so a drag across one chart or a click on a legend entry redraws the others from the project's data, filtered on the server, within a frame or two, the same bytes as a cold draw with the same filter, and with nothing changed for a view that names no selection?
+- Change (the keys differ from the plan's `params`/`filter_by`; they follow the View spec's own dotted keys):
+  - View keys `select.NAME.as` (`interval-x`: a drag across a numeric x; `point`: a click on a legend entry, picking the color field's values) and `select.NAME.field` (default: x's field, or the color field). A view writes the selection NAME.
+  - View keys `filter.NAME.rule` (`crossfilter`, the default, leaves the view's own clause out; `intersect`; `union`), `filter.NAME.field` (default: each clause's field), `filter.NAME.data` (the sources filtered; default every source with the field) and `filter.NAME.mode` (`filter`, the default, drops the rows; `highlight` keeps them, greyed under the rows held). A view reads the selection NAME. The axes keep every row, so a filter does not move them.
+  - The page keeps its selections (each `sel.NAME.VIEW={"field":F,"range":[A,B]}` or `{"field":F,"in":[...]}`, VIEW the writer's path) in its address and sends them with each request; the server keeps no state. `draw_with` compiles the clauses a view reads into filters on its sources' rows before drawing, and draws a writer's own clause (its brush, its picked entries; the entries not picked dimmed). The clauses that reach a view join its drawing's key.
+  - `GET views?path=A&path=B...&sel...&changed=NAME&by=VIEW[&own=1]` (new `linked.rs`): each view the change reaches (it reads NAME, and did not write it under crossfilter; with `own=1` its writer too) drawn and sent as a `datastar-patch-elements` event for its element `#lv-I` over `text/event-stream`, the others left alone; a last `ikam-done` event counts drawn, cached and skipped views and the time. Drawings kept in a small LRU (256 drawings, 32 MB) by the tree's id, the view's path and text, the query and the clauses that reach it; a drawing that read a share, a draft or the commits is not kept.
+  - `GET linked?path=A&path=B...`: the views side by side as one page. Project spec key `runs.linked` (`[Tab=]Label, Label...`, the labels of tabs the run has): the run page's tab of linked views, full width, one replay slider for all and a Clear button. The page script (about 150 lines, no library): a pointer drag on a view's area becomes a range clause, a click toggles a pick, a click without a drag clears; one request in flight, the newest change sent after it; patches applied by id; the address kept with `history.replaceState`, so a reload or a shared link draws the same.
+- Checks: `selection_clauses_parse_from_the_query`, `a_brush_filters_the_views_that_read_it` (crossfilter, intersect, union; a view that names no selection, or a clause of a selection it does not read, draws the same bytes and key), `a_highlight_greys_the_rows_left_out`, `a_legend_pick_dims_and_filters`, `a_linked_tab_names_the_tabs_it_draws`, and in the host `a_run_page_links_its_views_and_redraws_only_those_a_brush_reaches` (the tab, the page's selections from its address, the stream patching only the reached view, the same patch from the cache, equal to a cold `draw_with`, bad clauses and too many views refused, off without `view-specs`). The page script was driven in Node against fake DOM objects (a pick, a drag, a click that clears, Clear, the slider): the requests, the address and the patches as intended. No browser was run, so a real pointer drag is not yet checked.
+- Result, on the private project of E900 to E907 (its view specs and project spec changed there; nothing of it here): two of its charts each write and read a selection over a position field, and a third view highlights it. A drag on one redraws the other two and skips itself: 2 views drawn in 5.6 to 7.9 ms on the host, 10 to 12 ms round trip, about 13 KB of patches; the same drag again comes from the cache in 0.3 ms (1 to 5 ms round trip). The demo's other checks as before.
+- Verdict: **kept as an option** (nothing changes for a view without `select.*` or `filter.*`, or a project spec without `runs.linked`); on its branch until the owner says to merge. Next: a brush drawn by the server on every view that writes the selection (now only on the one dragged), keyboard selection, and E911's patches to save a page's selections as a spec.
+
+### Planned from E908 and E909 (E910 run above; the rest not run)
+
+| id | slug | question | needs |
+| --- | --- | --- | --- |
+| E910 | linked-views | selections in a View spec (`params.NAME.select: interval-x or point`, `rule: crossfilter or intersect or union`, `filter_by: [NAME]`), compiled by the server into each linked view's source filter (`source.*.where.FIELD: {between: [A, B]}` or a set); a brush on a drawn SVG becomes a request, the host redraws only the views that name the selection and patches them into the page by id; requests merged and the superseded dropped; results cached by spec, selection and data version. Does a brush on a real project redraw its linked views from real data within a frame or two, the same bytes as a cold draw with the same filter? | nothing new; off unless a view names `params` |
+| E911 | spec-patches | every edit as a JSON Patch (RFC 6902) on a spec version: checked against the spec's keys (the catalogue), refused with named issues an agent can fix, drawn, and written as the chain's next version through the live tree; a page's state (its selections, a chosen tab) saved the same way. One path for the explorer's Save, the studio and an agent's tool. | E569's `render_edit` and live edits |
+| E912 | page-specs | a `kind: Page` spec: a flat list of elements joined by id (view, table, tiles, text, a filter control: select, range, search), each bound to a View or a query by name, never to inlined data, with actions whose verbs the catalogue declares; the server checks, draws and patches it. Can an agent make a working page for a project from the catalogue alone, first time, and fix one from the issues returned? | E910, E911 |
+| E913 | mcp-app-views | `ikam mcp` serving a view or a page as an MCP App (`ui://` HTML resource, app-only tools for its actions), so a chat that uses ikam's tools shows the live view and edits go through the same patches. | E911, E912; a client that shows MCP Apps |
+
+### E930 review-practices-survey (what current guidance says a review should check, for ikam's stack)
+
+- Branch / parent: claude/project-thread-dejl3l / none (process)
+- Question: the owner asked for a check beside the privacy scan, "for best practices based on findings from searching the Internet", "like during code review". Which practices fit ikam (Rust packages, YAML specs, GitHub Actions, the experiments log), and which of them a script can check on a diff without building the code?
+- Method: read, not run. GitHub's "Secure use" reference for Actions and its Well-Architected Actions page; zizmor's audits (template-injection, artipacked, excessive-permissions, dangerous-triggers); the Rust reference on `#[expect]` and lint reasons; the Rust standard library's safety-comment policy; Microsoft's Rust guidelines (M-PANIC-MESSAGE, M-UNSAFE); Effective Rust item 18 ("Don't panic"); Clippy's documentation on the restriction group; Cargo's "Specifying dependencies"; yamllint's rules (key-duplicates, truthy); Google's engineering practices (what to look for in a review; small CLs); Chris Beams on commit messages; GitHub's page on large files.
+- Findings:
+  - Actions: never paste `${{ github.event... }}` into a `run` script (pass it through `env`); never check out a pull request's own code under `pull_request_target` or `workflow_run`; give the token the least it needs (`contents: read`); pin actions to a full commit SHA, since a tag can be moved; `persist-credentials: false` on checkout unless a step pushes.
+  - Rust: library code returns errors rather than panicking; where a panic is right, `expect("why")` over `unwrap()`; every `unsafe` block has a `// SAFETY:` comment; a silenced lint carries `reason = "..."`, and `#[expect]` (stable since 1.81) warns once it is no longer needed; `dbg!`, `todo!` and `unimplemented!` are left-overs. Clippy has lints for each (`unwrap_used`, `undocumented_unsafe_blocks`, `allow_attributes_without_reason`, `dbg_macro`, `todo`), but its own docs say the restriction group is to be enabled lint by lint, never whole.
+  - Cargo: a git dependency with no `rev` or `tag` follows the default branch; crates.io refuses a bare `*` version.
+  - YAML: duplicate keys keep only one value; an unquoted `yes`/`no`/`on`/`off` is a boolean under YAML 1.1 and a string under 1.2.
+  - Review: about 100 changed lines is a reasonable change and 1,000 usually too large; changes that add logic come with tests that would fail if it broke; style points are nits and do not block; a subject line's hard limit is 72 characters; GitHub warns at 50 MiB per file and recommends small repositories.
+- Fits a diff script (no build): all of the above, as patterns on added lines, a YAML node walk, and counts over the change. Does not fit: running Clippy and rustfmt themselves (they need a build, and `cargo fmt --check` on main reports 65 files in the kernel and 714 in compute), design, naming and whether comments explain why, which stay with the reviewer.
+- Verdict: **reference** for E931.
+
+### E931 review-check (a best-practices check beside the privacy scan, its rules as data)
+
+- Branch / parent: claude/project-thread-dejl3l / E930
+- Question: can the practices of E930 run on every push and pull request like the privacy scan, with every rule (pattern, paths, level, threshold, sources) kept as data, reporting only what a change adds so older code never holds it up?
+- Change:
+  - `.github/review/rules.yaml`: 20 rules, each with its kind, level, message, paths and the sources it comes from. Rust: `rust-unwrap` (library `src`, not tests, bins or comments), `rust-leftover-debug`, `rust-todo`, `rust-unsafe-without-safety`, `rust-allow-without-reason`. Cargo: `cargo-git-dependency-unpinned`, `cargo-wildcard-version`. YAML: `yaml-parse`, `yaml-duplicate-key`, `yaml-truthy` (keys skipped, for a workflow's `on:`). Actions: `actions-untrusted-in-run`, `actions-pr-target-checkout`, `actions-unpinned`, `actions-permissions`, `actions-checkout-credentials`. The change: `review-change-size` (1,000 lines, the log, registry, lock files and fixtures left out), `review-tests-with-code` (40 lines of library code with no test added), `review-commit-subject` (72), `review-large-file` (5 MB; GitHub's own warning is at 50 MiB, so this is stricter on purpose). This repository: `experiments-entry` (a new log entry has Branch / parent, Hypothesis or Question, and Verdict, and a 9-column registry row with a known verdict).
+  - `.github/review/check.py`: eight kinds (line, yaml, workflow, change-size, tests-with-code, commit-subject, file-size, experiments) that read the rules; `--range BASE..HEAD` and `--all`. A `review-ok: <rule-id>` comment on the line or the line above accepts a finding on purpose. On GitHub, findings are annotations on the diff and a table in the job summary with each rule's sources.
+  - Levels: **warn** by default, which never fails the job; **error** only for `yaml-parse`, `yaml-duplicate-key`, `actions-untrusted-in-run` and `actions-pr-target-checkout`, where a hit is almost always a real bug (a spec that does not load as written, a workflow an outsider can take over). Pattern rules have false positives (an `unwrap()` on a slice of known length), and style is a nit in review practice, so they inform the reviewer and the owner's yes still decides the merge.
+  - `.github/workflows/review.yml`: runs the check's own tests and then the review on each push and pull request, beside `privacy`; checkout pinned by SHA without kept credentials, `contents: read`, PyYAML installed in a venv from `requirements.txt` pinned by hash. The pre-push hook runs it after the privacy scan.
+- Checks: `.github/review/test_check.py`, 13 tests on throwaway repositories: every rule well formed and sourced; only added library lines, outside test code and comments, and the `review-ok` note; `SAFETY:` above an unsafe block; a lint reason; Cargo pins; a duplicate key and a parse error; truthy values but not keys; the five workflow checks on one workflow (and its `env` use not flagged); an error fails the run and a warning does not; change size, tests and subject; a test in the change satisfies the tests rule; experiment entries and registry rows; `--all` on the working tree.
+- Result: `--all` on main in about 1 s: 322 `rust-unwrap`, 114 `rust-unsafe-without-safety`, 63 `rust-allow-without-reason`, 2 large fixtures (5.4 and 5.5 MB CSVs), 1 `yaml-truthy` (`frames: off` in the project-layout spec: a string to ikam's YAML 1.2 loader, `false` to a YAML 1.1 one), and `privacy.yml`'s checkout unpinned and keeping credentials; no errors. On recent changes: PR 226, 3 warnings (an `allow` with no reason, 1,640 changed lines, a 73-character subject); PR 225, 4 (size, three subjects); PR 227, 1 (size); PR 219, 8 (five `unwrap()` in `config.rs` and `group.rs`, an `unsafe` block with no `SAFETY:` comment in an example, size, a subject). None would have failed.
+- Verdict: **kept** as a check that warns; on its branch until the owner says to merge. Not done: Clippy and rustfmt as rules (main is not formatted yet), and comments posted as a review rather than annotations.
