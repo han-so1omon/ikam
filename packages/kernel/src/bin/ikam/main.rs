@@ -2408,7 +2408,7 @@ mod tests {
     }
 
     #[test]
-    fn trees_keep_whole_ids_when_asked() {
+    fn trees_keep_whole_ids_unless_asked() {
         let store = tempfile::tempdir().unwrap();
         let s = store.path().to_str().unwrap();
         let tree = tempfile::tempdir().unwrap();
@@ -2435,17 +2435,18 @@ mod tests {
                 .map(|id| (*id, repo.get(id).unwrap()))
                 .collect::<Vec<_>>()
         };
+        // Whole by default (E723).
         run(s, &mut args(&["ingest", t]), false).unwrap();
-        assert!(short() > 0);
-        let want = ls();
-        run(s, &mut args(&["--trees", "whole", "repack"]), false).unwrap();
         assert_eq!(short(), 0);
+        let want = ls();
+        run(s, &mut args(&["--trees", "short", "repack"]), false).unwrap();
+        assert!(short() > 0);
         assert_eq!(ls(), want);
         // The store's config sets it too; the flag wins.
         let file = store.path().join("read.yaml");
         std::fs::write(
             &file,
-            "apiVersion: ikam/v1\nkind: Build\nspec:\n  read.trees: whole\n",
+            "apiVersion: ikam/v1\nkind: Build\nspec:\n  read.trees: short\n",
         )
         .unwrap();
         configcmd::config_cmd(
@@ -2453,10 +2454,10 @@ mod tests {
             &args(&["put", "read", "default", file.to_str().unwrap()]),
         )
         .unwrap();
-        run(s, &mut args(&["--trees", "short", "repack"]), false).unwrap();
-        assert!(short() > 0);
-        run(s, &mut args(&["repack"]), false).unwrap();
+        run(s, &mut args(&["--trees", "whole", "repack"]), false).unwrap();
         assert_eq!(short(), 0);
+        run(s, &mut args(&["repack"]), false).unwrap();
+        assert!(short() > 0);
         let got = ls();
         assert!(want.iter().all(|t| got.contains(t)));
         assert!(run(s, &mut args(&["--trees", "long", "ls"]), false).is_err());

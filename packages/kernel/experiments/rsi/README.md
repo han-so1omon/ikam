@@ -105,6 +105,7 @@ plans: `docs/experiments/log.md`, E700 to E710.
   `--trees whole`, then `ls -r`, `ls` and `stats` on each: time, whether the
   outputs match, stored and tree bytes, and the calls that open a file or
   read a folder; then a short store moved to whole trees by repack and back.
+  Whole ids are the default since E723; the script names the form either way.
 
   ```sh
   python3 -I e722_trees.py DIR ROUNDS corpus-s corpus corpus-l > e722.json

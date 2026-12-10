@@ -82,8 +82,8 @@ pub const READ_KEYS: &[spec::Key] = &[
     spec::Key {
         name: "read.trees",
         ty: spec::Ty::Word(TREES),
-        default: "short",
-        doc: "how repack, and so ingest, stores a tree's entry ids: short cuts each id the store can resolve to its first 8 bytes, and reading the tree then builds the ledger and looks each one up; whole keeps every id, so reading looks nothing up, at about twice the tree bytes (E721). A store keeps the form its last repack chose; the next repack moves it (`--trees short|whole`)",
+        default: "whole",
+        doc: "how repack, and so ingest, stores a tree's entry ids: whole keeps every id, so reading looks nothing up; short cuts each id the store can resolve to its first 8 bytes, at about half the tree bytes (E721), and reading the tree then builds the ledger and looks each one up. Whole by default since E723. A store keeps the form its last repack chose; the next repack moves it (`--trees short|whole`)",
         since: "E722",
     },
 ];

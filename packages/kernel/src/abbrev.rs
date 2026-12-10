@@ -291,7 +291,8 @@ mod tests {
         assert_eq!(repo.expand(&tree.id(), &short).unwrap(), &canonical[1..]);
     }
 
-    /// E722: with `short_trees` off, a tree keeps every id whole.
+    /// E722, E723: with `short_trees` off, the default, a tree keeps every
+    /// id whole; on, it keeps them short.
     #[test]
     fn trees_keep_whole_ids_with_short_trees_off() {
         let mut repo = Repo::new(MemStore::default());
@@ -303,14 +304,17 @@ mod tests {
         }])
         .unwrap();
         let short = |e: &[u8]| e[0] == b't' && e[1] & crate::dict::ABBREVIATED != 0;
-        assert!(short(&repo.encode_object(&tree.encode())));
-        repo.short_trees = false;
+        let whole = repo.encode_object(&tree.encode());
+        assert!(!short(&whole));
+        repo.short_trees = true;
         let encoded = repo.encode_object(&tree.encode());
-        assert!(!short(&encoded));
-        assert_eq!(
-            repo.decode_object(&tree.id(), encoded).unwrap(),
-            tree.encode()
-        );
+        assert!(short(&encoded));
+        for encoded in [whole, encoded] {
+            assert_eq!(
+                repo.decode_object(&tree.id(), encoded).unwrap(),
+                tree.encode()
+            );
+        }
     }
 
     /// E721: a short id is looked up in the ledger's listing first; one
@@ -400,6 +404,7 @@ mod tests {
     #[test]
     fn tiny_trees_store_abbreviated_ids() {
         let mut repo = Repo::new(MemStore::default());
+        repo.short_trees = true; // short ids are an option since E723
         let file = repo
             .put_content(b"one file in its own directory")
             .unwrap()

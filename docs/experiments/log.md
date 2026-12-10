@@ -12558,6 +12558,14 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 - Verdict: kept, as an option, with the shipped default unchanged (`read.trees: short`). `whole` makes a listing after an ingest as fast as after a commit, at 0.3 to 1.3% more stored bytes on these stores; which way the default should go is the owner's choice.
 - Measure: as planned.
 
+### E723 whole-tree-default (trees keep whole ids by default)
+- Branch / parent: claude/project-thread-7f9nzl (PR 219) / E722
+- Question: the owner, Dec 10, "Go ahead", on E722's result put to him as "Full ids in folder trees list up to 77% faster for at most 1.3% more storage. I suggest yes": should trees keep whole ids by default?
+- Change: `read.trees` ships as `whole` (`configcmd.rs`), and `Repo::short_trees` is off by default (`src/repo.rs`), so `ingest` and `repack` store every tree id whole unless the store's `read/default` or `--trees short` asks for short ids. A store whose trees are short moves on its next repack: E722's `move_trees` pass does it, and the repack memo's fingerprint differs with the option off, so that repack is not skipped. Tests changed to the new default: `trees_keep_whole_ids_with_short_trees_off` (`abbrev.rs`: whole by default, short with the option on, both decoding to the same bytes) and `trees_keep_whole_ids_unless_asked` (`main.rs`, renamed: whole after `ingest`, short after `--trees short repack`, the store's `read.trees: short` applied and the flag winning over it, every tree read back the same and `fsck` clean at each step, a wrong value refused).
+- Result: no new measurement; E722's numbers are the two settings' and hold at the new default: listing after an ingest 38 to 77% less time (`ls -r`) and 32 to 90% (`ls`), the store 0.3 to 1.3% bigger, trees moved by repack 6% bigger than trees stored by `ingest`. Tests, on this branch with main merged in: the library's 119 and the binary's 242 pass (1 and 7 ignored stay ignored), and every integration suite; one more library test, `tiny_trees_store_abbreviated_ids`, now asks for short trees, since it checks their bytes.
+- Verdict: kept. The default is `whole`; `short` stays an option for stores where tree bytes matter more than listing time.
+- Measure: `e722_trees.py` now names the form in its last repack (`--trees short repack`, where E722 ran a plain `repack`, short by default then), so it measures the same at either default.
+
 ### E670 compute-steps (compute's stored records as kernel steps instead of its own memo log)
 
 - Branch / parent: `claude/project-thread-1t4hs3` / main 8bee982

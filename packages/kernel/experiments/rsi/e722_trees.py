@@ -1,5 +1,5 @@
 """E722: what do trees stored with whole ids (`read.trees: whole`) cost and
-save against short ones (`short`, the default)?
+save against short ones (`short`, the default until E723)?
 
 For each corpus (DIR/<name>, as E716), with DIR/bin/ikam (this change):
 ROUNDS rounds, the two settings' order alternated, of `ingest` into a new
@@ -9,8 +9,9 @@ run of each. Wall time (median, ms); whether `ls -r` and `ls` give the same
 output on both stores; each store's stored bytes and trees (objects and
 bytes); under strace if it is installed, the calls that open a file and that
 read a folder in one `ls -r`. Then, on a copy of the short store, `--trees
-whole repack` and a plain `repack` (short, the shipped default): the trees
-after each, and whether `ls -r` still gives the same output.
+whole repack` and `--trees short repack` (E722 ran a plain `repack`, short by
+default then): the trees after each, and whether `ls -r` still gives the same
+output.
 
     python3 -I e722_trees.py DIR ROUNDS corpus-s corpus corpus-l > e722.json
 """
@@ -76,7 +77,7 @@ for name in NAMES:
     moved = f"{W}/moved"
     shutil.copytree(f"{W}/short", moved, symlinks=True)
     steps = {}
-    for step, args in (("--trees whole repack", ["--trees", "whole", "repack"]), ("repack", ["repack"])):
+    for step, args in (("--trees whole repack", ["--trees", "whole", "repack"]), ("--trees short repack", ["--trees", "short", "repack"])):
         run(moved, *args)
         steps[step] = sizes(moved) | {"same ls -r": run(moved, "ls", "-r")[1] == outs["short"]["ls -r"]}
     res["repack"] = steps
