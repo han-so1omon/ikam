@@ -1,9 +1,9 @@
 //! Corpus-level reads shared by the CLI and the local web view: paths in a
 //! revision, search with matching lines, and what the store holds.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use ikam_kernel::{Error, Id, Kind, Object, Repo, Store};
+use ikam_kernel::{Arg, Error, Id, Kind, Object, Repo, Store, func};
 
 /// One file of a revision: its path and content id.
 pub struct File {
@@ -94,48 +94,68 @@ const MAX_LINES: usize = 5;
 /// found through the store's search index when it has one.
 pub fn grep<S: Store>(repo: &Repo<S>, root: &Id, pattern: &str) -> Result<Vec<Hit>, Error> {
     let all = files(repo, root)?;
-    // Each searched content and the files it is (part of).
-    let mut owners: HashMap<Id, Vec<usize>> = HashMap::new();
-    let mut whole = std::collections::HashSet::new();
-    for (k, f) in all.iter().enumerate() {
-        owners.entry(f.id).or_default().push(k);
-        whole.insert(f.id);
-        for d in repo.derivations(&f.id)?.iter().take(1) {
-            for a in &d.args {
-                owners.entry(a.id()).or_default().push(k);
-            }
+    let whole: HashSet<Id> = all.iter().map(|f| f.id).collect();
+    // What each file is searched as, in order: itself, then the parts a
+    // container's `deflate-pack` derivation stores separately (a docx's
+    // XML, a PDF's streams), which its own bytes hold only compressed.
+    // Other derivations' inputs are not the file's (E718): a `concat` copies
+    // spans of other contents, whose other lines are not the file's, and
+    // what it copies is in the file's own bytes.
+    let mut searched = Vec::with_capacity(all.len());
+    for f in &all {
+        let mut ids = vec![f.id];
+        let ds = repo.derivations(&f.id)?;
+        if let Some(d) = ds.iter().find(|d| d.func == func::deflate_pack()) {
+            ids.extend(d.args.iter().map(Arg::id));
         }
+        searched.push(ids);
     }
-    let ids: Vec<Id> = owners.keys().copied().collect();
+    let ids: Vec<Id> = searched
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
     let index = repo.search_index()?;
     let (found, _) = repo.search(pattern.as_bytes(), &ids, index.as_ref())?;
-    let mut lines: BTreeMap<usize, Vec<(usize, String)>> = BTreeMap::new();
+    // Each found content's matching lines. A part is searched as the text a
+    // reader sees (a docx's XML without its markup); a file as it is.
+    let mut text: HashMap<Id, Vec<(usize, String)>> = HashMap::new();
     for id in found {
         let bytes = repo.read_content(&id)?;
-        // A part of a file (a docx's XML member) is searched as the text a
-        // reader sees, not its markup; a file itself is searched as it is.
-        let text = match whole.contains(&id) {
+        let lines = match whole.contains(&id) {
             false if looks_like_xml(&bytes) => matching_lines(xml_text(&bytes).as_bytes(), pattern),
             false if is_pdf_text(&bytes) => matching_lines(pdf_text(&bytes).as_bytes(), pattern),
             _ => matching_lines(&bytes, pattern),
         };
-        if text.is_empty() && !whole.contains(&id) {
-            continue;
+        text.insert(id, lines);
+    }
+    // A file's lines in that order, so a search gives the same output on
+    // every run (E718: they were gathered in hash order, then cut).
+    let mut hits = Vec::new();
+    for (f, ids) in all.iter().zip(&searched) {
+        let mut lines = Vec::new();
+        let mut hit = false;
+        for id in ids {
+            match text.get(id) {
+                Some(t) if !t.is_empty() || whole.contains(id) => {
+                    hit = true;
+                    lines.extend(t.iter().cloned());
+                }
+                _ => {}
+            }
         }
-        for &k in &owners[&id] {
-            let l = lines.entry(k).or_default();
-            l.extend(text.iter().cloned());
-            l.truncate(MAX_LINES);
+        if hit {
+            lines.truncate(MAX_LINES);
+            hits.push(Hit {
+                path: f.path.clone(),
+                id: f.id,
+                lines,
+            });
         }
     }
-    Ok(lines
-        .into_iter()
-        .map(|(k, lines)| Hit {
-            path: all[k].path.clone(),
-            id: all[k].id,
-            lines,
-        })
-        .collect())
+    Ok(hits)
 }
 
 /// A part holding XML: a member, or several members the kernel stores as
@@ -344,7 +364,11 @@ pub struct Stats {
     pub input: usize,
 }
 
-pub fn stats<S: Store>(repo: &Repo<S>, rev: Option<&Id>) -> Result<Stats, Error> {
+pub fn stats<S: Store>(
+    repo: &Repo<S>,
+    rev: Option<&Id>,
+    sizes: &mut Sizes,
+) -> Result<Stats, Error> {
     let mut kinds: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut stored = 0;
     for id in repo.store().ids()? {
@@ -360,7 +384,7 @@ pub fn stats<S: Store>(repo: &Repo<S>, rev: Option<&Id>) -> Result<Stats, Error>
         for f in files(repo, &root)? {
             files_n += 1;
             if seen.insert(f.id) {
-                input += repo.read_content(&f.id)?.len();
+                input += sizes.len(repo, &f.id)? as usize;
             }
         }
     }
@@ -370,6 +394,77 @@ pub fn stats<S: Store>(repo: &Repo<S>, rev: Option<&Id>) -> Result<Stats, Error>
         files: files_n,
         input,
     })
+}
+
+/// Contents' lengths for ls and stats (E719): `Repo::content_size`, and
+/// with `read.sizes: kept` the lengths kept in `<store>/cache/sizes`, the
+/// file `ikam live` keeps (an `ID LENGTH` line each). Every length worked
+/// out, and each file's as `ingest` or `commit` stores it (E720), is added
+/// to it when this is dropped. A content's length never
+/// changes, so a line cannot go stale; like a recorded length, it is not
+/// checked against the bytes (fsck checks those).
+#[derive(Default)]
+pub struct Sizes {
+    kept: HashMap<Id, u64>,
+    file: Option<std::path::PathBuf>,
+    new: String,
+}
+
+impl Sizes {
+    pub fn kept(store_dir: &str) -> Sizes {
+        let file = std::path::Path::new(store_dir).join("cache/sizes");
+        let kept = std::fs::read_to_string(&file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (id, n) = l.split_once(' ')?;
+                Some((id.parse().ok()?, n.parse().ok()?))
+            })
+            .collect();
+        Sizes {
+            kept,
+            file: Some(file),
+            new: String::new(),
+        }
+    }
+
+    pub fn len<S: Store>(&mut self, repo: &Repo<S>, id: &Id) -> Result<u64, Error> {
+        if let Some(&n) = self.kept.get(id) {
+            return Ok(n);
+        }
+        let n = repo.content_size(id)?;
+        self.note(*id, n);
+        Ok(n)
+    }
+
+    /// Keep `n` as the length of content `id`, learned from its bytes: by
+    /// `ingest` and `commit` as they store each file (E720), so the first
+    /// `ls` after them reads no file. Nothing with `read.sizes` other than
+    /// `kept`.
+    pub fn note(&mut self, id: Id, n: u64) {
+        if self.file.is_some() && self.kept.insert(id, n).is_none() {
+            self.new += &format!("{id} {n}\n");
+        }
+    }
+}
+
+impl Drop for Sizes {
+    /// Keep the new lengths; a store that cannot take them (read-only) is
+    /// read the same way next time.
+    fn drop(&mut self) {
+        use std::io::Write;
+        if let Some(file) = &self.file
+            && !self.new.is_empty()
+            && let Some(dir) = file.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+            && let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file)
+        {
+            let _ = f.write_all(self.new.as_bytes());
+        }
+    }
 }
 
 /// Objects by kind, contents by how they are encoded (see `dict.rs`).
@@ -420,6 +515,49 @@ mod tests {
         assert_eq!(xml_text(b"<p>a</p>\0\0xmlns:r=\"x\""), "a\n");
     }
 
+    /// E718: a file stored as spans copied from another content lists only
+    /// its own lines, at its own line numbers, the same on every search.
+    #[test]
+    fn grep_lists_a_files_own_lines() {
+        use ikam_kernel::{MemStore, TreeEntry};
+        let mut repo = Repo::new(MemStore::default());
+        let other = b"alpha\nPetri one\nbeta\nPetri two\n";
+        let other = repo.put_content(other).unwrap().id;
+        let own = repo.put_content(b"Petri here\n").unwrap().id;
+        let file = b"Petri here\nalpha\n";
+        let args = vec![
+            Arg::Whole(own),
+            Arg::Range {
+                id: other,
+                start: 0,
+                len: 6,
+            },
+        ];
+        let id = repo
+            .put_derivation(file, func::concat(), args)
+            .unwrap()
+            .unwrap()
+            .id;
+        let entry = TreeEntry {
+            name: "f.md".into(),
+            kind: Kind::File,
+            id,
+        };
+        let root = repo.put(&Object::tree(vec![entry]).unwrap()).unwrap();
+        let lines = |repo: &Repo<MemStore>| {
+            let hits = grep(repo, &root, "Petri").unwrap();
+            hits.into_iter()
+                .map(|h| (h.path, h.lines))
+                .collect::<Vec<_>>()
+        };
+        let first = lines(&repo);
+        assert_eq!(
+            first,
+            vec![("f.md".to_string(), vec![(1, "Petri here".to_string())])]
+        );
+        assert!((0..20).all(|_| lines(&repo) == first));
+    }
+
     #[test]
     fn pdf_streams_search_as_text() {
         let s = b"BT\n/F1 12 Tf\n(1.\\ Strip\\ the\\ cable) Tj\n0 -14 Td\n[(Hel) -20 (lo \\(world\\))] TJ\n0 -14 Td\nET\n";
@@ -427,5 +565,25 @@ mod tests {
         assert_eq!(pdf_text(s), "1. Strip the cable\nHello (world)\n");
         let one = b"BT /F32 20.6 Tf 89.2 690.6 Td [(1)-550(Y)92(our)-367(Chapter)]TJ 0 -36.9 Td [(Lorem)-331(ipsum)]TJ ET";
         assert_eq!(pdf_text(one), "1 Your Chapter\nLorem ipsum\n");
+    }
+
+    /// E719: a length worked out with `read.sizes: kept` is added to the
+    /// store's `cache/sizes` and taken from there next time, without the
+    /// content; without kept sizes nothing is written.
+    #[test]
+    fn kept_sizes_are_taken_from_the_store_file() {
+        use ikam_kernel::MemStore;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        let mut repo = Repo::new(MemStore::default());
+        let id = repo.put_content(b"twelve bytes").unwrap().id;
+        assert_eq!(Sizes::default().len(&repo, &id).unwrap(), 12);
+        assert!(!dir.path().join("cache").exists());
+        assert_eq!(Sizes::kept(d).len(&repo, &id).unwrap(), 12);
+        let file = std::fs::read_to_string(dir.path().join("cache/sizes")).unwrap();
+        assert_eq!(file, format!("{id} 12\n"));
+        let empty = Repo::new(MemStore::default());
+        assert!(Sizes::default().len(&empty, &id).is_err());
+        assert_eq!(Sizes::kept(d).len(&empty, &id).unwrap(), 12);
     }
 }

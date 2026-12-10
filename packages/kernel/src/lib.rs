@@ -11,6 +11,7 @@ pub mod backends;
 pub mod backup;
 pub mod bm25;
 pub mod clusters;
+pub mod config;
 pub mod rabitq;
 mod chunk_delta;
 mod chunk_refs;
@@ -108,7 +109,7 @@ pub use range::ReadSession;
 pub use repack::Repacked;
 pub use repo::{DEFAULT_READ_WEIGHT, Form, Put, Repo};
 pub use search::{SEARCH_REF, SearchIndex};
-pub use store::{FsStore, MemStore, SharedStore, Store};
+pub use store::{FsStore, MemStore, Overlay, SharedStore, Store};
 pub use worktree::Edit;
 
 #[derive(Debug, thiserror::Error)]

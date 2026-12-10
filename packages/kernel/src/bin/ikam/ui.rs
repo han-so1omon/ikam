@@ -584,7 +584,8 @@ fn log_page(l: &mut Live) -> Result<Response, String> {
 }
 
 fn stats_page(l: &Live) -> Result<Response, String> {
-    let s = corpus::stats(&l.repo, l.head().as_ref()).map_err(corpus::err)?;
+    let s =
+        corpus::stats(&l.repo, l.head().as_ref(), &mut Default::default()).map_err(corpus::err)?;
     let mut body = format!(
         "<p>{} files ({} distinct-content bytes) at the last commit; {} bytes stored in all ({:.1}%).</p><table>",
         s.files,

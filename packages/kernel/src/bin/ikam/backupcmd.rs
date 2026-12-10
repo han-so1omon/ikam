@@ -4,13 +4,15 @@
 //!
 //! ```text
 //! ikam [--store SRC] backup --to DEST [--verify new|all|fsck|none] [--keep N]
-//!                           [--repack] [--passes N] [--spec FILE]
+//!                           [--repack] [--passes N] [--spec FILE | --config NAME]
 //! ikam backup list --from DEST
 //! ikam backup restore --from DEST [--snapshot N] --to NEWDIR [--prune]
 //! ```
 //!
 //! The settings can be a build spec kept with the project instead of flags
-//! (`--spec FILE`, [`BACKUP_KEYS`]); a flag given as well wins:
+//! (`--spec FILE`, [`BACKUP_KEYS`]), or an object of the store's own
+//! config graph (`--config NAME`, `ikam config put backup NAME FILE`,
+//! E711); a flag given as well wins:
 //!
 //! ```yaml
 //! apiVersion: ikam/v1
@@ -108,9 +110,14 @@ pub fn parse(path: &str, text: &str) -> Result<Settings, String> {
         &mut Local,
     )
     .map_err(|x| e(x.to_string()))?;
-    let entries = Spec::parse(&lock.text)
-        .map_err(|x| e(x.to_string()))?
-        .entries;
+    settings(&lock.text).map_err(e)
+}
+
+/// A backup's settings from its lock's text, read from a file or from
+/// the store's config graph (E711: `backup/default` unless `--config
+/// NAME`).
+pub fn settings(lock: &str) -> Result<Settings, String> {
+    let entries = Spec::parse(lock).map_err(|x| x.to_string())?.entries;
     let num = |k: &str, d: usize| match entries.get(k) {
         Some(Value::Num(n)) => *n as usize,
         _ => d,
@@ -133,7 +140,7 @@ pub fn parse(path: &str, text: &str) -> Result<Settings, String> {
     })
 }
 
-const USAGE: &str = "usage: ikam [--store SRC] backup --to DEST [--verify new|all|fsck|none] [--keep N] [--repack] [--passes N] [--spec FILE]
+const USAGE: &str = "usage: ikam [--store SRC] backup --to DEST [--verify new|all|fsck|none] [--keep N] [--repack] [--passes N] [--spec FILE | --config NAME[@BRANCH]]
        ikam backup list --from DEST
        ikam backup restore --from DEST [--snapshot N] --to NEWDIR [--prune]";
 
@@ -148,12 +155,18 @@ pub fn backup_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn run(store_dir: &str, args: &mut Vec<String>) -> Result<(), String> {
-    let mut set = match take_flag(args, "--spec") {
-        Some(path) => {
+    let spec_file = take_flag(args, "--spec");
+    let from_graph = crate::configcmd::take(args, spec_file.is_some())?;
+    let mut set = match (spec_file, from_graph) {
+        (Some(path), _) => {
             let text = std::fs::read_to_string(&path).map_err(|x| format!("{path}: {x}"))?;
             parse(&path, &text)?
         }
-        None => Settings::default(),
+        // E711: the store's config, over the shipped default.
+        (None, name) => match crate::configcmd::read(store_dir, "backup", name.as_deref())? {
+            Some(r) => settings(&r.text)?,
+            None => Settings::default(),
+        },
     };
     if let Some(to) = take_flag(args, "--to") {
         set.to = to;

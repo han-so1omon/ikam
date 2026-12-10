@@ -97,6 +97,20 @@ impl<S: Store> Repo<S> {
         Ok((out, cx.work))
     }
 
+    /// The length of content `id`: with `recorded_sizes` on, from what the
+    /// store records where it records it (E719, see `content_length`);
+    /// otherwise the length of `read_content`.
+    pub fn content_size(&self, id: &Id) -> Result<u64, Error> {
+        if !self.recorded_sizes {
+            return Ok(self.read_content(id)?.len() as u64);
+        }
+        let mut cx = Cx {
+            cached: self.read_cache > 0,
+            ..Cx::default()
+        };
+        self.content_length(id, &mut cx)
+    }
+
     /// A read session keeping up to `limit` decoded bytes between reads.
     pub fn session(&self, limit: usize) -> ReadSession<'_, S> {
         ReadSession {
@@ -162,14 +176,24 @@ impl<S: Store> Repo<S> {
 
     /// The length of content `id`. A content that a `concat` or `render`
     /// derivation gives is the sum of its arguments, so a range read that
-    /// skips over it learns its length without rebuilding it (E166); other
-    /// contents are rebuilt.
+    /// skips over it learns its length without rebuilding it (E166); with
+    /// `recorded_sizes` on, a group member's is the length its entry records
+    /// (E719). Other contents are rebuilt.
     fn content_length(&self, id: &Id, cx: &mut Cx) -> Result<u64, Error> {
         if let Some(b) = cx.known.get(id) {
             return Ok(b.len() as u64);
         }
         if let Some(&n) = cx.lens.get(id) {
             return Ok(n);
+        }
+        if self.recorded_sizes
+            && let Ok(head) = self
+                .store
+                .read_head(id, 1 + crate::group::GROUP_REF_LEN + 20)
+            && let Some((_, start, end)) = crate::group::member_span(&head)
+        {
+            cx.lens.insert(*id, (end - start) as u64);
+            return Ok((end - start) as u64);
         }
         if cx.stack.len() < STACK_GUARD && !cx.stack.contains(id) {
             for d in self.derivations(id)? {

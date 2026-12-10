@@ -134,8 +134,14 @@ impl RefKind {
         (RefKind::Graph, "graph"),
     ];
 
-    pub fn name(self) -> &'static str {
-        Self::ALL.iter().find(|(k, _)| *k == self).unwrap().1
+    pub const fn name(self) -> &'static str {
+        // A loop, not `find`, so that a schema is hashed when the program
+        // is built ([`crate::config::Kind::new`], E714).
+        let mut i = 0;
+        while Self::ALL[i].0 as u8 != self as u8 {
+            i += 1;
+        }
+        Self::ALL[i].1
     }
 
     fn parse(s: &str) -> Option<RefKind> {
@@ -366,8 +372,14 @@ impl SpecKind {
         (SpecKind::Project, "Project"),
     ];
 
-    pub fn name(self) -> &'static str {
-        Self::ALL.iter().find(|(k, _)| *k == self).unwrap().1
+    pub const fn name(self) -> &'static str {
+        // A loop, not `find`, so that a schema is hashed when the program
+        // is built ([`crate::config::Kind::new`], E714).
+        let mut i = 0;
+        while Self::ALL[i].0 as u8 != self as u8 {
+            i += 1;
+        }
+        Self::ALL[i].1
     }
 
     fn parse(s: &str) -> Option<SpecKind> {
@@ -424,6 +436,9 @@ impl Spec {
     /// takes a reference or a list of them. Only plain YAML is read: one
     /// document, no anchors, aliases or tags.
     pub fn parse(text: &str) -> Result<Spec, Error> {
+        if let Some(spec) = canonical(text) {
+            return Ok(spec);
+        }
         let root = yaml(text)?.ok_or_else(envelope_hint)?;
         let Node::Map(entries, _) = root else {
             return Err(envelope_hint());
@@ -526,6 +541,75 @@ impl Spec {
             writeln!(out, "  {k}: {v}").unwrap();
         }
         out
+    }
+}
+
+/// A spec laid out as [`Spec::text`] lays it out, with no metadata and no
+/// `use`: `apiVersion`, `kind`, then `spec:` and one `  key: value` line
+/// per key, each value a word or number YAML reads as plain text, or a
+/// flow list of them. Read line by line to what the YAML reader reads
+/// (E713): ikam writes every lock this way and reads one each time a
+/// command starts, where the YAML reader's first use was most of the read.
+/// None for any other text, refused ones included: the YAML reader reads
+/// those.
+fn canonical(text: &str) -> Option<Spec> {
+    let (version, rest) = text.strip_prefix("apiVersion: ")?.split_once('\n')?;
+    let (kind, rest) = rest.strip_prefix("kind: ")?.split_once('\n')?;
+    if version != API_VERSION {
+        return None;
+    }
+    let mut spec = Spec {
+        kind: SpecKind::parse(kind)?,
+        ..Spec::default()
+    };
+    if rest == "spec: {}\n" {
+        return Some(spec);
+    }
+    let mut rest = rest.strip_prefix("spec:\n")?;
+    // In the order `Spec::text` writes them, so the map is built at once.
+    let mut entries: Vec<(String, Value)> = Vec::new();
+    while let Some((line, after)) = rest.split_once('\n') {
+        rest = after;
+        let (key, text) = line.strip_prefix("  ")?.split_once(": ")?;
+        let after_last = entries.last().is_none_or(|(k, _)| k.as_str() < key);
+        if key == "use" || !valid_key(key) || !after_last {
+            return None;
+        }
+        let value = match text.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+            Some("") => Value::List(Vec::new()),
+            Some(items) => Value::List(
+                items
+                    .split(", ")
+                    .map(|w| plain(w, true))
+                    .collect::<Option<_>>()?,
+            ),
+            None => plain(text, false)?,
+        };
+        entries.push((key.to_string(), value));
+    }
+    spec.entries = entries.into_iter().collect();
+    rest.is_empty().then_some(spec)
+}
+
+/// `w` read as YAML reads it plain, where it plainly is plain: letters,
+/// digits and `._-+/~`, and `:` (not last) outside a list, starting with
+/// none of YAML's indicators. None for anything else, and for what the
+/// spec reader refuses: a bad number, or a hole in a list.
+fn plain(w: &str, in_list: bool) -> Option<Value> {
+    let b = w.as_bytes();
+    let first = *b.first()?;
+    let lead = first.is_ascii_alphanumeric()
+        || b"._/~".contains(&first)
+        || (b"-+".contains(&first) && b.len() > 1);
+    let body = b
+        .iter()
+        .all(|&c| c.is_ascii_alphanumeric() || b"._-+/~".contains(&c) || (c == b':' && !in_list));
+    if !lead || !body || b.last() == Some(&b':') {
+        return None;
+    }
+    match scalar(w, false).ok()? {
+        Value::Unset if in_list => None,
+        v => Some(v),
     }
 }
 
@@ -1905,6 +1989,30 @@ pub fn built_with<S: Store>(repo: &Repo<S>, commit: &Id) -> Result<Option<Id>, E
         .next_back()
         .and_then(|l| l.strip_prefix(SPEC_TRAILER))
         .and_then(|h| h.trim().parse().ok()))
+}
+
+/// `lock`'s text with every key of `keys` at its default left out, laid
+/// out as [`Spec::text`] lays it out (E714). Locking it again under the
+/// same keys gives `lock` back, since a lock takes each key it is not
+/// given at its default; a reader that takes a missing key at its default
+/// reads the same settings from either. Keys not in `keys` stay.
+pub fn sparse(lock: &str, keys: &[Key]) -> Result<String, Error> {
+    let mut spec = Spec::parse(lock)?;
+    spec.entries.retain(|name, v| {
+        let Some(key) = keys.iter().find(|k| k.name == name) else {
+            return true;
+        };
+        // Both fitted to the key's type, as a lock fits them: a lock
+        // writes `off` quoted, which reads back as text.
+        match (
+            parse_value(key.default).and_then(|d| fit(key.ty, d)),
+            fit(key.ty, v.clone()),
+        ) {
+            (Ok(d), Ok(v)) => d != v,
+            _ => true,
+        }
+    });
+    Ok(spec.text())
 }
 
 /// Every key with its type, default and doc, as a `Build` spec with no
