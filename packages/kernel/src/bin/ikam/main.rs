@@ -37,6 +37,7 @@ mod render;
 mod searchspec;
 mod serve;
 mod servespec;
+mod specpatch;
 mod studio;
 mod studiospec;
 mod text;
@@ -137,7 +138,7 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
        [--deferred-sync] [--no-object-templates] [--passage-index] [--keep-on-hangup]
        [--rank-files] [--file-vectors PREFIX] [--edit-journal] [--view-specs]
        [--render-tools] [--render-hand-edits MODE] [--studio] [--studio-spec PATH]
-       [--auth-fails N/m] [--spec FILE]
+       [--spec-patches] [--auth-fails N/m] [--spec FILE]
                                    run REF (default main) as a live filesystem:
                                    WebDAV at http://127.0.0.1:PORT/dav/ (mount it
                                    in Finder: Go > Connect to Server), a web page
@@ -190,6 +191,13 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    --render-tools serves the render tools at
                                    /api/tool/ (as `mcp --render-tools`; E569,
                                    off); --render-hand-edits as for mcp.
+                                   --spec-patches takes edits to specs as JSON
+                                   Patches (RFC 6902) at POST /api/patch and
+                                   the spec_patch tool: checked against the keys
+                                   of the spec's kind, refused with named issues,
+                                   drawn, then written as the file's next
+                                   version; the explorer's and studio's spec
+                                   saves go through it (E911, off).
                                    --studio serves an editor for the project's
                                    pages, fragments and graphs at /studio: pages
                                    drawn live at device widths, words edited in
@@ -216,7 +224,7 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
   mv FROM TO | cp FROM TO          rename or copy a file or folder in REF
   mcp [--passage-index] [--rank-files] [--rank-paths] [--file-vectors PREFIX]
       [--skills [PATH]] [--write-frames[=seeds]] [--render-tools]
-      [--render-hand-edits replace|keep|absorb] [--spec FILE]
+      [--render-hand-edits replace|keep|absorb] [--spec-patches] [--spec FILE]
                                    the store as tools for an AI agent: a Model
                                    Context Protocol server on stdin/stdout (list,
                                    read, search, write, edit, commit with a
@@ -1191,6 +1199,7 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
             let skills = mcp::take_skills(&mut rest);
             let frames = mcp::take_write_frames(&mut rest)?.or(spec.frames);
             let render_tools = spec.render_tools || rest.iter().any(|a| a == "--render-tools");
+            let spec_patches = spec.spec_patches || rest.iter().any(|a| a == "--spec-patches");
             let hand_edits = render::HandEdits::take(&mut rest)?.unwrap_or(spec.hand_edits);
             if !spec.id.is_empty() {
                 say!("mcp spec {}", spec.id);
@@ -1203,6 +1212,7 @@ fn run(store_dir: &str, args: &mut Vec<String>, disk_guard: bool) -> Result<(), 
                 skills,
                 frames,
                 render_tools,
+                spec_patches,
                 hand_edits,
                 stdin.lock(),
                 std::io::stdout().lock(),
@@ -1377,6 +1387,9 @@ fn live_cmd(
     let render_tools = args.len() != before;
     let hand_edits = render::HandEdits::take(&mut args)?.unwrap_or_default();
     let before = args.len();
+    args.retain(|a| a != "--spec-patches");
+    let spec_patches = args.len() != before;
+    let before = args.len();
     args.retain(|a| a != "--studio");
     let studio = args.len() != before;
     let studio_spec = take_flag(&mut args, "--studio-spec");
@@ -1435,6 +1448,7 @@ fn live_cmd(
     l.view_specs = view_specs;
     l.render_tools = render_tools;
     l.render_hand_edits = hand_edits;
+    l.spec_patches = spec_patches;
     l.studio = studio;
     if let Some(p) = studio_spec {
         l.studio_spec = p;

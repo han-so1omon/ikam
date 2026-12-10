@@ -62,11 +62,13 @@ img-src 'self' data:; font-src 'self' data:; form-action 'none'";
 
 /// `GET /studio[?open=PATH]`: the editor. `write` is whether the user may
 /// change the project; `render` whether the render tools are on.
-pub fn page(open: &str, write: bool, render: bool) -> Response {
+pub fn page(open: &str, write: bool, render: bool, patches: bool) -> Response {
     let boot = Json::Obj(vec![
         ("open".into(), Json::Str(open.to_string())),
         ("write".into(), Json::Bool(write)),
         ("render".into(), Json::Bool(render)),
+        // E911: specs are saved through the patch route.
+        ("patches".into(), Json::Bool(patches)),
     ]);
     let html = format!(
         "<!doctype html><meta charset=utf-8><base href=\"/\"><meta name=viewport content=\"width=device-width,initial-scale=1\">\
@@ -1069,8 +1071,12 @@ mod tests {
 
     #[test]
     fn the_page_keeps_its_boot_data_inside_the_script() {
-        let r = page("a</script><b>.html", true, false);
+        let r = page("a</script><b>.html", true, false, true);
         let body = String::from_utf8(r.body.clone()).unwrap();
+        assert!(
+            body.contains("\"patches\":true"),
+            "the page knows edits are spec patches"
+        );
         assert!(!body.contains("a</script>"));
         assert!(body.contains("a\\u003c/script\\u003e\\u003cb\\u003e.html"));
         assert!(body.starts_with("<!doctype html><meta charset=utf-8><base href=\"/\">"));

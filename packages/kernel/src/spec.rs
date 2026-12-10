@@ -549,6 +549,23 @@ fn head_text(kind: SpecKind, meta: &Meta) -> String {
     out
 }
 
+/// E911: text as the value a spec holds for it: a reference or a word
+/// where plain YAML reads the text back as that, a string otherwise (so
+/// `file:data.csv` is a reference, `line` a word, `true` and `3` text).
+pub fn text_value(s: &str) -> Value {
+    match scalar(s, false) {
+        Ok(Value::Word(w)) if w == s => Value::Word(w),
+        Ok(Value::Ref(r)) if r.to_string() == s => Value::Ref(r),
+        _ => Value::Str(s.into()),
+    }
+}
+
+/// E911: whether `k` is a key a spec may hold: dotted segments of
+/// lowercase letters, digits and `_`, starting with a letter.
+pub fn is_key(k: &str) -> bool {
+    valid_key(k)
+}
+
 /// Text as YAML: plain where it is a word that reads back as itself,
 /// quoted otherwise.
 fn yaml_text(s: &str) -> String {
@@ -905,6 +922,12 @@ fn locator(s: &str) -> Result<Loc, String> {
         path: path.into(),
         rev,
     })
+}
+
+/// E911: whether `v` fits a key of type `ty`, as a lock checks it, so an
+/// edit to a spec can be checked before it is written.
+pub fn fits(ty: Ty, v: &Value) -> Result<(), String> {
+    fit(ty, v.clone()).map(|_| ())
 }
 
 /// Check `v` against `ty` and give it the form the lock writes: a word or
