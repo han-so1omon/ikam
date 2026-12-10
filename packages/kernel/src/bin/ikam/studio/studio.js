@@ -13,7 +13,7 @@
     ['Mono', 'ui-monospace, "SF Mono", Menlo, Consolas, monospace'],
   ];
   const S = {
-    write: !!BOOTED.write, render: !!BOOTED.render,
+    write: !!BOOTED.write, render: !!BOOTED.render, patches: !!BOOTED.patches,
     project: null, open: '', kind: '', model: null, byLabel: new Map(), readers: new Map(),
     fileText: '', fileEtag: '', page: '', view: 'canvas', device: 'desktop',
     canvas: null, sel: null, hover: null, ltab: 'project', rtab: 'inspect', find: '',
@@ -150,6 +150,26 @@
     if (!r.ok) throw new Error(path + ': ' + r.status + ' ' + (await r.text()).trim().slice(0, 200));
   }
 
+  // E911: a spec's whole text as a checked patch: drawn (a chain into its
+  // graph) and written as its next version, or refused with its issues.
+  // An ikam spec (not any YAML): its edits go through the patch route.
+  function isSpec(path, text) { return /\.ya?ml$/.test(path) && /^apiVersion:[ \t]*ikam\/v1[ \t]*$/m.test(text); }
+  async function patchSpec(path, text, etag, graph) {
+    const body = { text, expect: (etag || '').replace(/"/g, '') || 'new' };
+    if (graph) body.graph = graph;
+    const r = await fetch('api/patch?path=' + encodeURIComponent(path), {
+      method: 'POST', headers: { 'X-Ikam': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    let a = null;
+    try { a = await r.json(); } catch (e) { /* not JSON */ }
+    if (r.status === 409) throw new Error(path + ' changed since it was opened here; nothing was written');
+    if (!r.ok || !a) {
+      const list = a && a.issues && a.issues.length ? a.issues.map((i) => (i.path ? i.path + ': ' : '') + i.message).join('; ') : path + ': ' + r.status;
+      throw new Error('Not saved. ' + list);
+    }
+    return a.rendered || (a.written ? 'saved ' + path : 'nothing changed');
+  }
+
   // ---------- writes, undo and redo ----------
   function nodeOf(label) { return S.byLabel.get(label); }
   function chainWritable() { return S.write && (S.kind !== 'chain' || S.render); }
@@ -189,19 +209,24 @@
     }
     return apply(tg, old, nt, what);
   }
-  async function editFile(path, change, what, version) {
+  async function editFile(path, change, what, version, graph) {
     const ro = whyReadOnly();
     if (ro) throw new Error(ro);
     const f = await davGet(path);
     if (version && f.etag && f.etag.replace(/"/g, '') !== version) throw new Error(path + ' changed since this view was drawn; nothing was written');
     const nt = change(f.text);
     if (nt === f.text) return;
-    return apply({ kind: 'file', path }, f.text, nt, what, f.etag);
+    return apply(graph ? { kind: 'file', path, graph } : { kind: 'file', path }, f.text, nt, what, f.etag);
   }
   async function writeTarget(tg, text, etag) {
     if (tg.kind === 'node') return tool('render_edit', { graph: tg.graph, node: tg.node, text });
     if (tg.kind === 'gnode') return postGraph({ path: tg.path, node: tg.node, text });
     if (etag === undefined) etag = (await davGet(tg.path)).etag;
+    if (S.patches && isSpec(tg.path, text)) {
+      const done = await patchSpec(tg.path, text, etag, tg.spec ? '' : tg.graph || '');
+      if (tg.spec) return tool('render', { spec: tg.spec, graph: tg.graph });
+      return done;
+    }
     await davPut(tg.path, text, etag);
     if (tg.spec) return tool('render', { spec: tg.spec, graph: tg.graph });
     return 'saved ' + tg.path;
@@ -1346,7 +1371,9 @@
       const f = await davGet(S.model.spec);
       text = f.text;
       note = 'The chain’s spec. Saving lowers it again and draws what changed.';
-      save = (v) => editFile(S.model.spec, () => v, 'Edited the spec').then(() => tool('render', { spec: S.model.spec, graph: S.open })).then((a) => afterWrite(a, 'Drew the spec again', 0));
+      save = S.patches
+        ? (v) => editFile(S.model.spec, () => v, 'Edited the spec and drew it again', undefined, S.open)
+        : (v) => editFile(S.model.spec, () => v, 'Edited the spec').then(() => tool('render', { spec: S.model.spec, graph: S.open })).then((a) => afterWrite(a, 'Drew the spec again', 0));
     } else {
       text = S.model ? S.model.nodes.map((n) => n.label + (n.edges && n.edges.length ? '  ← ' + n.edges.map((e) => e.to).join(', ') : '')).join('\n') : '';
       note = 'Pick a node to edit its fragment.';

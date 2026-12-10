@@ -55,6 +55,11 @@
 //! - E569 (off): `render-tools NAME` serves the render tools on NAME's
 //!   `/api/tool/` (as `ikam live --render-tools`): writers draw and edit
 //!   Render chains in the project; readers list a chain's nodes.
+//! - E911 (off): `spec-patches NAME` takes edits to NAME's specs as JSON
+//!   Patches at `POST /api/patch` and the `spec_patch` tool (writers):
+//!   checked against the keys of each spec's kind, refused with named
+//!   issues, drawn, then written as the file's next version; the
+//!   explorer's and studio's spec saves go through it.
 //! - E615 (off): `studio NAME` serves the studio at NAME's `/studio`
 //!   (as `ikam live --studio`): one editor for its pages, fragments and
 //!   graphs. Its edits go through WebDAV, the render tools and
@@ -252,6 +257,9 @@ pub struct ProjectConfig {
     pub view_specs: bool,
     /// E569 (`render-tools NAME`, off): the render tools are served.
     pub render_tools: bool,
+    /// E911 (`spec-patches NAME`, off): edits to specs are checked JSON
+    /// Patches at `POST /api/patch` and the `spec_patch` tool.
+    pub spec_patches: bool,
     /// E583 (`render-hand-edits NAME MODE`): what a draw does with hand
     /// edits to its artifacts (default replace).
     pub hand_edits: crate::render::HandEdits,
@@ -417,6 +425,7 @@ impl Config {
                         file_vectors: None,
                         view_specs: false,
                         render_tools: false,
+                        spec_patches: false,
                         hand_edits: crate::render::HandEdits::Replace,
                         studio: false,
                         project_page: None,
@@ -512,6 +521,10 @@ impl Config {
                 ["render-tools", name] => {
                     let i = project(&mut projects, name)?;
                     projects[i].render_tools = true;
+                }
+                ["spec-patches", name] => {
+                    let i = project(&mut projects, name)?;
+                    projects[i].spec_patches = true;
                 }
                 ["studio", name] => {
                     let i = project(&mut projects, name)?;
@@ -1073,6 +1086,7 @@ impl Host {
             l.tree_cache_max = config.tree_cache;
             l.view_specs = p.view_specs;
             l.render_tools = p.render_tools;
+            l.spec_patches = p.spec_patches;
             l.render_hand_edits = p.hand_edits;
             l.studio = p.studio;
             l.attribute = p.attribute;
@@ -1486,6 +1500,15 @@ impl Host {
                 Err(r) => r,
             }
         } else {
+            // E911: a spec patch that draws a Render spec into its graph
+            // reads the chain's `share:` sources as `render` does.
+            let rendered = match self.patch_preview(p, req) {
+                Some((text, true)) => match self.render_refs(p, &text) {
+                    Ok(m) => m,
+                    Err(r) => return r,
+                },
+                _ => BTreeMap::new(),
+            };
             // E611: pages leave off the controls this user may not use.
             let draw = || {
                 ui::with_rights(role >= Role::Write, role == Role::Owner, || {
@@ -1494,12 +1517,41 @@ impl Host {
                     })
                 })
             };
+            let draw = || crate::render::with_shared(rendered, draw);
             match self.view_shares(p, req) {
                 Ok(Some(shared)) => viewspec::with_shared(shared, draw),
                 Ok(None) => draw(),
                 Err(r) => r,
             }
         }
+    }
+
+    /// E911: for a spec patch (`POST /api/patch`, or the `spec_patch`
+    /// tool), the text it would write, and whether it draws a Render spec
+    /// into a graph; `None` when patches are off or the ask cannot be read.
+    fn patch_preview(&self, p: &Project, req: &Request) -> Option<(String, bool)> {
+        let tool = match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/patch") => false,
+            ("POST", "/api/tool/spec_patch") => true,
+            _ => return None,
+        };
+        let mut l = p.live.lock().unwrap();
+        if !l.spec_patches {
+            return None;
+        }
+        let body = crate::json::parse(&String::from_utf8_lossy(&req.body)).ok()?;
+        let query: Vec<(&str, Option<String>)> = if tool {
+            Vec::new()
+        } else {
+            ["expect", "message", "dry_run", "graph"]
+                .into_iter()
+                .map(|k| (k, req.param(k)))
+                .collect()
+        };
+        let path = if tool { None } else { req.param("path") };
+        let ask = crate::specpatch::Ask::from_json(path, &body, &query).ok()?;
+        let text = crate::specpatch::preview(&mut l, &ask)?;
+        Some((text, ask.graph.is_some() && l.render_tools))
     }
 
     /// E584: the `share:` sources of the Render spec a `render` call names,
@@ -1514,7 +1566,7 @@ impl Host {
         p: &Project,
         req: &Request,
     ) -> Result<BTreeMap<String, Vec<u8>>, Response> {
-        let mut out = BTreeMap::new();
+        let out = BTreeMap::new();
         let body = String::from_utf8_lossy(&req.body);
         let Some(spec) = crate::json::parse(&body)
             .ok()
@@ -1535,7 +1587,14 @@ impl Host {
         let Some(text) = text.and_then(|b| String::from_utf8(b.to_vec()).ok()) else {
             return Ok(out);
         };
-        for (src, name, path) in crate::render::share_refs(&text) {
+        self.render_refs(p, &text)
+    }
+
+    /// The `share:` sources a Render spec's text names, read as
+    /// `render_shares` says.
+    fn render_refs(&self, p: &Project, text: &str) -> Result<BTreeMap<String, Vec<u8>>, Response> {
+        let mut out = BTreeMap::new();
+        for (src, name, path) in crate::render::share_refs(text) {
             let Some(s) = self.projects.get(&src).filter(|s| s.name != p.name) else {
                 continue;
             };
@@ -1626,6 +1685,12 @@ impl Host {
                 }
                 texts
             }
+            // E911: the View (or Design) a spec patch would write, drawn
+            // to check it.
+            ("POST", "/api/patch" | "/api/tool/spec_patch") => match self.patch_preview(p, req) {
+                Some((text, _)) => vec![text],
+                None => return Ok(None),
+            },
             ("POST", "/api/view") => {
                 if !p.live.lock().unwrap().view_specs {
                     return Ok(None);
@@ -5312,6 +5377,18 @@ mod tests {
         assert!(c.projects[0].render_tools && !c.projects[0].view_specs);
         assert!(!c.projects[0].studio);
         assert_eq!(c.projects[0].hand_edits, crate::render::HandEdits::Replace);
+        assert!(!c.projects[0].spec_patches);
+        let c = Config::parse(&format!(
+            "project a st\nuser a owner {owner}\nspec-patches a\n"
+        ))
+        .unwrap();
+        assert!(c.projects[0].spec_patches && !c.projects[0].render_tools);
+        assert!(
+            Config::parse(&format!(
+                "project a st\nuser a owner {owner}\nspec-patches b\n"
+            ))
+            .is_err()
+        );
         let c = Config::parse(&format!("project a st\nuser a owner {owner}\nstudio a\n")).unwrap();
         assert!(c.projects[0].studio && !c.projects[0].render_tools);
         assert!(Config::parse(&format!("project a st\nuser a owner {owner}\nstudio b\n")).is_err());
@@ -5572,6 +5649,63 @@ mod tests {
         assert!(st == 422 && e.contains("not readable"), "{st} {e}");
         // Nothing of a's was stored in b.
         let mut l = h.projects["b"].live.lock().unwrap();
+        assert!(l.stat("pub/data.csv").unwrap().is_none());
+        drop(l);
+        done(dirs);
+    }
+
+    #[test]
+    fn spec_patches_check_a_view_with_what_a_share_gives() {
+        // E911: a patch to b's view over a file a shares is drawn with the
+        // share to check it; a reader cannot patch; after the share is
+        // revoked the same patch is refused and nothing is written.
+        let (h, dirs) = host_with("patchshare", "spec-patches b\n");
+        let post = |who, path: &str, body: &[u8]| {
+            h.handle(req("POST", "b.localhost", Some((who, "pw")), path, body))
+        };
+        put_files(&h, "a", &[("pub/data.csv", b"month,units\njan,4\nfeb,9\n")]);
+        let issue = "/shares/issue?name=s&to=b&scope=path:pub&right=read&expires=600";
+        assert_eq!(
+            h.handle(req("POST", "a.localhost", OA, issue, b"")).status,
+            200
+        );
+        let view = "apiVersion: ikam/v1\nkind: View\nspec:\n  title: Partner units\n  source:\n    s:\n      \
+                    from: file:share:a/s/pub/data.csv\n  mark: bar\n  x: {field: month}\n  y: {field: units}\n";
+        put_files(&h, "b", &[("views/a.yaml", view.as_bytes())]);
+        let edit = br#"[{"op":"replace","path":"/spec/title","value":"Edited"}]"#;
+        let at = "/api/patch?path=views/a.yaml";
+        assert_eq!(post("b-reader", at, edit).status, 403);
+        let r = post("b-writer", at, edit);
+        let text = String::from_utf8_lossy(&r.body).to_string();
+        assert!(
+            r.status == 200 && text.contains("\"title\":\"Edited\""),
+            "{} {text}",
+            r.status
+        );
+        // The tool route reads the share the same way.
+        let tool = br#"{"path":"views/a.yaml","patch":[{"op":"replace","path":"/spec/mark","value":"point"}]}"#;
+        let r = post("b-writer", "/api/tool/spec_patch", tool);
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(
+            h.handle(req("POST", "a.localhost", OA, "/shares/revoke?name=s", b""))
+                .status,
+            200
+        );
+        let again = br#"[{"op":"replace","path":"/spec/title","value":"Again"}]"#;
+        let r = post("b-writer", at, again);
+        let text = String::from_utf8_lossy(&r.body).to_string();
+        assert!(
+            r.status == 422 && text.contains("\"code\":\"draw\""),
+            "{} {text}",
+            r.status
+        );
+        let mut l = h.projects["b"].live.lock().unwrap();
+        let (_, id) = l.stat("views/a.yaml").unwrap().unwrap();
+        let now = String::from_utf8(l.read(&id).unwrap().to_vec()).unwrap();
+        assert!(
+            now.contains("title: Edited") && !now.contains("Again"),
+            "{now}"
+        );
         assert!(l.stat("pub/data.csv").unwrap().is_none());
         drop(l);
         done(dirs);

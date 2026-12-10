@@ -256,6 +256,10 @@ pub struct Live {
     /// render tool's draw does with an artifact's file changed since its
     /// last draw.
     pub render_hand_edits: crate::render::HandEdits,
+    /// `--spec-patches` (E911, off): edits to specs as checked JSON
+    /// Patches at `POST /api/patch` and the `spec_patch` tool, and the
+    /// explorer's and studio's spec saves through them.
+    pub spec_patches: bool,
     /// `--studio` (E615, off): the editor for the project's artifacts,
     /// fragments and graphs at `/studio`.
     pub studio: bool,
@@ -438,6 +442,7 @@ impl Live {
             llm: false,
             view_specs: false,
             render_tools: false,
+            spec_patches: false,
             render_hand_edits: crate::render::HandEdits::Replace,
             studio: false,
             studio_spec: crate::studiospec::PROJECT_SPEC.to_string(),

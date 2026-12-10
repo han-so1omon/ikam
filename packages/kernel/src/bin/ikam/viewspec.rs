@@ -476,6 +476,115 @@ fn check(
     Ok(())
 }
 
+/// E911: one key a spec may not hold as it is.
+pub struct KeyIssue {
+    pub key: String,
+    /// `unknown-key`, `wrong-type` or `invalid`.
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// E911: every key problem in a View, Design or Output spec at once (where
+/// `check` stops at the first), each with its key; `None` for other kinds.
+/// An unknown key names the nearest known one.
+pub fn key_issues(spec: &Spec) -> Option<Vec<KeyIssue>> {
+    let (table, kind) = match spec.kind {
+        SpecKind::View => (VIEW_KEYS, "View"),
+        SpecKind::Output => (OUTPUT_KEYS, "Output"),
+        SpecKind::Design => return Some(design_issues(spec)),
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    let wrong = |k: &str, e: String| KeyIssue {
+        key: k.into(),
+        code: "wrong-type",
+        message: format!("{k}: {e}"),
+    };
+    if spec.kind == SpecKind::View && !spec.uses.is_empty() {
+        out.push(KeyIssue {
+            key: "use".into(),
+            code: "invalid",
+            message: "a View names its design with design:, not use:".into(),
+        });
+    }
+    for (k, v) in &spec.entries {
+        let Some((_, t)) = lookup(table, k) else {
+            out.push(unknown_key(k, kind, table.iter().map(|(p, _, _)| *p)));
+            continue;
+        };
+        if let Err(e) = type_ok(t, v) {
+            out.push(wrong(k, e));
+            continue;
+        }
+        if let Some(token) = k.strip_prefix("style.") {
+            match token_type(token) {
+                Err(_) => {
+                    let styles: Vec<String> = TOKENS
+                        .iter()
+                        .map(|(t, _, _)| format!("style.{t}"))
+                        .collect();
+                    out.push(unknown_key(k, "style", styles.iter().map(String::as_str)));
+                }
+                Ok(t) => {
+                    if let Err(e) = type_ok(t, v) {
+                        out.push(wrong(k, e));
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn unknown_key<'a>(k: &str, kind: &str, known: impl Iterator<Item = &'a str> + Clone) -> KeyIssue {
+    let hint = match crate::specpatch::nearest(k, known.clone()) {
+        Some(n) => format!("did you mean {n}?"),
+        None => format!("{kind} keys: {}", known.collect::<Vec<_>>().join(", ")),
+    };
+    KeyIssue {
+        key: k.into(),
+        code: "unknown-key",
+        message: format!("{k} is not a {kind} key; {hint}"),
+    }
+}
+
+/// A Design's keys: its tokens, `css.from`, and `css.<token>` naming a
+/// custom property of that CSS.
+fn design_issues(spec: &Spec) -> Vec<KeyIssue> {
+    let mut known: Vec<String> = TOKENS.iter().map(|(t, _, _)| t.to_string()).collect();
+    known.push("css.from".into());
+    known.extend(TOKENS.iter().map(|(t, _, _)| format!("css.{t}")));
+    let mut out = Vec::new();
+    for (k, v) in &spec.entries {
+        let bad = |m: &str| KeyIssue {
+            key: k.clone(),
+            code: "wrong-type",
+            message: format!("{k}: {m}"),
+        };
+        if k == "css.from" {
+            if !matches!(v, Value::Ref(_)) {
+                out.push(bad("takes file:PATH, a CSS file"));
+            }
+            continue;
+        }
+        let token = k.strip_prefix("css.").unwrap_or(k);
+        match token_type(token) {
+            Err(_) => out.push(unknown_key(k, "Design", known.iter().map(String::as_str))),
+            Ok(_) if k.starts_with("css.") => {
+                if text_of(v).is_none() && !matches!(v, Value::List(_)) {
+                    out.push(bad("names a CSS custom property, such as --brand"));
+                }
+            }
+            Ok(t) => {
+                if let Err(e) = type_ok(t, v) {
+                    out.push(bad(&e));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn token_type(token: &str) -> Result<T, String> {
     TOKENS
         .iter()

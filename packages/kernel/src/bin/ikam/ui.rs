@@ -73,6 +73,7 @@ pub fn handle(live: &Mutex<Live>, req: &Request) -> Response {
                 &req.param("open").unwrap_or_default(),
                 may_write(),
                 l.render_tools,
+                l.spec_patches,
             );
         }
         ("GET", "api") => return api(live, rest, req),
@@ -182,7 +183,8 @@ fn html(title: &str, body: &str) -> Response {
 
 const EXTRA: &str = "nav{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap}nav form{margin:0}\
 button{font:inherit}textarea{width:100%;font:13px/1.4 ui-monospace,monospace}.ev{font:12px ui-monospace,monospace;color:#777}\
-.bar{display:flex;gap:.5rem;flex-wrap:wrap;margin:.5rem 0}";
+.bar{display:flex;gap:.5rem;flex-wrap:wrap;margin:.5rem 0}\
+.issues{border-left:3px solid #c62828;padding:.1rem .7rem;margin:.5rem 0}.issues p{margin:.3rem 0}";
 
 /// Edits through WebDAV; the mutating API calls carry `X-Ikam: 1`, which a
 /// cross-site form cannot send. A refused edit shows the host's reason
@@ -228,8 +230,38 @@ async function mv(p) {
   if (r.status == 412) { alert(to + ' is already there, so nothing moved.'); return; }
   location.reload();
 }
-async function save(p, tag) {
-  const r = await dav('PUT', p, document.getElementById('body').value,
+// E911: a spec's whole text through the patch route: checked, drawn and
+// written as its next version, or its issues shown under the box.
+async function patchSave(p, text, tag, box) {
+  const r = await fetch('api/patch?path=' + encodeURIComponent(p), {method: 'POST',
+    headers: {'X-Ikam': '1', 'Content-Type': 'application/json'},
+    body: JSON.stringify({text: text, expect: tag || 'new'})});
+  let a = null;
+  try { a = await r.json(); } catch (e) {}
+  if (r.ok) return true;
+  if (r.status == 409) {
+    alert(p + ' changed after you opened it, so your text was not saved. It is still in the box: copy it, then open the file again to see the other change.');
+    return false;
+  }
+  let el = document.getElementById('issues');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'issues'; el.className = 'issues'; el.setAttribute('role', 'alert');
+    box.after(el);
+  }
+  const list = a && a.issues && a.issues.length ? a.issues : [{path: '', message: 'not saved (' + r.status + ')'}];
+  const line = (t, c) => { const e = document.createElement('p'); e.textContent = t; if (c) e.className = c; return e; };
+  el.replaceChildren(line('Not saved. Fix these, then save again:'),
+    ...list.map(i => line((i.path ? i.path + ': ' : '') + i.message, 'ev')));
+  return false;
+}
+async function save(p, tag, patched) {
+  const box = document.getElementById('body');
+  if (patched && /\.ya?ml$/.test(p) && /^apiVersion:[ \t]*ikam\/v1[ \t]*$/m.test(box.value)) {
+    if (await patchSave(p, box.value, tag, box)) location = 'file?path=' + encodeURIComponent(p);
+    return;
+  }
+  const r = await dav('PUT', p, box.value,
     tag ? {'If-Match': '"' + tag + '"'} : {'If-None-Match': '*'}, [412]);
   if (r.status == 412) {
     alert(p + ' changed after you opened it, so your text was not saved. It is still in the box: copy it, then open the file again to see the other change.');
@@ -238,6 +270,12 @@ async function save(p, tag) {
   location = 'file?path=' + encodeURIComponent(p);
 }
 "#;
+
+/// E911: the third argument of a page's `save`, which sends a spec's text
+/// through the patch route when spec patches are on.
+fn patched(l: &Live) -> &'static str {
+    if l.spec_patches { ", 1" } else { "" }
+}
 
 fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() {
@@ -430,10 +468,11 @@ fn edit_page(l: &mut Live, path: &str) -> Result<Response, String> {
         &format!("edit {path}"),
         &if may_write() {
             format!(
-                "<textarea id=body rows=30>{}</textarea><p><button onclick='save({}, {})'>Save</button></p>",
+                "<textarea id=body rows=30>{}</textarea><p><button onclick='save({}, {}{})'>Save</button></p>",
                 esc(&text),
                 js(&path),
-                js(&tag)
+                js(&tag),
+                patched(l)
             )
         } else {
             format!(
@@ -575,8 +614,7 @@ fn num(x: f64) -> Json {
 /// with `"error": true`. Drafts move the whole served session onto the
 /// draft until it is promoted or discarded.
 fn tool(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
-    let render = live.lock().unwrap().render_tools;
-    let known = mcp::tool_list_for(render);
+    let known = mcp::tool_list(&live.lock().unwrap());
     let known = known
         .as_arr()
         .iter()
@@ -722,7 +760,7 @@ fn api(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
                 }
                 json(Json::Obj(fields))
             }
-            ("GET", "tools") => json(mcp::tool_list_for(live.lock().unwrap().render_tools)),
+            ("GET", "tools") => json(mcp::tool_list(&live.lock().unwrap())),
             (_, t) if t.starts_with("tool/") => tool(live, &t["tool/".len()..], req),
             (_, t) if t.starts_with("studio/") => {
                 return Ok(crate::studio::api(live, &t["studio/".len()..], req));
@@ -736,6 +774,7 @@ fn api(live: &Mutex<Live>, name: &str, req: &Request) -> Response {
                 }
             }
             ("POST", "view") => return Ok(view_api(live, req)),
+            ("POST", "patch") => return Ok(patch_api(live, req)),
             ("POST", "design") => return Ok(design_api(live, req)),
             ("POST", "repack") => Response::text(200, live.lock().unwrap().repack()?),
             ("POST", "gc") => Response::text(200, live.lock().unwrap().gc()?),
@@ -986,10 +1025,11 @@ fn view_page(
             format!(
                 "<textarea id=body rows=24>{src}</textarea>\
 <p class=bar><button onclick='preview()'>Preview</button> <button onclick='knobsIn()'>Write the sliders into the spec</button> \
-<button onclick='save({j}, {v})'>Save</button></p>",
+<button onclick='save({j}, {v}{p})'>Save</button></p>",
                 src = esc(text),
                 j = js(path),
                 v = js(version),
+                p = patched(l),
             )
         } else {
             format!(
@@ -1183,12 +1223,13 @@ fn design_route(live: &Mutex<Live>, req: &Request) -> Response {
             "<p class=bar><a href=\"file?path={p}\">{name}</a> · <a href=\"edit?path={p}\">edit as text</a></p>\
 <div id=effect>{effect}</div>\
 <details><summary>Change it</summary><p class=s>Preview draws the views above with your text; nothing is saved until Save.</p>\
-<textarea id=body rows=18 data-path=\"{name}\" data-version=\"{version}\">{src}</textarea>\
+<textarea id=body rows=18 data-path=\"{name}\" data-version=\"{version}\"{patched}>{src}</textarea>\
 <p class=bar><button onclick='previewDesign()'>Preview</button> <button onclick='saveDesign()'>Save</button></p></details>\
 <script>{DESIGN_SCRIPT}</script>",
             p = enc(&path),
             name = esc(&path),
             src = esc(&text),
+            patched = if l.spec_patches { " data-patched" } else { "" },
         )
     } else {
         format!(
@@ -1234,6 +1275,10 @@ async function previewDesign() {
 }
 async function saveDesign() {
   const t = document.getElementById('body');
+  if (t.dataset.patched !== undefined) {
+    if (await patchSave(t.dataset.path, t.value, t.dataset.version, t)) location.reload();
+    return;
+  }
   const r = await dav('PUT', t.dataset.path, t.value, {'If-Match': '"' + t.dataset.version + '"'}, [412]);
   if (r.status == 412) {
     alert(t.dataset.path + ' changed after you opened it, so your text was not saved. It is still in the box: copy it, then open the design again to see the other change.');
@@ -1242,6 +1287,36 @@ async function saveDesign() {
   location.reload();
 }
 "#;
+
+/// E911: an edit to a spec as a JSON Patch (or its whole text), checked,
+/// drawn and written as its next version. The body is a JSON object
+/// (`patch` or `text`, `expect`, `message`, `dry_run`, `graph`) or a bare
+/// JSON Patch array with those in the query; `path` names the spec. The
+/// answer is JSON: what was written, or the issues that stopped it.
+fn patch_api(live: &Mutex<Live>, req: &Request) -> Response {
+    let mut l = live.lock().unwrap();
+    if !l.spec_patches {
+        return Response::text(404, crate::specpatch::OFF);
+    }
+    let body = match std::str::from_utf8(&req.body)
+        .map_err(|e| e.to_string())
+        .and_then(jsonfmt::parse)
+    {
+        Ok(j @ (Json::Obj(_) | Json::Arr(_))) => j,
+        Ok(_) => return Response::text(400, "the body is a JSON object, or a JSON Patch array"),
+        Err(e) => return Response::text(400, format!("bad JSON: {e}")),
+    };
+    let query: Vec<(&str, Option<String>)> = ["expect", "message", "dry_run", "graph"]
+        .into_iter()
+        .map(|k| (k, req.param(k)))
+        .collect();
+    let ask = match crate::specpatch::Ask::from_json(req.param("path"), &body, &query) {
+        Ok(a) => a,
+        Err(e) => return Response::text(400, e),
+    };
+    let done = crate::specpatch::run(&mut l, &ask);
+    Response::new(done.status).body("application/json", done.json().encode())
+}
 
 fn view_api(live: &Mutex<Live>, req: &Request) -> Response {
     let mut l = live.lock().unwrap();
@@ -1741,6 +1816,65 @@ mod tests {
             body: w.as_bytes().to_vec(),
         };
         assert_eq!(handle(&live, &req).status, 403);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// E911: `POST /api/patch` takes a checked edit to a spec when turned
+    /// on, and the edit page's Save goes through it.
+    #[test]
+    fn the_patch_route_checks_an_edit_before_it_is_written() {
+        let dir = std::env::temp_dir().join(format!("ikam-ui-patch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut l = Live::open(dir.to_str().unwrap(), "main").unwrap();
+        let view = "apiVersion: ikam/v1\nkind: View\nspec:\n  title: Curves\n  \
+            source.run.from: file:data/c.csv\n  mark: line\n  x.field: d\n  y.field: f\n";
+        l.apply(vec![
+            Op::Put("data/c.csv".into(), b"d,f\n0,0\n1,2\n2,3\n".to_vec()),
+            Op::Put("v.yaml".into(), view.as_bytes().to_vec()),
+        ])
+        .unwrap();
+        let (_, id) = l.stat("v.yaml").unwrap().unwrap();
+        let live = Mutex::new(l);
+        let edit = r#"[{"op":"replace","path":"/spec/title","value":"Load"}]"#;
+        let (st, _) = call(&live, "POST", "/api/patch?path=v.yaml", edit);
+        assert_eq!(st, 404);
+        let page = |live: &Mutex<Live>| {
+            String::from_utf8(send(live, "GET", "/edit?path=v.yaml", "", false).body).unwrap()
+        };
+        assert!(!page(&live).contains(", 1)'>Save"));
+        live.lock().unwrap().spec_patches = true;
+        assert!(page(&live).contains(", 1)'>Save"), "{}", page(&live));
+        let stale = format!("/api/patch?path=v.yaml&expect={}", "0".repeat(12));
+        assert_eq!(call(&live, "POST", &stale, edit).0, 409);
+        let (st, j) = call(
+            &live,
+            "POST",
+            &format!("/api/patch?path=v.yaml&expect={}", &id.to_hex()[..12]),
+            edit,
+        );
+        assert_eq!(st, 200, "{j:?}");
+        assert_eq!(j.get("written"), Some(&Json::Bool(true)));
+        assert_eq!(j.get("form").and_then(Json::as_str), Some("in-place"));
+        let (st, j) = call(
+            &live,
+            "POST",
+            "/api/patch",
+            r#"{"path":"v.yaml","patch":[{"op":"add","path":"/spec/x/feild","value":"f"}]}"#,
+        );
+        assert_eq!(st, 422);
+        let issue = &j.get("issues").unwrap().as_arr()[0];
+        assert_eq!(
+            issue.get("code").and_then(Json::as_str),
+            Some("unknown-key")
+        );
+        assert_eq!(
+            issue.get("path").and_then(Json::as_str),
+            Some("/spec/x/feild")
+        );
+        assert_eq!(
+            call(&live, "POST", "/api/patch?path=v.yaml", "\"text\"").0,
+            400
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
