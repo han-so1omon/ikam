@@ -14468,3 +14468,26 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
   - From the CLI: three workloads put with `ikam config put workload`, one under the `ikam` runner (`config ls` every second), `node check` listed them in need order, `node run --for 3` ran them, `node status` showed each live and after.
 - Adding the two kinds changes the config schema hash (E712), so a store's kept locks are read from the graph until its next config commit: the same values, a slower read once.
 - Verdict: **partial**. The supervisor works and its numbers hold; still to come: workload state as a net and schedules on the watch branch's jobs net (that branch is unmerged), health from watch checks (E943), and the grant (E941), builds (E944), hosted projects (E945) and secrets (E946) the plan lists.
+
+### E941 grant-survives-rebuild (first run: one rebuild, two signing arms)
+
+- Branch / parent: claude/project-thread-dbtv69 / E942 2a3e6ec
+- Question: does a macOS Full Disk Access grant given to one `ikam` binary survive a rebuild, so that one node keeps one grant?
+- Setup, on the owner's machine (macOS 26.2, Apple silicon), in a throwaway folder of its own:
+  - Two builds of the same commit that differ in bytes (v1, v2).
+  - Two arms, each a copy of the binary at a fixed path with its own store and one `process` workload (`/bin/sh -c`) that lists two protected folders under the user's Library and writes both exit codes to a result file named by a `PHASE` value from the workload's env.
+  - Arm a: an ad hoc signature (`codesign -s -` with an identifier); its designated requirement is the cdhash.
+  - Arm b: an ad hoc signature with an explicit designated requirement naming only its identifier (`-r='designated => identifier "…"'`).
+  - Each arm started by launchd as a per-user agent (`node run --for 5`), so the node is the responsible process for its child.
+- Phases: 0, v1 with no grant; 1, v1 after the owner added both arm paths to Full Disk Access; 2, v1 deleted, v2 copied to the same path and signed exactly as before.
+- Measured (exit codes of the two listings; 0 is allowed, 1 is denied):
+
+  | phase | arm a (cdhash requirement) | arm b (identifier requirement) |
+  |---|---|---|
+  | 0, v1, no grant | 1 1 | 1 1 |
+  | 1, v1, granted | 0 0 | 0 0 |
+  | 2, v2, after the rebuild | **1 1** | **0 0** |
+
+  - Arm a's requirement changed with the build (one cdhash before, another after); arm b's stayed the same text.
+  - Each run logged one start and a clean exit; no other errors.
+- Verdict: **partial**. An ad hoc signature with an identifier-only designated requirement kept the grant across a rebuild, and the plain ad hoc one lost it, so the node can keep one grant without a certificate in the keychain. A `/bin/sh` child of the node was covered by the node's grant. Not yet covered: three rebuilds in a row, an `ikam` child and a Python child, a move to another path, a reboot and an OS update. The self-signed identity stays the fallback.
