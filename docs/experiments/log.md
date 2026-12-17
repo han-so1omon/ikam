@@ -14443,3 +14443,28 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
   - A nine-step migration, one service at a time, each step keeping the old start file to undo it, the database last; five owner choices.
 - Sources read: Apple developer forum thread 805245 (DTS on responsible code and the child-to-parent chain); "the TCC cdhash trap" (ad hoc designated requirements against a named certificate's).
 - Verdict: **measured** as a design; nothing built. E941 to E948 are planned.
+
+### E942 node-core (`ikam node`: workloads from the config graph, one supervisor)
+
+- Branch / parent: claude/project-thread-dbtv69 / E940 b525489
+- Question: can one `ikam` process start, keep up and stop a machine's services and jobs, each kept as an object in the store's own config graph, so that a crash in one never touches another and nothing runs twice after the supervisor itself dies?
+- Change: `src/bin/ikam/node.rs`, about 1,500 lines with its tests:
+  - Two config kinds (`configcmd::KINDS`): `workload` (runner, program, dir, env, env_clear, every, timeout, restart, backoff.min, backoff.max, restarts_per_hour, needs, stop_grace, log_max) and `node` (dir, tick, reload). `configcmd::objects` reads every object of a kind; `searches` now calls it. A workload with no program is off.
+  - `ikam node run [--dir D] [--for SECS]`, `node check` (the start order and each program), `node status` (from `status.tsv`).
+  - Start order from `needs` (a missing need or a cycle refuses the set); a need is up when it is a running service or last exited 0.
+  - Each run in its own process group, output to `logs/<name>.log` (moved to `.1` past `log_max`), pid and start time to `run/<name>.pid`, every start, exit, stop, hold and reload to `events.jsonl`.
+  - Restart: on-failure, always or never; the wait starts at `backoff.min` and doubles to `backoff.max`, and a run that lasted `backoff.max` starts it over; past `restarts_per_hour` the workload is held. Jobs run every `every` seconds from their last start, never twice at once.
+  - Stop: SIGTERM to the group, SIGKILL after `stop_grace`, then SIGKILL to anything the program left in its group; on a signal the node stops workloads in reverse order.
+  - Reload every `node.reload` seconds: a changed workload stops and starts afresh, a removed one stops, a new one starts; a set with errors is refused and the old one keeps running.
+  - On start, pid files left by a node that died: a process with that pid and the same start time is stopped first; a pid now used by something else is left alone. A second node over the same folder refuses to start.
+- Measured (Linux, debug build, 10 ms tick), 14 tests, run three times:
+  - Exit to the next start at no backoff: 14 ms median (40 to 42 starts a second).
+  - A crashing workload at backoff 0.05 to 0.4 s started 3 to 8 times in 1.5 s; its sibling started once and kept its pid.
+  - Restarts held after 3 in an hour at `restarts_per_hour: 3` (4 starts in all).
+  - A program that ignores SIGTERM, with a child in its group: both gone 0.3 s after the stop, under 2 s in all, the pid file removed.
+  - A node that died leaving a service running: the next node stopped the old copy before starting its own (one copy at any time); a pid file whose pid now runs something else was left alone.
+  - A job every 0.2 s that needs a one-shot taking 0.2 s: 4 to 6 runs in 1.25 s, none before the one-shot exited.
+  - A config change mid-run: the changed workload restarted once, the removed one stopped, the new one started.
+  - From the CLI: three workloads put with `ikam config put workload`, one under the `ikam` runner (`config ls` every second), `node check` listed them in need order, `node run --for 3` ran them, `node status` showed each live and after.
+- Adding the two kinds changes the config schema hash (E712), so a store's kept locks are read from the graph until its next config commit: the same values, a slower read once.
+- Verdict: **partial**. The supervisor works and its numbers hold; still to come: workload state as a net and schedules on the watch branch's jobs net (that branch is unmerged), health from watch checks (E943), and the grant (E941), builds (E944), hosted projects (E945) and secrets (E946) the plan lists.

@@ -59,6 +59,8 @@ pub const KINDS: &[Kind] = &[
     Kind::new("serve", SpecKind::Build, crate::servespec::SERVE_KEYS),
     Kind::new("mcp", SpecKind::Build, crate::mcpspec::MCP_KEYS),
     Kind::new("read", SpecKind::Build, READ_KEYS),
+    Kind::new("workload", SpecKind::Build, crate::node::WORKLOAD_KEYS),
+    Kind::new("node", SpecKind::Build, crate::node::NODE_KEYS),
     TEMPLATE,
 ];
 
@@ -306,7 +308,13 @@ fn from_graph<S: Store>(
 /// its lock's text: the searches `db serve` serves with no flag. None
 /// without the branch.
 pub fn searches(store_dir: &str) -> Result<Vec<(String, String)>, String> {
-    let k = kind("search")?;
+    objects(store_dir, "search")
+}
+
+/// Every object of kind `kind_name` on the store's `config` branch, by
+/// name, as locked text (E942: the node's workloads; `searches` too).
+pub fn objects(store_dir: &str, kind_name: &str) -> Result<Vec<(String, String)>, String> {
+    let k = kind(kind_name)?;
     let named = |l: config::Locks| {
         l.of_kind(k.name)
             .into_iter()
