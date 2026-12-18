@@ -59,6 +59,10 @@ pub const KINDS: &[Kind] = &[
     Kind::new("serve", SpecKind::Build, crate::servespec::SERVE_KEYS),
     Kind::new("mcp", SpecKind::Build, crate::mcpspec::MCP_KEYS),
     Kind::new("read", SpecKind::Build, READ_KEYS),
+    #[cfg(feature = "secrets")]
+    Kind::new("secrets", SpecKind::Build, crate::secretcmd::SECRETS_KEYS),
+    #[cfg(feature = "secrets")]
+    Kind::new("secret", SpecKind::Build, crate::secretcmd::SECRET_KEYS),
     TEMPLATE,
 ];
 
@@ -306,24 +310,30 @@ fn from_graph<S: Store>(
 /// its lock's text: the searches `db serve` serves with no flag. None
 /// without the branch.
 pub fn searches(store_dir: &str) -> Result<Vec<(String, String)>, String> {
-    let k = kind("search")?;
+    objects(store_dir, "search", config::BRANCH)
+}
+
+/// Every object of a kind on `branch`, by name, with its lock's text
+/// (E952: also every `secret`). None without the branch.
+pub fn objects(store_dir: &str, kind_name: &str, branch: &str) -> Result<Vec<(String, String)>, String> {
+    let k = kind(kind_name)?;
     let named = |l: config::Locks| {
         l.of_kind(k.name)
             .into_iter()
             .map(|(n, t)| (n.to_string(), t.text.to_string()))
             .collect()
     };
-    if let Some(l) = fast(store_dir, config::BRANCH) {
+    if let Some(l) = fast(store_dir, branch) {
         return Ok(named(l));
     }
-    if !has_branch(store_dir, config::BRANCH) {
+    if !has_branch(store_dir, branch) {
         return Ok(Vec::new());
     }
     on_store!(store_dir, Overlay::new, |r| {
-        if let Some(l) = config::locks(r.store(), config::BRANCH, KINDS).map_err(err)? {
+        if let Some(l) = config::locks(r.store(), branch, KINDS).map_err(err)? {
             return Ok(named(l));
         }
-        let Some(head) = config::head(&r, config::BRANCH).map_err(err)? else {
+        let Some(head) = config::head(&r, branch).map_err(err)? else {
             return Ok(Vec::new());
         };
         let layers = [shipped(&mut r)?, head];
@@ -336,6 +346,32 @@ pub fn searches(store_dir: &str) -> Result<Vec<(String, String)>, String> {
             }
         }
         Ok(out)
+    })
+}
+
+/// E952: each `(name, text)` written as `config/<kind>/<name>` on `branch`
+/// in one commit, as `put` writes a file (no `local:` files).
+#[cfg(feature = "secrets")]
+pub fn put_texts(
+    store_dir: &str,
+    kind_name: &str,
+    objects: &[(String, String)],
+    branch: &str,
+    message: &str,
+) -> Result<(), String> {
+    let k = kind(kind_name)?;
+    on_store!(store_dir, std::convert::identity, |r| {
+        let l = layers(&mut r, branch)?;
+        let mut root = l[0];
+        for (name, text) in objects {
+            root = config::put(&mut r, &[root], k, name, text).map_err(err)?;
+        }
+        if let Some(moved) = commit(&mut r, branch, l[0], root, message)?
+            && let Err(e) = config::keep_head(r.store(), Path::new(store_dir), &moved)
+        {
+            eprintln!("warning: {moved}: its head was not kept beside the store: {e}");
+        }
+        Ok(())
     })
 }
 

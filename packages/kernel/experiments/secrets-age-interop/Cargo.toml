@@ -1,0 +1,14 @@
+# E952: ikam's age sealing checked against the `age` crate (the rage
+# reference implementation), both ways. A separate crate so the kernel's
+# builds do not depend on `age`.
+[package]
+name = "secrets-age-interop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+ikam-kernel = { path = "../..", default-features = false, features = ["secrets"] }
+age = { version = "=0.11.5", default-features = false }

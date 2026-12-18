@@ -36,6 +36,8 @@ mod netcmd;
 mod projectspec;
 mod render;
 mod searchspec;
+#[cfg(feature = "secrets")]
+mod secretcmd;
 mod serve;
 mod servespec;
 mod specpatch;
@@ -64,6 +66,10 @@ const USAGE: &str = "usage: ikam [--store DIR] [--disk-guard] [--short-records] 
                                    refs, adding only objects DEST lacks (E579,
                                    backupcmd.rs); backup list --from DEST; backup
                                    restore --from DEST [--snapshot N] --to NEWDIR [--prune]
+  secret keygen|put|check|rekey|exec|serve
+                                   secrets sealed in the age format as config nodes
+                                   (E952, secretcmd.rs); only in builds with the
+                                   secrets feature
   config ls|get|put|off|rm|check|branch|merge|diff
                                    settings kept as nodes of the store's own config
                                    graph, on a branch (E711, configcmd.rs), over
@@ -326,6 +332,16 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("config") {
         return match configcmd::config_cmd(&store_dir, &args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                say!("{msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(feature = "secrets")]
+    if args.first().map(String::as_str) == Some("secret") {
+        return match secretcmd::secret_cmd(&store_dir, &args[1..]) {
+            Ok(code) => code,
             Err(msg) => {
                 say!("{msg}");
                 ExitCode::FAILURE
