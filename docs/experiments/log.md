@@ -14503,3 +14503,13 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
   - The whole `ikam` binary's tests: 258 pass, 7 ignored.
 - Verdict: **measured**. The repository needs no deployment's config; a node's workloads come from a folder applied before or during its run.
 - Follow-up (first use on a Mac): `--prune` on a folder whose last workload file was removed was refused as an empty folder, so the last workload of a kind could not be removed by apply. Now only a folder with no kind folders is refused; an emptied kind folder with `--prune` removes every object of that kind. The apply test covers it; 258 pass, 7 ignored.
+
+### E946 node-secrets, first part (a workload's secret values from an owner-only file)
+
+- Branch / parent: claude/project-thread-dbtv69 / E949
+- Question: can a workload get a value such as a password line without that value entering the config graph, its commits or the node's logs? The first service to move onto the node passes its password line in its environment, and `workload.env` would put it in the graph.
+- Change: key `workload.env_file` in `node.rs`: a file of `NAME=VALUE` lines (blank and `#` lines skipped) read at each start and set after `workload.env`. Only the path is in the graph. A file that anyone but its owner may read is refused at start with a `fail` event that names the mode and never the value.
+- Measured (Linux, debug build): a workload that echoes the value read it from a mode 600 file; with the file at mode 644 it did not start, its `fail` event said to `chmod 600` it, and no event held the value. The whole `ikam` binary's tests: 259 pass, 7 ignored.
+- Not built: values by name from the keychain, and a check that the file belongs to the node's user.
+- Verdict: **partial**. A file is enough to move a password-protected service onto the node; the keychain part of E946 is still open.
+

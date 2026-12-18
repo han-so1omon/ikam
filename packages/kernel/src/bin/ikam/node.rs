@@ -78,6 +78,13 @@ pub const WORKLOAD_KEYS: &[Key] = &[
         since: "E942",
     },
     Key {
+        name: "workload.env_file",
+        ty: Ty::Str,
+        default: "\"\"",
+        doc: "a file of NAME=VALUE lines read at each start and set after workload.env, for values such as a password that stay out of the config graph; only its owner may read it",
+        since: "E946",
+    },
+    Key {
         name: "workload.env_clear",
         ty: Ty::Bool,
         default: "false",
@@ -189,6 +196,7 @@ pub struct Workload {
     pub program: Vec<String>,
     pub dir: String,
     pub env: Vec<(String, String)>,
+    pub env_file: String,
     pub env_clear: bool,
     pub every: f64,
     pub timeout: f64,
@@ -276,6 +284,10 @@ impl Workload {
                 None => String::new(),
             },
             env,
+            env_file: match e.get("workload.env_file") {
+                Some(v) => text(v).unwrap_or_default(),
+                None => String::new(),
+            },
             env_clear: matches!(e.get("workload.env_clear"), Some(Value::Bool(true))),
             every: n("workload.every")?,
             timeout: n("workload.timeout")?,
@@ -450,6 +462,45 @@ impl Log {
     }
 }
 
+/// The NAME=VALUE pairs of `path` (blank lines and `#` lines skipped), or
+/// why not; refused when anyone but its owner may read it. Errors never
+/// carry a value, so they can go to the event log.
+fn env_file(path: &str) -> Result<Vec<(String, String)>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("workload.env_file {path}: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "workload.env_file {path}: mode {:o} lets others read it; chmod 600 it",
+                mode & 0o777
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("workload.env_file {path}: {e}"))?;
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match line.split_once('=') {
+            Some((k, v)) if !k.trim().is_empty() => out.push((k.trim().to_string(), v.to_string())),
+            _ => {
+                return Err(format!(
+                    "workload.env_file {path}: line {} is not NAME=VALUE",
+                    i + 1
+                ))
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn pipe_to(log: &Arc<Mutex<Log>>, from: impl std::io::Read + Send + 'static) {
     let log = Arc::clone(log);
     std::thread::spawn(move || {
@@ -605,12 +656,28 @@ impl Node {
             cmd.env_clear();
         }
         cmd.envs(s.w.env.iter().map(|(k, v)| (k, v)));
+        let now = Instant::now();
+        if !s.w.env_file.is_empty() {
+            match env_file(&s.w.env_file) {
+                Ok(pairs) => {
+                    cmd.envs(pairs);
+                }
+                Err(e) => {
+                    s.started = now;
+                    s.last_ok = Some(false);
+                    s.last_exit = format!("could not start {program}: {e}");
+                    let msg = s.last_exit.clone();
+                    self.event(&s.w.name, "fail", &msg);
+                    self.after_exit(s, false, now);
+                    return;
+                }
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        let now = Instant::now();
         s.started = now;
         match cmd.spawn() {
             Ok(mut child) => {
@@ -1450,6 +1517,35 @@ mod tests {
         assert_eq!(sum.starts["db"], 1, "the changed workload counts afresh");
         assert!(ev.iter().any(|e| e.contains("\"added\"")));
         assert!(ev.iter().any(|e| e.contains("\"changed\"")));
+    }
+
+    #[test]
+    fn env_file_sets_values_kept_out_of_config_and_refuses_an_open_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("envfile");
+        let f = d.join("secret.env");
+        std::fs::write(&f, "# kept out of the graph\n\nSECRET=a:b:c\n").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let more = format!(
+            "  workload.restart: never\n  workload.env_file: {}\n",
+            crate::json::quote(&f.display().to_string())
+        );
+        let w = sh("reads", "echo got $SECRET", &more);
+        assert_eq!(w.env_file, f.display().to_string());
+        let s = run(vec![w.clone()], &opts(&d, 0.3));
+        assert_eq!(s.starts["reads"], 1);
+        let log = std::fs::read_to_string(d.join("logs/reads.log")).unwrap();
+        assert!(log.contains("got a:b:c"), "{log}");
+        // Readable by others: refused at start, and the value is not logged.
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let d2 = dir("envfile-open");
+        let s = run(vec![w], &opts(&d2, 0.3));
+        assert_eq!(s.starts.get("reads").copied().unwrap_or(0), 0);
+        let ev = events(&d2).join("\n");
+        assert!(ev.contains("chmod 600"), "{ev}");
+        assert!(!ev.contains("a:b:c"), "{ev}");
+        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::remove_dir_all(&d2).unwrap();
     }
 
     #[test]
