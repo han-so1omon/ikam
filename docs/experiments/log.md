@@ -14491,3 +14491,14 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
   - Arm a's requirement changed with the build (one cdhash before, another after); arm b's stayed the same text.
   - Each run logged one start and a clean exit; no other errors.
 - Verdict: **partial**. An ad hoc signature with an identifier-only designated requirement kept the grant across a rebuild, and the plain ad hoc one lost it, so the node can keep one grant without a certificate in the keychain. A `/bin/sh` child of the node was covered by the node's grant. Not yet covered: three rebuilds in a row, an `ikam` child and a Python child, a move to another path, a reboot and an OS update. The self-signed identity stays the fallback.
+
+### E949 config-apply (a deployment's config applied from outside the repository)
+
+- Branch / parent: claude/project-thread-dbtv69 / E941 e7272c0
+- Question: can a deployment's workloads live outside this repository and be given to a node before it starts or while it runs, as `kubectl apply` does for a cluster? The owner, Dec 18: "the configs do not need to be in ikam repo. They should be configurable before runtime or at runtime, like k8s".
+- Change: `ikam config apply DIR [--prune] [--branch B]` in `configcmd.rs`. The folder is laid out as the graph is (`<kind>/<name>.yaml` or `.yml`); every object goes into one config commit; `--prune` removes objects of the kinds the folder holds that left it; hidden entries are skipped and anything else out of layout is refused before anything is written.
+- Measured (Linux, debug build), two tests:
+  - A folder of two workloads and a backup object applied: both workloads read back, the backup's `keep` read back; a second apply left the branch head the same; with a workload's file removed, a plain apply kept it and `--prune` removed it; a kind with no folder was left by `--prune`; a stray file and an unknown kind folder were refused.
+  - A node started on a store with one workload applied before runtime; 0.4 s in, the folder gained a workload that needs the first and changed the first, and was applied with `--prune`: at the next reload (0.1 s) the changed workload stopped and started once more and the new one started once after it; nothing else restarted.
+  - The whole `ikam` binary's tests: 258 pass, 7 ignored.
+- Verdict: **measured**. The repository needs no deployment's config; a node's workloads come from a folder applied before or during its run.

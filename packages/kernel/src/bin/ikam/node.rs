@@ -1392,6 +1392,67 @@ mod tests {
     }
 
     #[test]
+    fn config_applied_to_a_running_node_takes_effect() {
+        // The owner, Dec 18: configs "should be configurable before runtime
+        // or at runtime, like k8s": a folder applied while the node runs.
+        let store = dir("applied");
+        let s = store.join("store").to_str().unwrap().to_string();
+        drop(ikam_kernel::FsStore::open(&s).unwrap());
+        let src = store.join("deploy");
+        let write = |name: &str, secs: u32| {
+            let f = src.join(format!("workload/{name}.yaml"));
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(
+                f,
+                spec_of(&format!("  workload.program: [\"sleep\", \"{secs}\"]\n")),
+            )
+            .unwrap();
+        };
+        let apply = |extra: &str| {
+            let mut a = vec!["apply".to_string(), src.display().to_string()];
+            a.extend(extra.split_whitespace().map(str::to_string));
+            crate::configcmd::config_cmd(&s, &a).unwrap();
+        };
+        write("db", 30);
+        apply(""); // before runtime
+        let s2 = s.clone();
+        let mut load = move || load(&s2);
+        let mut o = opts(&store.join("node"), 1.2);
+        o.reload = Duration::from_millis(100);
+        let later = {
+            let (src, s) = (src.clone(), s.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                std::fs::write(
+                    src.join("workload/web.yaml"),
+                    spec_of("  workload.program: [\"sleep\", \"30\"]\n  workload.needs: [db]\n"),
+                )
+                .unwrap();
+                std::fs::remove_file(src.join("workload/db.yaml")).ok();
+                std::fs::write(
+                    src.join("workload/db.yaml"),
+                    spec_of("  workload.program: [\"sleep\", \"31\"]\n"),
+                )
+                .unwrap();
+                let a = ["apply", src.to_str().unwrap(), "--prune"].map(str::to_string);
+                crate::configcmd::config_cmd(&s, &a).unwrap();
+            })
+        };
+        let sum = supervise(&mut load, &o).unwrap();
+        later.join().unwrap();
+        assert_eq!(sum.starts["web"], 1, "applied at runtime, started once");
+        let ev = events(&store.join("node"));
+        let db_starts = ev
+            .iter()
+            .filter(|e| e.contains("\"workload\":\"db\"") && e.contains("\"event\":\"start\""))
+            .count();
+        assert_eq!(db_starts, 2, "changed at runtime, restarted once");
+        assert_eq!(sum.starts["db"], 1, "the changed workload counts afresh");
+        assert!(ev.iter().any(|e| e.contains("\"added\"")));
+        assert!(ev.iter().any(|e| e.contains("\"changed\"")));
+    }
+
+    #[test]
     fn logs_rotate() {
         let d = dir("logs");
         let w = sh(
