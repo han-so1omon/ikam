@@ -14589,3 +14589,18 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
 - Not built: values by name from the keychain, and a check that the file belongs to the node's user.
 - Verdict: **partial**. A file is enough to move a password-protected service onto the node; the keychain part of E946 is still open.
 
+### E943 node-health, first part (hang handling inside the node)
+
+- Branch / parent: claude/project-thread-dbtv69 / E942, E946
+- Question: can the node handle a hang from inside ikam, so that moving the watchers onto it does not leave a hung node or a hung workload unnoticed? A service manager restarts a process that exits, not one that stops answering.
+- Change, all as config:
+  - Liveness probes, keys `workload.health.*`: an `http://` address (healthy below `http_below`, default 500) or a command (healthy on exit 0), `every`, `timeout`, `failures` in a row, and `grace` after a start. A probe runs on its own thread, so a slow one never holds the node. Enough failures stop the workload as a failed exit, so `workload.restart` and `restarts_per_hour` apply as for a crash.
+  - Heartbeat: the node writes `<unix seconds> <timeout seconds>` to `<dir>/alive` every `node.beat` seconds (default 1; 0 for none), with `node.beat_timeout` (default 60) beside it, so a check outside the node needs nothing but a shell. `node status` shows its age.
+  - Watchdog, `node.watchdog` (default off): the node starts `ikam node watchdog` as its own process group. It kills the node with SIGKILL when the heartbeat is older than its timeout, so the service manager starts it again, and the new node stops what the old one left running from their pid files. It exits when the node is gone.
+- Measured (Linux, release build):
+  - A probe that exits 1 restarted its service after 2 failures, with `probe-failed` and `stop: unhealthy` events. One that exits 0 left it at 1 start. One slower than its 0.05 s timeout was killed and counted as failed.
+  - A real node with `node.beat: 0.2`, `node.beat_timeout: 2` and the watchdog on, stopped with SIGSTOP to act hung: the watchdog killed it about 4 s later, with the event `heartbeat 3 s old, over 2 s; killed node`. Its workload stayed running for the next node to reap.
+  - The whole `ikam` binary's tests: all pass.
+- Not built: health from the watch check kinds, and alerts sent by the node itself (the watchers still send them, as workloads).
+- Verdict: **partial**. A hung workload or a hung node is handled inside ikam. A machine that is off or asleep still needs one check from outside it.
+

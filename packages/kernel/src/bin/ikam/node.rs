@@ -19,7 +19,8 @@
 //! give, keeps one process group each (so a program's own children stop
 //! with it), writes each one's output to `<dir>/logs/<name>.log`, its pid to
 //! `<dir>/run/<name>.pid` and every start and stop to
-//! `<dir>/events.jsonl`, and reads the config again every
+//! `<dir>/events.jsonl`, writes the time to `<dir>/alive` once a second
+//! (so something outside can tell a hung node), and reads the config again every
 //! `node.reload` seconds: a changed workload restarts, a removed one stops,
 //! a new one starts. On SIGTERM or SIGINT it stops them in reverse order,
 //! each with `workload.stop_grace` seconds before SIGKILL. A node that died
@@ -27,7 +28,15 @@
 //! stops what is still running before it starts anything, so no workload
 //! ever runs twice.
 //!
-//! Not yet (E943-E948): health from watch checks, state as a net, builds
+//! Hang handling (E943): a workload's liveness probe
+//! (`workload.health.*`: an http:// address or a command, how often, how
+//! long it may take, how many failures in a row) restarts it when it stops
+//! answering; the node writes a heartbeat (`node.beat`) with its timeout
+//! (`node.beat_timeout`) to `<dir>/alive`, and with `node.watchdog` a
+//! watchdog process beside it kills a node whose heartbeat is too old, so
+//! the service manager starts it again.
+//!
+//! Not yet (E943-E948): health from the watch checks, state as a net, builds
 //! as content, a shared grant, secrets by name.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -154,6 +163,55 @@ pub const WORKLOAD_KEYS: &[Key] = &[
         doc: "bytes of output kept in logs/<name>.log before it moves to logs/<name>.log.1",
         since: "E942",
     },
+    Key {
+        name: "workload.health.every",
+        ty: Ty::Float,
+        default: "0",
+        doc: "seconds between liveness probes of the running workload; 0 for none",
+        since: "E943",
+    },
+    Key {
+        name: "workload.health.http",
+        ty: Ty::Str,
+        default: "\"\"",
+        doc: "an http:// address the probe asks; healthy when it answers below workload.health.http_below",
+        since: "E943",
+    },
+    Key {
+        name: "workload.health.http_below",
+        ty: Ty::Int,
+        default: "500",
+        doc: "the probe's address is healthy when its status code is below this",
+        since: "E943",
+    },
+    Key {
+        name: "workload.health.command",
+        ty: Ty::List(&Ty::Str),
+        default: "[]",
+        doc: "a program and arguments the probe runs; healthy when it exits 0 in time",
+        since: "E943",
+    },
+    Key {
+        name: "workload.health.timeout",
+        ty: Ty::Float,
+        default: "5",
+        doc: "seconds a probe may take; a slower one counts as a failure",
+        since: "E943",
+    },
+    Key {
+        name: "workload.health.failures",
+        ty: Ty::Int,
+        default: "3",
+        doc: "failed probes in a row that restart the workload (as a failed exit, so workload.restart and its limits apply)",
+        since: "E943",
+    },
+    Key {
+        name: "workload.health.grace",
+        ty: Ty::Float,
+        default: "30",
+        doc: "seconds after a start before probes begin",
+        since: "E943",
+    },
 ];
 
 /// The keys a `node` object may set (`node/default`).
@@ -178,6 +236,27 @@ pub const NODE_KEYS: &[Key] = &[
         default: "5",
         doc: "seconds between reads of the workloads' config",
         since: "E942",
+    },
+    Key {
+        name: "node.beat",
+        ty: Ty::Float,
+        default: "1",
+        doc: "seconds between the node's writes of <dir>/alive, its heartbeat; 0 for none",
+        since: "E943",
+    },
+    Key {
+        name: "node.beat_timeout",
+        ty: Ty::Float,
+        default: "60",
+        doc: "seconds after which a check outside the node should call it hung; written into <dir>/alive beside the time",
+        since: "E943",
+    },
+    Key {
+        name: "node.watchdog",
+        ty: Ty::Bool,
+        default: "false",
+        doc: "start a watchdog process beside the node that kills the node when its heartbeat is older than node.beat_timeout, so the service manager starts it again",
+        since: "E943",
     },
 ];
 
@@ -207,6 +286,25 @@ pub struct Workload {
     pub needs: Vec<String>,
     pub grace: f64,
     pub log_max: u64,
+    pub health: Health,
+}
+
+/// A workload's liveness probe (`workload.health.*`).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Health {
+    pub every: f64,
+    pub http: String,
+    pub http_below: u16,
+    pub command: Vec<String>,
+    pub timeout: f64,
+    pub failures: usize,
+    pub grace: f64,
+}
+
+impl Health {
+    fn on(&self) -> bool {
+        self.every > 0.0 && (!self.http.is_empty() || !self.command.is_empty())
+    }
 }
 
 /// Every key at its default, overlaid by `text`'s entries.
@@ -302,7 +400,24 @@ impl Workload {
             needs: strings(&e, "workload.needs").map_err(at)?,
             grace: n("workload.stop_grace")?,
             log_max: n("workload.log_max")? as u64,
+            health: Health {
+                every: n("workload.health.every")?,
+                http: e
+                    .get("workload.health.http")
+                    .and_then(text)
+                    .unwrap_or_default(),
+                http_below: n("workload.health.http_below")?.min(1000.0) as u16,
+                command: strings(&e, "workload.health.command").map_err(at)?,
+                timeout: n("workload.health.timeout")?,
+                failures: (n("workload.health.failures")? as usize).max(1),
+                grace: n("workload.health.grace")?,
+            },
         };
+        if w.health.every > 0.0 && !w.health.on() {
+            return Err(at(
+                "workload.health.every is set but neither workload.health.http nor workload.health.command is".into(),
+            ));
+        }
         if w.backoff_max < w.backoff_min {
             return Err(at(
                 "workload.backoff.max is less than workload.backoff.min".into()
@@ -383,6 +498,12 @@ mod sys {
         // SAFETY: kill with signal 0 only checks that `pid` exists.
         unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
     }
+    /// Sends `sig` to the one process `pid`.
+    pub fn signal(pid: u32, sig: i32) -> bool {
+        // SAFETY: kill takes a plain process id and signal number and
+        // touches no memory of ours.
+        unsafe { libc::kill(pid as libc::pid_t, sig) == 0 }
+    }
     pub const TERM: i32 = libc::SIGTERM;
     pub const KILL: i32 = libc::SIGKILL;
 }
@@ -393,6 +514,9 @@ mod sys {
         false
     }
     pub fn alive(_pid: u32) -> bool {
+        false
+    }
+    pub fn signal(_pid: u32, _sig: i32) -> bool {
         false
     }
     pub const TERM: i32 = 15;
@@ -494,7 +618,7 @@ fn env_file(path: &str) -> Result<Vec<(String, String)>, String> {
                 return Err(format!(
                     "workload.env_file {path}: line {} is not NAME=VALUE",
                     i + 1
-                ))
+                ));
             }
         }
     }
@@ -568,6 +692,10 @@ struct Slot {
     starts: u64,
     last_ok: Option<bool>,
     last_exit: String,
+    /// A probe under way, its answer to come.
+    probe: Option<std::sync::mpsc::Receiver<bool>>,
+    next_probe: Instant,
+    fails: usize,
 }
 
 impl Slot {
@@ -584,6 +712,9 @@ impl Slot {
             starts: 0,
             last_ok: None,
             last_exit: String::new(),
+            probe: None,
+            next_probe: now,
+            fails: 0,
         }
     }
     fn up(&self) -> bool {
@@ -596,6 +727,12 @@ pub struct Opts {
     pub dir: PathBuf,
     pub tick: Duration,
     pub reload: Duration,
+    /// Between heartbeats (`node.beat`); zero for none.
+    pub beat: Duration,
+    /// Written beside each heartbeat for the outside check (`node.beat_timeout`).
+    pub beat_timeout: f64,
+    /// Start a watchdog beside the node (`node.watchdog`).
+    pub watchdog: bool,
     /// Stop after this long (`--for`); none to run until a signal.
     pub run_for: Option<Duration>,
     /// At the end, leave the workloads running and their pid files in
@@ -636,6 +773,21 @@ impl Node {
     }
     fn pid_file(&self, name: &str) -> PathBuf {
         self.dir.join("run").join(format!("{name}.pid"))
+    }
+    /// Writes `<dir>/alive` as `<unix seconds> <timeout seconds>` while the
+    /// loop turns, so a check outside the node, needing nothing but a shell,
+    /// can tell a hung node from a running one (a crashed one the service
+    /// manager restarts; a hung one it does not), with the timeout from config.
+    fn beat(&self, timeout: f64) {
+        let tmp = self.dir.join("alive.tmp");
+        if std::fs::write(
+            &tmp,
+            format!("{} {}\n", now_ms() / 1000, timeout.ceil() as u64),
+        )
+        .is_ok()
+        {
+            let _ = std::fs::rename(tmp, self.dir.join("alive"));
+        }
     }
 
     fn start(&mut self, s: &mut Slot, exe: &Path) {
@@ -789,6 +941,40 @@ impl Node {
         s.state = State::Backoff;
     }
 
+    /// Runs `s`'s liveness probe: takes a finished probe's answer, starts
+    /// the next when due, and restarts the workload after
+    /// `workload.health.failures` failures in a row. True when it restarted.
+    /// A probe runs on its own thread, so a slow one never holds the node.
+    fn health(&mut self, s: &mut Slot, now: Instant) -> bool {
+        if let Some(rx) = &s.probe {
+            let ok = match rx.try_recv() {
+                Ok(ok) => ok,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+            };
+            s.probe = None;
+            if ok {
+                s.fails = 0;
+                return false;
+            }
+            s.fails += 1;
+            let detail = format!("{} of {}", s.fails, s.w.health.failures);
+            self.event(&s.w.name, "probe-failed", &detail);
+            if s.fails >= s.w.health.failures {
+                s.fails = 0;
+                self.stop(s, "unhealthy");
+                self.after_exit(s, false, Instant::now());
+                return true;
+            }
+            return false;
+        }
+        if now >= s.next_probe {
+            s.next_probe = now + Duration::from_secs_f64(s.w.health.every);
+            s.probe = Some(probe(&s.w.health));
+        }
+        false
+    }
+
     /// Stops what an earlier node left running, from its pid files.
     fn reap(&mut self, grace: Duration) -> Vec<String> {
         let mut out = Vec::new();
@@ -914,8 +1100,22 @@ pub fn supervise(
     let mut slots: Vec<Slot> = first.into_iter().map(|w| Slot::new(w, start)).collect();
     node.event("", "node-start", &format!("{} workloads", slots.len()));
     let mut last_load = Instant::now();
+    let beating = !o.beat.is_zero();
+    if beating {
+        node.beat(o.beat_timeout);
+    }
+    let mut dog = if o.watchdog && beating {
+        start_watchdog(&mut node, &exe, &o.dir, o.beat)
+    } else {
+        None
+    };
+    let mut last_beat = Instant::now();
     loop {
         let now = Instant::now();
+        if beating && now.duration_since(last_beat) >= o.beat {
+            last_beat = now;
+            node.beat(o.beat_timeout);
+        }
         let over = o.run_for.is_some_and(|d| now.duration_since(start) >= d);
         if crate::auth::stopping() || over {
             break;
@@ -935,6 +1135,7 @@ pub fn supervise(
                 match child.try_wait() {
                     Ok(Some(st)) => {
                         s.child = None;
+                        s.probe = None;
                         sys::signal_group(s.pid, sys::KILL);
                         let _ = std::fs::remove_file(node.pid_file(&s.w.name));
                         s.last_exit = st.to_string();
@@ -950,6 +1151,8 @@ pub fn supervise(
                             node.stop(s, "timeout");
                             node.after_exit(s, false, Instant::now());
                             changed = true;
+                        } else if s.w.health.on() && node.health(s, now) {
+                            changed = true;
                         }
                     }
                     Err(_) => {}
@@ -964,6 +1167,9 @@ pub fn supervise(
                     .all(|n| done.iter().any(|d| &d.w.name == n && d.up()));
             if due && needs_up {
                 node.start(s, &exe);
+                s.probe = None;
+                s.fails = 0;
+                s.next_probe = s.started + Duration::from_secs_f64(s.w.health.grace);
                 changed = true;
             }
         }
@@ -978,6 +1184,10 @@ pub fn supervise(
             .states
             .insert(s.w.name.clone(), s.state.name().to_string());
         summary.pids.insert(s.w.name.clone(), s.pid);
+    }
+    if let Some(d) = &mut dog {
+        let _ = d.kill();
+        let _ = d.wait();
     }
     if o.abandon {
         // Children are not killed when a Child drops; the pid files stay.
@@ -1029,17 +1239,180 @@ fn reconcile(node: &mut Node, mut old: Vec<Slot>, new: Vec<Workload>, now: Insta
 
 const USAGE: &str = "usage: ikam [--store DIR] node run [--dir D] [--for SECS]
        ikam [--store DIR] node check
-       ikam [--store DIR] node status [--dir D]";
+       ikam [--store DIR] node status [--dir D]
+       ikam node watchdog --dir D --pid PID [--every SECS]";
 
 /// `node.dir`, `node.tick` and `node.reload` from `node/default`.
-fn settings(store_dir: &str) -> Result<(String, f64, f64), String> {
+struct Settings {
+    dir: String,
+    tick: f64,
+    reload: f64,
+    beat: f64,
+    beat_timeout: f64,
+    watchdog: bool,
+}
+
+fn settings(store_dir: &str) -> Result<Settings, String> {
     let text = match crate::configcmd::read(store_dir, "node", None)? {
         Some(r) => r.text,
         None => spec::defaults(NODE_KEYS),
     };
     let e = entries(NODE_KEYS, &text)?;
     let dir = e.get("node.dir").and_then(text_of).unwrap_or_default();
-    Ok((dir, num(&e, "node.tick")?, num(&e, "node.reload")?))
+    Ok(Settings {
+        dir,
+        tick: num(&e, "node.tick")?,
+        reload: num(&e, "node.reload")?,
+        beat: num(&e, "node.beat")?,
+        beat_timeout: num(&e, "node.beat_timeout")?,
+        watchdog: matches!(e.get("node.watchdog"), Some(Value::Bool(true))),
+    })
+}
+
+/// Starts `ikam node watchdog` beside this node, as its own process group,
+/// so a node that stops turning its loop is killed and started again by the
+/// service manager. Logs to `<dir>/logs/watchdog.log`.
+fn start_watchdog(node: &mut Node, exe: &Path, dir: &Path, every: Duration) -> Option<Child> {
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("logs").join("watchdog.log"))
+        .ok();
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "node".to_string(),
+        "watchdog".to_string(),
+        "--dir".to_string(),
+        dir.display().to_string(),
+        "--pid".to_string(),
+        std::process::id().to_string(),
+        "--every".to_string(),
+        every.as_secs_f64().to_string(),
+    ])
+    .stdin(Stdio::null());
+    match log.and_then(|f| f.try_clone().ok().map(|g| (f, g))) {
+        Some((out, err)) => {
+            cmd.stdout(out).stderr(err);
+        }
+        None => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    match cmd.spawn() {
+        Ok(c) => {
+            node.event("", "watchdog-start", &format!("pid {}", c.id()));
+            Some(c)
+        }
+        Err(e) => {
+            node.event("", "watchdog-fail", &e.to_string());
+            None
+        }
+    }
+}
+
+/// The watchdog's loop (`ikam node watchdog`): every `every`, reads the
+/// heartbeat in `<dir>/alive`; when the beat is older than the timeout
+/// written beside it, kills the node `pid` (SIGKILL: a hung process may not
+/// answer SIGTERM) and returns. Returns too once the node is gone. What it
+/// did goes to `<dir>/events.jsonl`.
+pub fn watchdog(dir: &Path, pid: u32, every: Duration) -> String {
+    let mut events = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("events.jsonl"))
+        .ok();
+    let mut note = |what: &str, detail: &str| {
+        let line = format!(
+            "{{\"t\":{},\"workload\":\"\",\"event\":{},\"detail\":{}}}\n",
+            now_ms(),
+            crate::json::quote(what),
+            crate::json::quote(detail)
+        );
+        if let Some(f) = &mut events {
+            let _ = f.write_all(line.as_bytes());
+        }
+    };
+    loop {
+        std::thread::sleep(every);
+        if !sys::alive(pid) {
+            return format!("node {pid} is gone");
+        }
+        let Some((t, limit)) = std::fs::read_to_string(dir.join("alive"))
+            .ok()
+            .and_then(|b| read_beat(&b))
+        else {
+            continue;
+        };
+        let age = (now_ms() / 1000).saturating_sub(t as u128);
+        if age > limit as u128 {
+            let detail = format!("heartbeat {age} s old, over {limit} s; killed node {pid}");
+            sys::signal(pid, sys::KILL);
+            note("watchdog-kill", &detail);
+            return detail;
+        }
+    }
+}
+
+/// Starts one liveness probe on its own thread; its answer comes on the
+/// returned channel (true for healthy), within `h.timeout` seconds.
+fn probe(h: &Health) -> std::sync::mpsc::Receiver<bool> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = h.clone();
+    std::thread::spawn(move || {
+        let limit = Duration::from_secs_f64(h.timeout.max(0.01));
+        let mut ok = true;
+        if !h.http.is_empty() {
+            ok = matches!(
+                crate::watch::http_request("GET", &h.http, None, &[], b"", limit),
+                Ok((code, _)) if code < h.http_below
+            );
+        }
+        if ok && !h.command.is_empty() {
+            ok = run_probe(&h.command, limit);
+        }
+        let _ = tx.send(ok);
+    });
+    rx
+}
+
+/// Whether `argv` exits 0 within `limit`; a slower one is killed.
+fn run_probe(argv: &[String], limit: Duration) -> bool {
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let until = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                sys::signal_group(child.id(), sys::KILL);
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// `<unix seconds> <timeout seconds>` from `<dir>/alive`.
+fn read_beat(b: &str) -> Option<(u64, u64)> {
+    let mut it = b.split_whitespace();
+    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
 }
 
 fn text_of(v: &Value) -> Option<String> {
@@ -1062,6 +1435,8 @@ pub fn node_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
     }
     let cmd = args.remove(0);
     let dir_flag = take_flag(&mut args, "--dir");
+    let pid_flag = take_flag(&mut args, "--pid");
+    let every_flag = take_flag(&mut args, "--every");
     let run_for = take_flag(&mut args, "--for")
         .map(|s| {
             s.parse::<f64>()
@@ -1098,7 +1473,7 @@ pub fn node_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "status" => {
-            let (kept, _, _) = settings(store_dir)?;
+            let kept = settings(store_dir)?.dir;
             let dir = node_dir(store_dir, dir_flag, &kept);
             let running = std::fs::read_to_string(dir.join("node.pid"))
                 .ok()
@@ -1108,6 +1483,14 @@ pub fn node_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
                 Some(p) => println!("node running (pid {p}) over {}", dir.display()),
                 None => println!("no node running over {}", dir.display()),
             }
+            if let Some((t, limit)) = std::fs::read_to_string(dir.join("alive"))
+                .ok()
+                .and_then(|b| read_beat(&b))
+            {
+                let age = (now_ms() / 1000).saturating_sub(t as u128);
+                let word = if age > limit as u128 { "hung?" } else { "ok" };
+                println!("heartbeat {age} s ago (timeout {limit} s): {word}");
+            }
             let mut s = String::new();
             if let Ok(mut f) = std::fs::File::open(dir.join("status.tsv")) {
                 let _ = f.read_to_string(&mut s);
@@ -1115,14 +1498,30 @@ pub fn node_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
             print!("{s}");
             Ok(())
         }
+        "watchdog" => {
+            let dir = PathBuf::from(dir_flag.ok_or("watchdog: --dir D is needed")?);
+            let pid = pid_flag
+                .and_then(|p| p.parse::<u32>().ok())
+                .ok_or("watchdog: --pid PID is needed")?;
+            let every = every_flag
+                .and_then(|e| e.parse::<f64>().ok())
+                .filter(|e| *e > 0.0)
+                .unwrap_or(1.0);
+            say!("{}", watchdog(&dir, pid, Duration::from_secs_f64(every)));
+            Ok(())
+        }
         "run" => {
-            let (kept, tick, reload) = settings(store_dir)?;
+            let st = settings(store_dir)?;
+            let (kept, tick, reload) = (st.dir.clone(), st.tick, st.reload);
             let dir = node_dir(store_dir, dir_flag, &kept);
             crate::auth::catch_stop_signals(false);
             let o = Opts {
                 dir,
                 tick: Duration::from_secs_f64(tick.max(0.01)),
                 reload: Duration::from_secs_f64(reload.max(0.1)),
+                beat: Duration::from_secs_f64(st.beat.max(0.0)),
+                beat_timeout: st.beat_timeout,
+                watchdog: st.watchdog,
                 run_for: run_for.map(Duration::from_secs_f64),
                 abandon: false,
             };
@@ -1174,9 +1573,117 @@ mod tests {
             dir: d.to_path_buf(),
             tick: Duration::from_millis(10),
             reload: Duration::from_secs(3600),
+            beat: Duration::ZERO,
+            beat_timeout: 60.0,
+            watchdog: false,
             run_for: Some(Duration::from_secs_f64(secs)),
             abandon: false,
         }
+    }
+
+    #[test]
+    fn heartbeat_carries_its_timeout_and_stops_when_the_node_does() {
+        let d = dir("beat");
+        let mut o = opts(&d, 0.3);
+        o.beat = Duration::from_millis(50);
+        o.beat_timeout = 6.5;
+        run(vec![], &o);
+        let text = std::fs::read_to_string(d.join("alive")).unwrap();
+        let (t, limit) = read_beat(&text).unwrap();
+        assert_eq!(limit, 7, "timeout written from config, rounded up");
+        let now = (now_ms() / 1000) as u64;
+        assert!(now.abs_diff(t) <= 2, "beat {t} is now ({now})");
+        // A stopped node writes no more beats, so the file only ages.
+        std::thread::sleep(Duration::from_millis(1100));
+        let later = read_beat(&std::fs::read_to_string(d.join("alive")).unwrap()).unwrap();
+        assert_eq!(later.0, t);
+        // node.beat 0 writes none.
+        let quiet = dir("nobeat");
+        run(vec![], &opts(&quiet, 0.1));
+        assert!(!quiet.join("alive").exists());
+    }
+
+    #[test]
+    fn a_failing_probe_restarts_the_workload_and_a_passing_one_does_not() {
+        let probe = |cmd: &str| {
+            format!(
+                "  workload.restart: always\n  workload.backoff.min: 0.01\n  workload.health.every: 0.05\n  workload.health.grace: 0\n  workload.health.failures: 2\n  workload.health.timeout: 1\n  workload.health.command: [\"sh\", \"-c\", {}]\n",
+                crate::json::quote(cmd)
+            )
+        };
+        let d = dir("probe-bad");
+        let s = run(
+            vec![sh("svc", "exec sleep 30", &probe("exit 1"))],
+            &opts(&d, 1.0),
+        );
+        assert!(s.starts["svc"] >= 2, "restarted: {:?}", s.starts);
+        let ev = events(&d);
+        assert!(
+            ev.iter()
+                .any(|l| l.contains("\"probe-failed\"") && l.contains("2 of 2"))
+        );
+        assert!(
+            ev.iter()
+                .any(|l| l.contains("\"stop\"") && l.contains("unhealthy"))
+        );
+
+        let good = dir("probe-good");
+        let s = run(
+            vec![sh("svc", "exec sleep 30", &probe("exit 0"))],
+            &opts(&good, 0.6),
+        );
+        assert_eq!(s.starts["svc"], 1);
+        assert!(!events(&good).iter().any(|l| l.contains("probe-failed")));
+
+        // A probe slower than its timeout counts as failed and is killed.
+        let slow = dir("probe-slow");
+        let body = probe("sleep 5").replace("timeout: 1", "timeout: 0.05");
+        let s = run(vec![sh("svc", "exec sleep 30", &body)], &opts(&slow, 1.0));
+        assert!(
+            s.starts["svc"] >= 2,
+            "slow probe restarted it: {:?}",
+            s.starts
+        );
+    }
+
+    #[test]
+    fn health_every_needs_a_probe() {
+        let e = Workload::parse(
+            "w",
+            &spec_of("  workload.program: [\"true\"]\n  workload.health.every: 5\n"),
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("neither workload.health.http nor workload.health.command"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn watchdog_kills_a_node_whose_heartbeat_is_stale_and_leaves_a_live_one() {
+        let d = dir("dog");
+        let fresh = |d: &Path| {
+            std::fs::write(d.join("alive"), format!("{} 2\n", now_ms() / 1000)).unwrap();
+        };
+        // A live beat: the watchdog leaves the process, and returns once it is gone.
+        let mut live = Command::new("sleep").arg("30").spawn().unwrap();
+        fresh(&d);
+        let pid = live.id();
+        let dd = d.clone();
+        let t = std::thread::spawn(move || watchdog(&dd, pid, Duration::from_millis(20)));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sys::alive(pid));
+        live.kill().unwrap();
+        live.wait().unwrap();
+        assert!(t.join().unwrap().contains("is gone"));
+
+        // A stale beat (older than the 2 s written beside it): killed.
+        let mut hung = Command::new("sleep").arg("30").spawn().unwrap();
+        std::fs::write(d.join("alive"), format!("{} 2\n", now_ms() / 1000 - 100)).unwrap();
+        let said = watchdog(&d, hung.id(), Duration::from_millis(20));
+        assert!(said.contains("killed node"), "{said}");
+        assert!(!hung.wait().unwrap().success());
+        assert!(events(&d).iter().any(|l| l.contains("watchdog-kill")));
     }
 
     fn run(ws: Vec<Workload>, o: &Opts) -> Summary {
