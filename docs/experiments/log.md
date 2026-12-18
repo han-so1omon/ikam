@@ -14502,3 +14502,4 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
   - A node started on a store with one workload applied before runtime; 0.4 s in, the folder gained a workload that needs the first and changed the first, and was applied with `--prune`: at the next reload (0.1 s) the changed workload stopped and started once more and the new one started once after it; nothing else restarted.
   - The whole `ikam` binary's tests: 258 pass, 7 ignored.
 - Verdict: **measured**. The repository needs no deployment's config; a node's workloads come from a folder applied before or during its run.
+- Follow-up (first use on a Mac): `--prune` on a folder whose last workload file was removed was refused as an empty folder, so the last workload of a kind could not be removed by apply. Now only a folder with no kind folders is refused; an emptied kind folder with `--prune` removes every object of that kind. The apply test covers it; 258 pass, 7 ignored.

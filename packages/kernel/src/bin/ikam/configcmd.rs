@@ -599,8 +599,10 @@ fn apply_tree(dir: &Path) -> Result<(Applied, Vec<&'static Kind>), String> {
             objects.push((k, stem.to_string_lossy().into_owned(), file));
         }
     }
-    if objects.is_empty() {
-        return Err(format!("{}: no <kind>/<name>.yaml objects", dir.display()));
+    // An empty kind folder is kept: with --prune it removes every object of
+    // that kind, as a folder emptied by hand means.
+    if kinds.is_empty() {
+        return Err(format!("{}: no <kind> folders", dir.display()));
     }
     Ok((objects, kinds))
 }
@@ -737,6 +739,10 @@ mod tests {
         let e = config_cmd(&s, &args(&format!("apply {src_s}"))).unwrap_err();
         assert!(e.contains("not a <name>.yaml"), "{e}");
         std::fs::remove_file(src.join("workload/notes.txt")).unwrap();
+        // An emptied kind folder: --prune removes the last of that kind.
+        std::fs::remove_file(src.join("workload/db.yaml")).unwrap();
+        config_cmd(&s, &args(&format!("apply {src_s} --prune"))).unwrap();
+        assert!(names("workload").is_empty());
         write("nokind/x.yaml", "");
         let e = config_cmd(&s, &args(&format!("apply {src_s}"))).unwrap_err();
         assert!(e.contains("no config kind nokind"), "{e}");
