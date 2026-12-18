@@ -40,6 +40,19 @@ candle-transformers = { version = "0.11.1", optional = true, default-features = 
 tokenizers = { version = "0.22.2", optional = true, default-features = false, features = ["fancy-regex"] }
 serde_json = { version = "1.0.154", optional = true }
 
+# E952: secrets sealed in the age format (X25519, ChaCha20-Poly1305,
+# HKDF-SHA-256), off by default. RustCrypto primitives rather than the
+# `age` crate (153 crates with its localisation; these add about 45).
+chacha20poly1305 = { version = "0.10.1", optional = true, default-features = false, features = ["alloc"] }
+x25519-dalek = { version = "2.0.1", optional = true, default-features = false, features = ["static_secrets", "zeroize"] }
+hkdf = { version = "0.12.4", optional = true }
+hmac = { version = "0.12.1", optional = true }
+sha2 = { version = "0.10.9", optional = true }
+subtle = { version = "2.6.1", optional = true }
+bech32 = { version = "0.11.1", optional = true }
+base64 = { version = "0.22.1", optional = true }
+getrandom = { version = "0.3.4", optional = true }
+
 # E227: one syncfs on Linux, and a plain fsync on Apple systems (where
 # std's sync_all is F_FULLFSYNC), for FsStore::open_deferred.
 [target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
@@ -60,6 +73,9 @@ test-net-options = []
 # MLIR tools found on PATH (or MLIR_BIN). Adds no dependency; off by
 # default.
 lower = []
+# E952: `ikam secret` and `config/secret/<name>` nodes holding age
+# ciphertext. Off by default.
+secrets = ["dep:chacha20poly1305", "dep:x25519-dalek", "dep:hkdf", "dep:hmac", "dep:sha2", "dep:subtle", "dep:bech32", "dep:base64", "dep:getrandom"]
 stores = ["store-fjall", "store-lmdb", "store-redb", "store-rocksdb", "store-sqlite"]
 
 [dev-dependencies]
