@@ -13695,6 +13695,82 @@ Gates on the branch (E229 to E233): every kernel test suite passes (release); cl
 
 - Run: from `packages/kernel`, `cargo build --release --bin ikam`; `experiments/eval-engine/prepare.sh target/release/ikam`; with Harbor installed (`uv tool install harbor==0.27.0`) and Docker running, `HARBOR_TELEMETRY=0 harbor run -p experiments/eval-engine/ikam-search -a oracle -k 3 -n 1 -o JOBS --job-name oracle -y` (and `-a nop -k 1`); `python3 -I experiments/eval-engine/harbor_times.py JOBS/oracle`; `python3 -I experiments/eval-engine/host_run.py target/release/ikam experiments/eval-engine/ikam-search/environment/corpus WORK 5`.
 
+### E780 watch-design (alerts on a database that stops working, and scheduled jobs, as Petri nets set by a spec)
+
+- Branch / parent: claude/project-thread-gfvmy5 / main ea6cdd8
+- Question: a collector's database under `ikam db serve --live` answered every read and write with HTTP 500 "Operation not permitted" for days (the operating system had stopped the server reading its disk) and nobody was told. The watcher that ran asked `GET /db/` with no password and counted 200 or 401 as up; a 401 is answered before the store is read. The owner asked for alerting on failed db writes "with ikam compute framework or something", and for the collectors to run "on the compute framework as well or Petri net framework on top of compute". What should checks, alert rules and jobs look like in ikam, configured as options and not coded in?
+- Change: `docs/plans/2026-12-05-watch.md`. Checks (`http`, `db-write`, `db-progress`, `pid`, `file-age`, `disk-free`, `job`, `command`), an alert rule per check (`fail_after`, `repeat`), jobs and notify channels, all in one `kind: Build` spec (E510) under `watch`. Alert state and job runs are two Petri nets (`alerts`: ok, failing, firing; `jobs`: ready, running, failed) whose firings carry the evidence, so a failed collector run is a place an alert fires on, and the history replays to the marking. The project's own checks and jobs stay in its repository.
+- Verdict: **design**. Built as E781 and E783, measured in E782 and E784.
+
+### E781 watch (`ikam watch SPEC`: health checks, alert net, channels)
+
+- Branch / parent: claude/project-thread-gfvmy5 / main ea6cdd8
+- Hypothesis: checks that read and write data, with a rule that fires after N failures in a row, see a database that answers but cannot read its disk, which a port check cannot; and keeping alert state as net firings costs little.
+- Change: `src/bin/ikam/watch.rs` and a `watch` subcommand: `ikam [--store DIR] watch SPEC [--once | status | history]`. Off by default: nothing runs unless started. The spec is locked (its id logged) and refused on an unknown key; group names (`watch.check.NAME`, `watch.job.NAME`, `watch.notify.NAME`) are read from the spec and their keys added before the lock, so types are checked as for any build spec. Probes use a small plain-HTTP client (no https: use a `command` check or channel with curl for that); `auth_env` names a variable holding `user:password`, never printed. State is kept in memory first, written once a tick: a store that fails delays the record, not the alert, and raises the watcher's own `watch-state` alert. A tick's notices go to a channel as one message. The watcher's store is a pack store in a folder of its own (one process holds it; a folder with another store is refused). `--once` runs every check once and exits 1 if one fires.
+- Result: 9 tests (`cargo test --bin ikam watch::`): spec keys and refusals; the alert rule (fires after `fail_after`, recovers, repeats); a 500 that a port check calls up; progress that stops; nets that replay to the marking; a failing job that alerts once and does not flap while it runs again; the watcher's own store failing and recovering; a restart that reads its state back and fails a job it left running; one message for a tick's notices; a squash that keeps every firing.
+- Verdict: **capability**, off by default.
+
+### E782 watch-cost (what the watcher's record and a write check's canary cost in bytes)
+
+- Branch / parent: claude/project-thread-gfvmy5 / main ea6cdd8
+- Question: how fast does the watcher's own record grow, and what does a `db-write` canary add to the store it watches?
+- Setup: the record: `cargo test --release --bin ikam watch::tests::e782 -- --ignored --nocapture`, seven simulated days with checks each minute, one job every 15 minutes and one hourly, a count that changes each run, and an hour-long outage a day that fires two checks (about 250 firings a day). The canary: `experiments/watch/canary.py`, 500 runs of `ikam watch SPEC --once` with one `db-write` check against `db serve --live`, then `ikam db squash` on the stopped store. Linux cloud, 4 CPUs, release build, one run each.
+- Result:
+
+  | | bytes |
+  |---|---|
+  | record, first day | 3.7 MB |
+  | record, seven days | 33.7 MB (about 5 MB a day) |
+  | record, seven days, after one squash (1.7 s, 1,726 firings kept) | 4.6 MB |
+  | canary, each, on a live store | 3,956 |
+  | canary, each, after `db squash` | 323 |
+
+  - A commit a tick in place of one a change saved about 5%: the bytes are in the appends (each firing or key written is an append that rewrites the log, its index and the key view), not the commits.
+  - Most of the record is earlier versions. `watch.squash_every` (off by default) drops them and compacts the packs while the watcher runs, as `db squash` does for a stopped server's databases.
+  - A canary a minute adds about 5.7 MB a day to a live store until it is squashed; one every five minutes about 1.1 MB. A `--once` run (start, write, read back, exit) took 7.3 ms median, 9.7 ms p95.
+- Verdict: **measured**. Added `watch.squash_every`.
+- Not measured: a year of firings (about 0.7 MB a day live after squashes, extrapolated), and a Mac's disk.
+
+### E783 watch-jobs (collectors as jobs on a Petri net)
+
+- Branch / parent: claude/project-thread-gfvmy5 / main ea6cdd8
+- Hypothesis: a scheduled program run as a net job makes a failed run a state, not a missing row, so one alert covers "the collector failed" and "the collector stopped running".
+- Change: part of E781. `watch.job.NAME` (`run`, `every`, `timeout`, `log`) on the `jobs` net: `start` and `retry` are `cmd` transitions, `succeed` and `fail` pure, and each run's exit, seconds and last output bytes are the firing's output. A `job` check fails while the last finished run failed (a run under way keeps the last verdict, so a job failing each run does not flap) or when no run succeeded within `stale_after`.
+- Result: in E784 a collector that could not write exited 2 each run and its `job` check fired within 5 s; it recovered 6 s after writes worked again.
+- Verdict: **capability**, off by default. A scheduler a project already uses (launchd, cron) can keep its jobs; a `job` check needs the watcher to run them.
+
+### E784 watch-detect (which checks see a database that stops working, and how fast)
+
+- Branch / parent: claude/project-thread-gfvmy5 / main ea6cdd8
+- Question: with checks every 2 s and `fail_after: 2`, which checks fire, and when, for each way a collector's database can stop working? Does the old port check see the failure that went unnoticed?
+- Setup: `experiments/watch/detect.py`. `db serve --live` as an unprivileged user, a toy collector job appending one row every 5 s (exit 2 on a failed append), and `ikam watch` with a file outbox. Phases: healthy 30 s; `quiet` (the collector runs and exits 0 but writes nothing) 45 s; `perms` (every file and folder of the store set to mode 000) 45 s; `eperm` (strace injects EPERM into the server's `pread64`, `pwrite64`, `fsync`, `fdatasync` and `openat`, so every read and write fails with "Operation not permitted", the error seen) 45 s; `killed` 20 s. Checks: `port` (the old one: `GET /db/`, no password, 200 or 401 is up), `reads` (an authenticated scan), `writes` (`db-write`), `progress` (`db-progress` on the collector's rows, `stale_after` 15 s), `alive` (`pid`), `collect` (`job`, `fail_after` 1). Linux cloud, 4 CPUs, release build, one run.
+- Result (seconds from the fault to the alert; recovery after it ended):
+
+  | check | healthy | quiet | perms | eperm | killed |
+  |---|---|---|---|---|---|
+  | port (the old check) | - | - | - | - | 3 |
+  | reads | - | - | - | 3, ok 2 after | 3 |
+  | writes | - | - | - | 3, ok 2 after | 3 |
+  | progress | - | 19, ok 1 after | - | 3, ok 2 after | 3 |
+  | alive | - | - | - | - | 3 |
+  | collect | - | - | - | 5, ok 6 after | 5 |
+
+  - Under `eperm` the server answered every read and write with `http 500: Operation not permitted (os error 1)`, and the old port check stayed green for all 45 s. Reads, writes and progress fired in 3 s, the collector's job in 5 s.
+  - `perms` changed nothing: on Linux a running server keeps the files it has open, so a permission change is not the failure seen.
+  - Only `progress` sees a collector that runs and writes nothing.
+  - No alert in the healthy phase. With the server killed, five checks fired at once; a tick's notices now go as one message per channel.
+  - A first run found two faults, both fixed: a `job` check recovered each time its failing job started again (it now keeps the last finished verdict), and a `pid` check counts a process that has exited but not been reaped as alive (launchd reaps; the harness now does).
+- Verdict: **measured**. Data-touching checks see the failure that a port check does not.
+- Run: from `packages/kernel`, as root on Linux with strace: `cargo build --release --bin ikam && python3 -I experiments/watch/detect.py target/release/ikam WORK`. About 5 minutes.
+
+### E921 watch-wording (what a watcher's notices say, as templates in its spec)
+
+- Branch / parent: claude/watch-wording / claude/project-thread-gfvmy5 (E781, E784)
+- Question: a notice's wording was code (`recovered` read "CHECK recovered since T", with T the failure's start, which reads as the time it came back; several notices had a fixed title); can each channel's lines and titles be data in the watch spec, with the code only filling them in, and can a recovery say how long its check was down?
+- Change (`watch.rs`): each notify channel takes templates, with their defaults in the spec's key table: `text.firing`, `text.repeat`, `text.recovered` (a notice's line), `title.firing`, `title.repeat`, `title.recovered` (one notice's title) and `title.many` (several sent as one). Values: `{watch}`, `{check}`, `{state}`, `{detail}`, `{since}`, `{at}` (when the notice was made) and `{took}` (minutes rounded up, or "H h M min"); `title.many` has `{watch}`, `{failing}` and `{recovered}`; `{{` and `}}` are braces. `detail: false` leaves `{detail}` empty and an empty value drops the `: ` before it. A name a template can't fill, or an open brace, is refused when the spec is read, with the key named. Defaults: "{check} failing since {since}: {detail}", "{check} still failing since {since}: {detail}", "{check} recovered after {took} (failing since {since}): {detail}", titles "{watch}: {check} failing" (still failing, recovered) and "{watch}: {failing} failing, {recovered} recovered". The `file` channel's JSON keeps its fields; its `message` is the line.
+- Checks: `a_channel_says_what_its_spec_says` (defaults when unset; lines and titles with and without detail; a spec's own templates with escaped braces; several notices' title; bad templates refused with their key), `an_alert_fires_after_its_failures_in_a_row_recovers_on_ok_and_repeats_if_asked` (a recovery keeps when it came back), `one_tick_of_notices_is_one_message_on_a_command_channel` (new default wording). The `ikam` binary's 212 tests passed (7 ignored); clippy `-D warnings` clean; rustfmt clean for `watch.rs`.
+- Verdict: **kept**; on its branch until the owner says to merge. The page that lists alerts (E920) stays code: the wording is data, the interface is not. Next: the templates as fragments a messaging config (the comms design) names, shared across watchers rather than set per channel.
+
 ### E890 view-shapes (a view that draws a shape: points joined in their own order, at one scale, and a Play button)
 
 - Branch / parent: claude/project-thread-yw2ynz / main ea6cdd8 (E560 view specs)
@@ -14428,3 +14504,108 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
 - Checks: `.github/review/test_check.py`, 13 tests on throwaway repositories: every rule well formed and sourced; only added library lines, outside test code and comments, and the `review-ok` note; `SAFETY:` above an unsafe block; a lint reason; Cargo pins; a duplicate key and a parse error; truthy values but not keys; the five workflow checks on one workflow (and its `env` use not flagged); an error fails the run and a warning does not; change size, tests and subject; a test in the change satisfies the tests rule; experiment entries and registry rows; `--all` on the working tree.
 - Result: `--all` on main in about 1 s: 322 `rust-unwrap`, 114 `rust-unsafe-without-safety`, 63 `rust-allow-without-reason`, 2 large fixtures (5.4 and 5.5 MB CSVs), 1 `yaml-truthy` (`frames: off` in the project-layout spec: a string to ikam's YAML 1.2 loader, `false` to a YAML 1.1 one), and `privacy.yml`'s checkout unpinned and keeping credentials; no errors. On recent changes: PR 226, 3 warnings (an `allow` with no reason, 1,640 changed lines, a 73-character subject); PR 225, 4 (size, three subjects); PR 227, 1 (size); PR 219, 8 (five `unwrap()` in `config.rs` and `group.rs`, an `unsafe` block with no `SAFETY:` comment in an example, size, a subject). None would have failed.
 - Verdict: **kept** as a check that warns; on its branch until the owner says to merge. Not done: Clippy and rustfmt as rules (main is not formatted yet), and comments posted as a review rather than annotations.
+
+### E940 one-node-design (one supervisor per machine, every service a workload in the config graph)
+
+- Branch / parent: claude/project-thread-dbtv69 / main 9907f83
+- Question: the owner asked "Shouldn't we combine this into just ikam rather than all these different sub programs? Like how Claude works or something?", then "Plan the merge", and of a private project running beside ikam: it "should just be a project configured into ikam. Like how kubernetes can host other projects on it or pgsql or Claude etc". A single-machine deployment runs about a dozen background jobs, five of them `ikam` from separate copies of the binary, each needing its own OS privacy grant again after every rebuild. What would one ikam service that runs the rest look like, built from what ikam already has?
+- Change: none to the kernel. `docs/plans/2026-12-17-one-node.md`:
+  - `ikam node`: one supervisor per machine, started by the OS once, running everything else as workloads read from its config graph, as a kubelet runs pods from objects in the cluster's store.
+  - `Workload` and `Node` as `config::Kind`s (E711): two runners (`ikam`, the node's current build; `process`, any program, no shell), restart policy with backoff and a ceiling, start order, schedules on the watch jobs net, health from `ikam watch`'s eight check kinds (liveness and alerts), workload state as a net, logs as records.
+  - Crash isolation: a child process per workload by default; `share: host` (off, E947) to serve several `ikam` servers from one `ikam host` child.
+  - One grant across rebuilds: TCC pins an ad hoc signature's grant to its cdhash; a self-signed identity's requirement names the identifier and certificate instead, which a rebuild keeps. Child attribution to the responsible process is a second path, which Apple's developer support says can break. Both to be measured (E941) before anything moves.
+  - Builds as content (E944): fetch, build, sign, check, switch and roll back, replacing an updater script.
+  - A hosted project (E945): its code, config and data in its own store; the node reads its workloads through a share scoped to `config/workload/` and checks code out by commit; a git host at most a mirror. Runtimes, secret values (E946), outside services and the network front door stay outside.
+  - A nine-step migration, one service at a time, each step keeping the old start file to undo it, the database last; five owner choices.
+- Sources read: Apple developer forum thread 805245 (DTS on responsible code and the child-to-parent chain); "the TCC cdhash trap" (ad hoc designated requirements against a named certificate's).
+- Verdict: **measured** as a design; nothing built. E941 to E948 are planned.
+
+### E942 node-core (`ikam node`: workloads from the config graph, one supervisor)
+
+- Branch / parent: claude/project-thread-dbtv69 / E940 b525489
+- Question: can one `ikam` process start, keep up and stop a machine's services and jobs, each kept as an object in the store's own config graph, so that a crash in one never touches another and nothing runs twice after the supervisor itself dies?
+- Change: `src/bin/ikam/node.rs`, about 1,500 lines with its tests:
+  - Two config kinds (`configcmd::KINDS`): `workload` (runner, program, dir, env, env_clear, every, timeout, restart, backoff.min, backoff.max, restarts_per_hour, needs, stop_grace, log_max) and `node` (dir, tick, reload). `configcmd::objects` reads every object of a kind; `searches` now calls it. A workload with no program is off.
+  - `ikam node run [--dir D] [--for SECS]`, `node check` (the start order and each program), `node status` (from `status.tsv`).
+  - Start order from `needs` (a missing need or a cycle refuses the set); a need is up when it is a running service or last exited 0.
+  - Each run in its own process group, output to `logs/<name>.log` (moved to `.1` past `log_max`), pid and start time to `run/<name>.pid`, every start, exit, stop, hold and reload to `events.jsonl`.
+  - Restart: on-failure, always or never; the wait starts at `backoff.min` and doubles to `backoff.max`, and a run that lasted `backoff.max` starts it over; past `restarts_per_hour` the workload is held. Jobs run every `every` seconds from their last start, never twice at once.
+  - Stop: SIGTERM to the group, SIGKILL after `stop_grace`, then SIGKILL to anything the program left in its group; on a signal the node stops workloads in reverse order.
+  - Reload every `node.reload` seconds: a changed workload stops and starts afresh, a removed one stops, a new one starts; a set with errors is refused and the old one keeps running.
+  - On start, pid files left by a node that died: a process with that pid and the same start time is stopped first; a pid now used by something else is left alone. A second node over the same folder refuses to start.
+- Measured (Linux, debug build, 10 ms tick), 14 tests, run three times:
+  - Exit to the next start at no backoff: 14 ms median (40 to 42 starts a second).
+  - A crashing workload at backoff 0.05 to 0.4 s started 3 to 8 times in 1.5 s; its sibling started once and kept its pid.
+  - Restarts held after 3 in an hour at `restarts_per_hour: 3` (4 starts in all).
+  - A program that ignores SIGTERM, with a child in its group: both gone 0.3 s after the stop, under 2 s in all, the pid file removed.
+  - A node that died leaving a service running: the next node stopped the old copy before starting its own (one copy at any time); a pid file whose pid now runs something else was left alone.
+  - A job every 0.2 s that needs a one-shot taking 0.2 s: 4 to 6 runs in 1.25 s, none before the one-shot exited.
+  - A config change mid-run: the changed workload restarted once, the removed one stopped, the new one started.
+  - From the CLI: three workloads put with `ikam config put workload`, one under the `ikam` runner (`config ls` every second), `node check` listed them in need order, `node run --for 3` ran them, `node status` showed each live and after.
+- Adding the two kinds changes the config schema hash (E712), so a store's kept locks are read from the graph until its next config commit: the same values, a slower read once.
+- Verdict: **partial**. The supervisor works and its numbers hold; still to come: workload state as a net and schedules on the watch branch's jobs net (that branch is unmerged), health from watch checks (E943), and the grant (E941), builds (E944), hosted projects (E945) and secrets (E946) the plan lists.
+
+### E941 grant-survives-rebuild (first run: one rebuild, two signing arms)
+
+- Branch / parent: claude/project-thread-dbtv69 / E942 2a3e6ec
+- Question: does a macOS Full Disk Access grant given to one `ikam` binary survive a rebuild, so that one node keeps one grant?
+- Setup, on the owner's machine (macOS 26.2, Apple silicon), in a throwaway folder of its own:
+  - Two builds of the same commit that differ in bytes (v1, v2).
+  - Two arms, each a copy of the binary at a fixed path with its own store and one `process` workload (`/bin/sh -c`) that lists two protected folders under the user's Library and writes both exit codes to a result file named by a `PHASE` value from the workload's env.
+  - Arm a: an ad hoc signature (`codesign -s -` with an identifier); its designated requirement is the cdhash.
+  - Arm b: an ad hoc signature with an explicit designated requirement naming only its identifier (`-r='designated => identifier "…"'`).
+  - Each arm started by launchd as a per-user agent (`node run --for 5`), so the node is the responsible process for its child.
+- Phases: 0, v1 with no grant; 1, v1 after the owner added both arm paths to Full Disk Access; 2, v1 deleted, v2 copied to the same path and signed exactly as before.
+- Measured (exit codes of the two listings; 0 is allowed, 1 is denied):
+
+  | phase | arm a (cdhash requirement) | arm b (identifier requirement) |
+  |---|---|---|
+  | 0, v1, no grant | 1 1 | 1 1 |
+  | 1, v1, granted | 0 0 | 0 0 |
+  | 2, v2, after the rebuild | **1 1** | **0 0** |
+
+  - Arm a's requirement changed with the build (one cdhash before, another after); arm b's stayed the same text.
+  - Each run logged one start and a clean exit; no other errors.
+- Verdict: **partial**. An ad hoc signature with an identifier-only designated requirement kept the grant across a rebuild, and the plain ad hoc one lost it, so the node can keep one grant without a certificate in the keychain. A `/bin/sh` child of the node was covered by the node's grant. Not yet covered: three rebuilds in a row, an `ikam` child and a Python child, a move to another path, a reboot and an OS update. The self-signed identity stays the fallback.
+
+### E949 config-apply (a deployment's config applied from outside the repository)
+
+- Branch / parent: claude/project-thread-dbtv69 / E941 e7272c0
+- Question: can a deployment's workloads live outside this repository and be given to a node before it starts or while it runs, as `kubectl apply` does for a cluster? The owner, Dec 18: "the configs do not need to be in ikam repo. They should be configurable before runtime or at runtime, like k8s".
+- Change: `ikam config apply DIR [--prune] [--branch B]` in `configcmd.rs`. The folder is laid out as the graph is (`<kind>/<name>.yaml` or `.yml`); every object goes into one config commit; `--prune` removes objects of the kinds the folder holds that left it; hidden entries are skipped and anything else out of layout is refused before anything is written.
+- Measured (Linux, debug build), two tests:
+  - A folder of two workloads and a backup object applied: both workloads read back, the backup's `keep` read back; a second apply left the branch head the same; with a workload's file removed, a plain apply kept it and `--prune` removed it; a kind with no folder was left by `--prune`; a stray file and an unknown kind folder were refused.
+  - A node started on a store with one workload applied before runtime; 0.4 s in, the folder gained a workload that needs the first and changed the first, and was applied with `--prune`: at the next reload (0.1 s) the changed workload stopped and started once more and the new one started once after it; nothing else restarted.
+  - The whole `ikam` binary's tests: 258 pass, 7 ignored.
+- Verdict: **measured**. The repository needs no deployment's config; a node's workloads come from a folder applied before or during its run.
+- Follow-up (first use on a Mac): `--prune` on a folder whose last workload file was removed was refused as an empty folder, so the last workload of a kind could not be removed by apply. Now only a folder with no kind folders is refused; an emptied kind folder with `--prune` removes every object of that kind. The apply test covers it; 258 pass, 7 ignored.
+
+### E946 node-secrets, first part (a workload's secret values from an owner-only file)
+
+- Branch / parent: claude/project-thread-dbtv69 / E949
+- Question: can a workload get a value such as a password line without that value entering the config graph, its commits or the node's logs? The first service to move onto the node passes its password line in its environment, and `workload.env` would put it in the graph.
+- Change: key `workload.env_file` in `node.rs`: a file of `NAME=VALUE` lines (blank and `#` lines skipped) read at each start and set after `workload.env`. Only the path is in the graph. A file that anyone but its owner may read is refused at start with a `fail` event that names the mode and never the value.
+- Measured (Linux, debug build): a workload that echoes the value read it from a mode 600 file; with the file at mode 644 it did not start, its `fail` event said to `chmod 600` it, and no event held the value. The whole `ikam` binary's tests: 259 pass, 7 ignored.
+- Not built: values by name from the keychain, and a check that the file belongs to the node's user.
+- Verdict: **partial**. A file is enough to move a password-protected service onto the node; the keychain part of E946 is still open.
+
+### E943 node-health, first part (hang handling inside the node)
+
+- Branch / parent: claude/project-thread-dbtv69 / E942, E946
+- Question: can the node handle a hang from inside ikam, so that moving the watchers onto it does not leave a hung node or a hung workload unnoticed? A service manager restarts a process that exits, not one that stops answering.
+- Change, all as config:
+  - Liveness probes, keys `workload.health.*`: an `http://` address (healthy below `http_below`, default 500) or a command (healthy on exit 0), `every`, `timeout`, `failures` in a row, and `grace` after a start. A probe runs on its own thread, so a slow one never holds the node. Enough failures stop the workload as a failed exit, so `workload.restart` and `restarts_per_hour` apply as for a crash.
+  - Heartbeat: the node writes `<unix seconds> <timeout seconds>` to `<dir>/alive` every `node.beat` seconds (default 1; 0 for none), with `node.beat_timeout` (default 60) beside it, so a check outside the node needs nothing but a shell. `node status` shows its age.
+  - Watchdog, `node.watchdog` (default off): the node starts `ikam node watchdog` as its own process group. It kills the node with SIGKILL when the heartbeat is older than its timeout, so the service manager starts it again, and the new node stops what the old one left running from their pid files. It exits when the node is gone.
+- Measured (Linux, release build):
+  - A probe that exits 1 restarted its service after 2 failures, with `probe-failed` and `stop: unhealthy` events. One that exits 0 left it at 1 start. One slower than its 0.05 s timeout was killed and counted as failed.
+  - A real node with `node.beat: 0.2`, `node.beat_timeout: 2` and the watchdog on, stopped with SIGSTOP to act hung: the watchdog killed it about 4 s later, with the event `heartbeat 3 s old, over 2 s; killed node`. Its workload stayed running for the next node to reap.
+  - The whole `ikam` binary's tests: all pass.
+- Second part, a node on another machine watches this one:
+  - `ikam node beat-serve --dir D --listen IP:PORT`, run as a workload, answers `GET /alive` with 200 while the heartbeat is fresh and 503 when it is old or missing, and tells nothing else. It binds only the address given and refuses an unspecified one (0.0.0.0, ::), since every other ikam server binds 127.0.0.1.
+  - The other node runs `ikam watch` with one `http` check on that address, so a machine that is off, asleep or hung, or a node that stopped beating, alerts from the other machine.
+  - Fix in `ikam watch`: a check already firing when the watcher starts again counts as just sent, so `repeat` waits its whole time after a restart instead of sending at once.
+- Measured (Linux, release build): a node with `node.beat: 0.5`, `node.beat_timeout: 3`, the watchdog off and `beat-serve` as its workload answered 200. Stopped with SIGSTOP, it answered 503 (`heartbeat 9 s ago, timeout 3 s`), and a watcher with `fail_after: 3` fired; after SIGCONT it answered 200 and the watcher recovered. The workload stopped with the node. All 274 tests of the binary pass.
+- Not built: health from the watch check kinds, and alerts sent by the node itself (the watchers still send them, as workloads).
+- Verdict: **partial**. A hung workload or a hung node is handled inside ikam, and a second node can watch the first. Two laptops can both sleep, so neither covers the other then.
+
