@@ -1654,6 +1654,9 @@ impl<S: Store> Watcher<S> {
                 place,
                 strikes: num("strikes")? as u32,
                 since: num("since")?,
+                // A check already firing counts as just sent, so `repeat`
+                // waits its whole time after a restart.
+                last_sent: now,
                 ..Alert::default()
             };
             alerts.insert(c.name.clone(), a);

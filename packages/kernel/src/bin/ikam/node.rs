@@ -34,7 +34,11 @@
 //! answering; the node writes a heartbeat (`node.beat`) with its timeout
 //! (`node.beat_timeout`) to `<dir>/alive`, and with `node.watchdog` a
 //! watchdog process beside it kills a node whose heartbeat is too old, so
-//! the service manager starts it again.
+//! the service manager starts it again. `ikam node beat-serve --dir D
+//! --listen IP:PORT` (E943) answers `GET /alive` on one given address with
+//! 200 while that heartbeat is fresh and 503 when it is old or missing, so a
+//! node on another machine can watch this one with an `http` check; it
+//! tells nothing else.
 //!
 //! Not yet (E943-E948): health from the watch checks, state as a net, builds
 //! as content, a shared grant, secrets by name.
@@ -1240,7 +1244,8 @@ fn reconcile(node: &mut Node, mut old: Vec<Slot>, new: Vec<Workload>, now: Insta
 const USAGE: &str = "usage: ikam [--store DIR] node run [--dir D] [--for SECS]
        ikam [--store DIR] node check
        ikam [--store DIR] node status [--dir D]
-       ikam node watchdog --dir D --pid PID [--every SECS]";
+       ikam node watchdog --dir D --pid PID [--every SECS]
+       ikam node beat-serve --dir D --listen IP:PORT";
 
 /// `node.dir`, `node.tick` and `node.reload` from `node/default`.
 struct Settings {
@@ -1358,6 +1363,74 @@ pub fn watchdog(dir: &Path, pid: u32, every: Duration) -> String {
     }
 }
 
+/// What `GET /alive` answers for the heartbeat text `beat` (None: no
+/// file) at unix second `now`: the status and a one-line body.
+fn beat_answer(beat: Option<&str>, now: u64) -> (u16, String) {
+    match beat.and_then(read_beat) {
+        None => (503, "no heartbeat\n".into()),
+        Some((t, limit)) => {
+            let age = now.saturating_sub(t);
+            if age > limit {
+                (
+                    503,
+                    format!("stale: heartbeat {age} s ago, timeout {limit} s\n"),
+                )
+            } else {
+                (
+                    200,
+                    format!("ok: heartbeat {age} s ago, timeout {limit} s\n"),
+                )
+            }
+        }
+    }
+}
+
+/// `ikam node beat-serve`: answers on `listen`, one request at a time,
+/// until stopped. Only a given address: an unspecified one (0.0.0.0, ::)
+/// is refused, so the answer reaches no network that was not named.
+pub fn beat_serve(dir: &Path, listen: &str) -> Result<(), String> {
+    let addr: std::net::SocketAddr = listen
+        .parse()
+        .map_err(|_| format!("--listen {listen}: not IP:PORT"))?;
+    if addr.ip().is_unspecified() {
+        return Err(format!(
+            "--listen {listen}: give the one address to answer on, not every address"
+        ));
+    }
+    let listener = std::net::TcpListener::bind(addr).map_err(|e| format!("{listen}: {e}"))?;
+    say!(
+        "answering GET /alive on http://{listen}/ for {}",
+        dir.display()
+    );
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let mut line = String::new();
+        let _ = BufReader::new(&stream).read_line(&mut line);
+        let mut parts = line.split_whitespace();
+        let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let (code, body) = if (method == "GET" || method == "HEAD") && path == "/alive" {
+            let beat = std::fs::read_to_string(dir.join("alive")).ok();
+            beat_answer(beat.as_deref(), (now_ms() / 1000) as u64)
+        } else {
+            (404, "only GET /alive\n".into())
+        };
+        let reason = match code {
+            200 => "OK",
+            404 => "Not Found",
+            _ => "Service Unavailable",
+        };
+        let body = if method == "HEAD" { "" } else { body.as_str() };
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
+    Ok(())
+}
+
 /// Starts one liveness probe on its own thread; its answer comes on the
 /// returned channel (true for healthy), within `h.timeout` seconds.
 fn probe(h: &Health) -> std::sync::mpsc::Receiver<bool> {
@@ -1437,6 +1510,7 @@ pub fn node_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
     let dir_flag = take_flag(&mut args, "--dir");
     let pid_flag = take_flag(&mut args, "--pid");
     let every_flag = take_flag(&mut args, "--every");
+    let listen_flag = take_flag(&mut args, "--listen");
     let run_for = take_flag(&mut args, "--for")
         .map(|s| {
             s.parse::<f64>()
@@ -1509,6 +1583,11 @@ pub fn node_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
                 .unwrap_or(1.0);
             say!("{}", watchdog(&dir, pid, Duration::from_secs_f64(every)));
             Ok(())
+        }
+        "beat-serve" => {
+            let dir = PathBuf::from(dir_flag.ok_or("beat-serve: --dir D is needed")?);
+            let listen = listen_flag.ok_or("beat-serve: --listen IP:PORT is needed")?;
+            beat_serve(&dir, &listen)
         }
         "run" => {
             let st = settings(store_dir)?;
@@ -1657,6 +1736,45 @@ mod tests {
             e.contains("neither workload.health.http nor workload.health.command"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn beat_serve_answers_200_while_fresh_and_503_when_stale_or_missing() {
+        assert_eq!(beat_answer(None, 100).0, 503);
+        assert_eq!(beat_answer(Some("junk"), 100).0, 503);
+        assert_eq!(beat_answer(Some("90 60"), 100).0, 200);
+        assert_eq!(beat_answer(Some("30 60"), 100).0, 503);
+        assert!(beat_serve(Path::new("."), "0.0.0.0:1").is_err());
+        assert!(beat_serve(Path::new("."), "[::]:1").is_err());
+        assert!(beat_serve(Path::new("."), "nowhere").is_err());
+        // Over a socket: fresh, then stale, then another path.
+        let d = dir("beat-serve");
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let listen = format!("127.0.0.1:{port}");
+        let (dd, l) = (d.clone(), listen.clone());
+        std::thread::spawn(move || beat_serve(&dd, &l));
+        let url = format!("http://{listen}/alive");
+        let get = |u: &str| {
+            for _ in 0..100 {
+                if let Ok((code, body)) =
+                    crate::watch::http_request("GET", u, None, &[], b"", Duration::from_secs(2))
+                {
+                    return (code, body);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("no answer from {u}");
+        };
+        let now = (now_ms() / 1000) as u64;
+        std::fs::write(d.join("alive"), format!("{now} 60")).unwrap();
+        assert_eq!(get(&url).0, 200);
+        std::fs::write(d.join("alive"), format!("{} 60", now - 120)).unwrap();
+        assert_eq!(get(&url).0, 503);
+        assert_eq!(get(&format!("http://{listen}/")).0, 404);
     }
 
     #[test]

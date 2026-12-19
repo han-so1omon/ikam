@@ -14601,6 +14601,11 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
   - A probe that exits 1 restarted its service after 2 failures, with `probe-failed` and `stop: unhealthy` events. One that exits 0 left it at 1 start. One slower than its 0.05 s timeout was killed and counted as failed.
   - A real node with `node.beat: 0.2`, `node.beat_timeout: 2` and the watchdog on, stopped with SIGSTOP to act hung: the watchdog killed it about 4 s later, with the event `heartbeat 3 s old, over 2 s; killed node`. Its workload stayed running for the next node to reap.
   - The whole `ikam` binary's tests: all pass.
+- Second part, a node on another machine watches this one:
+  - `ikam node beat-serve --dir D --listen IP:PORT`, run as a workload, answers `GET /alive` with 200 while the heartbeat is fresh and 503 when it is old or missing, and tells nothing else. It binds only the address given and refuses an unspecified one (0.0.0.0, ::), since every other ikam server binds 127.0.0.1.
+  - The other node runs `ikam watch` with one `http` check on that address, so a machine that is off, asleep or hung, or a node that stopped beating, alerts from the other machine.
+  - Fix in `ikam watch`: a check already firing when the watcher starts again counts as just sent, so `repeat` waits its whole time after a restart instead of sending at once.
+- Measured (Linux, release build): a node with `node.beat: 0.5`, `node.beat_timeout: 3`, the watchdog off and `beat-serve` as its workload answered 200. Stopped with SIGSTOP, it answered 503 (`heartbeat 9 s ago, timeout 3 s`), and a watcher with `fail_after: 3` fired; after SIGCONT it answered 200 and the watcher recovered. The workload stopped with the node. All 274 tests of the binary pass.
 - Not built: health from the watch check kinds, and alerts sent by the node itself (the watchers still send them, as workloads).
-- Verdict: **partial**. A hung workload or a hung node is handled inside ikam. A machine that is off or asleep still needs one check from outside it.
+- Verdict: **partial**. A hung workload or a hung node is handled inside ikam, and a second node can watch the first. Two laptops can both sleep, so neither covers the other then.
 
