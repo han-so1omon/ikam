@@ -14609,3 +14609,31 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
 - Not built: health from the watch check kinds, and alerts sent by the node itself (the watchers still send them, as workloads).
 - Verdict: **partial**. A hung workload or a hung node is handled inside ikam, and a second node can watch the first. Two laptops can both sleep, so neither covers the other then.
 
+### E960 alert-reach (where can a cloud session read a node's alerts?)
+
+- Branch / parent: claude/project-thread-lyp94z / E943 (one-node branch)
+- Question: the owner asked for "a better way for notifications so that you can read them directly", "Like ikam itself or chaotica could support subscriptions". The nodes push alerts to a phone through ntfy.sh and live on a private network. Which place could a cloud session read them from, who else could, and what would the owner set up?
+- Change: none. `docs/plans/2026-12-19-subscriptions.md`, E960.
+- Measured from a cloud session: ntfy.sh, its JSON poll API included, is refused by the session's network (HTTP 403 at its proxy); the mail connector searched the owner's mailbox; the GitHub API answered; the private network is out of reach, as before. From ntfy's own documentation: anonymous e-mail forwarding is off on ntfy.sh (a verified address on an account is needed), the default visitor limit is 16 mails at once then 1 an hour, 24 a day, and the default cache is 12 h.
+- Verdict: **measured**. Mail is the one sink every session here reads with access control it already has; the node should keep alerts as data and let readers subscribe, with mail as one sink (E961).
+
+### E961 watch-subscriptions (alerts as a feed that readers subscribe to)
+
+- Branch / parent: claude/project-thread-lyp94z / E943 (one-node branch)
+- Question: can a watcher keep its notices as data, so that a reader subscribed through any sink gets every notice once it can, across a sink outage and a restart, in fewer messages than one per notice, and can tell when it missed one?
+- Hypothesis: a numbered feed on the watcher's record, a cursor per subscription that moves only once its sink took a digest, and digests that name the feed numbers they cover give at-least-once delivery with gaps visible; a channel queue in memory (today) loses a notice when the watcher restarts while its sink is down.
+- Change: `src/bin/ikam/watchsub.rs` and hooks in `watch.rs`. Group `watch.subscribe.NAME` (`via`, `checks`, `states`, `every`, `idle_every`, `max`, `title.digest`, `text.digest`); feed items `w/feed/<n>` and `w/feed-head`, cursors `w/sub/<name>`, written in the tick's commit and only when a subscription is set; a digest is lines from the channel's templates, the open checks, and a JSON document (`watch-digest/1`) with `from`, `to`, `notices` and `open`; a channel a subscription names gets only digests unless a check names it. `experiments/watch/send-mail.sh` (a mail sink over curl, its server and sign-in from the environment), `digest_read.py` (reads digests out of mails), `e961_e2e.py`.
+- Result (cloud, release build):
+  - Tests: a watcher that fires while both its sinks are down and is stopped before they come back: the phone channel never sends the firing, the subscription sends it after the restart, then the recovery, items 1 and 2 once each. Ten flaps in an hour with `every: 3600`: the first notice in one digest at once, the other 19 in the next; the phone got 20 notices. `idle_every` sends a digest saying nothing is new. Without a subscription nothing new is recorded and channels behave as before. All 278 tests of the binary pass (8 ignored, as before).
+  - End to end, `e961_e2e.py`: two watcher processes on one check, one as nodes run today, one with a subscription (`every: 15`, `idle_every: 40`) mailing through `send-mail.sh` to a local SMTP stand-in. Seven outages of the check in 110 s; the mail server refused for 35 s, and both watchers were killed and started again during it. 8 mails (24 and 25 refused tries in two runs), carrying all 14 notices (7 firing, 7 recovered), no gap, nothing open at the end; the phone channel sent 15 pushes. Store after 200 s: 428 KB without the subscription, 571 KB with it, about 6 KB per feed item or cursor write; at about ten notices a day that is well under the record's own growth (E782), and `watch.squash_every` drops it as before.
+- Not measured: mail through a real provider into a real mailbox (no sender sign-in here); the nodes; a feed of months (it is squashed with the record).
+- Verdict: **kept**, off unless a spec names a subscription.
+- Run: `cargo test --release --bin ikam watchsub`; `python3 packages/kernel/experiments/watch/e961_e2e.py packages/kernel/target/release/ikam`.
+
+### E962 watch-messages-feed (planned)
+
+- Branch / parent: none yet / E961, E790
+- Question: can every watcher's and the node's notices be messages in a project's message store, with a subscription as a principal that follows a kind or a conversation and its cursor the inbox net's state, read on `ikam host` as `GET /api/msg/feed?since=N`?
+- Needs: E792, E793, E798.
+- Verdict: **planned**.
+
