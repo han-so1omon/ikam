@@ -1,6 +1,6 @@
 # Subscriptions on `ikam watch`, so a reader such as Claude can read the alerts (E960 to E962)
 
-Status: E960 measured, E961 built off by default (branch claude/project-thread-lyp94z, over the one-node branch), E962 planned.
+Status: E960 and E963 measured, E961 and E964 built off by default (branch claude/project-thread-lyp94z, over the one-node branch), E962 planned. The owner picked E964 behind Tailscale Funnel (Dec 19); mail (E961) stays an optional sink.
 
 ## Why
 
@@ -56,3 +56,31 @@ E961 keeps the feed inside one watcher. The next step is E790's message model: n
 2. Put `SMTP_URL`, `SMTP_USER`, `SMTP_PASS`, `MAIL_FROM` and `MAIL_TO` in each node's owner-only secrets file (`workload.env_file`, E946), for the workloads that run watchers.
 3. Install this build on both nodes, add the `mail` channel and the `subscribe` group to each watcher's spec, and apply.
 4. Optionally, a mail filter that labels `[ikam]` mail and skips the inbox.
+
+## E963 and E964: reading the feed from ikam itself
+
+E963 compared reads without mail (a local endpoint, the same through Tailscale Funnel, a mirror into a store with a connector, mail). The owner picked Funnel. E964 is the endpoint, inside the watcher, over the same feed:
+
+```yaml
+spec:
+  watch:
+    feed:
+      listen: "127.0.0.1:8790"     # one address; Funnel proxies to 127.0.0.1
+      token_env: IKAM_FEED_TOKEN   # 32 characters or more, from the workload's env_file
+      rate: 30                     # answers a minute, all callers
+```
+
+- `GET /feed?since=N` with `Authorization: Bearer <token>` answers `{"ikam":"watch-feed/1", "watch", "at", "head", "from", "to", "more", "notices": [...], "open": [...]}`: the notices after feed number N (at most `max`, from the newest `keep` in memory) and the checks open now. The reader keeps its cursor (`to`) and asks again with it; a `from` above its cursor plus one is a gap.
+- Every request without the token is 401, whatever its path; anything but GET or HEAD on `/feed` is 405 or 404; over `rate` a minute, or over 5 refused sign-ins a minute, 429. At most eight connections at once, each with 5 s to send its request. The watcher refuses to start with `listen` set and no token, a token under 32 characters, or an unspecified address.
+- Funnel ends TLS and publishes the port; the endpoint itself speaks plain HTTP on 127.0.0.1 only.
+
+### Turning it on (the owner's steps, nothing done yet)
+
+1. Make a token for each machine, for example `openssl rand -hex 32`, and put `IKAM_FEED_TOKEN=<it>` in the owner-only secrets file of each watcher workload (E946).
+2. Add a `feed` group to each watcher's spec, one port per watcher (for example 8790 and 8791 on one machine), install this build on the node, and apply the config.
+3. Publish each port: `tailscale funnel --bg --https=8443 127.0.0.1:8790` (Funnel allows 443, 8443 and 10000). The first run says whether the tailnet's policy must allow Funnel first.
+4. For the cloud sessions: allow the machine's Funnel host name in the network settings of the cloud environment the sessions run in, since that network refuses hosts it does not list, and add the token there as an environment variable.
+5. The way back: `tailscale funnel --bg --https=8443 127.0.0.1:8790 off`, and remove the `feed` group.
+
+A machine that is off or asleep answers nothing through Funnel; a reader then sees no answer, and the other machine's watcher (peer-watch) says whether the node is down.
+

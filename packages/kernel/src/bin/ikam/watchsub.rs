@@ -190,7 +190,7 @@ pub struct Item {
 }
 
 impl Item {
-    fn json(&self, detail: bool) -> String {
+    pub fn json(&self, detail: bool) -> String {
         let n = &self.notice;
         format!(
             "{{\"seq\":{},\"at\":{},\"check\":{},\"state\":{},\"since\":{},\"detail\":{}}}",
@@ -206,6 +206,23 @@ impl Item {
 
 /// A sink for one digest: the channel, its title, body and JSON.
 pub type Send = dyn Fn(&NotifySpec, &str, &str, &str) -> Result<(), String>;
+
+/// An item for tests elsewhere.
+#[cfg(test)]
+pub fn test_item(seq: u64) -> Item {
+    Item {
+        seq,
+        notice: Notice {
+            check: "c".into(),
+            state: "firing",
+            detail: "d".into(),
+            since: seq,
+            at: seq,
+            channels: Vec::new(),
+        },
+        written: true,
+    }
+}
 
 /// The feed and the subscriptions' cursors, in memory first.
 #[derive(Default)]
@@ -250,6 +267,28 @@ fn parse_item(seq: u64, text: &str) -> Option<Item> {
     })
 }
 
+/// Whether the spec keeps a feed: a subscription or a read endpoint.
+pub fn on(spec: &WatchSpec) -> bool {
+    !spec.subscribe.is_empty() || spec.feed.is_some()
+}
+
+/// The newest `n` items on the record.
+pub fn recent<S: Store>(rec: &Record<S>, n: usize) -> Result<Vec<Item>, Error> {
+    let head: u64 = rec
+        .get("w/feed-head")?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut out = Vec::new();
+    for seq in (head.saturating_sub(n as u64) + 1)..=head {
+        if let Some(text) = rec.get(&feed_key(seq))?
+            && let Some(item) = parse_item(seq, &text)
+        {
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
 fn feed_key(seq: u64) -> String {
     format!("w/feed/{seq:012}")
 }
@@ -259,7 +298,7 @@ impl Subs {
     /// has had. With no subscription it reads nothing.
     pub fn load<S: Store>(spec: &WatchSpec, rec: &Record<S>) -> Result<Subs, Error> {
         let mut s = Subs::default();
-        if spec.subscribe.is_empty() {
+        if !on(spec) {
             return Ok(s);
         }
         let head: u64 = rec
@@ -294,7 +333,7 @@ impl Subs {
 
     /// Number a notice and keep it in memory; [`Subs::write`] records it.
     pub fn add(&mut self, spec: &WatchSpec, n: &Notice) {
-        if spec.subscribe.is_empty() {
+        if !on(spec) {
             return;
         }
         self.next_seq = self.next_seq.max(1);
@@ -390,7 +429,7 @@ impl Subs {
         }
         // Items every subscription has had are dropped from memory (they
         // stay on the record).
-        let low = self.cursor.values().min().copied().unwrap_or(0);
+        let low = self.cursor.values().min().copied().unwrap_or(u64::MAX);
         self.feed.retain(|i| i.seq > low || !i.written);
         sent
     }

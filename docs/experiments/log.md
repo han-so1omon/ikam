@@ -14656,3 +14656,16 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
 - Verdict: **measured** as a comparison. Pick 3a for Claude (a private GitHub mirror of the feed, like the owner's rule that GitHub is "at most a mirror"), with 1 (E962) for readers on his machines; mail stays as an option.
 - Not measured: a Funnel host from a cloud session (not set up, and the session is not to probe hosts); GitHub issue write rates from the nodes.
 
+### E964 watch-feed-endpoint (a signed-in read endpoint on the feed, for Tailscale Funnel)
+
+- Branch / parent: claude/project-thread-lyp94z / E961, E963
+- Question: the owner picked Tailscale Funnel ("I guess tailscale funnel") from E963. Can a watcher answer its feed to a reader on the internet, with the reader keeping its own cursor, while refusing everyone else, any write and any flood, and keep answering after a restart?
+- Hypothesis: the E961 feed with a small read endpoint in the watcher (bearer token from the environment, GET only, token buckets for answers and refused sign-ins, one address) gives a reader every notice once and in order across a restart, and strangers nothing.
+- Change: `src/bin/ikam/watchfeed.rs` and hooks in `watch.rs`: keys `watch.feed.listen`, `token_env`, `rate`, `max`, `keep`, `detail`; the feed is kept when a subscription or the endpoint is set; a view of the newest `keep` notices and the open checks, loaded from the record at start and updated after each tick's commit; `GET /feed?since=N[&limit=M]` answering `watch-feed/1`. `experiments/watch/e964_e2e.py`.
+- Result (cloud, release build):
+  - Tests: a reader reads item 1 (firing, one open check), then from its cursor item 2 (recovered, none open); no token, a wrong token, a POST and another path get 401, 401, 405 and 404, and a wrong token's answer names no check; after a restart the view holds both items from the record. With `rate: 3`, the fourth answer is 429; the sixth refused sign-in in a minute is 429. A view keeping 3 of 5 items answers a cursor at 0 from 3, so the reader sees the gap. Spec errors: no token variable, every address, not IP:PORT; start errors: token unset, under 32 characters. All tests of the binary pass.
+  - End to end, `e964_e2e.py`: one watcher process with the endpoint, six outages of its check in 80 s, a reader polling each second with its cursor, the watcher killed and started again 3 s later at 30 s: 12 notices read (6 firing, 6 recovered), each once and in order, no gap; 1 poll unanswered during the restart; a change read about 1 s after it happened (the poll interval); answers in 0.8 ms (median); no token 401, wrong token 401, POST 405; 150 requests at once: 119 answered, 31 held off with 429.
+- Not measured: through Funnel itself, and from a cloud session (its network refuses hosts it does not list until the owner allows one); on the nodes.
+- Verdict: **kept**, off unless `watch.feed.listen` is set. Mail (E961) stays an optional sink.
+- Run: `cargo test --release --bin ikam watchfeed`; `python3 packages/kernel/experiments/watch/e964_e2e.py packages/kernel/target/release/ikam`.
+

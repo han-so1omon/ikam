@@ -47,6 +47,7 @@ mod tokens;
 mod ui;
 mod viewspec;
 mod watch;
+mod watchfeed;
 mod watchsub;
 
 use std::io::{Read, Write};
