@@ -14609,3 +14609,63 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
 - Not built: health from the watch check kinds, and alerts sent by the node itself (the watchers still send them, as workloads).
 - Verdict: **partial**. A hung workload or a hung node is handled inside ikam, and a second node can watch the first. Two laptops can both sleep, so neither covers the other then.
 
+### E960 alert-reach (where can a cloud session read a node's alerts?)
+
+- Branch / parent: claude/project-thread-lyp94z / E943 (one-node branch)
+- Question: the owner asked for "a better way for notifications so that you can read them directly", "Like ikam itself or chaotica could support subscriptions". The nodes push alerts to a phone through ntfy.sh and live on a private network. Which place could a cloud session read them from, who else could, and what would the owner set up?
+- Change: none. `docs/plans/2026-12-19-subscriptions.md`, E960.
+- Measured from a cloud session: ntfy.sh, its JSON poll API included, is refused by the session's network (HTTP 403 at its proxy); the mail connector searched the owner's mailbox; the GitHub API answered; the private network is out of reach, as before. From ntfy's own documentation: anonymous e-mail forwarding is off on ntfy.sh (a verified address on an account is needed), the default visitor limit is 16 mails at once then 1 an hour, 24 a day, and the default cache is 12 h.
+- Verdict: **measured**. Mail is the one sink every session here reads with access control it already has; the node should keep alerts as data and let readers subscribe, with mail as one sink (E961).
+
+### E961 watch-subscriptions (alerts as a feed that readers subscribe to)
+
+- Branch / parent: claude/project-thread-lyp94z / E943 (one-node branch)
+- Question: can a watcher keep its notices as data, so that a reader subscribed through any sink gets every notice once it can, across a sink outage and a restart, in fewer messages than one per notice, and can tell when it missed one?
+- Hypothesis: a numbered feed on the watcher's record, a cursor per subscription that moves only once its sink took a digest, and digests that name the feed numbers they cover give at-least-once delivery with gaps visible; a channel queue in memory (today) loses a notice when the watcher restarts while its sink is down.
+- Change: `src/bin/ikam/watchsub.rs` and hooks in `watch.rs`. Group `watch.subscribe.NAME` (`via`, `checks`, `states`, `every`, `idle_every`, `max`, `title.digest`, `text.digest`); feed items `w/feed/<n>` and `w/feed-head`, cursors `w/sub/<name>`, written in the tick's commit and only when a subscription is set; a digest is lines from the channel's templates, the open checks, and a JSON document (`watch-digest/1`) with `from`, `to`, `notices` and `open`; a channel a subscription names gets only digests unless a check names it. `experiments/watch/send-mail.sh` (a mail sink over curl, its server and sign-in from the environment), `digest_read.py` (reads digests out of mails), `e961_e2e.py`.
+- Result (cloud, release build):
+  - Tests: a watcher that fires while both its sinks are down and is stopped before they come back: the phone channel never sends the firing, the subscription sends it after the restart, then the recovery, items 1 and 2 once each. Ten flaps in an hour with `every: 3600`: the first notice in one digest at once, the other 19 in the next; the phone got 20 notices. `idle_every` sends a digest saying nothing is new. Without a subscription nothing new is recorded and channels behave as before. All 278 tests of the binary pass (8 ignored, as before).
+  - End to end, `e961_e2e.py`: two watcher processes on one check, one as nodes run today, one with a subscription (`every: 15`, `idle_every: 40`) mailing through `send-mail.sh` to a local SMTP stand-in. Seven outages of the check in 110 s; the mail server refused for 35 s, and both watchers were killed and started again during it. 8 mails (24 and 25 refused tries in two runs), carrying all 14 notices (7 firing, 7 recovered), no gap, nothing open at the end; the phone channel sent 15 pushes. Store after 200 s: 428 KB without the subscription, 571 KB with it, about 6 KB per feed item or cursor write; at about ten notices a day that is well under the record's own growth (E782), and `watch.squash_every` drops it as before.
+- Not measured: mail through a real provider into a real mailbox (no sender sign-in here); the nodes; a feed of months (it is squashed with the record).
+- Verdict: **kept**, off unless a spec names a subscription.
+- Run: `cargo test --release --bin ikam watchsub`; `python3 packages/kernel/experiments/watch/e961_e2e.py packages/kernel/target/release/ikam`.
+
+### E962 watch-messages-feed (planned)
+
+- Branch / parent: none yet / E961, E790
+- Question: can every watcher's and the node's notices be messages in a project's message store, with a subscription as a principal that follows a kind or a conversation and its cursor the inbox net's state, read on `ikam host` as `GET /api/msg/feed?since=N`?
+- Needs: E792, E793, E798.
+- Verdict: **planned**.
+
+### E963 direct-reads (can Claude read the alerts from ikam itself, without mail?)
+
+- Branch / parent: claude/project-thread-lyp94z / E960, E961
+- Question: the owner asked "Is there not a better way?" than mail, after asking that "ikam itself or chaotica could support subscriptions". Which ways keep the alerts as ikam data behind a real subscribe and read API, and let a Claude session read them without a mailbox in between?
+- Change: none. Four ways compared; reach measured from a cloud session where it could be without touching the owner's accounts or machines.
+
+  | way | what a cloud session reaches today | what keeps working when the Mac is off | the owner's setup | security |
+  |---|---|---|---|---|
+  | 1. a subscribe endpoint on the node (`GET /api/msg/feed?since=N`, E962), read on the same machine | nothing: the private network is out of reach; only a Claude session running on the Mac reads it, and the chat cannot message that session without his tap | nothing | none beyond the build | best: localhost or the private network only |
+  | 2. the same endpoint published to the internet through Tailscale Funnel | not today: the session's network refuses hosts it does not list (it refused ntfy.sh, E960); its host would have to be allowed in the environment's network settings, and the read token kept in the environment's variables, since a session keeps no secrets | nothing: the reader goes dark exactly when the Mac does | turn on Funnel, allow the host, set a token in the cloud environment | the node faces the internet; one bearer token guards it |
+  | 3a. the node's subscription copies each digest into issues of a private GitHub repository: one issue per check, open while it fires, each notice a comment | yes: the GitHub connector and the API both answered from this session | yes: the laptop's peer-watch writes there too | a new private repository; a fine-grained token limited to that one repository's issues, in each node's owner-only secrets file | the token can touch one repository only; data stays private on GitHub, as a mirror |
+  | 3b. the same into a Cloudflare D1 table, read with SQL from a cursor | yes: the connector answered (the account has no databases yet); its own instructions say it is deprecated | yes | a database and an API token; D1 tokens are account-wide for D1 | wider token than 3a; a deprecated connector |
+  | 3c. the same into Supabase | yes, by connector | yes | a project and a key | a Postgres store, which the owner's Nov 11 rule keeps out of the live version |
+  | 4. mail (E961 as built) | yes: the mail connector, in every session including check-ins | yes | an app password or an ntfy.sh account | his mailbox's own access; adds mails to his inbox |
+
+- Result: each of 3a to 4 is a sink on E961's subscription (a `command` channel), so the alerts stay ikam data with a cursor and none needs more kernel code; 1 needs E962. 2 is the only way where Claude reads ikam itself, and it fails when the Mac does and opens the node to the internet. 3a gives the reader state as well as history: open issues are what is broken now, and comments since a time are what changed, with the item numbers from E961.
+- Verdict: **measured** as a comparison. Pick 3a for Claude (a private GitHub mirror of the feed, like the owner's rule that GitHub is "at most a mirror"), with 1 (E962) for readers on his machines; mail stays as an option.
+- Not measured: a Funnel host from a cloud session (not set up, and the session is not to probe hosts); GitHub issue write rates from the nodes.
+
+### E964 watch-feed-endpoint (a signed-in read endpoint on the feed, for Tailscale Funnel)
+
+- Branch / parent: claude/project-thread-lyp94z / E961, E963
+- Question: the owner picked Tailscale Funnel ("I guess tailscale funnel") from E963. Can a watcher answer its feed to a reader on the internet, with the reader keeping its own cursor, while refusing everyone else, any write and any flood, and keep answering after a restart?
+- Hypothesis: the E961 feed with a small read endpoint in the watcher (bearer token from the environment, GET only, token buckets for answers and refused sign-ins, one address) gives a reader every notice once and in order across a restart, and strangers nothing.
+- Change: `src/bin/ikam/watchfeed.rs` and hooks in `watch.rs`: keys `watch.feed.listen`, `token_env`, `rate`, `max`, `keep`, `detail`; the feed is kept when a subscription or the endpoint is set; a view of the newest `keep` notices and the open checks, loaded from the record at start and updated after each tick's commit; `GET /feed?since=N[&limit=M]` answering `watch-feed/1`. `experiments/watch/e964_e2e.py`.
+- Result (cloud, release build):
+  - Tests: a reader reads item 1 (firing, one open check), then from its cursor item 2 (recovered, none open); no token, a wrong token, a POST and another path get 401, 401, 405 and 404, and a wrong token's answer names no check; after a restart the view holds both items from the record. With `rate: 3`, the fourth answer is 429; the sixth refused sign-in in a minute is 429. A view keeping 3 of 5 items answers a cursor at 0 from 3, so the reader sees the gap. Spec errors: no token variable, every address, not IP:PORT; start errors: token unset, under 32 characters. All tests of the binary pass.
+  - End to end, `e964_e2e.py`: one watcher process with the endpoint, six outages of its check in 80 s, a reader polling each second with its cursor, the watcher killed and started again 3 s later at 30 s: 12 notices read (6 firing, 6 recovered), each once and in order, no gap; 1 poll unanswered during the restart; a change read about 1 s after it happened (the poll interval); answers in 0.8 ms (median); no token 401, wrong token 401, POST 405; 150 requests at once: 119 answered, 31 held off with 429.
+- Not measured: through Funnel itself, and from a cloud session (its network refuses hosts it does not list until the owner allows one); on the nodes.
+- Verdict: **kept**, off unless `watch.feed.listen` is set. Mail (E961) stays an optional sink.
+- Run: `cargo test --release --bin ikam watchfeed`; `python3 packages/kernel/experiments/watch/e964_e2e.py packages/kernel/target/release/ikam`.
+

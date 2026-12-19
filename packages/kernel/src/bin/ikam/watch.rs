@@ -69,6 +69,12 @@
 //!   value drops the `: ` before it. A check's `notify` lists channels
 //!   (default: all); `repeat` resends while it fires. A failed delivery is
 //!   tried again next tick.
+//! - **Subscribe** (`watch.subscribe.<name>.*`, E961, `watchsub.rs`): a
+//!   reader of the notices kept as a numbered feed on the record, sent as
+//!   digests through a channel, with a cursor that moves only once the
+//!   channel took them.
+//! - **Feed endpoint** (`watch.feed.*`, E964, `watchfeed.rs`): `GET
+//!   /feed?since=N` for signed-in readers, read only and rate limited.
 //!
 //! The state is kept in memory first and written to the store after, so a
 //! store that stops taking writes delays the record, never the alert: the
@@ -441,7 +447,7 @@ const MANY_VARS: &[&str] = &["watch", "failing", "recovered"];
 /// Fill a template's `{name}`s from `vars` (`{{` and `}}` are braces). An
 /// empty value drops a `: ` just before it. Names not in `vars` are an error,
 /// so a spec's templates are checked when it is read.
-fn fill(t: &str, vars: &[(&str, String)]) -> Result<String, String> {
+pub(crate) fn fill(t: &str, vars: &[(&str, String)]) -> Result<String, String> {
     let mut out = String::new();
     let mut rest = t;
     while let Some(i) = rest.find(['{', '}']) {
@@ -491,6 +497,10 @@ pub struct WatchSpec {
     pub checks: Vec<CheckSpec>,
     pub notify: Vec<NotifySpec>,
     pub jobs: Vec<JobSpec>,
+    /// Readers of the notice feed (E961): none unless the spec names one.
+    pub subscribe: Vec<crate::watchsub::SubSpec>,
+    /// The signed-in read endpoint on the feed (E964): none unless set.
+    pub feed: Option<crate::watchfeed::FeedSpec>,
 }
 
 fn group_name_ok(s: &str) -> bool {
@@ -514,6 +524,7 @@ fn groups(parsed: &Spec) -> Result<Vec<(&'static str, String)>, String> {
             "check" => "check",
             "notify" => "notify",
             "job" => "job",
+            "subscribe" => "subscribe",
             _ => continue,
         };
         if !group_name_ok(n) {
@@ -528,10 +539,12 @@ fn groups(parsed: &Spec) -> Result<Vec<(&'static str, String)>, String> {
 /// leaked once per spec read (a few hundred bytes, read once per start).
 fn group_keys(groups: &[(&'static str, String)]) -> Vec<Key> {
     let mut keys: Vec<Key> = TOP.to_vec();
+    keys.extend_from_slice(crate::watchfeed::FEED);
     for (g, n) in groups {
         let set = match *g {
             "check" => CHECK,
             "notify" => NOTIFY,
+            "subscribe" => crate::watchsub::SUBSCRIBE,
             _ => JOB,
         };
         for k in set {
@@ -581,6 +594,8 @@ pub fn parse(path: &str, text: &str) -> Result<WatchSpec, String> {
         checks: Vec::new(),
         notify: Vec::new(),
         jobs: Vec::new(),
+        subscribe: Vec::new(),
+        feed: crate::watchfeed::feed(&v).map_err(e)?,
     };
     for (g, n) in &groups {
         let at = |k: &str| format!("watch.{g}.{n}.{k}");
@@ -598,6 +613,9 @@ pub fn parse(path: &str, text: &str) -> Result<WatchSpec, String> {
                 }
                 out.notify.push(notify(&v, n, &at).map_err(e)?);
             }
+            "subscribe" => out
+                .subscribe
+                .push(crate::watchsub::sub(&v, n, &at).map_err(e)?),
             _ => out.jobs.push(job(&v, n, &at).map_err(e)?),
         }
     }
@@ -613,6 +631,14 @@ pub fn parse(path: &str, text: &str) -> Result<WatchSpec, String> {
             .find(|m| !out.notify.iter().any(|x| &x.name == *m))
         {
             return Err(e(format!("check {}: no notify channel {m}", c.name)));
+        }
+    }
+    for s in &out.subscribe {
+        if !out.notify.iter().any(|x| x.name == s.via) {
+            return Err(e(format!(
+                "subscribe {}: no notify channel {}",
+                s.name, s.via
+            )));
         }
     }
     Ok(out)
@@ -853,7 +879,7 @@ fn plain_http(url: &str) -> Result<(), String> {
     }
 }
 
-fn auth_header(env: Option<&str>) -> Result<Option<String>, String> {
+pub(crate) fn auth_header(env: Option<&str>) -> Result<Option<String>, String> {
     let Some(name) = env else { return Ok(None) };
     match std::env::var(name) {
         Ok(v) if v.contains(':') => Ok(Some(format!(
@@ -1522,7 +1548,7 @@ fn notice_vars(spec: &WatchSpec, n: &Notice, detail: bool) -> Vec<(&'static str,
 }
 
 /// One notice as a line, from the channel's template for its state.
-fn notice_line(spec: &WatchSpec, n: &Notice, ch: &NotifySpec) -> String {
+pub(crate) fn notice_line(spec: &WatchSpec, n: &Notice, ch: &NotifySpec) -> String {
     let vars = notice_vars(spec, n, ch.detail);
     // Templates are checked when the spec is read; a failure here is a
     // channel made in code with a bad one, so say what it was.
@@ -1631,6 +1657,10 @@ pub struct Watcher<S: Store> {
     next_job: HashMap<String, u64>,
     outbox: Vec<(Notice, String)>,
     store_error: Option<String>,
+    /// The notice feed and its readers' cursors (E961).
+    pub subs: crate::watchsub::Subs,
+    /// What the read endpoint answers from (E964).
+    pub view: Option<std::sync::Arc<std::sync::Mutex<crate::watchfeed::View>>>,
 }
 
 impl<S: Store> Watcher<S> {
@@ -1696,6 +1726,16 @@ impl<S: Store> Watcher<S> {
                 jobs.last_ok.insert(j.name.clone(), v);
             }
         }
+        let mut subs = crate::watchsub::Subs::load(&spec, &rec)?;
+        subs.write(&mut rec)?;
+        let view = match &spec.feed {
+            Some(f) => {
+                let mut v = crate::watchfeed::View::default();
+                v.update(&crate::watchsub::recent(&rec, f.keep)?, &alerts, f.keep);
+                Some(std::sync::Arc::new(std::sync::Mutex::new(v)))
+            }
+            None => None,
+        };
         rec.commit("watch: opened")?;
         Ok(Watcher {
             spec,
@@ -1707,6 +1747,8 @@ impl<S: Store> Watcher<S> {
             next_job: HashMap::new(),
             outbox: Vec::new(),
             store_error: None,
+            subs,
+            view,
         })
     }
 
@@ -1793,7 +1835,10 @@ impl<S: Store> Watcher<S> {
     /// Commit what changed since the last commit: at most one commit a tick
     /// (E782).
     pub fn save(&mut self, now: u64) {
-        let r = self.rec.commit(&format!("watch at {now}")).map(|_| ());
+        let r = self
+            .subs
+            .write(&mut self.rec)
+            .and_then(|()| self.rec.commit(&format!("watch at {now}")).map(|_| ()));
         self.store_result(r.map_err(|e| e.to_string()), now);
     }
 
@@ -1808,6 +1853,7 @@ impl<S: Store> Watcher<S> {
                 let caught_up = self
                     .write_alerts(&names, now)
                     .and_then(|()| self.write_jobs())
+                    .and_then(|()| self.subs.write(&mut self.rec))
                     .and_then(|()| self.rec.commit("watch: caught up").map(|_| ()));
                 if caught_up.is_err() {
                     self.store_error = Some(e);
@@ -1843,8 +1889,12 @@ impl<S: Store> Watcher<S> {
     }
 
     pub fn queue(&mut self, n: Notice) {
+        self.subs.add(&self.spec, &n);
         for ch in &self.spec.notify {
-            if n.channels.is_empty() || n.channels.contains(&ch.name) {
+            // A channel a subscription names takes digests, not each notice,
+            // unless a check names it.
+            let owned = self.spec.subscribe.iter().any(|s| s.via == ch.name);
+            if (n.channels.is_empty() && !owned) || n.channels.contains(&ch.name) {
                 self.outbox.push((n.clone(), ch.name.clone()));
             }
         }
@@ -1872,6 +1922,24 @@ impl<S: Store> Watcher<S> {
         left.drain(..n.saturating_sub(200));
         self.outbox = left;
         n
+    }
+
+    /// Show readers of the endpoint the new notices and the open checks
+    /// (E964).
+    pub fn publish(&self) {
+        if let (Some(v), Some(f)) = (&self.view, &self.spec.feed) {
+            let mut v = v.lock().unwrap_or_else(|p| p.into_inner());
+            v.update(&self.subs.feed, &self.alerts, f.keep);
+        }
+    }
+
+    /// Send the digests that are due (E961); returns how many went.
+    pub fn flush_subs(&mut self, now: u64) -> usize {
+        if !crate::watchsub::on(&self.spec) {
+            return 0;
+        }
+        self.subs
+            .flush(&self.spec, &self.alerts, now, &crate::watchsub::send)
     }
 
     /// Start each job that is due and not running.
@@ -1961,7 +2029,9 @@ impl<S: Store> Watcher<S> {
             self.queue(n);
         }
         self.save(now);
+        self.publish();
         self.flush();
+        self.flush_subs(now);
         let next = self
             .next_check
             .values()
@@ -2050,6 +2120,8 @@ impl Watcher<PackStore> {
             next_job,
             outbox,
             store_error,
+            subs,
+            view,
         } = self;
         let Record {
             mut repo,
@@ -2082,6 +2154,8 @@ impl Watcher<PackStore> {
             next_job,
             outbox,
             store_error,
+            subs,
+            view,
         };
         match pruned.and_then(|n| packed.map(|()| n)) {
             Ok(n) => say!(
@@ -2097,7 +2171,7 @@ impl Watcher<PackStore> {
 
 /// The watcher's own store: a pack store (one append file, not a file per
 /// object; E782), in a folder no other store uses. One process holds it.
-fn open_store(dir: &str) -> Result<Repo<PackStore>, String> {
+pub(crate) fn open_store(dir: &str) -> Result<Repo<PackStore>, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
     let empty = std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
     if !empty && !crate::is_pack_store(dir) {
@@ -2165,12 +2239,19 @@ pub fn watch_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
             }
             w.save(now);
             w.flush();
+            w.flush_subs(now);
+            w.save(now);
             println!("{}", w.status_json());
             if w.alerts.values().any(|a| a.place == "firing") {
                 return Err("a check is firing".into());
             }
         }
-        None => w.run(),
+        None => {
+            if let (Some(f), Some(v)) = (&w.spec.feed, &w.view) {
+                crate::watchfeed::start(f, &w.spec.name, v.clone())?;
+            }
+            w.run()
+        }
         Some(m) => return Err(format!("{m}: {usage}")),
     }
     Ok(())
@@ -2692,6 +2773,8 @@ mod tests {
             reference: "watch/w".into(),
             checks: vec![],
             jobs: vec![],
+            subscribe: vec![],
+            feed: None,
             notify: vec![NotifySpec {
                 name: "push".into(),
                 channel: Channel::Command(vec!["/bin/sh".into(), "-c".into(), script]),
