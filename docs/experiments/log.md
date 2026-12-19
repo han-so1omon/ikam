@@ -14637,3 +14637,22 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
 - Needs: E792, E793, E798.
 - Verdict: **planned**.
 
+### E963 direct-reads (can Claude read the alerts from ikam itself, without mail?)
+
+- Branch / parent: claude/project-thread-lyp94z / E960, E961
+- Question: the owner asked "Is there not a better way?" than mail, after asking that "ikam itself or chaotica could support subscriptions". Which ways keep the alerts as ikam data behind a real subscribe and read API, and let a Claude session read them without a mailbox in between?
+- Change: none. Four ways compared; reach measured from a cloud session where it could be without touching the owner's accounts or machines.
+
+  | way | what a cloud session reaches today | what keeps working when the Mac is off | the owner's setup | security |
+  |---|---|---|---|---|
+  | 1. a subscribe endpoint on the node (`GET /api/msg/feed?since=N`, E962), read on the same machine | nothing: the private network is out of reach; only a Claude session running on the Mac reads it, and the chat cannot message that session without his tap | nothing | none beyond the build | best: localhost or the private network only |
+  | 2. the same endpoint published to the internet through Tailscale Funnel | not today: the session's network refuses hosts it does not list (it refused ntfy.sh, E960); its host would have to be allowed in the environment's network settings, and the read token kept in the environment's variables, since a session keeps no secrets | nothing: the reader goes dark exactly when the Mac does | turn on Funnel, allow the host, set a token in the cloud environment | the node faces the internet; one bearer token guards it |
+  | 3a. the node's subscription copies each digest into issues of a private GitHub repository: one issue per check, open while it fires, each notice a comment | yes: the GitHub connector and the API both answered from this session | yes: the laptop's peer-watch writes there too | a new private repository; a fine-grained token limited to that one repository's issues, in each node's owner-only secrets file | the token can touch one repository only; data stays private on GitHub, as a mirror |
+  | 3b. the same into a Cloudflare D1 table, read with SQL from a cursor | yes: the connector answered (the account has no databases yet); its own instructions say it is deprecated | yes | a database and an API token; D1 tokens are account-wide for D1 | wider token than 3a; a deprecated connector |
+  | 3c. the same into Supabase | yes, by connector | yes | a project and a key | a Postgres store, which the owner's Nov 11 rule keeps out of the live version |
+  | 4. mail (E961 as built) | yes: the mail connector, in every session including check-ins | yes | an app password or an ntfy.sh account | his mailbox's own access; adds mails to his inbox |
+
+- Result: each of 3a to 4 is a sink on E961's subscription (a `command` channel), so the alerts stay ikam data with a cursor and none needs more kernel code; 1 needs E962. 2 is the only way where Claude reads ikam itself, and it fails when the Mac does and opens the node to the internet. 3a gives the reader state as well as history: open issues are what is broken now, and comments since a time are what changed, with the item numbers from E961.
+- Verdict: **measured** as a comparison. Pick 3a for Claude (a private GitHub mirror of the feed, like the owner's rule that GitHub is "at most a mirror"), with 1 (E962) for readers on his machines; mail stays as an option.
+- Not measured: a Funnel host from a cloud session (not set up, and the session is not to probe hosts); GitHub issue write rates from the nodes.
+
