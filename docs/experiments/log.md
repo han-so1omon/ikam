@@ -14610,7 +14610,7 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
 - Verdict: **partial**. A hung workload or a hung node is handled inside ikam, and a second node can watch the first. Two laptops can both sleep, so neither covers the other then.
 
 
-### E966 shared-host-workload, first part (three of the shared host's jobs on the node)
+### E966 shared-host-workload (the shared host's jobs on the node)
 
 - Branch / parent: claude/project-thread-dbtv69 / E965 (the node's one build, with E914)
 - Question: can the shared host's jobs run as workloads of the node on its one binary, with every front door (ports, tailnet routes, the public address) unchanged?
@@ -14622,3 +14622,5 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
 - Fix: the HTTP client tries each address a name resolves to, in order, within the one timeout. Test `a_connection_falls_through_to_the_next_address`; all 275 tests of the binary pass (Linux, release).
 - Not built: raising the open-files limit for a workload; for now the host's own `open-files N` line does it.
 - Verdict: **partial**. Three of the four jobs run on the node; the explorer moves once the probe fix is in the node's build, or with its probe pointed at 127.0.0.1 and an `open-files` line in its config.
+- Second try, the same day, with no new build: the explorer's probe pointed at `http://127.0.0.1:18760/` (a 404 there counts as healthy) and its config given `open-files 4096`. It started once on the node's binary, passed every probe round after its grace, reported the higher limit, answered through its front door as before, and passed its whole check list; its rerun runner still finds the toolchain the wood project pins.
+- Verdict, second try: **measured**. All four of the shared host's jobs run on the node's one binary, with their front doors unchanged; the old start files are kept for the way back.
