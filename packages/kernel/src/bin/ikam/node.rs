@@ -1445,6 +1445,13 @@ pub fn beat_serve(dir: &Path, listen: &str) -> Result<(), String> {
         "answering GET /alive on http://{listen}/ for {}",
         dir.display()
     );
+    answer_beats(dir, listener);
+    Ok(())
+}
+
+/// Answers `GET /alive` on `listener` from `<dir>/alive` until the process
+/// ends.
+fn answer_beats(dir: &Path, listener: std::net::TcpListener) {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -1471,7 +1478,6 @@ pub fn beat_serve(dir: &Path, listen: &str) -> Result<(), String> {
             body.len()
         );
     }
-    Ok(())
 }
 
 /// Starts one liveness probe on its own thread; its answer comes on the
@@ -1823,14 +1829,12 @@ mod tests {
         assert!(beat_serve(Path::new("."), "nowhere").is_err());
         // Over a socket: fresh, then stale, then another path.
         let d = dir("beat-serve");
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let listen = format!("127.0.0.1:{port}");
-        let (dd, l) = (d.clone(), listen.clone());
-        std::thread::spawn(move || beat_serve(&dd, &l));
+        // Bound here and handed over, so no other test can take the port
+        // between choosing it and listening on it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen = listener.local_addr().unwrap().to_string();
+        let dd = d.clone();
+        std::thread::spawn(move || answer_beats(&dd, listener));
         let url = format!("http://{listen}/alive");
         let get = |u: &str| {
             for _ in 0..100 {
