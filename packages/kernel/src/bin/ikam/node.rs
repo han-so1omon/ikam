@@ -757,6 +757,10 @@ pub struct Summary {
 struct Node {
     dir: PathBuf,
     events: Option<std::fs::File>,
+    /// The heartbeat's timeout, when the node beats: a stop that waits
+    /// out a long grace keeps beating, so a watchdog never takes a slow
+    /// stop for a hung node.
+    beat_timeout: Option<f64>,
 }
 
 impl Node {
@@ -877,10 +881,17 @@ impl Node {
         sys::signal_group(s.pid, sys::TERM);
         let until = Instant::now() + Duration::from_secs_f64(s.w.grace);
         let mut status = None;
+        let mut last_beat = Instant::now();
         while Instant::now() < until {
             if let Ok(Some(st)) = child.try_wait() {
                 status = Some(st);
                 break;
+            }
+            if let Some(t) = self.beat_timeout
+                && last_beat.elapsed() >= Duration::from_secs(1)
+            {
+                last_beat = Instant::now();
+                self.beat(t);
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1063,7 +1074,7 @@ pub fn supervise(
     load: &mut dyn FnMut() -> Result<Vec<Workload>, String>,
     o: &Opts,
 ) -> Result<Summary, String> {
-    for sub in ["run", "logs"] {
+    for sub in ["run", "logs", "restart"] {
         std::fs::create_dir_all(o.dir.join(sub))
             .map_err(|e| format!("{}: {e}", o.dir.join(sub).display()))?;
     }
@@ -1089,6 +1100,7 @@ pub fn supervise(
     let mut node = Node {
         dir: o.dir.clone(),
         events,
+        beat_timeout: (!o.beat.is_zero()).then_some(o.beat_timeout),
     };
     let exe = std::env::current_exe().map_err(|e| format!("this binary: {e}"))?;
     let mut summary = Summary::default();
@@ -1131,7 +1143,7 @@ pub fn supervise(
                 Err(m) => node.event("", "reload-refused", &m),
             }
         }
-        let mut changed = false;
+        let mut changed = restarts_asked(&mut node, &mut slots, now);
         for i in 0..slots.len() {
             let (done, rest) = slots.split_at_mut(i);
             let s = &mut rest[0];
@@ -1215,6 +1227,36 @@ pub fn supervise(
     Ok(summary)
 }
 
+/// Restarts asked for with `ikam node restart NAME`, each a file
+/// `<dir>/restart/NAME`: the workload stops if it runs and starts again at
+/// once, whatever its policy and state (done or held included); the file
+/// goes. A name the node does not run is logged and its file removed.
+fn restarts_asked(node: &mut Node, slots: &mut [Slot], now: Instant) -> bool {
+    let Ok(entries) = std::fs::read_dir(node.dir.join("restart")) else {
+        return false;
+    };
+    let mut changed = false;
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let _ = std::fs::remove_file(e.path());
+        match slots.iter_mut().find(|s| s.w.name == name) {
+            Some(s) => {
+                node.event(&name, "restart-asked", s.state.name());
+                if s.child.is_some() {
+                    node.stop(s, "restart asked");
+                }
+                s.probe = None;
+                s.state = State::Waiting;
+                s.next = now;
+                s.wait = 0.0;
+                changed = true;
+            }
+            None => node.event(&name, "restart-refused", "no such workload"),
+        }
+    }
+    changed
+}
+
 /// The slots for `new`: an unchanged workload keeps its slot and process,
 /// a changed one stops and starts afresh, a removed one stops.
 fn reconcile(node: &mut Node, mut old: Vec<Slot>, new: Vec<Workload>, now: Instant) -> Vec<Slot> {
@@ -1244,6 +1286,7 @@ fn reconcile(node: &mut Node, mut old: Vec<Slot>, new: Vec<Workload>, now: Insta
 const USAGE: &str = "usage: ikam [--store DIR] node run [--dir D] [--for SECS]
        ikam [--store DIR] node check
        ikam [--store DIR] node status [--dir D]
+       ikam [--store DIR] node restart NAME [--dir D]
        ikam node watchdog --dir D --pid PID [--every SECS]
        ikam node beat-serve --dir D --listen IP:PORT";
 
@@ -1517,10 +1560,41 @@ pub fn node_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
                 .map_err(|_| format!("--for {s}: not seconds"))
         })
         .transpose()?;
+    let target = if cmd == "restart" && !args.is_empty() {
+        Some(args.remove(0))
+    } else {
+        None
+    };
     if let Some(extra) = args.first() {
         return Err(format!("{extra}: not a node option\n{USAGE}"));
     }
     match cmd.as_str() {
+        "restart" => {
+            let name = target.ok_or("restart: NAME is needed")?;
+            if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+                return Err(format!("{name}: not a workload name"));
+            }
+            let kept = settings(store_dir)?.dir;
+            let dir = node_dir(store_dir, dir_flag, &kept);
+            let running = std::fs::read_to_string(dir.join("node.pid"))
+                .ok()
+                .and_then(|b| b.trim().parse::<u32>().ok())
+                .filter(|p| sys::alive(*p));
+            if running.is_none() {
+                return Err(format!("no node running over {}", dir.display()));
+            }
+            let ask = dir.join("restart").join(&name);
+            std::fs::write(&ask, b"").map_err(|e| format!("{}: {e}", ask.display()))?;
+            let until = Instant::now() + Duration::from_secs(30);
+            while ask.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if ask.exists() {
+                return Err(format!("{name}: the node has not taken the restart yet"));
+            }
+            println!("{name}: restart taken (see node status)");
+            Ok(())
+        }
         "check" => {
             let all = load(store_dir)?;
             if all.is_empty() {
@@ -1908,6 +1982,82 @@ mod tests {
             .count();
         assert!(exits >= 2);
         assert!(ev.iter().any(|e| e.contains("exit status: 3")));
+    }
+
+    #[test]
+    fn a_restart_asked_for_starts_a_done_or_running_workload_again() {
+        let d = dir("restart-asked");
+        // Exits 0 under on-failure, so it is done and would stay done.
+        let done = sh("done", "exit 0", "  workload.restart: on-failure\n");
+        let steady = sh("steady", "exec sleep 30", "");
+        let ask = d.join("restart");
+        let asker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            for n in ["done", "steady", "ghost"] {
+                std::fs::write(ask.join(n), b"").unwrap();
+            }
+        });
+        let s = run(vec![done, steady], &opts(&d, 1.5));
+        asker.join().unwrap();
+        assert_eq!(s.starts["done"], 2, "a done workload started again");
+        assert_eq!(s.starts["steady"], 2, "a running one stopped and started");
+        let ev = events(&d);
+        assert!(
+            ev.iter()
+                .any(|e| e.contains("\"steady\"") && e.contains("restart asked"))
+        );
+        assert!(
+            ev.iter()
+                .any(|e| e.contains("\"ghost\"") && e.contains("restart-refused"))
+        );
+        assert_eq!(std::fs::read_dir(d.join("restart")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_slow_stop_keeps_the_heartbeat_going() {
+        let d = dir("slow-stop");
+        // Ignores SIGTERM, so its stop waits out its whole grace.
+        let slow = sh(
+            "slow",
+            "trap '' TERM; while true; do sleep 0.05; done",
+            "  workload.stop_grace: 2.5\n",
+        );
+        let mut o = opts(&d, 0.5);
+        o.beat = Duration::from_millis(200);
+        o.beat_timeout = 1.0;
+        let beat = d.join("alive");
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = done.clone();
+        let watcher = std::thread::spawn(move || {
+            // The longest the heartbeat file goes unchanged while the node
+            // runs and stops.
+            let mut last = None;
+            let mut since = Instant::now();
+            let mut worst = Duration::ZERO;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let m = std::fs::metadata(&beat).and_then(|m| m.modified()).ok();
+                if m.is_some() && m != last {
+                    last = m;
+                    since = Instant::now();
+                }
+                worst = worst.max(since.elapsed());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            worst
+        });
+        let t0 = Instant::now();
+        run(vec![slow], &o);
+        let took = t0.elapsed();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let worst = watcher.join().unwrap();
+        assert!(
+            took >= Duration::from_secs(2),
+            "the stop waited its grace: {took:?}"
+        );
+        assert!(
+            worst < Duration::from_millis(1800),
+            "heartbeat paused {worst:?}"
+        );
     }
 
     #[test]
