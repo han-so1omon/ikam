@@ -14609,3 +14609,16 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
 - Not built: health from the watch check kinds, and alerts sent by the node itself (the watchers still send them, as workloads).
 - Verdict: **partial**. A hung workload or a hung node is handled inside ikam, and a second node can watch the first. Two laptops can both sleep, so neither covers the other then.
 
+
+### E966 shared-host-workload, first part (three of the shared host's jobs on the node)
+
+- Branch / parent: claude/project-thread-dbtv69 / E965 (the node's one build, with E914)
+- Question: can the shared host's jobs run as workloads of the node on its one binary, with every front door (ports, tailnet routes, the public address) unchanged?
+- Change, as config on the owner's machine (outside this repository): four `Workload` objects, all with `workload.runner: ikam`: the explorer's `ikam host` with its config files and the environment its rerun runner needs; the live copy (`ikam live`, its login by `workload.env_file`, `stop_grace` long enough for deferred writes to flush); the public copy (`--public`); and its self-test as a timed `process` workload (`every`, `needs` the public copy). The updater that rebuilt the old copies gets no workload: the node's build is the only build.
+- Measured (macOS, the owner's machine):
+  - The public copy, the self-test and the live copy moved one at a time, each with one start; each answered on its port and through its front door as before; the self-test's first run passed all its checks, as the last run under the old start file did.
+  - The explorer's host started and served on the node's binary, and its whole check list passed, but its `http` probe at `localhost` failed three times and the node restarted it. Cause: `ikam watch`'s HTTP client, which the probe uses, tried only the first address a name resolves to; on macOS `localhost` gives `::1` first, and the host listens on 127.0.0.1 only. The explorer went back to its old start, and its checks pass there.
+  - Under the node the host also reported an open-files limit of 256 (a service manager's default), where a shell gives far more.
+- Fix: the HTTP client tries each address a name resolves to, in order, within the one timeout. Test `a_connection_falls_through_to_the_next_address`; all 275 tests of the binary pass (Linux, release).
+- Not built: raising the open-files limit for a workload; for now the host's own `open-files N` line does it.
+- Verdict: **partial**. Three of the four jobs run on the node; the explorer moves once the probe fix is in the node's build, or with its probe pointed at 127.0.0.1 and an `open-files` line in its config.

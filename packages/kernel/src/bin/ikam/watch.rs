@@ -865,6 +865,37 @@ fn auth_header(env: Option<&str>) -> Result<Option<String>, String> {
     }
 }
 
+/// A connection to the first of `addr_text`'s addresses that answers, tried
+/// in the resolver's order within `timeout` in all: `localhost` can resolve
+/// to `::1` first while a server listens on 127.0.0.1 only.
+fn connect_any(addr_text: &str, host: &str, timeout: Duration) -> Result<TcpStream, String> {
+    let addrs: Vec<_> = addr_text
+        .to_socket_addrs()
+        .map_err(|e| format!("{host}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("{host}: no address"));
+    }
+    connect_first(&addrs, timeout)
+}
+
+/// The first of `addrs` that accepts a connection, within `timeout` in all.
+fn connect_first(addrs: &[std::net::SocketAddr], timeout: Duration) -> Result<TcpStream, String> {
+    let until = std::time::Instant::now() + timeout;
+    let mut last = "connect: timed out".to_string();
+    for addr in addrs {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(addr, left) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = format!("connect: {e}"),
+        }
+    }
+    Err(last)
+}
+
 /// One HTTP/1.1 request over a plain connection: status and body.
 pub fn http_request(
     method: &str,
@@ -886,12 +917,7 @@ pub fn http_request(
     } else {
         format!("{host}:80")
     };
-    let addr = addr_text
-        .to_socket_addrs()
-        .map_err(|e| format!("{host}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("{host}: no address"))?;
-    let mut s = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect: {e}"))?;
+    let mut s = connect_any(&addr_text, host, timeout)?;
     s.set_read_timeout(Some(timeout))
         .map_err(|e| e.to_string())?;
     s.set_write_timeout(Some(timeout))
@@ -2770,5 +2796,19 @@ mod tests {
                 .unwrap()
                 .contains("another store")
         );
+    }
+    #[test]
+    fn a_connection_falls_through_to_the_next_address() {
+        // As when `localhost` gives `::1` first and the server listens on
+        // 127.0.0.1 only: the first address refuses, the second answers.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = closed.local_addr().unwrap();
+        drop(closed);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live = l.local_addr().unwrap();
+        let s = connect_first(&[dead, live], Duration::from_secs(5)).unwrap();
+        assert_eq!(s.peer_addr().unwrap(), live);
+        let e = connect_first(&[dead], Duration::from_secs(5)).unwrap_err();
+        assert!(e.starts_with("connect: "), "{e}");
     }
 }
