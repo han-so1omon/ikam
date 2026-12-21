@@ -40,6 +40,15 @@
 //! node on another machine can watch this one with an `http` check; it
 //! tells nothing else.
 //!
+//! Listing (E968): the node keeps `<dir>/listing.json`: its name
+//! (`node.name`), each workload's state and starts, and the projects its
+//! workloads serve (`workload.serves.projects`) with the address of the
+//! host serving them (`workload.serves.url`). With `--listing`, beat-serve
+//! also answers `GET /node` with it and whether the heartbeat is fresh, so
+//! a shared host's explorer can list every node's projects (`node NAME
+//! URL` in its config). Names and states only: nothing from inside a
+//! project, no programs, no environment.
+//!
 //! Not yet (E943-E948): health from the watch checks, state as a net, builds
 //! as content, a shared grant, secrets by name.
 
@@ -53,7 +62,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ikam_kernel::spec::{self, Key, Spec, Ty, Value};
 
-use crate::take_flag;
+use crate::{take_flag, take_switch};
 
 /// The values of `workload.runner`.
 pub const RUNNERS: &[&str] = &["process", "ikam"];
@@ -216,6 +225,20 @@ pub const WORKLOAD_KEYS: &[Key] = &[
         doc: "seconds after a start before probes begin",
         since: "E943",
     },
+    Key {
+        name: "workload.serves.projects",
+        ty: Ty::List(&Ty::Str),
+        default: "[]",
+        doc: "projects this workload serves, named in the node's listing (<dir>/listing.json, and GET /node from beat-serve --listing)",
+        since: "E968",
+    },
+    Key {
+        name: "workload.serves.url",
+        ty: Ty::Str,
+        default: "\"\"",
+        doc: "the http(s):// address of the host serving workload.serves.projects, as other nodes should reach it",
+        since: "E968",
+    },
 ];
 
 /// The keys a `node` object may set (`node/default`).
@@ -256,6 +279,13 @@ pub const NODE_KEYS: &[Key] = &[
         since: "E943",
     },
     Key {
+        name: "node.name",
+        ty: Ty::Str,
+        default: "\"\"",
+        doc: "the name the node gives itself in its listing (<dir>/listing.json)",
+        since: "E968",
+    },
+    Key {
         name: "node.watchdog",
         ty: Ty::Bool,
         default: "false",
@@ -291,6 +321,10 @@ pub struct Workload {
     pub grace: f64,
     pub log_max: u64,
     pub health: Health,
+    /// E968: the projects it serves (`workload.serves.projects`) and the
+    /// address they are reached at (`workload.serves.url`).
+    pub serves: Vec<String>,
+    pub serves_url: String,
 }
 
 /// A workload's liveness probe (`workload.health.*`).
@@ -416,7 +450,20 @@ impl Workload {
                 failures: (n("workload.health.failures")? as usize).max(1),
                 grace: n("workload.health.grace")?,
             },
+            serves: strings(&e, "workload.serves.projects").map_err(at)?,
+            serves_url: e
+                .get("workload.serves.url")
+                .and_then(text)
+                .unwrap_or_default(),
         };
+        if !w.serves.is_empty() {
+            let lower = w.serves_url.to_ascii_lowercase();
+            if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                return Err(at(
+                    "workload.serves.projects is set but workload.serves.url is not an http(s):// address".into(),
+                ));
+            }
+        }
         if w.health.every > 0.0 && !w.health.on() {
             return Err(at(
                 "workload.health.every is set but neither workload.health.http nor workload.health.command is".into(),
@@ -737,6 +784,8 @@ pub struct Opts {
     pub beat_timeout: f64,
     /// Start a watchdog beside the node (`node.watchdog`).
     pub watchdog: bool,
+    /// The name in the node's listing (`node.name`).
+    pub name: String,
     /// Stop after this long (`--for`); none to run until a signal.
     pub run_for: Option<Duration>,
     /// At the end, leave the workloads running and their pid files in
@@ -761,6 +810,8 @@ struct Node {
     /// out a long grace keeps beating, so a watchdog never takes a slow
     /// stop for a hung node.
     beat_timeout: Option<f64>,
+    /// E968: the name in `<dir>/listing.json`.
+    name: String,
 }
 
 impl Node {
@@ -1065,7 +1116,48 @@ impl Node {
         if std::fs::write(&tmp, out).is_ok() {
             let _ = std::fs::rename(tmp, self.dir.join("status.tsv"));
         }
+        let tmp = self.dir.join("listing.json.tmp");
+        if std::fs::write(&tmp, listing(&self.name, slots)).is_ok() {
+            let _ = std::fs::rename(tmp, self.dir.join("listing.json"));
+        }
     }
+}
+
+/// E968: the node's read-only listing: its name, each workload's state and
+/// starts, and the projects its workloads serve with the address each is
+/// reached at and whether that workload is up. Names and states only:
+/// nothing from inside a project, no programs, no environment.
+fn listing(name: &str, slots: &[Slot]) -> String {
+    use crate::json::quote;
+    let work: Vec<String> = slots
+        .iter()
+        .map(|s| {
+            format!(
+                "{{\"name\":{},\"state\":{},\"starts\":{}}}",
+                quote(&s.w.name),
+                quote(s.state.name()),
+                s.starts
+            )
+        })
+        .collect();
+    let mut projects = Vec::new();
+    for s in slots {
+        for p in &s.w.serves {
+            projects.push(format!(
+                "{{\"name\":{},\"url\":{},\"workload\":{},\"up\":{}}}",
+                quote(p),
+                quote(&s.w.serves_url),
+                quote(&s.w.name),
+                s.up()
+            ));
+        }
+    }
+    format!(
+        "{{\"name\":{},\"workloads\":[{}],\"projects\":[{}]}}\n",
+        quote(name),
+        work.join(","),
+        projects.join(",")
+    )
 }
 
 /// Runs the node over the workloads `load` gives, read again every
@@ -1101,6 +1193,7 @@ pub fn supervise(
         dir: o.dir.clone(),
         events,
         beat_timeout: (!o.beat.is_zero()).then_some(o.beat_timeout),
+        name: o.name.clone(),
     };
     let exe = std::env::current_exe().map_err(|e| format!("this binary: {e}"))?;
     let mut summary = Summary::default();
@@ -1288,7 +1381,7 @@ const USAGE: &str = "usage: ikam [--store DIR] node run [--dir D] [--for SECS]
        ikam [--store DIR] node status [--dir D]
        ikam [--store DIR] node restart NAME [--dir D]
        ikam node watchdog --dir D --pid PID [--every SECS]
-       ikam node beat-serve --dir D --listen IP:PORT";
+       ikam node beat-serve --dir D --listen IP:PORT [--listing]";
 
 /// `node.dir`, `node.tick` and `node.reload` from `node/default`.
 struct Settings {
@@ -1298,6 +1391,7 @@ struct Settings {
     beat: f64,
     beat_timeout: f64,
     watchdog: bool,
+    name: String,
 }
 
 fn settings(store_dir: &str) -> Result<Settings, String> {
@@ -1314,6 +1408,7 @@ fn settings(store_dir: &str) -> Result<Settings, String> {
         beat: num(&e, "node.beat")?,
         beat_timeout: num(&e, "node.beat_timeout")?,
         watchdog: matches!(e.get("node.watchdog"), Some(Value::Bool(true))),
+        name: e.get("node.name").and_then(text_of).unwrap_or_default(),
     })
 }
 
@@ -1428,10 +1523,22 @@ fn beat_answer(beat: Option<&str>, now: u64) -> (u16, String) {
     }
 }
 
+/// E968: what `GET /node` answers: whether the heartbeat is fresh and the
+/// node's listing (`<dir>/listing.json`), or 404 before the node wrote one.
+fn node_answer(beat: Option<&str>, listing: Option<&str>, now: u64) -> (u16, String) {
+    let Some(listing) = listing.map(str::trim).filter(|l| l.starts_with('{')) else {
+        return (404, "no listing yet\n".into());
+    };
+    let alive = beat_answer(beat, now).0 == 200;
+    (200, format!("{{\"alive\":{alive},\"node\":{listing}}}\n"))
+}
+
 /// `ikam node beat-serve`: answers on `listen`, one request at a time,
 /// until stopped. Only a given address: an unspecified one (0.0.0.0, ::)
-/// is refused, so the answer reaches no network that was not named.
-pub fn beat_serve(dir: &Path, listen: &str) -> Result<(), String> {
+/// is refused, so the answer reaches no network that was not named. With
+/// `listing` (`--listing`, E968) it also answers `GET /node` with the
+/// node's listing.
+pub fn beat_serve(dir: &Path, listen: &str, listing: bool) -> Result<(), String> {
     let addr: std::net::SocketAddr = listen
         .parse()
         .map_err(|_| format!("--listen {listen}: not IP:PORT"))?;
@@ -1442,16 +1549,17 @@ pub fn beat_serve(dir: &Path, listen: &str) -> Result<(), String> {
     }
     let listener = std::net::TcpListener::bind(addr).map_err(|e| format!("{listen}: {e}"))?;
     say!(
-        "answering GET /alive on http://{listen}/ for {}",
+        "answering GET /alive{} on http://{listen}/ for {}",
+        if listing { " and GET /node" } else { "" },
         dir.display()
     );
-    answer_beats(dir, listener);
+    answer_beats(dir, listener, listing);
     Ok(())
 }
 
-/// Answers `GET /alive` on `listener` from `<dir>/alive` until the process
-/// ends.
-fn answer_beats(dir: &Path, listener: std::net::TcpListener) {
+/// Answers `GET /alive` (and, with `listing`, `GET /node`) on `listener`
+/// from `<dir>` until the process ends.
+fn answer_beats(dir: &Path, listener: std::net::TcpListener, listing: bool) {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -1460,9 +1568,21 @@ fn answer_beats(dir: &Path, listener: std::net::TcpListener) {
         let _ = BufReader::new(&stream).read_line(&mut line);
         let mut parts = line.split_whitespace();
         let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-        let (code, body) = if (method == "GET" || method == "HEAD") && path == "/alive" {
-            let beat = std::fs::read_to_string(dir.join("alive")).ok();
-            beat_answer(beat.as_deref(), (now_ms() / 1000) as u64)
+        let read = method == "GET" || method == "HEAD";
+        let now = (now_ms() / 1000) as u64;
+        let beat = || std::fs::read_to_string(dir.join("alive")).ok();
+        let mut kind = "text/plain";
+        let (code, body) = if read && path == "/alive" {
+            beat_answer(beat().as_deref(), now)
+        } else if read && listing && path == "/node" {
+            let l = std::fs::read_to_string(dir.join("listing.json")).ok();
+            let a = node_answer(beat().as_deref(), l.as_deref(), now);
+            if a.0 == 200 {
+                kind = "application/json";
+            }
+            a
+        } else if listing {
+            (404, "only GET /alive and GET /node\n".into())
         } else {
             (404, "only GET /alive\n".into())
         };
@@ -1474,7 +1594,7 @@ fn answer_beats(dir: &Path, listener: std::net::TcpListener) {
         let body = if method == "HEAD" { "" } else { body.as_str() };
         let _ = write!(
             stream,
-            "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {code} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
     }
@@ -1560,6 +1680,7 @@ pub fn node_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
     let pid_flag = take_flag(&mut args, "--pid");
     let every_flag = take_flag(&mut args, "--every");
     let listen_flag = take_flag(&mut args, "--listen");
+    let listing_flag = take_switch(&mut args, "--listing");
     let run_for = take_flag(&mut args, "--for")
         .map(|s| {
             s.parse::<f64>()
@@ -1667,7 +1788,7 @@ pub fn node_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
         "beat-serve" => {
             let dir = PathBuf::from(dir_flag.ok_or("beat-serve: --dir D is needed")?);
             let listen = listen_flag.ok_or("beat-serve: --listen IP:PORT is needed")?;
-            beat_serve(&dir, &listen)
+            beat_serve(&dir, &listen, listing_flag)
         }
         "run" => {
             let st = settings(store_dir)?;
@@ -1681,6 +1802,7 @@ pub fn node_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
                 beat: Duration::from_secs_f64(st.beat.max(0.0)),
                 beat_timeout: st.beat_timeout,
                 watchdog: st.watchdog,
+                name: st.name.clone(),
                 run_for: run_for.map(Duration::from_secs_f64),
                 abandon: false,
             };
@@ -1735,6 +1857,7 @@ mod tests {
             beat: Duration::ZERO,
             beat_timeout: 60.0,
             watchdog: false,
+            name: String::new(),
             run_for: Some(Duration::from_secs_f64(secs)),
             abandon: false,
         }
@@ -1824,9 +1947,9 @@ mod tests {
         assert_eq!(beat_answer(Some("junk"), 100).0, 503);
         assert_eq!(beat_answer(Some("90 60"), 100).0, 200);
         assert_eq!(beat_answer(Some("30 60"), 100).0, 503);
-        assert!(beat_serve(Path::new("."), "0.0.0.0:1").is_err());
-        assert!(beat_serve(Path::new("."), "[::]:1").is_err());
-        assert!(beat_serve(Path::new("."), "nowhere").is_err());
+        assert!(beat_serve(Path::new("."), "0.0.0.0:1", false).is_err());
+        assert!(beat_serve(Path::new("."), "[::]:1", false).is_err());
+        assert!(beat_serve(Path::new("."), "nowhere", false).is_err());
         // Over a socket: fresh, then stale, then another path.
         let d = dir("beat-serve");
         // Bound here and handed over, so no other test can take the port
@@ -1834,7 +1957,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let listen = listener.local_addr().unwrap().to_string();
         let dd = d.clone();
-        std::thread::spawn(move || answer_beats(&dd, listener));
+        std::thread::spawn(move || answer_beats(&dd, listener, false));
         let url = format!("http://{listen}/alive");
         let get = |u: &str| {
             for _ in 0..100 {
@@ -1853,6 +1976,91 @@ mod tests {
         std::fs::write(d.join("alive"), format!("{} 60", now - 120)).unwrap();
         assert_eq!(get(&url).0, 503);
         assert_eq!(get(&format!("http://{listen}/")).0, 404);
+    }
+
+    #[test]
+    fn the_listing_names_workloads_and_served_projects_and_beat_serve_answers_it() {
+        // A project needs the address it is reached at.
+        let e = Workload::parse(
+            "h",
+            &spec_of("  workload.program: [x]\n  workload.serves.projects: [a]\n"),
+        )
+        .unwrap_err();
+        assert!(e.contains("workload.serves.url"), "{e}");
+        let d = dir("listing");
+        let mut o = opts(&d, 0.4);
+        o.name = "example-node".into();
+        let host = sh(
+            "host",
+            "sleep 5",
+            "  workload.serves.projects: [a, b]\n  workload.serves.url: \"http://example-host:8750/\"\n",
+        );
+        let job = sh("job", "exit 0", "  workload.restart: never\n");
+        run(vec![host, job], &o);
+        let text = std::fs::read_to_string(d.join("listing.json")).unwrap();
+        let j = crate::json::parse(&text).unwrap();
+        assert_eq!(
+            j.get("name").and_then(crate::json::Json::as_str),
+            Some("example-node")
+        );
+        let names: Vec<&str> = j
+            .get("workloads")
+            .unwrap()
+            .as_arr()
+            .iter()
+            .filter_map(|w| w.get("name").and_then(crate::json::Json::as_str))
+            .collect();
+        assert_eq!(names, ["host", "job"]);
+        let projects = j.get("projects").unwrap().as_arr();
+        assert_eq!(projects.len(), 2);
+        assert_eq!(
+            projects[1].get("url").and_then(crate::json::Json::as_str),
+            Some("http://example-host:8750/")
+        );
+        assert_eq!(
+            projects[0]
+                .get("workload")
+                .and_then(crate::json::Json::as_str),
+            Some("host")
+        );
+        // Nothing but names and states: no program or environment.
+        assert!(!text.contains("sleep") && !text.contains("env"), "{text}");
+        // GET /node: 404 before a listing, then alive or not beside it.
+        assert_eq!(node_answer(Some("90 60"), None, 100).0, 404);
+        let (code, body) = node_answer(Some("90 60"), Some(&text), 100);
+        assert_eq!(code, 200);
+        let a = crate::json::parse(&body).unwrap();
+        assert_eq!(a.get("alive"), Some(&crate::json::Json::Bool(true)));
+        assert!(a.get("node").and_then(|n| n.get("projects")).is_some());
+        let (_, body) = node_answer(Some("30 60"), Some(&text), 100);
+        assert!(body.starts_with("{\"alive\":false"), "{body}");
+        // Over a socket: only with --listing.
+        let get = |u: &str| {
+            for _ in 0..100 {
+                if let Ok(r) =
+                    crate::watch::http_request("GET", u, None, &[], b"", Duration::from_secs(2))
+                {
+                    return r;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("no answer from {u}");
+        };
+        std::fs::write(d.join("alive"), format!("{} 60", now_ms() / 1000)).unwrap();
+        for listing in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = listener.local_addr().unwrap().to_string();
+            let dd = d.clone();
+            std::thread::spawn(move || answer_beats(&dd, listener, listing));
+            let (code, body) = get(&format!("http://{at}/node"));
+            if listing {
+                assert_eq!(code, 200);
+                assert!(String::from_utf8_lossy(&body).contains("example-node"));
+            } else {
+                assert_eq!(code, 404);
+            }
+            assert_eq!(get(&format!("http://{at}/alive")).0, 200);
+        }
     }
 
     #[test]

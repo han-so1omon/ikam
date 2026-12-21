@@ -307,6 +307,10 @@ pub struct Config {
     pub reload_auth: Option<Duration>,
     /// E610: the sites that may frame the host's pages.
     pub frame_ancestors: Option<String>,
+    /// E968 (`node NAME URL`, none by default): the nodes whose read-only
+    /// listings the explorer shows, each at the address its
+    /// `ikam node beat-serve --listing` answers on.
+    pub nodes: Vec<(String, String)>,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -324,7 +328,7 @@ impl Config {
     /// `title NAME TEXT`, `about NAME TEXT` and `link NAME GROUP URL LABEL`
     /// (E440); `max-conns N`, `idle SECS`, `open-files N` and `conns NAME N`
     /// (E585); `paths=A,B` at the end of a write `user` or `token` line
-    /// (E593); `#` starts a comment.
+    /// (E593); `node NAME URL` (E968); `#` starts a comment.
     pub fn parse(text: &str) -> Result<Config, String> {
         let mut port = 8750;
         let mut projects: Vec<ProjectConfig> = Vec::new();
@@ -337,6 +341,7 @@ impl Config {
         let mut auth_fails = None;
         let mut reload_auth = None;
         let mut frame_ancestors = None;
+        let mut nodes: Vec<(String, String)> = Vec::new();
         for (n, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -367,6 +372,18 @@ impl Config {
                              such as https: or a host such as https://example-host",
                         )
                     })?)
+                }
+                ["node", name, url] => {
+                    if !valid_name(name) {
+                        return Err(bad("a node name is a-z, 0-9 and -"));
+                    }
+                    if nodes.iter().any(|(n, _)| n == name) {
+                        return Err(bad(&format!("node {name} named twice")));
+                    }
+                    if !url.starts_with("http://") || url.len() <= "http://".len() {
+                        return Err(bad("node NAME URL, an http:// address"));
+                    }
+                    nodes.push((name.to_string(), url.trim_end_matches('/').to_string()));
                 }
                 ["heavy-nice", n] => match n.parse() {
                     Ok(n) if (1..=19).contains(&n) && cfg!(target_os = "linux") => {
@@ -613,6 +630,7 @@ impl Config {
             auth_fails,
             reload_auth,
             frame_ancestors,
+            nodes,
         })
     }
 }
@@ -817,6 +835,8 @@ pub struct Host {
     pub reload_auth: Option<Duration>,
     /// E610: `frame-ancestors` sources, added to every answer.
     frame_ancestors: Option<String>,
+    /// E968: the nodes the explorer lists, by name and address.
+    nodes: Vec<(String, String)>,
 }
 
 /// E362: at most `max` heavy jobs at once across the host's projects; the
@@ -1141,6 +1161,7 @@ impl Host {
             reload_auth: config.reload_auth,
             fails: config.auth_fails.map(Fails::new),
             frame_ancestors: config.frame_ancestors,
+            nodes: config.nodes,
         })
     }
 
@@ -1332,7 +1353,16 @@ impl Host {
             return Response::text(405, "the explorer only reads");
         }
         match req.path.as_str() {
-            "/" => explorer::index(&open),
+            "/" => {
+                // E968: only a caller who owns a project here sees the
+                // nodes, since a listing names every workload.
+                let nodes = if open.iter().any(|(_, r)| *r == Role::Owner) {
+                    explorer::read_nodes(&self.nodes)
+                } else {
+                    Vec::new()
+                };
+                explorer::index(&open, &nodes)
+            }
             path => match path.strip_prefix("/projects/") {
                 Some(rest) => {
                     // E900: `/projects/NAME/runs/RUN` is one run's page.
@@ -3754,6 +3784,87 @@ mod tests {
             assert!(open_files(Some(64)).unwrap() >= now.min(64));
             assert!(open_files(Some(now)).unwrap() >= now);
         }
+    }
+
+    #[test]
+    fn node_lines_are_checked() {
+        let base = format!("project a /nowhere\nuser a owner {}\n", user("o", "pw"));
+        for bad in [
+            "node Bad http://example-host:1",
+            "node n https://example-host:1",
+            "node n example-host:1",
+            "node n http://",
+            "node n http://example-host:1\nnode n http://example-host:2",
+        ] {
+            assert!(Config::parse(&format!("{base}{bad}\n")).is_err(), "{bad}");
+        }
+        let c = Config::parse(&format!(
+            "{base}node mac http://example-host:8781/\nnode laptop http://example-host:8782\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            c.nodes,
+            [
+                ("mac".to_string(), "http://example-host:8781".to_string()),
+                ("laptop".to_string(), "http://example-host:8782".to_string())
+            ]
+        );
+        assert!(Config::parse(&base).unwrap().nodes.is_empty());
+    }
+
+    #[test]
+    fn the_explorer_lists_the_nodes_it_is_given_to_owners_only() {
+        // One node answers its listing; another address answers nothing.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap().to_string();
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_at = dead.local_addr().unwrap().to_string();
+        drop(dead);
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut line = String::new();
+                let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(&s), &mut line);
+                let body = "{\"alive\":true,\"node\":{\"name\":\"example-node\",\
+                    \"workloads\":[{\"name\":\"shared-host\",\"state\":\"running\",\"starts\":1}],\
+                    \"projects\":[{\"name\":\"wood\",\"url\":\"http://example-host:18760/\",\
+                    \"workload\":\"shared-host\",\"up\":true}]}}";
+                let _ = std::io::Write::write_all(
+                    &mut s,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let (h, _dirs) = host_with(
+            "explorer-nodes",
+            &format!(
+                "explorer explorer.example\nnode mac http://{at}\nnode laptop http://{dead_at}\n"
+            ),
+        );
+        let ex = "explorer.example";
+        let text = |r: Response| (r.status, String::from_utf8_lossy(&r.body).into_owned());
+        let (st, page) = text(h.handle(req("GET", ex, Some(("a-owner", "pw")), "/", b"")));
+        assert_eq!(st, 200);
+        assert!(page.contains("<h2>Nodes</h2>") && page.contains("<h2>On this host</h2>"));
+        assert!(
+            page.contains(">mac <span class=\"badge good\">alive</span>"),
+            "{page}"
+        );
+        assert!(page.contains("calls itself example-node"));
+        assert!(page.contains("<span class=k>running</span>shared-host"));
+        assert!(
+            page.contains("href=\"http://example-host:18760/projects/wood\""),
+            "{page}"
+        );
+        assert!(page.contains(">laptop <span class=\"badge bad\">unreachable</span>"));
+        // A reader of a project sees its projects and no nodes.
+        let (st, page) = text(h.handle(req("GET", ex, Some(("a-reader", "pw")), "/", b"")));
+        assert_eq!(st, 200);
+        assert!(!page.contains("Nodes") && !page.contains("shared-host"));
     }
 
     #[test]
