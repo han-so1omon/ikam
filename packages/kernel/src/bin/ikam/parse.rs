@@ -15,7 +15,10 @@
 //! attribute), `parse.key` (the columns that name a row; empty for its
 //! place), `parse.rows` (for JSON, the dotted path to the list of rows; for
 //! RSS, the element of each item, `item` by default and `entry` for Atom)
-//! and `parse.delimiter` (for CSV). It writes one JSON line per row:
+//! and `parse.delimiter` (for CSV); `FIELD|rfc2822` and `FIELD|number`
+//! read a date or a figure, and `--set NAME=VALUE` adds a value that is the
+//! same in every row (a feed's name, the time it was fetched). It writes one
+//! JSON line per row:
 //! `{"table":..,"key":..,"source":..,"row":{..}}`. Nothing is fetched and
 //! nothing is written to a store: fetching stays with the program that
 //! keeps the bytes (ikam reads plain `http` only), and the rows go to a
@@ -49,7 +52,7 @@ pub const PARSE_KEYS: &[Key] = &[
         name: "parse.columns",
         ty: Ty::List(&Ty::Str),
         default: "[]",
-        doc: "NAME=FIELD per column: a CSV header, a dotted path inside a JSON row, or an RSS child element (ELEMENT@ATTR for an attribute)",
+        doc: "NAME=FIELD per column: a CSV header, a dotted path inside a JSON row, or an RSS child element (ELEMENT@ATTR for an attribute); FIELD|rfc2822 turns an e-mail style date into UTC ISO 8601, FIELD|number a figure (commas dropped) into a number, either null when it does not read",
         since: "E971",
     },
     Key {
@@ -81,9 +84,19 @@ pub struct ParseSpec {
     pub format: Format,
     pub table: String,
     pub columns: Vec<(String, String)>,
+    /// What a column's value goes through (`FIELD|rfc2822`, `FIELD|number`).
+    pub transforms: BTreeMap<String, Transform>,
+    /// Values given at run time (`--set NAME=VALUE`), the same in every row.
+    pub sets: Vec<(String, String)>,
     pub key: Vec<String>,
     pub rows: String,
     pub delimiter: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Transform {
+    Rfc2822,
+    Number,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -122,7 +135,13 @@ fn list(e: &BTreeMap<String, Value>, k: &str) -> Result<Vec<String>, String> {
 }
 
 impl ParseSpec {
+    #[cfg(test)]
     pub fn parse(text: &str) -> Result<ParseSpec, String> {
+        Self::parse_with(text, &[])
+    }
+
+    /// The spec in `text`, with `sets` as columns of the same value in every row.
+    pub fn parse_with(text: &str, sets: &[(String, String)]) -> Result<ParseSpec, String> {
         let mut e = Spec::parse(&spec::defaults(PARSE_KEYS))
             .map_err(|e| e.to_string())?
             .entries;
@@ -142,6 +161,7 @@ impl ParseSpec {
             return Err("parse.table is missing".into());
         }
         let mut columns = Vec::new();
+        let mut transforms = BTreeMap::new();
         for c in list(&e, "parse.columns")? {
             let (name, field) = c
                 .split_once('=')
@@ -150,14 +170,35 @@ impl ParseSpec {
             if columns.iter().any(|(n, _): &(String, String)| n == name) {
                 return Err(format!("parse.columns: {name} named twice"));
             }
+            let field = match field.split_once('|') {
+                Some((f, t)) => {
+                    let t = match t {
+                        "rfc2822" => Transform::Rfc2822,
+                        "number" => Transform::Number,
+                        t => {
+                            return Err(format!(
+                                "parse.columns: {name}: {t:?} is not rfc2822 or number"
+                            ));
+                        }
+                    };
+                    transforms.insert(name.to_string(), t);
+                    f
+                }
+                None => field,
+            };
             columns.push((name.to_string(), field.to_string()));
         }
         if columns.is_empty() {
             return Err("parse.columns is empty".into());
         }
+        for (n, _) in sets {
+            if n.is_empty() || columns.iter().any(|(c, _)| c == n) {
+                return Err(format!("--set {n}: empty or already a column"));
+            }
+        }
         let key = list(&e, "parse.key")?;
         for k in &key {
-            if !columns.iter().any(|(n, _)| n == k) {
+            if !columns.iter().any(|(n, _)| n == k) && !sets.iter().any(|(n, _)| n == k) {
                 return Err(format!("parse.key: {k} is not a column"));
             }
         }
@@ -169,6 +210,8 @@ impl ParseSpec {
             format,
             table,
             columns,
+            transforms,
+            sets: sets.to_vec(),
             key,
             rows: word(&e, "parse.rows"),
             delimiter,
@@ -177,11 +220,21 @@ impl ParseSpec {
 
     /// The rows in `raw`, in the order the source gives them.
     pub fn rows(&self, raw: &[u8]) -> Result<Vec<Row>, String> {
-        let records: Vec<Vec<(String, Json)>> = match self.format {
+        let mut records: Vec<Vec<(String, Json)>> = match self.format {
             Format::Csv => self.csv_rows(raw)?,
             Format::Json => self.json_rows(raw)?,
             Format::Rss => self.rss_rows(raw)?,
         };
+        for r in &mut records {
+            for (name, v) in r.iter_mut() {
+                if let Some(t) = self.transforms.get(name) {
+                    *v = transform(*t, v);
+                }
+            }
+            for (n, val) in &self.sets {
+                r.push((n.clone(), Json::Str(val.clone())));
+            }
+        }
         Ok(records
             .into_iter()
             .enumerate()
@@ -288,6 +341,120 @@ impl ParseSpec {
         }
         Ok(out)
     }
+}
+
+fn transform(t: Transform, v: &Json) -> Json {
+    let Json::Str(s) = v else {
+        return match (t, v) {
+            (Transform::Number, Json::Num(_)) => v.clone(),
+            _ => Json::Null,
+        };
+    };
+    match t {
+        Transform::Rfc2822 => rfc2822(s).map(Json::Str).unwrap_or(Json::Null),
+        Transform::Number => {
+            let t: String = s.trim().chars().filter(|c| *c != ',').collect();
+            match t.parse::<f64>() {
+                Ok(n) if n.is_finite() && !t.is_empty() => Json::Num(n),
+                _ => Json::Null,
+            }
+        }
+    }
+}
+
+/// An RFC 2822 date (`Sun, 20 Dec 2026 10:00:00 GMT`, `+0100`, the US zone
+/// names, seconds and the weekday optional) as UTC ISO 8601, or `None`.
+pub fn rfc2822(s: &str) -> Option<String> {
+    let s = s.trim();
+    let s = match s.split_once(',') {
+        Some((_, rest)) => rest.trim(),
+        None => s,
+    };
+    let mut it = s.split_whitespace();
+    let day: i64 = it.next()?.parse().ok()?;
+    let month = match it.next()?.get(..3)?.to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let mut year: i64 = it.next()?.parse().ok()?;
+    if year < 50 {
+        year += 2000;
+    } else if year < 1000 {
+        year += 1900;
+    }
+    let time = it.next()?;
+    let mut hms = time.split(':');
+    let h: i64 = hms.next()?.parse().ok()?;
+    let m: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = match hms.next() {
+        Some(x) => x.parse().ok()?,
+        None => 0,
+    };
+    if !(1..=31).contains(&day) || h > 23 || m > 59 || sec > 60 {
+        return None;
+    }
+    let zone = it.next().unwrap_or("GMT");
+    let offset_min: i64 = match zone.to_ascii_uppercase().as_str() {
+        "GMT" | "UT" | "UTC" | "Z" => 0,
+        "EST" => -300,
+        "EDT" => -240,
+        "CST" => -360,
+        "CDT" => -300,
+        "MST" => -420,
+        "MDT" => -360,
+        "PST" => -480,
+        "PDT" => -420,
+        z if (z.starts_with('+') || z.starts_with('-')) && z.len() == 5 => {
+            let n: i64 = z[1..].parse().ok()?;
+            let o = (n / 100) * 60 + n % 100;
+            if z.starts_with('-') { -o } else { o }
+        }
+        _ => return None,
+    };
+    let days = days_from_civil(year, month, day);
+    let t = days * 86_400 + h * 3600 + m * 60 + sec.min(59) - offset_min * 60;
+    let (d, rem) = (t.div_euclid(86_400), t.rem_euclid(86_400));
+    let (y, mo, da) = civil_from_days(d);
+    Some(format!(
+        "{y:04}-{mo:02}-{da:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    ))
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
 /// A value as key text: strings as they are, numbers and the rest encoded.
@@ -477,16 +644,23 @@ pub fn lines(spec: &ParseSpec, rows: &[Row], source: &Id) -> String {
     out
 }
 
-const USAGE: &str = "usage: ikam parse --spec FILE RAW_FILE";
+const USAGE: &str = "usage: ikam parse --spec FILE [--set NAME=VALUE ...] RAW_FILE";
 
 pub fn parse_cmd(args: &[String]) -> Result<(), String> {
     let mut args = args.to_vec();
     let spec_path = take_flag(&mut args, "--spec").ok_or(USAGE)?;
+    let mut sets = Vec::new();
+    while let Some(kv) = take_flag(&mut args, "--set") {
+        let (k, v) = kv
+            .split_once('=')
+            .ok_or_else(|| format!("--set {kv}: not NAME=VALUE"))?;
+        sets.push((k.to_string(), v.to_string()));
+    }
     let [raw_path] = args.as_slice() else {
         return Err(USAGE.into());
     };
     let text = std::fs::read_to_string(&spec_path).map_err(|e| format!("{spec_path}: {e}"))?;
-    let spec = ParseSpec::parse(&text).map_err(|e| format!("{spec_path}: {e}"))?;
+    let spec = ParseSpec::parse_with(&text, &sets).map_err(|e| format!("{spec_path}: {e}"))?;
     let raw = std::fs::read(raw_path).map_err(|e| format!("{raw_path}: {e}"))?;
     let rows = spec.rows(&raw).map_err(|e| format!("{raw_path}: {e}"))?;
     print!("{}", lines(&spec, &rows, &Id::of_content(&raw)));
@@ -584,6 +758,69 @@ mod tests {
         );
         // Same bytes, same spec: the same lines.
         assert_eq!(out, lines(&j, &j.rows(doc).unwrap(), &Id::of_content(doc)));
+    }
+
+    #[test]
+    fn dates_figures_and_set_values() {
+        assert_eq!(
+            rfc2822("Sun, 20 Dec 2026 10:00:00 GMT").as_deref(),
+            Some("2026-12-20T10:00:00Z")
+        );
+        assert_eq!(
+            rfc2822("Mon, 21 Dec 2026 01:30:00 -0800").as_deref(),
+            Some("2026-12-21T09:30:00Z")
+        );
+        assert_eq!(
+            rfc2822("1 Jan 2027 00:10 PST").as_deref(),
+            Some("2027-01-01T08:10:00Z")
+        );
+        assert_eq!(
+            rfc2822("Thu, 01 Jan 1970 00:00:00 +0100").as_deref(),
+            Some("1969-12-31T23:00:00Z")
+        );
+        assert_eq!(
+            rfc2822("29 Feb 2024 12:00:00 Z").as_deref(),
+            Some("2024-02-29T12:00:00Z")
+        );
+        assert_eq!(rfc2822("yesterday"), None);
+        assert_eq!(rfc2822("20 Smarch 2026 10:00:00 GMT"), None);
+        let s = ParseSpec::parse_with(
+            "apiVersion: ikam/v1\nkind: Load\nspec:\n  parse.format: rss\n  parse.table: feed_items\n  parse.columns: [\"external_id=guid\", \"published_at=pubDate|rfc2822\"]\n  parse.key: [feed_id, external_id]\n",
+            &[("feed_id".into(), "example-feed".into())],
+        )
+        .unwrap();
+        let rows = s
+            .rows(b"<rss><item><guid>g</guid><pubDate>Sun, 20 Dec 2026 10:00:00 GMT</pubDate></item><item><guid>h</guid><pubDate>soon</pubDate></item></rss>")
+            .unwrap();
+        assert_eq!(rows[0].key, "example-feed/g");
+        assert_eq!(
+            rows[0].values,
+            [
+                ("external_id".to_string(), Json::Str("g".into())),
+                (
+                    "published_at".to_string(),
+                    Json::Str("2026-12-20T10:00:00Z".into())
+                ),
+                ("feed_id".to_string(), Json::Str("example-feed".into())),
+            ]
+        );
+        assert_eq!(
+            rows[1].values[1].1,
+            Json::Null,
+            "an unreadable date is null"
+        );
+        let n =
+            spec("  parse.format: csv\n  parse.table: t\n  parse.columns: [\"v=Value|number\"]\n");
+        let rows = n.rows(b"Value\n\"1,204.5\"\n-\n").unwrap();
+        assert_eq!(rows[0].values[0].1, Json::Num(1204.5));
+        assert_eq!(rows[1].values[0].1, Json::Null);
+        // A transform it does not know is refused.
+        let e = ParseSpec::parse_with(
+            "apiVersion: ikam/v1\nkind: Load\nspec:\n  parse.format: csv\n  parse.table: t\n  parse.columns: [\"a=b|soon\"]\n",
+            &[],
+        )
+        .unwrap_err();
+        assert!(e.contains("rfc2822 or number"), "{e}");
     }
 
     #[test]
