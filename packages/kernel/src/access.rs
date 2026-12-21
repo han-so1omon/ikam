@@ -279,6 +279,11 @@ fn days(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
 }
 
+fn month_days(y: i64, m: i64) -> i64 {
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    days(ny, nm, 1) - days(y, m, 1)
+}
+
 /// `until`: a date (the grant holds through that day, UTC) or seconds.
 fn parse_until(s: &str) -> Option<u64> {
     if let Ok(n) = s.parse::<u64>() {
@@ -289,7 +294,8 @@ fn parse_until(s: &str) -> Option<u64> {
         .map(|x| x.parse().ok())
         .collect::<Option<_>>()?;
     match p[..] {
-        [y, m, d] if (1..=12).contains(&m) && (1..=31).contains(&d) => {
+        // A day the month holds: 2027-02-31 is refused, not read as March.
+        [y, m, d] if (1..=12).contains(&m) && d >= 1 && d <= month_days(y, m) => {
             u64::try_from((days(y, m, d) + 1) * 86_400).ok()
         }
         _ => None,
@@ -381,7 +387,9 @@ pub fn glob(g: &str, s: &str) -> bool {
     if g.ends_with('/') {
         // Everything under it: some start of `s` matches `g` itself.
         return if g.contains('*') {
-            (0..=s.len()).any(|i| glob(g.trim_end_matches('/'), &s[..i]) && s[i..].starts_with('/'))
+            (0..=s.len())
+                .filter(|&i| s.is_char_boundary(i))
+                .any(|i| glob(g.trim_end_matches('/'), &s[..i]) && s[i..].starts_with('/'))
         } else {
             s.starts_with(g)
         };
@@ -416,7 +424,10 @@ fn glob_within(c: &str, p: &str) -> bool {
         .filter(|d| !d.contains('*'));
     match under {
         Some(d) => literal(c).starts_with(&format!("{d}/")),
-        None => !c.contains('*') && glob(p, c),
+        // A `c` ending in `/` covers everything under it, which matching
+        // `c` itself does not show (`notes/a/*` matches `notes/a/` but not
+        // `notes/a/b/c`), so only the prefix rule above may accept it.
+        None => !c.contains('*') && !c.ends_with('/') && glob(p, c),
     }
 }
 
@@ -1211,6 +1222,11 @@ spec:
         assert!(glob("db-*", "db-main") && !glob("db-*", "web"));
         assert!(glob_within("notes/a/*", "notes/") && !glob_within("notes/*", "notes/a/"));
         assert!(glob_within("notes/a.md", "notes/*.md") && !glob_within("x/*.md", "notes/*.md"));
+        // Review of PR 232: a directory is not within a one-level glob.
+        assert!(!glob_within("notes/a/", "notes/a/*") && !glob_within("notes/a/", "notes/*"));
+        assert!(glob_within("notes/a/b.md", "notes/a/*"));
+        // Non-ASCII paths under a pattern with `*` and a trailing `/`.
+        assert!(glob("docs*/", "docsé/file") && !glob("docs*/", "dé/file"));
     }
 
     #[test]
@@ -1221,6 +1237,9 @@ spec:
             assert_eq!(show_until(parse_until(d).unwrap()), d);
         }
         assert_eq!(parse_until("2027-13-01"), None);
+        assert_eq!(parse_until("2027-02-31"), None);
+        assert_eq!(parse_until("2027-04-31"), None);
+        assert!(parse_until("2028-02-29").is_some() && parse_until("2027-02-29").is_none());
     }
 
     #[test]
