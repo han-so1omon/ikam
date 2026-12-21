@@ -14688,12 +14688,12 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
   Claude's client needs: a 401 with a `resource_metadata` pointer; `resource` equal to the URL entered, path included; the first `authorization_servers` entry only; RFC 8414 or OpenID discovery metadata; PKCE S256; the redirect `https://claude.ai/api/mcp/auth_callback` (and port-agnostic loopback for Claude Code); form-encoded `/token`; answers within 10 s; `invalid_grant` for a dead refresh token; rotated refresh tokens for public clients.
 - Verdict: **measured**. Pick OAuth with DCR first and CIMD next, with ikam as its own one-user authorization server (E984). Plan: `docs/plans/2026-12-21-connector.md`.
 
-### E984 connector-alerts (planned)
+### E984 connector-front-door (planned)
 
-- Branch / parent: claude/project-thread-lyp94z / E983, E964
-- Question: can one node workload serve the alerts to Claude as a custom connector, signed in with OAuth, read only, with nothing private reachable without the owner's password?
-- Plan: `ikam connector serve NAME` from a `kind: Connector` spec (listen, public_url, owner password env, allowed redirects, client caps, token lifetimes, limits, sources, tools). MCP over Streamable HTTP (stateless JSON POST). Tools `alerts_sources`, `alerts_list` (since, limit, gap flag), `alerts_open`, all read only, reading each watcher's E964 feed on loopback with the feed token. Tokens `ikc_ID_SECRET`, only BLAKE3 hashes kept; access one hour, refresh 30 days and rotated, reuse kills the chain; `grants` and `revoke` subcommands. One scope `alerts:read` now, an Access grant on `records:watch/feed` once E991 is merged.
-- Measure: every refusal path in tests; a whole sign-in and tool call end to end against a local watcher; then from a cloud session after the owner adds it.
+- Branch / parent: claude/project-thread-lyp94z / E983, E359, E313, E363
+- Question: can `ikam host` serve its projects' tools to a Claude custom connector, signed in with OAuth by the host's own users, read only, with nothing private reachable without a password, and with a new project or tool needing no rebuild?
+- Plan: a `kind: Connector` spec (path, public_url, sign-in users and redirects, client caps, token lifetimes, limits, the projects exposed with a highest role and the tool names offered). MCP over Streamable HTTP (stateless JSON POST) over the existing `mcp.rs` handlers on the host's `Live`s; one URL, `project` argument per call, `tools/list` filtered by the grant. Grants are host tokens (E363): role the lower of the user's and the front door's, only BLAKE3 hashes kept, access one hour, refresh 30 days rotated with reuse ending the chain; `ikam host grants` and `revoke`. An Access grant per project once E991 is merged. The first version planned a separate alert-only connector; the owner chose to make it general.
+- Measure: every refusal path in tests; a whole sign-in, tool list and declared-tool call end to end against a local watcher; then from a cloud session after the owner adds it.
 - Verdict: **planned**.
 
 ### E985 connector-discovery (planned)
@@ -14708,4 +14708,12 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
 - Branch / parent: claude/project-thread-lyp94z / E984
 - Question: does a client ID metadata document, fetched from an allowed https host, stop Claude registering a new client per connection, at no cost to the time to first tool call?
 - Plan: build after E984; measure clients kept and time to first tool call with and without it.
+- Verdict: **planned**.
+
+### E987 declared-tools (planned)
+
+- Branch / parent: claude/project-thread-lyp94z / E984, E555, E964
+- Question: can a project declare its own read tools in its spec, from a fixed set of kernel kinds, so that adding a tool or a project to the connector is a YAML change and not a rebuild?
+- Plan: `spec.mcp.tools.NAME` with `kind` (`feed`, `search`, `passages`, `rank`, `records`), a description and the kind's keys; read only, `readOnlyHint`, unknown kind or key refused. Alerts become the project `alerts` with `alerts_recent` and `alerts_open` as `feed` tools over the watchers' E964 feeds on loopback; a `records` tool replaces them once E962 lands.
+- Measure: spec errors; each kind's answer equals the existing tool's with the same settings; adding a tool to a running host by config apply alone.
 - Verdict: **planned**.
