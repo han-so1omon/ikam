@@ -493,3 +493,16 @@ is the guide.
 | `select.NAME.as`, `select.NAME.field` in a View | none | the view writes selection NAME: `interval-x` a drag across a numeric x, `point` a click on a legend entry (the color field's values); its own clause is drawn | (E910) |
 | `filter.NAME.rule`, `.field`, `.data`, `.mode` in a View | none (with a key set: `crossfilter`, every source with the field, `filter`) | the view reads selection NAME: its sources' rows filtered by the clauses its rule takes (crossfilter leaves its own out; intersect; union); `highlight` keeps the rows left out, greyed; the axes keep every row | a brush redraws 2 linked views in 6 to 8 ms, 0.3 ms from the cache (E910) |
 | `runs.linked` in a Project spec | none | a run page tab drawing the named tabs side by side, full width, sharing their selections; selections kept in the page's address | (E910) |
+
+## Access scopes (E991, E992)
+
+Library only (`access.rs`); no server reads it yet. Everything is a policy's
+data, not a switch: verbs, roles, groups, scopes and grants.
+
+| Choice | Options | Default | Measured |
+|---|---|---|---|
+| Verbs and roles | any, by name, over the shipped ones | see, read, propose, write, merge, share, own, open, run; viewer, editor, owner | E991 |
+| Deny | a `deny:` grant beats every allow | nothing allowed unless granted | E991 tests |
+| Semantic scope mode | `pinned` (keeps its first set, reports drift), `follow` (takes each resolution, nothing past `max`) | pinned, `max` 10,000 | E992: follow scopes gained 84 entries in 10 days |
+| Semantic scope walk | `from`, `follow` (`~` walks backwards), `depth` | depth 1 | E992: one more step 2.4 times the scope |
+| Expiry | `until: YYYY-MM-DD` or seconds | none | E991 tests |

@@ -14428,3 +14428,95 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
 - Checks: `.github/review/test_check.py`, 13 tests on throwaway repositories: every rule well formed and sourced; only added library lines, outside test code and comments, and the `review-ok` note; `SAFETY:` above an unsafe block; a lint reason; Cargo pins; a duplicate key and a parse error; truthy values but not keys; the five workflow checks on one workflow (and its `env` use not flagged); an error fails the run and a warning does not; change size, tests and subject; a test in the change satisfies the tests rule; experiment entries and registry rows; `--all` on the working tree.
 - Result: `--all` on main in about 1 s: 322 `rust-unwrap`, 114 `rust-unsafe-without-safety`, 63 `rust-allow-without-reason`, 2 large fixtures (5.4 and 5.5 MB CSVs), 1 `yaml-truthy` (`frames: off` in the project-layout spec: a string to ikam's YAML 1.2 loader, `false` to a YAML 1.1 one), and `privacy.yml`'s checkout unpinned and keeping credentials; no errors. On recent changes: PR 226, 3 warnings (an `allow` with no reason, 1,640 changed lines, a 73-character subject); PR 225, 4 (size, three subjects); PR 227, 1 (size); PR 219, 8 (five `unwrap()` in `config.rs` and `group.rs`, an `unsafe` block with no `SAFETY:` comment in an example, size, a subject). None would have failed.
 - Verdict: **kept** as a check that warns; on its branch until the owner says to merge. Not done: Clippy and rustfmt as rules (main is not formatted yet), and comments posted as a review rather than annotations.
+
+### E990 access-scopes-survey (how other systems write, grant and read back access scopes)
+
+- Branch / parent: claude/project-thread-e5iusd / E313, E315, E363, E950
+- Question: for scopes that are "specific and easy to understand/grant" across users, other projects and programs (the owner, Dec 21), how do filesystems, AppArmor, RBAC, Kubernetes, cloud IAM, key vaults, Zanzibar-style relationships, Cedar and OPA, attenuable tokens and label systems write a scope, make a grant, answer who can do what, order allows and denies, and delegate?
+- Change: `docs/research/access-scopes.md` (sources named per system, unverified points marked), and `docs/plans/2026-12-21-access-scopes.md`, the design that follows from it.
+- Result: almost every system denies by default and lets an explicit deny win, checked first (Kubernetes is additive only; Azure's deny assignments are not written by users). Delegation only narrows (Capsicum, Landlock, macaroons, Biscuit, UCAN, KMS grants). Every system that people find readable has a "can X do Y" query naming what decided (`kubectl auth can-i`, Cedar, Zanzibar Check and Expand). Label systems (Ranger, BigQuery policy tags, Purview) keep classifying data apart from deciding access, and their documented failure is labels that drift or are wrong. Documented pitfalls: wildcards that grow over resources made later (Kubernetes), self-grants (Key Vault access policies), layered intersections people cannot predict (AWS), a skipped erroring policy (Cedar), stale checks after revocation (Zanzibar's new enemy).
+- Verdict: **reference**. Taken: default deny, deny wins, who/verb/what/until/why, roles and verbs as data, AppArmor globs, `open` and `run` implied by no verb, delegation only narrowing, a deciding-grant answer and an expand view, classification by the graph's links apart from the grant. Left out: intersecting layers and most-specific-match rules.
+
+### E991 access-as-data (grants as data: deciding, reading back and changing them, kept as graph nodes)
+
+- Branch / parent: claude/project-thread-e5iusd / E990
+- Hypothesis: grants written as data (who, verbs or roles, one selector, until, why), kept as nodes of the project's graph, decide fast enough to sit in front of every request, read back as sentences, and change as small graph changes (source: E990; Kubernetes RBAC, Cedar, Zanzibar).
+- Change:
+  - `src/access.rs` (library only; nothing calls it yet): `Policy::parse` reads a `kind: Access` YAML document over shipped verbs and roles (`DEFAULTS`: see, read, propose, write, merge, share, own, open, run; viewer, editor, owner); `check` (default deny, a matching deny wins, names the deciding grant); `who_can`, `what`, `explain` (one sentence per grant); `within` (a grant only narrows another: verbs, selector and time); semantic scopes with `resolve` (E992); `to_nodes` and `from_nodes`, the policy as `access/...` graph nodes with `who`, `member` and `scope` edges. A policy naming an unknown verb, role or scope, a grant twice, a `..` pattern or both allow and deny is refused whole. Verbs are bits per grant (at most 64 verbs per policy), so a check tests a mask.
+  - `src/spec.rs`: the YAML reader and `yaml_text` made crate-visible for it.
+  - `examples/e991_access.rs`: synthetic policies (2,000 users, 100 groups of 40, every fifth nested, grants on path prefixes and globs, 5% denies, 25% with an expiry), 200,000 random requests, fastest of 5 passes; each policy put in a `MemStore` as a graph, one grant added, the graph read back and checked to decide as the document does on 20,000 requests.
+  - 12 unit tests: globs, dates, deny over groups and roles, `open` not implied by owner, sentences, who-can leaving out denied subjects, pinned and follow semantic scopes, delegation, refused policies, the graph form round trip and in a store.
+- Result (4-core cloud machine, 2.3 GHz Xeon):
+
+  | grants | parse ms | ns per check | who-can µs | sentence chars | graph nodes | graph bytes | one grant adds | read back ms |
+  |---|---|---|---|---|---|---|---|---|
+  | 10 | 3.1 | 276 | 0.2 | 177 | 1,854 | 51,016 | 613 | 2.6 |
+  | 100 | 2.4 | 337 | 3.8 | 220 | 1,985 | 54,120 | 619 | 2.9 |
+  | 1,000 | 5.1 | 546 | 50.9 | 227 | 3,003 | 79,013 | 622 | 7.1 |
+  | 10,000 | 42.5 | 3,370 | 2,615 | 232 | 12,176 | 343,002 | 782 | 42.5 |
+
+  Before verbs became bits, a check took 9.7 µs at 10,000 grants; before group closure was computed once per group, parsing took 520 ms at every size. Most of the check's cost at 10,000 grants is scanning the about 50 grants each group names; the graph form decides exactly as the document does.
+- Verdict: **kept** as a library, opt-in and unused by any server: a check costs well under a request's other work at policy sizes a person writes, and a grant change is about 620 bytes of new graph chunks. Not done: a server reading it (E993), shares as grants (E994), config kinds (E995), the command (E996).
+
+### E992 semantic-scopes (a scope over the graph's links, against a path scope and a keyword scope, and drift)
+
+- Branch / parent: claude/project-thread-e5iusd / E991
+- Hypothesis: a scope defined as a walk over the graph's reviewed links covers what was meant, where a path scope or a keyword match leaks, and a scope that follows the graph widens without a grant, so pinned should be the default (source: E990; Ranger tags, BigQuery policy tags, the ontology papers; Zanzibar's new enemy).
+- Change: `examples/e992_semantic_scopes.rs`. A graph from this repository's own records: a node per experiment with a log entry (591), naming its entry's bytes as content; a node per mechanism; `touches` edges from `registry.tsv`'s mechanisms column, `parent` edges from each entry's "Branch / parent" line, `cites` edges from other experiment ids in its text. For the eight most used mechanisms, the scope wanted is "the experiments about M", the registry's tags the answer: `path` (the log is one file), `semantic-1` (`mech/M` and what reaches it by `touches`, pinned), `semantic-2` (one more step along `cites` and `parent`), `bm25-top` (the top |answer| entries by `Bm25Mem` for the mechanism's name) and `bm25-any` (every BM25 hit). Then the registry's 51 first-parent versions (Nov 30 to Dec 9) replayed: a follow scope against a pinned scope made at the first.
+- Result:
+
+  | mechanism | answer | path covers / leaks | semantic-1 leaks | semantic-2 covers / leaks | bm25-top leaks = misses | bm25-any covers / leaks / misses |
+  |---|---|---|---|---|---|---|
+  | search | 69 | 591 / 522 | 0 | 179 / 110 | 30 | 193 / 128 / 4 |
+  | db | 60 | 591 / 531 | 0 | 141 / 81 | 26 | 129 / 85 / 16 |
+  | graph | 59 | 591 / 532 | 0 | 138 / 79 | 19 | 239 / 180 / 0 |
+  | host | 53 | 591 / 538 | 0 | 130 / 77 | 14 | 110 / 58 / 1 |
+  | net | 43 | 591 / 548 | 0 | 78 / 35 | 8 | 80 / 38 / 1 |
+  | serve | 43 | 591 / 548 | 0 | 117 / 74 | 17 | 110 / 70 / 3 |
+  | views | 43 | 591 / 548 | 0 | 94 / 51 | 17 | 91 / 57 / 9 |
+  | loop | 41 | 591 / 550 | 0 | 98 / 57 | 19 | 91 / 53 / 3 |
+
+  Totals over 411 answer entries: BM25 top-k leaked 150 (36%) and missed 150; every BM25 hit covered 1,043 with 669 leaks (64%) and 37 misses; one more link step covered 975 (2.4 times the answer). Resolving a scope took 31 to 540 µs; a check through it 230 to 740 ns. History: the follow scopes gained 7, 2, 15, 33 (host: 20 to 53), 2, 1, 20 and 4 experiments, 84 in all and none removed, with no grant made; the pinned scopes held their first sets.
+- Verdict: **kept**: semantic scopes resolve through the graph's links, pinned by default, depth and mode shown in the grant's sentence; keyword or vector similarity only proposes nodes for a person to pin (E998). The link scope's zero leak is by construction (the tags are both the links and the answer): what it shows is that a scope has to rest on a reviewed classification, which a path or a keyword match is not.
+
+### E993 access-host (planned: `ikam host` users, roles and token scopes as grants)
+
+- Branch / parent: (not started) / E991
+- Question: can the host's `user` and `token` lines, `paths=` and `scope=` be compiled into grants and decided by `access::check` with the same answer on every existing host test, at what p50 and p99 per request?
+- Verdict: **planned**.
+
+### E994 access-shares (planned: a share as a grant to a project)
+
+- Branch / parent: (not started) / E991, E315
+- Question: can a share be written as a grant to `project:X` (read, propose, merge as verbs), keeping its pin, seal and log in the source, refusing exactly what E315 to E318 refuse, and with a semantic scope as its selector?
+- Verdict: **planned**.
+
+### E995 access-config (planned: the policy as config objects, changed at runtime)
+
+- Branch / parent: (not started) / E991, E711, E949
+- Question: with `grant`, `group`, `role` and `scope` config kinds, can `ikam config apply` change a project's access while it serves, with history and diff per grant, and what does adding the kinds cost (the config schema hash changes, so stores read their config from the graph once)?
+- Verdict: **planned**.
+
+### E996 access-cli (planned: reading, diffing and approving access in one place)
+
+- Branch / parent: (not started) / E991, E419
+- Question: do `ikam access explain`, `can`, `who`, `what` and `diff` (who gains and loses what) let the owner answer "who can read X" on a real project quickly, and can a widening change be held for an approval sealed by the owner's key?
+- Verdict: **planned**.
+
+### E997 access-workloads-secrets (planned: workloads and secrets under grants)
+
+- Branch / parent: (not started) / E991, E942, E954
+- Question: can the node's workloads read a project's config through a grant to `workload:NAME`, and secrets open only through `open` on `secret:NAME`, with each audit line naming the grant?
+- Verdict: **planned**.
+
+### E998 scope-proposals (planned: similarity proposes, a person pins)
+
+- Branch / parent: (not started) / E992
+- Question: how many review items per accepted node do BM25 and vector proposals cost a person extending a pinned semantic scope, against E992's leaks if they were taken as the scope?
+- Verdict: **planned**.
+
+### E999 access-conditions (planned: conditions and freshness)
+
+- Branch / parent: (not started) / E991
+- Question: beyond `until`, can listener and network conditions be added without losing `explain` and `within`, and can a check be made at the commit content was read from, so a member removed from a grant never reads newer content (Zanzibar's new enemy)?
+- Verdict: **planned**.
