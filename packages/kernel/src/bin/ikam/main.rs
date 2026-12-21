@@ -34,6 +34,7 @@ mod mcp;
 mod mcpspec;
 mod netcmd;
 mod node;
+mod parse;
 mod projectspec;
 mod render;
 mod searchspec;
@@ -341,6 +342,15 @@ fn main() -> ExitCode {
     }
     if args.first().map(String::as_str) == Some("config") {
         return match configcmd::config_cmd(&store_dir, &args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                say!("{msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.first().map(String::as_str) == Some("parse") {
+        return match parse::parse_cmd(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => {
                 say!("{msg}");
