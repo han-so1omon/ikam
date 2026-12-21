@@ -623,7 +623,147 @@ fn source_section(p: &Project, l: &mut Live, page: &Page) -> String {
 }
 
 /// `/`: every project the caller opens, with its links.
-pub fn index(open: &[(&Project, Role)]) -> Response {
+/// E968: one node as the explorer read it: the name the host's config
+/// gives it, its address, and its listing (or why there is none).
+pub struct NodeView {
+    pub name: String,
+    pub url: String,
+    pub listing: Result<Json, String>,
+}
+
+/// E968: reads each node's listing (`GET URL/node`, as `ikam node
+/// beat-serve --listing` answers it), all at once, each within two seconds,
+/// so one slow node holds the page no longer than that.
+pub fn read_nodes(nodes: &[(String, String)]) -> Vec<NodeView> {
+    let reads: Vec<_> = nodes
+        .iter()
+        .map(|(name, url)| {
+            let (name, url) = (name.clone(), url.clone());
+            std::thread::spawn(move || {
+                let listing = read_listing(&format!("{url}/node"));
+                NodeView { name, url, listing }
+            })
+        })
+        .collect();
+    reads
+        .into_iter()
+        .zip(nodes)
+        .map(|(t, (name, url))| {
+            t.join().unwrap_or_else(|_| NodeView {
+                name: name.clone(),
+                url: url.clone(),
+                listing: Err("the read failed".into()),
+            })
+        })
+        .collect()
+}
+
+fn read_listing(url: &str) -> Result<Json, String> {
+    let (code, body) = crate::watch::http_request(
+        "GET",
+        url,
+        None,
+        &[],
+        b"",
+        std::time::Duration::from_secs(2),
+    )?;
+    if code != 200 {
+        return Err(format!("answered {code}"));
+    }
+    crate::json::parse(&String::from_utf8_lossy(&body))
+}
+
+/// E968: the nodes section of the index: each node, whether it is alive,
+/// its workloads and the projects it hosts, each linked through the host
+/// that serves it (that host's own roles and shares apply there).
+fn nodes_section(nodes: &[NodeView]) -> String {
+    if nodes.is_empty() {
+        return String::new();
+    }
+    let mut cards = String::new();
+    for n in nodes {
+        let (badge, body) = match &n.listing {
+            Err(why) => (
+                "<span class=\"badge bad\">unreachable</span>".to_string(),
+                format!("<p>{} (asked {}/node)</p>", esc(why), esc(&n.url)),
+            ),
+            Ok(j) => {
+                let alive = matches!(j.get("alive"), Some(Json::Bool(true)));
+                let badge = if alive {
+                    "<span class=\"badge good\">alive</span>"
+                } else {
+                    "<span class=\"badge bad\">not beating</span>"
+                };
+                let node = j.get("node");
+                let own = node
+                    .and_then(|v| v.get("name"))
+                    .and_then(Json::as_str)
+                    .filter(|o| !o.is_empty() && *o != n.name)
+                    .map(|o| format!("<p>calls itself {}</p>", esc(o)))
+                    .unwrap_or_default();
+                let mut work = String::new();
+                for w in node
+                    .and_then(|v| v.get("workloads"))
+                    .map(Json::as_arr)
+                    .unwrap_or(&[])
+                {
+                    let name = w.get("name").and_then(Json::as_str).unwrap_or("?");
+                    let state = w.get("state").and_then(Json::as_str).unwrap_or("?");
+                    work += &format!(
+                        "<span class=chip><span class=k>{}</span>{}</span>",
+                        esc(state),
+                        esc(name)
+                    );
+                }
+                let mut projects = Vec::new();
+                for p in node
+                    .and_then(|v| v.get("projects"))
+                    .map(Json::as_arr)
+                    .unwrap_or(&[])
+                {
+                    let name = p.get("name").and_then(Json::as_str).unwrap_or("?");
+                    let url = p.get("url").and_then(Json::as_str).unwrap_or("");
+                    let up = matches!(p.get("up"), Some(Json::Bool(true)));
+                    let label = if up {
+                        name.to_string()
+                    } else {
+                        format!("{name} (down)")
+                    };
+                    let lower = url.to_ascii_lowercase();
+                    projects.push(
+                        if lower.starts_with("http://") || lower.starts_with("https://") {
+                            a(
+                                &format!("{}/projects/{name}", url.trim_end_matches('/')),
+                                &label,
+                            )
+                        } else {
+                            esc(&label)
+                        },
+                    );
+                }
+                let projects = if projects.is_empty() {
+                    "<span>hosts no projects</span>".to_string()
+                } else {
+                    format!(
+                        "<span><span class=role>projects:</span> {}</span>",
+                        projects.join(", ")
+                    )
+                };
+                (
+                    badge.to_string(),
+                    format!("{own}<div class=chips>{work}</div><div class=meta>{projects}</div>"),
+                )
+            }
+        };
+        cards += &format!(
+            "<div class=\"card pcard\"><div class=name>{} {badge}</div>{body}</div>",
+            esc(&n.name)
+        );
+    }
+    format!("<section><h2>Nodes</h2><div class=grid>{cards}</div></section>")
+}
+
+pub fn index(open: &[(&Project, Role)], nodes: &[NodeView]) -> Response {
     let mut cards = String::new();
     for (p, role) in open {
         let mut name = title(p).to_string();
@@ -668,7 +808,13 @@ pub fn index(open: &[(&Project, Role)]) -> Response {
         "Projects",
         &[],
         &format!(
-            "<h1>Projects</h1><p class=lede>Every project you can open here.</p><div class=grid>{cards}</div>"
+            "<h1>Projects</h1><p class=lede>Every project you can open here.</p>{}{}<div class=grid>{cards}</div>",
+            nodes_section(nodes),
+            if nodes.is_empty() {
+                ""
+            } else {
+                "<h2>On this host</h2>"
+            }
         ),
     )
 }

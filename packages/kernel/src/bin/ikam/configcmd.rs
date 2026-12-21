@@ -59,6 +59,8 @@ pub const KINDS: &[Kind] = &[
     Kind::new("serve", SpecKind::Build, crate::servespec::SERVE_KEYS),
     Kind::new("mcp", SpecKind::Build, crate::mcpspec::MCP_KEYS),
     Kind::new("read", SpecKind::Build, READ_KEYS),
+    Kind::new("workload", SpecKind::Build, crate::node::WORKLOAD_KEYS),
+    Kind::new("node", SpecKind::Build, crate::node::NODE_KEYS),
     TEMPLATE,
 ];
 
@@ -121,6 +123,7 @@ pub fn read_options(store_dir: &str) -> Result<(usize, String, String), String> 
 const USAGE: &str = "usage: ikam [--store DIR] config ls [--branch B]
        ikam config get KIND NAME[@BRANCH] [--lock]
        ikam config put KIND NAME FILE [--branch B]
+       ikam config apply DIR [--prune] [--branch B]
        ikam config off|rm KIND NAME [--branch B]
        ikam config check [--branch B]
        ikam config branch NEW [FROM]
@@ -306,7 +309,13 @@ fn from_graph<S: Store>(
 /// its lock's text: the searches `db serve` serves with no flag. None
 /// without the branch.
 pub fn searches(store_dir: &str) -> Result<Vec<(String, String)>, String> {
-    let k = kind("search")?;
+    objects(store_dir, "search")
+}
+
+/// Every object of kind `kind_name` on the store's `config` branch, by
+/// name, as locked text (E942: the node's workloads; `searches` too).
+pub fn objects(store_dir: &str, kind_name: &str) -> Result<Vec<(String, String)>, String> {
+    let k = kind(kind_name)?;
     let named = |l: config::Locks| {
         l.of_kind(k.name)
             .into_iter()
@@ -393,8 +402,45 @@ fn run<S: Store>(
         args.retain(|a| a != "--lock");
         args.len() != before
     };
+    let prune = {
+        let before = args.len();
+        args.retain(|a| a != "--prune");
+        args.len() != before
+    };
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match (cmd, a.as_slice()) {
+        ("apply", [dir]) => {
+            let (objects, kinds) = apply_tree(Path::new(dir))?;
+            let l = layers(r, &branch)?;
+            let mut root = l[0];
+            for (k, name, file) in &objects {
+                root = config::import(r, &[root], k, name, file).map_err(err)?;
+            }
+            let mut pruned = 0;
+            if prune {
+                for k in &kinds {
+                    for name in config::names(r, &[root], k.name).map_err(err)?.into_keys() {
+                        if !objects
+                            .iter()
+                            .any(|(o, n, _)| o.name == k.name && *n == name)
+                        {
+                            root = config::remove(r, &root, k.name, &name).map_err(err)?;
+                            pruned += 1;
+                        }
+                    }
+                }
+            }
+            let message = format!(
+                "apply {} objects from {dir}{}",
+                objects.len(),
+                if prune {
+                    format!(", {pruned} pruned")
+                } else {
+                    String::new()
+                }
+            );
+            return commit(r, &branch, l[0], root, &message);
+        }
         ("ls", []) => {
             let l = read_layers(r, &branch)?;
             for k in KINDS {
@@ -510,6 +556,57 @@ fn run<S: Store>(
     Ok(None)
 }
 
+/// What an `apply` folder holds: each object's kind, name and file.
+type Applied = Vec<(&'static Kind, String, std::path::PathBuf)>;
+
+/// The objects of an `apply` folder, laid out as the graph is:
+/// `DIR/<kind>/<name>.yaml` (or `.yml`) for `config/<kind>/<name>`, in
+/// name order, with the kinds that have a folder. Hidden entries are
+/// skipped; anything else out of that layout is refused, so that a
+/// misplaced file is not quietly left out.
+fn apply_tree(dir: &Path) -> Result<(Applied, Vec<&'static Kind>), String> {
+    let sorted = |d: &Path| -> Result<Vec<std::path::PathBuf>, String> {
+        let mut v: Vec<_> = std::fs::read_dir(d)
+            .map_err(|e| format!("{}: {e}", d.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                !p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+            })
+            .collect();
+        v.sort();
+        Ok(v)
+    };
+    let (mut objects, mut kinds) = (Vec::new(), Vec::new());
+    for sub in sorted(dir)? {
+        let label = sub
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !sub.is_dir() {
+            return Err(format!(
+                "{}: not a kind folder; objects go in <kind>/<name>.yaml",
+                sub.display()
+            ));
+        }
+        let k = kind(&label)?;
+        kinds.push(k);
+        for file in sorted(&sub)? {
+            let ext = file.extension().map(|e| e.to_string_lossy().into_owned());
+            let (Some("yaml" | "yml"), Some(stem)) = (ext.as_deref(), file.file_stem()) else {
+                return Err(format!("{}: not a <name>.yaml object", file.display()));
+            };
+            objects.push((k, stem.to_string_lossy().into_owned(), file));
+        }
+    }
+    // An empty kind folder is kept: with --prune it removes every object of
+    // that kind, as a folder emptied by hand means.
+    if kinds.is_empty() {
+        return Err(format!("{}: no <kind> folders", dir.display()));
+    }
+    Ok((objects, kinds))
+}
+
 /// The config graph at a branch or commit.
 fn graph_at<S: Store>(r: &Repo<S>, rev: &str) -> Result<ikam_kernel::Id, String> {
     if let Some(g) = config::head(r, rev).map_err(err)? {
@@ -583,6 +680,73 @@ mod tests {
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn apply_puts_a_folder_and_prunes_what_left_it() {
+        let (dir, s) = store();
+        let src = dir.join("deploy");
+        let write = |rel: &str, body: &str| {
+            let f = src.join(rel);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(
+                f,
+                format!("apiVersion: ikam/v1\nkind: Build\nspec:\n{body}"),
+            )
+            .unwrap();
+        };
+        write(
+            "workload/db.yaml",
+            "  workload.program: [\"sleep\", \"30\"]\n",
+        );
+        write(
+            "workload/web.yml",
+            "  workload.program: [\"sleep\", \"30\"]\n  workload.needs: [db]\n",
+        );
+        write("backup/default.yaml", "  backup.keep: 9\n");
+        let src_s = src.display().to_string();
+        config_cmd(&s, &args(&format!("apply {src_s}"))).unwrap();
+        let names = |k: &str| -> Vec<String> {
+            objects(&s, k)
+                .unwrap()
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect()
+        };
+        assert_eq!(names("workload"), ["db", "web"]);
+        let b = read(&s, "backup", None).unwrap().unwrap();
+        assert_eq!(crate::backupcmd::settings(&b.text).unwrap().opts.keep, 9);
+        // What a running node reads at its next reload.
+        let ws = crate::node::load(&s).unwrap();
+        assert_eq!(ws.len(), 2);
+        // A second apply of the same folder changes nothing.
+        let head = config::head(&Repo::new(FsStore::open(&s).unwrap()), config::BRANCH).unwrap();
+        config_cmd(&s, &args(&format!("apply {src_s}"))).unwrap();
+        let again = config::head(&Repo::new(FsStore::open(&s).unwrap()), config::BRANCH).unwrap();
+        assert_eq!(head, again);
+        // Without --prune an object that left the folder stays; with it, it goes.
+        std::fs::remove_file(src.join("workload/web.yml")).unwrap();
+        config_cmd(&s, &args(&format!("apply {src_s}"))).unwrap();
+        assert_eq!(names("workload"), ["db", "web"]);
+        config_cmd(&s, &args(&format!("apply {src_s} --prune"))).unwrap();
+        assert_eq!(names("workload"), ["db"]);
+        // A kind with no folder is left as it was by --prune.
+        std::fs::remove_dir_all(src.join("backup")).unwrap();
+        config_cmd(&s, &args(&format!("apply {src_s} --prune"))).unwrap();
+        assert!(read(&s, "backup", None).unwrap().is_some());
+        // Out of layout: refused, nothing written.
+        write("workload/notes.txt", "");
+        let e = config_cmd(&s, &args(&format!("apply {src_s}"))).unwrap_err();
+        assert!(e.contains("not a <name>.yaml"), "{e}");
+        std::fs::remove_file(src.join("workload/notes.txt")).unwrap();
+        // An emptied kind folder: --prune removes the last of that kind.
+        std::fs::remove_file(src.join("workload/db.yaml")).unwrap();
+        config_cmd(&s, &args(&format!("apply {src_s} --prune"))).unwrap();
+        assert!(names("workload").is_empty());
+        write("nokind/x.yaml", "");
+        let e = config_cmd(&s, &args(&format!("apply {src_s}"))).unwrap_err();
+        assert!(e.contains("no config kind nokind"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The named object, as `--config NAME[@BRANCH]` reads it.
