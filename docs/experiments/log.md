@@ -14670,3 +14670,42 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
 - Verdict: **kept**, off unless `watch.feed.listen` is set. Mail (E961) stays an optional sink.
 - Run: `cargo test --release --bin ikam watchfeed`; `python3 packages/kernel/experiments/watch/e964_e2e.py packages/kernel/target/release/ikam`.
 
+
+### E983 connector-auth (how can Claude sign in to a server on the owner's node?)
+
+- Branch / parent: claude/project-thread-lyp94z / E963, E964
+- Question: E964 answers the alerts to anyone with its bearer token, but a Claude session has no setting to hold one, and a token pasted into a chat stays with that record. Which way lets Claude sign in with the credential kept by the client, not by a conversation?
+- Change: none. Compared from Claude's connector documentation (authentication page, read Dec 21) against what this account can use.
+
+  | way | holds the credential | usable here | ikam builds |
+  |---|---|---|---|
+  | OAuth, Dynamic Client Registration | Claude, per connection | yes, default for custom connectors | a small authorization server |
+  | OAuth, Client ID Metadata Document | Claude, no registration call | yes, when metadata advertises it and `none` client auth | the same, plus a fetch of the client's document |
+  | static request header | Claude, as the organization's key | no: beta, limited organizations | nothing (E964 already checks a bearer) |
+  | no authentication | nobody | yes | a public server; refused, the alerts name private services |
+  | a Mac session relays the feed | the Mac | yes | nothing; needs a session awake |
+
+  Claude's client needs: a 401 with a `resource_metadata` pointer; `resource` equal to the URL entered, path included; the first `authorization_servers` entry only; RFC 8414 or OpenID discovery metadata; PKCE S256; the redirect `https://claude.ai/api/mcp/auth_callback` (and port-agnostic loopback for Claude Code); form-encoded `/token`; answers within 10 s; `invalid_grant` for a dead refresh token; rotated refresh tokens for public clients.
+- Verdict: **measured**. Pick OAuth with DCR first and CIMD next, with ikam as its own one-user authorization server (E984). Plan: `docs/plans/2026-12-21-connector.md`.
+
+### E984 connector-alerts (planned)
+
+- Branch / parent: claude/project-thread-lyp94z / E983, E964
+- Question: can one node workload serve the alerts to Claude as a custom connector, signed in with OAuth, read only, with nothing private reachable without the owner's password?
+- Plan: `ikam connector serve NAME` from a `kind: Connector` spec (listen, public_url, owner password env, allowed redirects, client caps, token lifetimes, limits, sources, tools). MCP over Streamable HTTP (stateless JSON POST). Tools `alerts_sources`, `alerts_list` (since, limit, gap flag), `alerts_open`, all read only, reading each watcher's E964 feed on loopback with the feed token. Tokens `ikc_ID_SECRET`, only BLAKE3 hashes kept; access one hour, refresh 30 days and rotated, reuse kills the chain; `grants` and `revoke` subcommands. One scope `alerts:read` now, an Access grant on `records:watch/feed` once E991 is merged.
+- Measure: every refusal path in tests; a whole sign-in and tool call end to end against a local watcher; then from a cloud session after the owner adds it.
+- Verdict: **planned**.
+
+### E985 connector-discovery (planned)
+
+- Branch / parent: claude/project-thread-lyp94z / E984
+- Question: the issuer has a path behind Funnel, and the root path serves another program. Which metadata URLs does Claude ask for: RFC 8414's path-suffixed one, OpenID's path-suffixed one, or OpenID's issuer-relative one?
+- Plan: serve all three; read the connector's log on the first sign-in; add only the root paths Claude asked for as their own Funnel paths.
+- Verdict: **planned**.
+
+### E986 connector-cimd (planned)
+
+- Branch / parent: claude/project-thread-lyp94z / E984
+- Question: does a client ID metadata document, fetched from an allowed https host, stop Claude registering a new client per connection, at no cost to the time to first tool call?
+- Plan: build after E984; measure clients kept and time to first tool call with and without it.
+- Verdict: **planned**.
