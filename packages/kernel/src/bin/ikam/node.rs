@@ -31,7 +31,9 @@
 //! Hang handling (E943): a workload's liveness probe
 //! (`workload.health.*`: an http:// address or a command, how often, how
 //! long it may take, how many failures in a row) restarts it when it stops
-//! answering; the node writes a heartbeat (`node.beat`) with its timeout
+//! answering (with `workload.health.ready`, E968, what needs the workload
+//! starts only after its first probe passes); the node writes a heartbeat
+//! (`node.beat`) with its timeout
 //! (`node.beat_timeout`) to `<dir>/alive`, and with `node.watchdog` a
 //! watchdog process beside it kills a node whose heartbeat is too old, so
 //! the service manager starts it again. `ikam node beat-serve --dir D
@@ -41,7 +43,7 @@
 //! tells nothing else.
 //!
 //! Listing (E968): the node keeps `<dir>/listing.json`: its name
-//! (`node.name`), each workload's state and starts, and the projects its
+//! (`node.name`, read again at each config reload), each workload's state and starts, and the projects its
 //! workloads serve (`workload.serves.projects`) with the address of the
 //! host serving them (`workload.serves.url`). With `--listing`, beat-serve
 //! also answers `GET /node` with it and whether the heartbeat is fresh, so
@@ -226,6 +228,13 @@ pub const WORKLOAD_KEYS: &[Key] = &[
         since: "E943",
     },
     Key {
+        name: "workload.health.ready",
+        ty: Ty::Bool,
+        default: "false",
+        doc: "count the workload as up for what needs it only once a probe has passed since it started; probes then begin at once, and failures before the first pass count only after workload.health.grace",
+        since: "E968",
+    },
+    Key {
         name: "workload.serves.projects",
         ty: Ty::List(&Ty::Str),
         default: "[]",
@@ -337,6 +346,9 @@ pub struct Health {
     pub timeout: f64,
     pub failures: usize,
     pub grace: f64,
+    /// E968: up for its dependents only after a probe passed
+    /// (`workload.health.ready`).
+    pub ready: bool,
 }
 
 impl Health {
@@ -449,6 +461,7 @@ impl Workload {
                 timeout: n("workload.health.timeout")?,
                 failures: (n("workload.health.failures")? as usize).max(1),
                 grace: n("workload.health.grace")?,
+                ready: matches!(e.get("workload.health.ready"), Some(Value::Bool(true))),
             },
             serves: strings(&e, "workload.serves.projects").map_err(at)?,
             serves_url: e
@@ -463,6 +476,11 @@ impl Workload {
                     "workload.serves.projects is set but workload.serves.url is not an http(s):// address".into(),
                 ));
             }
+        }
+        if w.health.ready && !w.health.on() {
+            return Err(at(
+                "workload.health.ready is set but no probe is (workload.health.every and an address or command)".into(),
+            ));
         }
         if w.health.every > 0.0 && !w.health.on() {
             return Err(at(
@@ -747,6 +765,8 @@ struct Slot {
     probe: Option<std::sync::mpsc::Receiver<bool>>,
     next_probe: Instant,
     fails: usize,
+    /// E968: a probe has passed since the last start.
+    ready: bool,
 }
 
 impl Slot {
@@ -766,10 +786,14 @@ impl Slot {
             probe: None,
             next_probe: now,
             fails: 0,
+            ready: false,
         }
     }
     fn up(&self) -> bool {
-        (self.state == State::Running && self.w.every == 0.0) || self.last_ok == Some(true)
+        let running = self.state == State::Running
+            && self.w.every == 0.0
+            && (!self.w.health.ready || self.ready);
+        running || self.last_ok == Some(true)
     }
 }
 
@@ -786,6 +810,9 @@ pub struct Opts {
     pub watchdog: bool,
     /// The name in the node's listing (`node.name`).
     pub name: String,
+    /// E968: reads `node.name` again at each config reload, so a new name
+    /// needs no restart; none keeps `name`.
+    pub reload_name: Option<Box<dyn Fn() -> Option<String>>>,
     /// Stop after this long (`--for`); none to run until a signal.
     pub run_for: Option<Duration>,
     /// At the end, leave the workloads running and their pid files in
@@ -1021,6 +1048,18 @@ impl Node {
             s.probe = None;
             if ok {
                 s.fails = 0;
+                if s.w.health.ready && !s.ready {
+                    s.ready = true;
+                    self.event(&s.w.name, "ready", "");
+                    return true;
+                }
+                return false;
+            }
+            // Not ready yet and still in its grace: starting up, not failing.
+            if s.w.health.ready
+                && !s.ready
+                && now.duration_since(s.started).as_secs_f64() < s.w.health.grace
+            {
                 return false;
             }
             s.fails += 1;
@@ -1235,6 +1274,13 @@ pub fn supervise(
                 Ok(new) => slots = reconcile(&mut node, slots, new, now),
                 Err(m) => node.event("", "reload-refused", &m),
             }
+            if let Some(name) = o.reload_name.as_ref().and_then(|f| f())
+                && name != node.name
+            {
+                node.event("", "renamed", &name);
+                node.name = name;
+                node.write_status(&slots);
+            }
         }
         let mut changed = restarts_asked(&mut node, &mut slots, now);
         for i in 0..slots.len() {
@@ -1278,7 +1324,12 @@ pub fn supervise(
                 node.start(s, &exe);
                 s.probe = None;
                 s.fails = 0;
-                s.next_probe = s.started + Duration::from_secs_f64(s.w.health.grace);
+                s.ready = false;
+                s.next_probe = if s.w.health.ready {
+                    s.started
+                } else {
+                    s.started + Duration::from_secs_f64(s.w.health.grace)
+                };
                 changed = true;
             }
         }
@@ -1803,6 +1854,10 @@ pub fn node_cmd(store_dir: &str, args: &[String]) -> Result<(), String> {
                 beat_timeout: st.beat_timeout,
                 watchdog: st.watchdog,
                 name: st.name.clone(),
+                reload_name: {
+                    let store = store_dir.to_string();
+                    Some(Box::new(move || settings(&store).ok().map(|s| s.name)))
+                },
                 run_for: run_for.map(Duration::from_secs_f64),
                 abandon: false,
             };
@@ -1858,6 +1913,7 @@ mod tests {
             beat_timeout: 60.0,
             watchdog: false,
             name: String::new(),
+            reload_name: None,
             run_for: Some(Duration::from_secs_f64(secs)),
             abandon: false,
         }
@@ -2061,6 +2117,77 @@ mod tests {
             }
             assert_eq!(get(&format!("http://{at}/alive")).0, 200);
         }
+    }
+
+    #[test]
+    fn a_need_with_health_ready_waits_for_the_first_passing_probe() {
+        let e = Workload::parse(
+            "s",
+            &spec_of("  workload.program: [x]\n  workload.health.ready: true\n"),
+        )
+        .unwrap_err();
+        assert!(e.contains("workload.health.ready"), "{e}");
+        for ready in [false, true] {
+            let d = dir(if ready { "ready" } else { "unready" });
+            let flag = d.join("listening");
+            let out = d.join("out");
+            let svc = sh(
+                "svc",
+                &format!("sleep 0.3; touch {}; sleep 30", flag.display()),
+                &format!(
+                    "  workload.health.every: 0.05\n  workload.health.grace: 5\n  workload.health.timeout: 1\n  workload.health.ready: {ready}\n  workload.health.command: [\"test\", \"-f\", {}]\n",
+                    crate::json::quote(&flag.display().to_string())
+                ),
+            );
+            let dep = sh(
+                "dep",
+                &format!("test -f {} && echo up > {}", flag.display(), out.display()),
+                "  workload.restart: never\n  workload.needs: [svc]\n",
+            );
+            let o = opts(&d, 1.5);
+            let s = run(vec![svc, dep], &o);
+            let ran = std::fs::read_to_string(&out).unwrap_or_default();
+            if ready {
+                assert_eq!(ran, "up\n", "dep started after svc answered");
+                let ev = std::fs::read_to_string(d.join("events.jsonl")).unwrap();
+                assert!(ev.contains("\"event\":\"ready\""), "{ev}");
+                assert!(
+                    !ev.contains("probe-failed"),
+                    "early misses are not failures: {ev}"
+                );
+            } else {
+                assert_eq!(ran, "", "without ready, dep starts at once");
+            }
+            assert_eq!(s.starts.get("svc"), Some(&1));
+        }
+    }
+
+    #[test]
+    fn a_new_node_name_takes_effect_at_the_next_reload() {
+        let d = dir("rename");
+        let mut o = opts(&d, 0.6);
+        o.reload = Duration::from_millis(50);
+        o.name = "old".into();
+        let name = Arc::new(Mutex::new("old".to_string()));
+        let n = name.clone();
+        o.reload_name = Some(Box::new(move || Some(n.lock().unwrap().clone())));
+        let t = {
+            let name = name.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                *name.lock().unwrap() = "new".into();
+            })
+        };
+        run(vec![sh("w", "sleep 5", "")], &o);
+        t.join().unwrap();
+        let l =
+            crate::json::parse(&std::fs::read_to_string(d.join("listing.json")).unwrap()).unwrap();
+        assert_eq!(
+            l.get("name").and_then(crate::json::Json::as_str),
+            Some("new")
+        );
+        let ev = std::fs::read_to_string(d.join("events.jsonl")).unwrap();
+        assert_eq!(ev.matches("\"renamed\"").count(), 1, "{ev}");
     }
 
     #[test]
