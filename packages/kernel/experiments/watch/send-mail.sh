@@ -33,4 +33,5 @@ if [ -n "${SMTP_USER:-}" ]; then
   printf 'user = "%s:%s"\n' "$SMTP_USER" "${SMTP_PASS:?}" > "$cfg"
   set -- "$@" --config "$cfg"
 fi
-exec curl "$@"
+# Not exec: the EXIT trap must run to remove the files, the sign-in among them.
+curl "$@"

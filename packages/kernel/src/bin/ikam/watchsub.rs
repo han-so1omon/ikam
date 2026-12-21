@@ -229,6 +229,10 @@ pub fn test_item(seq: u64) -> Item {
 pub struct Subs {
     pub feed: Vec<Item>,
     pub cursor: HashMap<String, u64>,
+    /// The first feed number no sent digest has covered yet: items a
+    /// subscription does not take move its cursor, and the next digest it
+    /// sends still names them as covered, so a reader sees no false gap.
+    from: HashMap<String, u64>,
     last_sent: HashMap<String, u64>,
     /// When the watcher started hearing each subscription, for `idle_every`
     /// before its first digest.
@@ -319,6 +323,12 @@ impl Subs {
                 }
             };
             s.cursor.insert(sub.name.clone(), c);
+            if let Some(f) = rec
+                .get(&format!("w/sub-from/{}", sub.name))?
+                .and_then(|v| v.parse().ok())
+            {
+                s.from.insert(sub.name.clone(), f);
+            }
         }
         let from = s.cursor.values().min().copied().unwrap_or(head);
         for seq in (from + 1)..=head {
@@ -363,6 +373,8 @@ impl Subs {
         if self.cursor_dirty {
             for (name, c) in &self.cursor {
                 rec.put(&format!("w/sub/{name}"), &c.to_string())?;
+                let f = self.from.get(name).copied().unwrap_or(c + 1);
+                rec.put(&format!("w/sub-from/{name}"), &f.to_string())?;
             }
             self.cursor_dirty = false;
         }
@@ -401,6 +413,7 @@ impl Subs {
                 true => mine.last().map_or(cur, |i| i.seq),
                 false => after.last().map_or(cur, |i| i.seq),
             };
+            let from = *self.from.entry(sub.name.clone()).or_insert(cur + 1);
             if mine.is_empty() && !idle {
                 if upto != cur {
                     self.cursor.insert(sub.name.clone(), upto);
@@ -411,9 +424,10 @@ impl Subs {
             if !due && !idle {
                 continue;
             }
-            let (title, text, json) = digest(spec, sub, ch, &mine, (cur + 1, upto), alerts, now);
+            let (title, text, json) = digest(spec, sub, ch, &mine, (from, upto), alerts, now);
             match send(ch, &title, &text, &json) {
                 Ok(()) => {
+                    self.from.insert(sub.name.clone(), upto + 1);
                     self.cursor.insert(sub.name.clone(), upto);
                     self.cursor_dirty = true;
                     self.last_sent.insert(sub.name.clone(), now);
@@ -558,6 +572,20 @@ mod tests {
     use crate::watch::{Watcher, open_store, parse};
     use std::path::Path;
 
+    /// Another test's process start can hold a copy of the store's lock for
+    /// a moment (fork copies every open file, exec closes them), so a
+    /// reopen right after a drop is tried for up to 2 s.
+    fn reopen(at: &str) -> ikam_kernel::Repo<ikam_kernel::backends::PackStore> {
+        let t = std::time::Instant::now();
+        loop {
+            match open_store(at) {
+                Ok(r) => return r,
+                Err(e) if t.elapsed() > std::time::Duration::from_secs(2) => panic!("{e}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+    }
+
     /// A spec with one check that fails while `bad` exists, a phone channel
     /// and, with `sub`, a mail channel whose sink fails while `down` exists
     /// and a subscription on it.
@@ -646,7 +674,7 @@ mod tests {
         let at = store.to_str().unwrap();
         let s = spec(p, SUB);
         {
-            let mut w = Watcher::open(s.clone(), open_store(at).unwrap()).unwrap();
+            let mut w = Watcher::open(s.clone(), reopen(at)).unwrap();
             tick(&mut w, 100);
             std::fs::write(p.join("bad"), "").unwrap();
             std::fs::write(p.join("down"), "").unwrap();
@@ -656,14 +684,14 @@ mod tests {
             assert_eq!(w.subs.feed.len(), 1);
         } // the watcher stops
         std::fs::remove_file(p.join("down")).unwrap();
-        let mut w = Watcher::open(s.clone(), open_store(at).unwrap()).unwrap();
+        let mut w = Watcher::open(s.clone(), reopen(at)).unwrap();
         assert_eq!(w.alerts["collect"].place, "firing");
         tick(&mut w, 103);
         std::fs::remove_file(p.join("bad")).unwrap();
         tick(&mut w, 104); // recovers
         tick(&mut w, 105);
         drop(w);
-        let w = Watcher::open(s, open_store(at).unwrap()).unwrap();
+        let w = Watcher::open(s, reopen(at)).unwrap();
         assert!(w.subs.feed.is_empty(), "every item was had");
         let d = digests(p);
         let all: Vec<(i64, String)> = d.iter().flat_map(seqs).collect();
@@ -714,6 +742,40 @@ mod tests {
         let d = digests(p);
         assert_eq!(d.len(), 3);
         assert!(seqs(&d[2]).is_empty());
+    }
+
+    /// A notice the subscription does not take moves its cursor, and the
+    /// next digest still covers it, so the reader sees no gap (and none
+    /// after a restart).
+    #[test]
+    fn filtered_notices_leave_no_false_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let at = p.join("store");
+        let at = at.to_str().unwrap();
+        let sub = "    subscribe:\n      claude:\n        via: mail\n        states: [firing]\n";
+        let s = spec(p, sub);
+        {
+            let mut w = Watcher::open(s.clone(), reopen(at)).unwrap();
+            tick(&mut w, 100);
+            std::fs::write(p.join("bad"), "").unwrap();
+            tick(&mut w, 101); // item 1, firing: sent
+            std::fs::remove_file(p.join("bad")).unwrap();
+            tick(&mut w, 102); // item 2, recovered: not taken
+        }
+        let mut w = Watcher::open(s, reopen(at)).unwrap();
+        std::fs::write(p.join("bad"), "").unwrap();
+        tick(&mut w, 103); // item 3, firing: sent, covering 2 and 3
+        let d = digests(p);
+        let range = |d: &crate::json::Json| {
+            (
+                d.get("from").unwrap().encode(),
+                d.get("to").unwrap().encode(),
+            )
+        };
+        assert_eq!(range(&d[0]), ("1".into(), "1".into()));
+        assert_eq!(range(&d[1]), ("2".into(), "3".into()));
+        assert_eq!(seqs(&d[1]), vec![(3, "firing".to_string())]);
     }
 
     #[test]

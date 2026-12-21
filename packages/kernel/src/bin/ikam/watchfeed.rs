@@ -13,6 +13,8 @@
 //!   30), and 5 refused sign-ins a minute; over either, 429.
 //! - **One address:** `watch.feed.listen` is one IP:PORT, never every
 //!   address; 127.0.0.1 is what Funnel proxies to.
+//! - **Quick to hang up:** a request's head must arrive whole, at most
+//!   8 KB, within 2 s, and at most eight are read at once.
 //! - **Small:** at most `watch.feed.max` notices an answer (default 200)
 //!   from the last `watch.feed.keep` kept in memory (default 1000; the
 //!   record keeps them all); `watch.feed.detail: false` leaves the checks'
@@ -25,7 +27,7 @@
 //! notices between fell out of memory and are on the record only.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -284,28 +286,36 @@ fn serve(
     Ok(addr)
 }
 
-fn handle(mut s: TcpStream, sh: &Shared) {
-    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut r = BufReader::new(&s);
-    let mut line = String::new();
-    if r.read_line(&mut line).is_err() || line.len() > 2048 {
-        return;
+/// Read a request's head, at most 8 KB, within 2 s in all: a caller that
+/// sends slowly or never finishes holds a slot for 2 s at most.
+fn read_head(s: &mut TcpStream) -> Option<String> {
+    use std::io::Read;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        if left.is_zero() || buf.len() > 8192 {
+            return None;
+        }
+        s.set_read_timeout(Some(left)).ok()?;
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
     }
+    String::from_utf8(buf).ok()
+}
+
+fn handle(mut s: TcpStream, sh: &Shared) {
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+    let Some(head) = read_head(&mut s) else {
+        return;
+    };
+    let mut lines = head.split("\r\n");
+    let line = lines.next().unwrap_or("").to_string();
     let mut auth = String::new();
-    let mut size = 0;
-    loop {
-        let mut h = String::new();
-        match r.read_line(&mut h) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => size += n,
-        }
-        if size > 8192 {
-            return;
-        }
-        if h == "\r\n" || h == "\n" {
-            break;
-        }
+    for h in lines {
         if let Some((k, v)) = h.split_once(':')
             && k.eq_ignore_ascii_case("authorization")
         {
@@ -385,6 +395,20 @@ fn answer(sh: &Shared, method: &str, target: &str, auth: &str) -> (u16, String) 
 mod tests {
     use super::*;
     use crate::watch::{Watcher, http_request, open_store, parse};
+
+    /// Another test's process start can hold a copy of the store's lock for
+    /// a moment (fork copies every open file, exec closes them), so a
+    /// reopen right after a drop is tried for up to 2 s.
+    fn reopen(at: &str) -> ikam_kernel::Repo<ikam_kernel::backends::PackStore> {
+        let t = std::time::Instant::now();
+        loop {
+            match open_store(at) {
+                Ok(r) => return r,
+                Err(e) if t.elapsed() > std::time::Duration::from_secs(2) => panic!("{e}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+    }
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
@@ -472,7 +496,7 @@ mod tests {
         let at = at.to_str().unwrap();
         let s = spec_with(p, FEED_ON);
         let f = s.feed.clone().unwrap();
-        let mut w = Watcher::open(s.clone(), open_store(at).unwrap()).unwrap();
+        let mut w = Watcher::open(s.clone(), reopen(at)).unwrap();
         let addr = serve(&f, "node", w.view.clone().unwrap(), TOKEN.into()).unwrap();
         tick(&mut w, 100);
         std::fs::write(p.join("bad"), "").unwrap();
@@ -501,12 +525,37 @@ mod tests {
         assert_eq!(get(addr, "GET", "/history", Some(TOKEN)).0, 404);
         // The watcher stops and starts again: the view comes from the record.
         drop(w);
-        let w = Watcher::open(s, open_store(at).unwrap()).unwrap();
+        let w = Watcher::open(s, reopen(at)).unwrap();
         let v = w.view.clone().unwrap();
         let body = v.lock().unwrap().answer("node", 0, 200, true, 0);
         let j = crate::json::parse(&body).unwrap();
         assert_eq!(j.get("notices").unwrap().as_arr().len(), 2);
         assert_eq!(j.get("head").unwrap().encode(), "2");
+    }
+
+    /// Eight callers that open a connection and send nothing hold the
+    /// endpoint for 2 s at most; a reader then gets its answer.
+    #[test]
+    fn slow_callers_cannot_hold_every_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = spec_with(dir.path(), FEED_ON).feed.unwrap();
+        let v = Arc::new(Mutex::new(View::default()));
+        let addr = serve(&f, "n", v, TOKEN.into()).unwrap();
+        let mut idle: Vec<TcpStream> = (0..8)
+            .map(|_| {
+                let mut c = TcpStream::connect(addr).unwrap();
+                c.write_all(b"GET /feed HTTP/1.1\r\nX: ").unwrap();
+                c
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(2600));
+        let t = Instant::now();
+        assert_eq!(get(addr, "GET", "/feed", Some(TOKEN)).0, 200);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        // A head that trickles in never finishes within the 2 s.
+        for c in &mut idle {
+            let _ = c.write_all(b"y");
+        }
     }
 
     #[test]
