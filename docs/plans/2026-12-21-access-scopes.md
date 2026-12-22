@@ -157,6 +157,42 @@ projects it serves; it never holds a project's grants. A grant to
 another tenant is recorded, listed and revoked in the source project, as
 shares are today.
 
+## Grants attach to fragments (E988)
+
+The owner, Dec 21, on how permissions should work in ikam as a filesystem: file permissions and secrets "are two different things"; he picked grants attached to what they cover ("Attach to nodes") over one policy beside the content; "nodes comprise subgraphs and artifacts (e.g. files made of fragment/ node chains)"; and, on the words: "node is specific to graph theory while fragment is for this ikam concept" ("Yes, use fragment"). His earlier words: fragments "can represent something concrete or abstract" (Dec 5), artifacts are "decomposed into fragments that can be part of multiple render chains" (Nov 30).
+
+**Terms.** In this plan and in ikam's docs and rules:
+
+- A **fragment** is any piece something is made of, at any level. A concrete fragment carries bytes (a paragraph block, a byte range, a file). An abstract fragment carries none and is defined by what it links to or how it is computed (a concept, a theme across paragraphs, a pattern, a projection).
+- Fragments are **made of** fragments. A subgraph is a fragment made of fragments; an artifact is a fragment a render chain draws from fragments; a project is the outermost fragment. One fragment can be part of many.
+- **Node** and **edge** are graph-theory words for structure only: how a fragment's parts are stored and linked, and how a graph is cut into chunks. Today's `fragment.rs` pieces (paragraph blocks of a file) are concrete fragments; graph nodes that stand for content, a range or another object, and nodes with no content, are fragments too.
+
+**Permissions and secrets are separate.** As in POSIX, where a file's owner and mode are metadata the kernel checks on every open and disk encryption is another layer: grants decide who may read, write or open a fragment, checked on every read; sealing (E952, PR 230) decides who can decrypt a value, with the key outside the store. A secret needs both (`open` on `secret:NAME` and the identity). An owner-only fragment is safe from other subjects in ikam, not from a copy of the store; a sealed one is safe in copies, backups and history.
+
+**Where a grant attaches.** A grant's `on` resolves to fragments, and the grant is linked to each fragment it covers (a `grant` edge from the grant node to the fragment's node), so:
+
+- looking at a fragment shows the grants that reach it, as `stat` shows a file's mode: who may read, propose, write, share, open;
+- the selector words stay (`path:`, `graph:`, `records:`, `fragments:`, `secret:`, `semantic:`) as the way a person writes which fragments; the links are what the selector resolved to, kept with the grant and redone when the selector is re-resolved (pinned scopes keep theirs, as now);
+- no owner or mode bits go into tree entries or content: content is shared by id across paths and projects, so a mode on the bytes would be wrong for every other place they appear, and the store format stays as it is.
+
+**What a grant covers.** A grant on a fragment covers the fragment and everything it is made of, down "made of" links (a file's fragments, an artifact's render inputs, a subgraph's members), as a folder's permissions cover what is in it. Which links count as "made of" is data (`made_of: [contains, part, render]` by default); semantic links (`about`, `cites`) are not followed by coverage, only by semantic scopes, which say their walk.
+
+**Shared fragments.** A fragment that is part of A and of B is read through one of them, or by itself:
+
+- through A: allowed when a grant reaches A (or the fragment) for the reader and no deny reaches A, anything between A and the fragment, or the fragment;
+- by itself (by id or by name): allowed when some path from a granted fragment down to it holds no deny; a deny on the fragment itself wins everywhere.
+
+So a deny on A hides A: its other parts, its structure and that the fragment is in A. It does not hide bytes that B shows the reader anyway, which a content-addressed store could not hide without hiding B. To hide those bytes everywhere, deny the fragment itself. This is the rule E991's semantic scopes already use ("a fragment shared by two documents is covered when either is").
+
+**Derived fragments.** A fragment computed from others (a summary, an embedding, an index entry, a projection) is not made of them, so a grant on it does not reach its sources. It may carry what they say, so by default it carries the deny of each source a reader is denied: it reads as absent to them until the owner grants the derived fragment on its own, a recorded and approved step like widening a grant (E996). Which links count as "derived from" is data too.
+
+**What the repo needs** (E988):
+
+1. Every fragment addressable as a fragment: `fragment.rs` pieces get an id a grant can name (they have one: their content id), and graph nodes with no content can be the parts of an artifact through a `part` link.
+2. `Policy::to_nodes` gains the `grant` links from each grant to what it resolved to, and a reverse lookup (fragment to grants) kept per commit, so `stat` and every check read it without walking the whole policy.
+3. The check walks up "made of" links from the fragment read to the nearest fragments with grants, stopping at the first deny; a visited set handles cycles and sharing.
+4. `ikam access stat FRAGMENT` (with E996's commands), the explorer's fragment pages and mcpfs's listing show who may do what to a fragment, from the same lookup. mcpfs shows the reader's own rights as the read and write bits it presents.
+
 ## Semantic scopes
 
 A path says where bytes sit; it does not say what they are about. A project's
@@ -223,6 +259,7 @@ grant's sentence says which.
 
 | Id | Question | Measure | State |
 |---|---|---|---|
+| E988 | Grants attached to the fragments they cover, coverage down "made of" links, shared and derived fragments | the same answers as the policy form on E991's cases; check cost up chains of depth 1 to 64 with sharing; bytes per grant link; a shared fragment under an allowed and a denied artifact; a derived fragment of a denied source reads as absent until granted | planned |
 | E990 | How do filesystems, MAC, RBAC, Kubernetes, clouds, vaults, Zanzibar, policy languages, tokens and label systems write and grant scopes? | survey, `docs/research/access-scopes.md` | done |
 | E991 | What do grants as data cost to decide, read back and change, kept as graph nodes? | ns per check and who-can at 10 to 10,000 grants; parse; graph bytes; bytes per added grant; read-back time; same decisions from the graph form | measured |
 | E992 | Does a semantic scope cover what was meant, against a path scope and a keyword scope, and does a follow scope drift? | leak and miss per scope on this repository's experiment records; follow against pinned over the registry's history | measured |
@@ -263,5 +300,6 @@ a store is involved.
    (proposed: no, `reviewer` is its own role, as in the example).
 3. Whether host-wide groups (a team used by many projects) are wanted now or
    only per project (proposed: per project first).
-4. Which of E993 to E999 to build first (proposed: E995 and E996 together, so
+4. Settled Dec 21: grants attach to the fragments they cover (E988), and "fragment" is the design's term, "node" only for graph structure.
+5. Which of E988 and E993 to E999 to build first (proposed: E995 and E996 together, so
    a policy lives in the graph and can be read and approved, then E993).

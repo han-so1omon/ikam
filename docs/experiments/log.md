@@ -14429,6 +14429,14 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
 - Result: `--all` on main in about 1 s: 322 `rust-unwrap`, 114 `rust-unsafe-without-safety`, 63 `rust-allow-without-reason`, 2 large fixtures (5.4 and 5.5 MB CSVs), 1 `yaml-truthy` (`frames: off` in the project-layout spec: a string to ikam's YAML 1.2 loader, `false` to a YAML 1.1 one), and `privacy.yml`'s checkout unpinned and keeping credentials; no errors. On recent changes: PR 226, 3 warnings (an `allow` with no reason, 1,640 changed lines, a 73-character subject); PR 225, 4 (size, three subjects); PR 227, 1 (size); PR 219, 8 (five `unwrap()` in `config.rs` and `group.rs`, an `unsafe` block with no `SAFETY:` comment in an example, size, a subject). None would have failed.
 - Verdict: **kept** as a check that warns; on its branch until the owner says to merge. Not done: Clippy and rustfmt as rules (main is not formatted yet), and comments posted as a review rather than annotations.
 
+### E988 grants-on-fragments (planned: grants attached to the fragments they cover)
+
+- Branch / parent: claude/project-thread-e5iusd / E991, E992, E952 (PR 230)
+- Question: the owner wants permissions to work as in a filesystem, kept apart from secrets, attached to what they cover, with "fragment" as ikam's term ("node" only for graph structure) and fragments concrete or abstract and made of fragments. Can each grant be linked to the fragments it covers, cover what they are made of, and give the same answers as the policy form, at a cost that keeps every read checked?
+- Plan: grants resolve their selector to fragments and keep `grant` links to them, with a per-commit reverse lookup; coverage follows "made of" links (data: `made_of`), not semantic links; a shared fragment is readable through any parent that allows it unless a deny lies on that path or on the fragment; a derived fragment carries its sources' denies until the owner grants it on its own (data: `derived`). No mode bits in tree entries or content. `ikam access stat`, explorer fragment pages and mcpfs show a fragment's rights from the lookup. Sealing stays E952's.
+- Measure: E991's decisions from both forms; ns per check up chains of depth 1, 4, 16 and 64 with 1 to 8 parents per fragment; bytes per grant link; the shared-fragment and derived-fragment cases; `stat` time on a real project.
+- Verdict: **planned**.
+
 ### E990 access-scopes-survey (how other systems write, grant and read back access scopes)
 
 - Branch / parent: claude/project-thread-e5iusd / E313, E315, E363, E950
