@@ -15,6 +15,7 @@ mod ask;
 mod auth;
 mod backupcmd;
 mod configcmd;
+mod connector;
 mod corpus;
 mod dav;
 mod dbsearch;
@@ -308,6 +309,16 @@ fn main() -> ExitCode {
                 println!("TOKEN={token}");
                 ExitCode::SUCCESS
             }
+            Err(msg) => {
+                say!("{msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.first().map(String::as_str) == Some("connector") {
+        // E984: list or end the grants a connector front door gave.
+        return match connector::connector_cmd(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
             Err(msg) => {
                 say!("{msg}");
                 ExitCode::FAILURE

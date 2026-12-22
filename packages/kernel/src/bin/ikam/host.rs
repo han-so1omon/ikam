@@ -174,6 +174,12 @@
 //! `'none'` (alone), `'self'`, a scheme such as `https:`, or a host such as
 //! `https://example-host` or `https://*.example-host`.
 //!
+//! MCP front door (E984, off): `connector FILE` names a connector spec
+//! (`connector.rs`): on its own host names, the host answers MCP over
+//! Streamable HTTP for Claude custom connectors, signed in with OAuth by
+//! the projects' own users, with the read tools of the projects the spec
+//! lists. Without the line, nothing changes.
+//!
 //! Memory (E418): each project caches every tree version it reads, so a
 //! host's memory grows with the number of edits, not with the files kept.
 //! `tree-cache ENTRIES` (off) empties a project's tree cache when it would
@@ -307,6 +313,8 @@ pub struct Config {
     pub reload_auth: Option<Duration>,
     /// E610: the sites that may frame the host's pages.
     pub frame_ancestors: Option<String>,
+    /// E984 (`connector FILE`, off): the MCP front door's spec file.
+    pub connector: Option<String>,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -337,6 +345,7 @@ impl Config {
         let mut auth_fails = None;
         let mut reload_auth = None;
         let mut frame_ancestors = None;
+        let mut connector = None;
         for (n, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -359,6 +368,7 @@ impl Config {
                     Ok(s) if s > 0 => reload_auth = Some(Duration::from_secs(s)),
                     _ => return Err(bad("reload-auth SECS, at least 1")),
                 },
+                ["connector", file] => connector = Some(file.to_string()),
                 ["auth-fails", rate] => auth_fails = Some(Rate::parse(rate).map_err(|e| bad(&e))?),
                 ["frame-ancestors", sources @ ..] => {
                     frame_ancestors = Some(frame_sources(sources).ok_or_else(|| {
@@ -613,6 +623,7 @@ impl Config {
             auth_fails,
             reload_auth,
             frame_ancestors,
+            connector,
         })
     }
 }
@@ -817,6 +828,8 @@ pub struct Host {
     pub reload_auth: Option<Duration>,
     /// E610: `frame-ancestors` sources, added to every answer.
     frame_ancestors: Option<String>,
+    /// E984: the MCP front door, when the config names one.
+    pub connector: Option<crate::connector::Connector>,
 }
 
 /// E362: at most `max` heavy jobs at once across the host's projects; the
@@ -1131,7 +1144,19 @@ impl Host {
                 },
             );
         }
+        let connector = match &config.connector {
+            None => None,
+            Some(file) => {
+                let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+                let spec = crate::connector::parse(file, &text)?;
+                if let Some(p) = spec.projects.keys().find(|p| !projects.contains_key(*p)) {
+                    return Err(format!("{file}: no project {p} on this host"));
+                }
+                Some(crate::connector::Connector::open(spec)?)
+            }
+        };
         Ok(Host {
+            connector,
             projects,
             port: config.port,
             heavy: config.heavy.map(|(n, wait)| Heavy::new(n, wait)),
@@ -1206,6 +1231,18 @@ impl Host {
         failed
     }
 
+    /// E984: a project's user lines (role and `ikam passwd` line).
+    pub(crate) fn user_lines(&self, project: &str) -> Option<Vec<(Role, String)>> {
+        let p = self.projects.get(project)?;
+        Some(
+            p.access()
+                .user_lines
+                .iter()
+                .map(|(r, l, _)| (*r, l.clone()))
+                .collect(),
+        )
+    }
+
     /// The project a Host header names.
     fn project(&self, host: Option<&str>) -> Option<&Project> {
         let name = bare_host(host?);
@@ -1226,6 +1263,12 @@ impl Host {
     /// The body limit for a request: its project's, by host name or by
     /// explorer path; none at all for a host that names no project.
     fn body_limit(&self, host: &str, path: &str) -> Option<usize> {
+        // E984: the front door reads small JSON and forms on its own names.
+        if let Some(c) = &self.connector
+            && c.serves(host)
+        {
+            return Some(crate::connector::MAX_BODY);
+        }
         match self.explorer_project(host, path) {
             Some((p, _)) => p.max_body,
             None => self.project(Some(host)).map_or(Some(0), |p| p.max_body),
@@ -1261,6 +1304,12 @@ impl Host {
         // owner's call by doubling a slash.
         if req.path.contains("//") {
             req.path = one_slash(&req.path);
+        }
+        // E984: the MCP front door keeps its own sign-in and limits.
+        if let Some(c) = &self.connector
+            && c.claims(&req)
+        {
+            return c.handle(self, req);
         }
         // E592: a name past its failed sign-ins waits, whatever it sends.
         let name = self.fails.as_ref().and_then(|_| named(&req));

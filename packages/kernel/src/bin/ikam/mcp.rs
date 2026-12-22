@@ -43,7 +43,7 @@ pub const MAX_TEXT: usize = 64 * 1024;
 /// request's own.
 pub const EDIT_GROWTH_MAX: u64 = 64 << 20;
 
-const VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+pub(crate) const VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
 /// The tools over one `Live`: owned by `ikam mcp`, or a lock on the one
 /// `ikam live` and `host` serve (E360), so the same handlers answer both.

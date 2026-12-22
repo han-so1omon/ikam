@@ -1,6 +1,6 @@
 # A remote MCP front door for `ikam host`, with OAuth for Claude connectors (E983 to E987)
 
-Status: planned (Dec 21). Nothing built. The owner asked to "Plan the connector" after the feed endpoint (E964) worked behind Tailscale Funnel but no Claude session could hold its token. A first version of this plan built a connector for alerts only. On review he asked whether the server side is "defined in ikam itself", then chose to "Rewrite it" as a general capability: any hosted project can be reached from a Claude connector, with its tools declared in YAML, and alerts are the first project to use it. This plan follows `2026-12-19-subscriptions.md` (E960 to E964) and fits `2026-12-21-access-scopes.md` (E990 to E999, unmerged).
+Status: E984 and E987 built off by default (Dec 22, on the owner's "Build it"), E985 and E986 planned. Nothing is installed on the node. The owner asked to "Plan the connector" after the feed endpoint (E964) worked behind Tailscale Funnel but no Claude session could hold its token. A first version of this plan built a connector for alerts only. On review he asked whether the server side is "defined in ikam itself", then chose to "Rewrite it" as a general capability: any hosted project can be reached from a Claude connector, with its tools declared in YAML, and alerts are the first project to use it. This plan follows `2026-12-19-subscriptions.md` (E960 to E964) and fits `2026-12-21-access-scopes.md` (E990 to E999, unmerged).
 
 ## Why
 
@@ -54,39 +54,39 @@ Transport: MCP Streamable HTTP, stateless. `POST` with one JSON-RPC message gets
 
 ### The spec
 
-The front door is one YAML spec, applied into the node's config like the other kinds (`deploy/connector/NAME.yaml`), and read by the host that serves the projects:
+The front door is one YAML spec. The host config names it with one line, `connector /path/to/door.yaml`, and nothing changes on a host without that line:
 
 ```yaml
 apiVersion: ikam/v1
-kind: Connector
-metadata:
-  name: claude
+kind: Build
 spec:
-  path: /mcp                           # where the host answers MCP; the Funnel path in front is the node's business
-  public_url: https://example-host/ikam/mcp   # the URL entered in Claude: `resource`, and the base of the issuer
-  signin:
-    users: host                        # who may sign in: the host's own users, with their own passwords
-    redirects:                         # exact URLs; nothing else is accepted
-      - https://claude.ai/api/mcp/auth_callback
-    loopback: false                    # true adds Claude Code's port-agnostic loopback redirects
-    register: true                     # DCR
-    cimd: false                        # E986
-    clients_max: 8                     # registered clients kept; the oldest unused goes first
-    unused_after: 3600                 # seconds before a client with no grant is dropped
-  tokens:
-    access_ttl: 3600
-    refresh_ttl: 2592000               # 30 days, rotated on each use
-  limits:
-    rate: 30/m                         # as tokens.rs rates
-    fails: 5/m                         # wrong passwords and bad tokens, as auth::Fails
-  projects:                            # nothing is exposed unless listed here
-    alerts:
-      role: read                       # the most a connector token gets here; never above the user's own role
-      tools: [list, read, search, status, alerts_recent, alerts_open]
-    ciencias-de-madera:
-      role: read
-      tools: [list, read, search, passages, history]
+  connector:
+    path: /mcp                         # where the host answers, after the proxy strips its prefix
+    public_url: https://example-host/ikam/mcp   # the URL entered in Claude: the resource and the issuer
+    hosts: [example-host]              # the host names the door answers on
+    state: door.state                  # clients and grants (hashes only), mode 600
+    signin:
+      redirects: [https://claude.ai/api/mcp/auth_callback]   # exact; https only
+      loopback: false                  # true adds Claude Code's loopback redirects, port ignored
+      register: true                   # dynamic client registration
+      clients_max: 8                   # the oldest client without a grant goes first
+      unused_after: 3600               # seconds before a client with no grant is dropped
+    tokens:
+      access_ttl: 3600
+      refresh_ttl: 2592000             # 30 days, rotated on each use
+    limits:
+      rate: "30/m"                     # signed-in calls, all callers together
+      fails: "5/m"                     # wrong passwords per user name
+    project:                           # nothing is reachable unless listed here
+      alerts:
+        role: read                     # the only role this build takes
+        tools: [list, read, alerts_recent, alerts_open]
+        tools_file: tools.yaml         # where the project's declared tools are (the default)
+      ciencias-de-madera:
+        tools: [list, read, search, passages, history]
 ```
+
+Every key has a default but `public_url`, `hosts`, `state` and a project's `tools`. An unknown key, an http `public_url`, an http redirect, a write tool, any role but `read`, or a project the host does not serve stops the host at start with the reason.
 
 Two levels, both data:
 - The front door decides which projects are reachable through it, the highest role a token gets there, and which tool names it offers. A project not listed is not reachable, whatever its users.
@@ -102,13 +102,13 @@ Writes stay off. `role: read` is the default, and a write tool named under a rea
 4. Claude registers (DCR). The host keeps the client only if every redirect URI is in `signin.redirects`, or is loopback when `loopback` is on.
 5. Claude opens the sign-in page in the owner's browser with `code_challenge`, `state` and `resource`. The page shows the client's name, the redirect URI's host in plain text, and what the grant gives in words ("read the projects alerts and ciencias-de-madera"). It asks for a host user name and password, checked as `ikam host` already checks them (BLAKE3 line from `ikam passwd`), with `fails` limiting guesses. It sends `Content-Security-Policy: frame-ancestors 'none'` and `Cache-Control: no-store`. On success it redirects with a one-time code that lasts 60 s.
 6. Claude posts the code and the PKCE verifier to the token endpoint. The host checks the SHA-256 of the verifier against the challenge, and that the client and redirect match. It then issues an access token for one hour and a refresh token for 30 days.
-7. The tokens are host tokens (E363), so nothing new checks them. Each names the user who signed in. For each listed project where that user exists, its role is the lower of the user's role and the front door's `role` there. The host keeps only `ID` and the BLAKE3 hash of each secret. A password for one project still opens no other: a project where the user has no account is not in the grant.
+7. The grant names the user who signed in and, for each listed project where that user name and password match a user line, the hash of that line. A password for one project still opens no other: a project where the user has no account, or another password, is not in the grant. Tokens are `ikc_ID_SECRET` (access) and `ikr_ID_SECRET` (refresh), checked by the front door, not by the host's token lines. Only `ID` and the BLAKE3 hash of each secret are kept.
 8. Refresh rotates: the old refresh token dies in the same answer. A reused or expired one answers `invalid_grant` and ends that grant's whole chain (OAuth 2.1's reuse rule).
-9. `ikam host grants` lists live grants (client, user, projects, created, last used). `ikam host revoke ID|all` ends them. Changing a user's password ends that user's grants.
+9. `ikam connector grants SPEC` lists the grants (id, user, client, projects, created, last used). `ikam connector revoke SPEC ID|all` ends them; a running host sees the state file change on the next call. A changed user line (a new password) ends that project's part of every grant made with the old line.
 
-What the kernel gains, all inside `ikam host` and shared by every project:
-- an OAuth module for metadata, register, the sign-in page, token and revoke, with grants kept as records in the host's own store;
-- SHA-256 for PKCE, either the `sha2` crate (pure Rust, pinned like the other crates) or an in-tree SHA-256 checked against the FIPS 180-4 test vectors, whichever the review check's dependency rule prefers;
+What the kernel gains, all inside `ikam host` and shared by every project (built in `connector.rs`):
+- an OAuth module for metadata, register, the sign-in page, token and revoke, with clients and grants in the state file and codes and access tokens in memory (a restart costs the client one refresh);
+- SHA-256 for PKCE, in-tree and checked against the FIPS 180-4 vectors and RFC 7636's example, so no new crate;
 - Streamable HTTP for the existing `mcp.rs` handlers;
 - no TLS client until E986 (CIMD), because DCR needs no outbound call.
 
@@ -156,47 +156,52 @@ Add CIMD so Claude stops registering a new client on each fresh connection. This
 
 ## E987: tools declared as data (capability, planned)
 
-A project names extra read tools in its own spec, built from a fixed set of kinds that the kernel provides. The kinds are code: the interface. The tools are data: their name, description, arguments and what they read.
+A project names extra read tools in a file in its own tree (`tools.yaml` unless the front door's `tools_file` says otherwise), built from a fixed set of kinds that the kernel provides. The file is read at each call, so a new tool is live without a restart. The kinds are code: the interface. The tools are data: their name, description, arguments and what they read.
 
 ```yaml
+# tools.yaml in the project's own tree, read at each call: a change is live at once
 apiVersion: ikam/v1
-kind: Project
-metadata:
-  name: alerts
+kind: Build
 spec:
-  mcp:
-    tools:
-      alerts_recent:
-        kind: feed                     # read a watch feed (E964) on the node, with the reader's own cursor
-        description: Alert notices in order, newest last; pass `since` back to read on
-        sources:
-          mercante: {url: http://127.0.0.1:PORT/feed, token_env: IKAM_FEED_TOKEN}
-          chaotica: {url: http://127.0.0.1:PORT/feed, token_env: IKAM_FEED_TOKEN}
-        limit: 200
-      alerts_open:
-        kind: feed
-        answer: open                   # only the checks failing now
-        sources_from: alerts_recent    # the same sources, named once
-      wood_bends:
-        kind: search                   # the project's search with fixed settings
-        paths: [bends]
-        limit: 20
+  tools:
+    alerts_recent:
+      kind: feed                       # read watch feeds (E964) on this machine, the caller keeping its cursor
+      description: The node's alert notices.
+      limit: 200
+      sources:
+        mercante:
+          url: http://127.0.0.1:PORT/feed
+          token_env: IKAM_FEED_TOKEN
+        chaotica:
+          url: http://127.0.0.1:PORT/feed
+          token_env: IKAM_FEED_TOKEN
+    alerts_open:
+      kind: feed
+      answer: open                     # only the checks failing now
+      sources:
+        mercante:
+          url: http://127.0.0.1:PORT/feed
+          token_env: IKAM_FEED_TOKEN
+    wood_search:
+      kind: search                     # the project's search, its count held to the limit
+      limit: 20
 ```
 
-First kinds:
-- `feed`, a watch feed read with `since` and `limit`, answering E964's `watch-feed/1` items plus a gap flag and the next `since` per source;
-- `search`, `passages` and `rank`, the existing reads with fixed paths, limits or index settings;
-- `records`, a range of a project's records, under a share's scope syntax.
+Kinds built:
+- `feed`, a watch feed on this machine (http to 127.0.0.1 only), read with `since` and `limit` per source, answering `connector-feed/1`: each source's notices, `next_since`, a gap flag, and the open checks;
+- `search` and `passages`, the existing reads with their count held to the tool's `limit`.
+
+Planned kinds: `rank` with fixed index settings, and `records`, a range of a project's records under a share's scope syntax.
 
 Every declared tool is read only and marked `readOnlyHint: true`. Its answer is the project's data, and its description says so, as `mcp.rs` does for file contents. An unknown kind or key is a spec error. A new kind is a new ikam feature and a rebuild. A new tool of an existing kind, a new source or a new project is not.
 
-Alerts reach Claude as the project `alerts`: an ikam project whose spec declares the two `feed` tools, so the watchers stay as they are. When E962 lands (notices kept as messages in a project's records), `alerts_recent` becomes a `records` tool over that project and the loopback feed is no longer needed. Nothing changes on the Claude side.
+Alerts reach Claude as the project `alerts`: an ikam project whose `tools.yaml` declares the two `feed` tools, so the watchers stay as they are. When E962 lands (notices kept as messages in a project's records), `alerts_recent` becomes a `records` tool over that project and the loopback feed is no longer needed. Nothing changes on the Claude side.
 
 ## Steps
 
-1. Build the front door in `ikam host` (E984): Streamable HTTP over the `mcp.rs` handlers, the OAuth sign-in with DCR, grants as host tokens, `grants` and `revoke`. Add the `feed` and `search` tool kinds (E987). Write tests for every refusal (bad redirect, wrong verifier, reused refresh, expired code, wrong password with fail limits, a project not listed, a tool not listed, a write tool under `read`, slow callers). Add an end-to-end test that signs in, lists tools and reads a local watcher's feed through a declared tool.
-2. Push to a branch with CI green (privacy scan, best-practices check), then review. Merging waits on the owner's yes.
-3. On the node, only on the owner's word: build and install the new binary with the usual backup. Add the `alerts` project and its spec, apply the `Connector` spec to the host that already runs on the node, and add the Funnel path for the front door.
+1. Done (Dec 22): the front door in `ikam host` (E984) and the `feed`, `search` and `passages` kinds (E987), with tests for each refusal and `experiments/watch/e984_e2e.py`, which signs in, lists tools and reads a real watcher's feed across a host restart.
+2. Done: pushed to PR 231. Merging waits on the owner's yes.
+3. On the node, only on the owner's word: build and install the new binary with the usual backup. Add the `alerts` project with its `tools.yaml`, add the `connector` line and spec to the host that already runs on the node, give that host's environment the feed token, and add the Funnel path for the front door.
 4. The owner adds the connector in the app: Settings > Plugins (or Connections), Add custom connector, with the URL `public_url` and no client ID or secret. He signs in once with his host user.
 5. Measure E985 from the log, and add a root metadata path only if Claude asked for it.
 6. Check from a cloud session that the tools answer, and that a notice sent by a test check shows up in order.

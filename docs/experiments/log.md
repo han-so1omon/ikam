@@ -14688,13 +14688,15 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
   Claude's client needs: a 401 with a `resource_metadata` pointer; `resource` equal to the URL entered, path included; the first `authorization_servers` entry only; RFC 8414 or OpenID discovery metadata; PKCE S256; the redirect `https://claude.ai/api/mcp/auth_callback` (and port-agnostic loopback for Claude Code); form-encoded `/token`; answers within 10 s; `invalid_grant` for a dead refresh token; rotated refresh tokens for public clients.
 - Verdict: **measured**. Pick OAuth with DCR first and CIMD next, with ikam as its own one-user authorization server (E984). Plan: `docs/plans/2026-12-21-connector.md`.
 
-### E984 connector-front-door (planned)
+### E984 connector-front-door (a remote MCP front door on `ikam host`, for Claude connectors)
 
 - Branch / parent: claude/project-thread-lyp94z / E983, E359, E313, E363
 - Question: can `ikam host` serve its projects' tools to a Claude custom connector, signed in with OAuth by the host's own users, read only, with nothing private reachable without a password, and with a new project or tool needing no rebuild?
-- Plan: a `kind: Connector` spec (path, public_url, sign-in users and redirects, client caps, token lifetimes, limits, the projects exposed with a highest role and the tool names offered). MCP over Streamable HTTP (stateless JSON POST) over the existing `mcp.rs` handlers on the host's `Live`s; one URL, `project` argument per call, `tools/list` filtered by the grant. Grants are host tokens (E363): role the lower of the user's and the front door's, only BLAKE3 hashes kept, access one hour, refresh 30 days rotated with reuse ending the chain; `ikam host grants` and `revoke`. An Access grant per project once E991 is merged. The first version planned a separate alert-only connector; the owner chose to make it general.
-- Measure: every refusal path in tests; a whole sign-in, tool list and declared-tool call end to end against a local watcher; then from a cloud session after the owner adds it.
-- Verdict: **planned**.
+- Change: `connector.rs`, off unless the host config has `connector FILE`. The spec (kind: Build, `connector.*`) gives the path, public URL, host names, state file, redirects, client caps, token lifetimes, limits and, per project, the tools offered. MCP over Streamable HTTP (one JSON-RPC message per POST, one JSON answer, no session) over the `mcp.rs` handlers on the host's own `Live`s; `tools/list` holds only the listed tools of the listed projects the user opens, each with a `project` argument and `readOnlyHint`. OAuth: protected resource metadata, authorization server metadata (also at the OpenID and root paths), DCR with listed redirects only, the host's user name and password on a sign-in page that cannot be framed, PKCE S256 only, codes good once for 60 s, access tokens for an hour, refresh tokens rotated with a reuse ending the grant, a changed user line ending that project's part. Only BLAKE3 hashes kept; clients and grants in a mode-600 file. `ikam connector grants|revoke SPEC`. In-tree SHA-256 for PKCE, no new crate. The original plan had a separate alert-only connector; the owner chose the general form.
+- Measure: 13 unit tests (spec errors, metadata, registration, the sign-in page and its refusals, guess limits, codes, tools and read-only refusals, refresh rotation and reuse, revoke from another process, a new password, declared tools, SHA-256 vectors and RFC 7636's example); `experiments/watch/e984_e2e.py` against a real `ikam watch` and `ikam host`, run three times.
+- Results: every run: 401 with the metadata pointer, metadata consistent, sign-in page, code redirect with state, tokens in 1.3 to 1.7 ms, initialize on 2025-06-18, tools `list, read, alerts_recent, alerts_open`; across a host restart the client refreshed once and read on: 6 of 6 notices once and in order, no gap, a tool call 2.2 to 2.4 ms (median); open checks answered; another project and a write refused; a made-up token 401; six wrong passwords 401 (the sixth waits with Retry-After); a copied refresh token ended the grant; no password, token, verifier or code in the host's log. All 296 tests pass.
+- Verdict: **kept**, off unless the host config names a spec. Not installed on the node; E985 waits on the first real sign-in.
+- Run: `cargo test --release --bin ikam connector`; `python3 packages/kernel/experiments/watch/e984_e2e.py packages/kernel/target/release/ikam`.
 
 ### E985 connector-discovery (planned)
 
@@ -14710,10 +14712,12 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
 - Plan: build after E984; measure clients kept and time to first tool call with and without it.
 - Verdict: **planned**.
 
-### E987 declared-tools (planned)
+### E987 declared-tools (read tools a project declares in its own tree)
 
 - Branch / parent: claude/project-thread-lyp94z / E984, E555, E964
-- Question: can a project declare its own read tools in its spec, from a fixed set of kernel kinds, so that adding a tool or a project to the connector is a YAML change and not a rebuild?
-- Plan: `spec.mcp.tools.NAME` with `kind` (`feed`, `search`, `passages`, `rank`, `records`), a description and the kind's keys; read only, `readOnlyHint`, unknown kind or key refused. Alerts become the project `alerts` with `alerts_recent` and `alerts_open` as `feed` tools over the watchers' E964 feeds on loopback; a `records` tool replaces them once E962 lands.
-- Measure: spec errors; each kind's answer equals the existing tool's with the same settings; adding a tool to a running host by config apply alone.
-- Verdict: **planned**.
+- Question: can a project declare its own read tools as data, from a fixed set of kernel kinds, so that adding a tool or a project to the connector is a YAML change and not a rebuild?
+- Change: `tools.yaml` in the project's tree (kind: Build, `tools.NAME.*`, feed sources under `tools.NAME.sources.SOURCE.*`), read at each call. Kinds: `feed` (watch feeds on this machine only, `since` and `limit` per source, `connector-feed/1` answers with `next_since`, a gap flag and open checks; `answer: open` for the failing checks alone), `search` and `passages` (the host's reads, their count held to `limit`). A tool named like a host tool, an unknown kind or key, a feed off this machine or over https, a feed without a token variable, or sources on a non-feed tool is refused.
+- Measure: the declared-tools unit tests; the e2e run above, where alerts are the project `alerts` with two feed tools.
+- Results: a tools file written through the host's own tools showed up in `tools/list` with no restart; the feed tool read a fake and a real watcher with the caller's cursor; the search preset held its limit (1 of 2 hits); a missing token variable came back as the tool's own error, not a crash.
+- Verdict: **kept**. `rank` and `records` kinds planned.
+- Run: as E984.

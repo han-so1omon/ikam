@@ -100,7 +100,7 @@ impl Auth {
         &self.user
     }
 
-    fn accepts(&self, user: &str, password: &str) -> bool {
+    pub(crate) fn accepts(&self, user: &str, password: &str) -> bool {
         // blake3::Hash compares in constant time; the user check is not
         // secret enough to need it.
         let same_hash = digest(&self.salt, password) == self.hash;
