@@ -113,8 +113,7 @@ const USAGE: &str = "usage: ikam [--store DIR] secret keygen FILE
 
 /// `ikam secret ...`; `exec` exits as its command did.
 pub fn secret_cmd(store: &str, args: &[String]) -> Result<ExitCode, String> {
-    let mut args = args.to_vec();
-    let branch = take_flag(&mut args, "--branch").unwrap_or_else(|| config::BRANCH.into());
+    let (branch, args) = branch_flag(args);
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match a.as_slice() {
         ["keygen", file] => keygen(file),
@@ -125,6 +124,16 @@ pub fn secret_cmd(store: &str, args: &[String]) -> Result<ExitCode, String> {
         ["serve", "--socket", path] => serve(store, Path::new(path)),
         _ => Err(USAGE.into()),
     }
+}
+
+/// `--branch B` taken from before `--` only: what follows the separator is
+/// `exec`'s command, passed on as it was given.
+fn branch_flag(args: &[String]) -> (String, Vec<String>) {
+    let dash = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let mut opts = args[..dash].to_vec();
+    let branch = take_flag(&mut opts, "--branch").unwrap_or_else(|| config::BRANCH.into());
+    opts.extend_from_slice(&args[dash..]);
+    (branch, opts)
 }
 
 /// `config/secrets/default` read, every key at its default if absent.
@@ -323,6 +332,9 @@ fn exec(store: &str, args: &[String]) -> Result<ExitCode, String> {
     for (flag, as_file) in [("--env", false), ("--file", true)] {
         while let Some(pair) = take_flag(&mut opts, flag) {
             let (var, name) = pair.split_once('=').ok_or(format!("{flag} VAR=NAME"))?;
+            if !var_name(var) {
+                return Err(format!("{flag} {var}=...: a variable name is letters, digits and _, not starting with a digit"));
+            }
             wanted.push((var.to_string(), name.to_string(), as_file));
         }
     }
@@ -385,6 +397,14 @@ fn exec(store: &str, args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8))
 }
 
+/// A portable environment variable name; it is also the file's name under
+/// `--file`, so it can never leave the private folder (no `/`, no `..`).
+fn var_name(v: &str) -> bool {
+    let mut c = v.chars();
+    c.next().is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+        && c.all(|x| x.is_ascii_alphanumeric() || x == '_')
+}
+
 /// E955: values as files in a fresh owner-only folder, removed on drop.
 struct Files {
     dir: Option<std::path::PathBuf>,
@@ -409,6 +429,9 @@ impl Files {
                     d
                 }
             };
+            if !var_name(var) {
+                return Err(format!("{var}: not a variable name"));
+            }
             let path = dir.join(var);
             std::fs::OpenOptions::new()
                 .write(true)
@@ -563,6 +586,28 @@ mod tests {
         let dir = path.parent().expect("dir").to_path_buf();
         drop(files);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn file_names_cannot_leave_the_private_folder() {
+        for bad in ["../x", "/tmp/x", "a/b", "..", "", "1A", "A-B"] {
+            assert!(!var_name(bad), "{bad}");
+            let v = b"x".to_vec();
+            assert!(Files::new([(&bad.to_string(), &v)].into_iter()).is_err(), "{bad}");
+        }
+        assert!(var_name("DB_FILE") && var_name("_x1"));
+        let err = exec("/nonexistent", &["--file".into(), "../x=db".into(), "--".into(), "true".into()]).unwrap_err();
+        assert!(err.contains("variable name"), "{err}");
+    }
+
+    #[test]
+    fn options_after_the_separator_belong_to_the_command() {
+        let args = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let (b, rest) = branch_flag(&args(&["exec", "--", "prog", "--branch", "kept"]));
+        assert_eq!(b, config::BRANCH);
+        assert_eq!(rest, args(&["exec", "--", "prog", "--branch", "kept"]));
+        let (b, rest) = branch_flag(&args(&["check", "--branch", "dev"]));
+        assert_eq!((b.as_str(), rest), ("dev", args(&["check"])));
     }
 
     #[test]

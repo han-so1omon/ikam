@@ -107,8 +107,14 @@ impl Recipient {
         encode("age", self.0.as_bytes())
     }
 
+    /// Refuses a low-order point, whose shared secret is zero with any key,
+    /// so a file sealed to it would open for anyone (age's spec: abort).
     pub fn parse(s: &str) -> Result<Recipient, SecretError> {
-        Ok(Recipient(PublicKey::from(decode(s.trim(), "age")?)))
+        let key = PublicKey::from(decode(s.trim(), "age")?);
+        if !StaticSecret::from([1; 32]).diffie_hellman(&key).was_contributory() {
+            return Err(SecretError::Key("a low-order X25519 key, which anyone could open".into()));
+        }
+        Ok(Recipient(key))
     }
 }
 
@@ -137,6 +143,9 @@ pub fn seal(plain: &[u8], to: &[Recipient]) -> Result<Vec<u8>, SecretError> {
         let eph = StaticSecret::from(random::<32>()?);
         let share = PublicKey::from(&eph);
         let shared = eph.diffie_hellman(&r.0);
+        if !shared.was_contributory() {
+            return Err(SecretError::Key("a low-order X25519 recipient, which anyone could open".into()));
+        }
         let salt = [share.as_bytes().as_slice(), r.0.as_bytes()].concat();
         let wrap = hkdf(shared.as_bytes(), &salt, X25519_LABEL);
         let body = ChaCha20Poly1305::new(Key::from_slice(&wrap))
@@ -312,6 +321,25 @@ impl Masker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_order_recipients_are_refused() {
+        // The X25519 points of small order (0, 1 and the order-8 points), each
+        // of which makes the shared secret zero whatever the other key.
+        let zero = [0u8; 32];
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        let order8: [u8; 32] = [
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4, 0x6a,
+            0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00,
+        ];
+        for k in [zero, one, order8] {
+            assert!(Recipient::parse(&encode("age", &k)).is_err());
+            assert!(seal(b"x", &[Recipient(PublicKey::from(k))]).is_err());
+        }
+        let good = Identity::generate().expect("key").recipient().encode();
+        assert!(Recipient::parse(&good).is_ok());
+    }
 
     #[test]
     fn sealed_bytes_open_with_each_recipient_and_no_other() {
