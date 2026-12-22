@@ -652,7 +652,7 @@ pub fn is_key(k: &str) -> bool {
 
 /// Text as YAML: plain where it is a word that reads back as itself,
 /// quoted otherwise.
-fn yaml_text(s: &str) -> String {
+pub(crate) fn yaml_text(s: &str) -> String {
     match scalar(s, false) {
         Ok(Value::Word(w)) if w == s => Value::Word(w).to_string(),
         _ => Value::Str(s.into()).to_string(),
@@ -740,14 +740,14 @@ fn valid_label(k: &str) -> bool {
 
 /// The YAML a spec is read as: scalars (with whether they were quoted),
 /// lists and mappings, each with its line.
-enum Node {
+pub(crate) enum Node {
     Scalar(String, bool, usize),
     Seq(Vec<Node>, usize),
     Map(Vec<(String, usize, Node)>, usize),
 }
 
 impl Node {
-    fn line(&self) -> usize {
+    pub(crate) fn line(&self) -> usize {
         match self {
             Node::Scalar(_, _, l) | Node::Seq(_, l) | Node::Map(_, l) => *l,
         }
@@ -775,7 +775,7 @@ impl Node {
 
 /// Read the one YAML document in `text` (none if it is empty or only
 /// comments).
-fn yaml(text: &str) -> Result<Option<Node>, Error> {
+pub(crate) fn yaml(text: &str) -> Result<Option<Node>, Error> {
     let mut p = Parser::new_from_str(text);
     let mut next = move || -> Result<(Event, usize), Error> {
         p.next_token()

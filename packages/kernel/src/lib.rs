@@ -69,6 +69,7 @@ mod repo;
 pub mod rotq;
 pub mod sampler;
 mod search;
+pub mod access;
 pub mod semantic;
 pub mod share;
 pub mod sketch;
