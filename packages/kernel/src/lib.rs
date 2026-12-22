@@ -70,6 +70,9 @@ pub mod rotq;
 pub mod sampler;
 mod search;
 pub mod semantic;
+/// E952: secrets sealed in the age format (opt-in).
+#[cfg(feature = "secrets")]
+pub mod secret;
 pub mod share;
 pub mod sketch;
 pub mod snapshot;

@@ -14428,3 +14428,89 @@ The rounds stopped on the rule set with the bars: two rounds in a row (E815; the
 - Checks: `.github/review/test_check.py`, 13 tests on throwaway repositories: every rule well formed and sourced; only added library lines, outside test code and comments, and the `review-ok` note; `SAFETY:` above an unsafe block; a lint reason; Cargo pins; a duplicate key and a parse error; truthy values but not keys; the five workflow checks on one workflow (and its `env` use not flagged); an error fails the run and a warning does not; change size, tests and subject; a test in the change satisfies the tests rule; experiment entries and registry rows; `--all` on the working tree.
 - Result: `--all` on main in about 1 s: 322 `rust-unwrap`, 114 `rust-unsafe-without-safety`, 63 `rust-allow-without-reason`, 2 large fixtures (5.4 and 5.5 MB CSVs), 1 `yaml-truthy` (`frames: off` in the project-layout spec: a string to ikam's YAML 1.2 loader, `false` to a YAML 1.1 one), and `privacy.yml`'s checkout unpinned and keeping credentials; no errors. On recent changes: PR 226, 3 warnings (an `allow` with no reason, 1,640 changed lines, a 73-character subject); PR 225, 4 (size, three subjects); PR 227, 1 (size); PR 219, 8 (five `unwrap()` in `config.rs` and `group.rs`, an `unsafe` block with no `SAFETY:` comment in an example, size, a subject). None would have failed.
 - Verdict: **kept** as a check that warns; on its branch until the owner says to merge. Not done: Clippy and rustfmt as rules (main is not formatted yet), and comments posted as a review rather than annotations.
+
+### E950 secrets-survey (how other systems keep the secrets their programs use)
+
+- Branch / parent: claude/project-thread-lbdedh / none (survey); E946 (PR 229's node, `workload.env_file`)
+- Question: the owner asked whether ikam should have "a secrets capability", whether "projects that do stuff like that" exist, and about zero knowledge. Which designs are there, and which of them fit config that lives in the graph?
+- Method: read, not run (`docs/research/secrets.md`): Kubernetes Secrets and KMS v2, SOPS, the age format, OpenBao (Vault's open fork): seal, leases, audit devices; Sealed Secrets; systemd credentials; GitHub Actions' masking; the macOS Keychain; "How Bad Can It Git?" (NDSS 2019) and GitGuardian's 2025 report on leaks; zero-knowledge proofs, OPAQUE and Shamir secret sharing.
+- Findings: two designs recur. Encrypted values beside the config, in git (SOPS, Sealed Secrets: AES-GCM or age, bound to the value's name, history holds ciphertext only), or a service that holds them and answers programs (Vault, OpenBao: barrier, seal, leases, audit). Delivery to a program is by environment (Kubernetes, Actions), by owner-only files (Kubernetes volumes, systemd credentials, which call the environment the wrong place) or by API (Vault). Leaks come mostly from history and logs: secrets leaked in 2022 were 70% still valid in 2024. Zero knowledge is about proving, not storing; the near idea is Shamir sharing of the key that opens the secrets.
+- Verdict: **reference** for E951 to E956.
+
+### E951 secrets-threat-model (sealed nodes in the graph against a Vault-style broker)
+
+- Branch / parent: claude/project-thread-lbdedh / E950
+- Question: on what ikam runs today (one node, one user, workloads it starts), which of the two designs keeps a value out of the places it leaks, rotates and audits, and at what cost in parts to run?
+- Method: analysis, then E954 and E955 to measure it. The places: the store and its history, other files on disk, what `ikam config` prints, a workload's logs, its environment (`/proc/PID/environ`, readable by its own user), and the audit trail. The attacker: someone who gets a copy of the store or a backup or a mirror (the case a public or synced repository makes likely), someone who reads logs, another process of the same user.
+- Findings:
+  - Both designs keep the value out of the store, history, config output and disk when the value is sealed before it is written. Neither protects against another process of the same user while the identity that opens the secrets is readable by that user: a file, an environment variable or an unlocked keychain is open to it, and so is the broker's socket. On one machine and one user, a broker adds a process, not a boundary.
+  - A broker pays when the boundary is real (the broker as another user or on another machine), or for dynamic credentials with leases, or many machines reading one place. Neither is the case yet.
+  - What both need from ikam: values bound to their names (so a sealed value copied under another name does not open), masking of a workload's output, an audit line per read naming the secret and the reader, never the value, rekeying in one commit, and the identity held outside the store, where the person chooses.
+- Verdict: **measured** (E954, E955): sealed nodes as the default design, the broker kept as an option.
+
+### E952 sealed-secret-node (secrets as age-sealed config nodes, `ikam secret`)
+
+- Branch / parent: claude/project-thread-lbdedh / E951
+- Hypothesis: a secret can be a config node like any other (`config/secret/NAME`, one key `secret.sealed`, the age file in base64), sealed to the recipients a `config/secrets/default` node names, opened only when a workload starts, and readable by the real `age` tool both ways, with no new service and nothing new in the default build.
+- Change (behind the kernel's `secrets` feature, off by default):
+  - `secret.rs`: the age v1 format (X25519 recipients, header MAC, 64 KiB STREAM payload), from RustCrypto primitives (`chacha20poly1305`, `x25519-dalek`, `hkdf`, `hmac`, `sha2`, `subtle`, `bech32`, `base64`, `getrandom`; the `age` crate itself pulls about 150 crates with its localisation). `bind`/`unbind` put `ikam-secret/v1 NAME` before the value inside the ciphertext, so a node copied under another name is refused. `Masker` replaces every value of 4 bytes or more with `***` in a stream, across buffer edges.
+  - Config kinds `secrets` (`secrets.recipients`; `secrets.identity.from`: `file`, `env` or `command`; `secrets.identity.file`, `.env` (default `IKAM_SECRET_KEY`), `.command` (run by `/bin/sh`, so a keychain or a password manager can hold the identity); `secrets.mask`, default true; `secrets.audit`, a file for one JSON line per read) and `secret` (`secret.sealed`). Both are config like the rest: written with `ikam config put`, versioned on the `config` branch, set before or at run time.
+  - `ikam secret keygen FILE` (owner-only, refuses to overwrite, prints the recipient), `put NAME` (the value on stdin, never an argument), `check` (opens every secret), `rekey` (every secret sealed again to today's recipients, one commit), `exec [--env VAR=NAME]... [--file VAR=NAME]... -- CMD` (opens only the named secrets, gives them to the child, masks its stdout and stderr, writes the audit line, returns the child's exit code). An identity file or a socket folder others may read is refused.
+- Checks: unit tests in `secret.rs` (sizes 0, 1, 100, one chunk, one chunk and a byte, three chunks and 7 bytes, to one and to two recipients; every single flipped byte of a sealed file refused; key text round trip; a renamed secret refused; masking across pushes). `experiments/secrets-age-interop` (its own workspace, `age = "=0.11.5"`): ikam seals and age opens, age seals and ikam opens, and the identity text reads both ways, for 0, 1, 37, 65,535, 65,536, 65,537 and 200,000 bytes: all true. By hand: `config get secret db` shows only base64; a missing name and a bad recipient give one-line errors. After review: a low-order X25519 recipient (whose shared secret is zero, so anyone could open the file) is refused when read and when sealing, as age's spec requires; `--env` and `--file` take only variable names, so a `--file` path cannot leave its private folder; and `--branch` after `exec`'s `--` is left to the command.
+- Result: E954 (where values go) and E955 (what it costs).
+- Verdict: **kept as an option** (`--features secrets`; the default build has neither the kinds nor the command); on its branch until the owner says to merge.
+
+### E953 secret-broker (the Vault-style arm: a broker that serves values over a socket)
+
+- Branch / parent: claude/project-thread-lbdedh / E951, E952
+- Hypothesis: the same sealed nodes, served by a long-running `ikam secret serve --socket PATH` that alone holds the identity; `ikam secret exec --broker PATH` asks it for each value. Does it keep values out of more places than E952, and what does it add?
+- Change: `serve` refuses a socket folder others may enter, makes the socket owner-only, reads the secrets again on each `get NAME` (so a rotation needs no restart), answers `ok BASE64` or `err MESSAGE`, and writes an audit line per answer and per refusal.
+- Checks: by hand, a child got the value through the broker and its exit code came back; an unknown name was refused with `no secret/NAME`; a folder of mode 755 was refused.
+- Result: E954 and E955: the same places as E952, about 0.4 ms more per start, and one more process to keep running.
+- Verdict: **kept as an option**, not the default (E951: on one machine under one user the socket is as open as the identity file). It is the place to grow leases and dynamic credentials later.
+
+### E954 secret-leak-probe (where a value ends up, five ways of giving a workload a password)
+
+- Branch / parent: claude/project-thread-lbdedh / E946, E952, E953
+- Question: for each way of giving a workload its database password, is the value, before and after a rotation, in the store (every byte under it, history included), on disk elsewhere, in `ikam config` output, in the workload's logs, in its environment, and is the read audited?
+- Method: `experiments/secrets/leak_probe.py` (synthetic random canaries; Linux, for `/proc`). The child prints the value once to stdout and once to stderr, as a careless log line would. Arms: **plain** (the value as a config key: the control), **envfile** (an owner-only `NAME=VALUE` file outside the store, read at each start, as E946's `workload.env_file`), **sealed** (E952, `exec --env`), **broker** (E953), **sealed-file** (E952, `exec --file`: the value in an owner-only file in a fresh owner-only folder, its path in the variable, removed when the child ends).
+- Result (the same for the first value and the rotated one unless noted):
+
+  | arm | store and history | other files | config output | log | environment | audit |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | plain | yes, both values | no | yes | yes | yes | none |
+  | envfile | no | the current value in `db.env` | no | yes | yes | none |
+  | sealed | no | no | no | masked | yes | 1 line a read, no value |
+  | broker | no | no | no | masked | yes | 2 lines a read, no value |
+  | sealed-file | no | no, none left after | no | masked | **no** | 1 line a read, no value |
+
+- Findings: a value written as a plain key stays in history after a rotation, the E950 failure. E946's file keeps it out of the store but leaves it on disk and puts it in every log line. Sealing keeps it out of everything at rest, and masking out of the logs. Every way that uses the environment puts it in `/proc/PID/environ`, which the same user's processes can read and which a workload's children inherit; only file delivery keeps it out, as systemd and Kubernetes volumes do. Masking is a net, not a fence: a value printed transformed (base64, split, in JSON escapes) is not caught, as GitHub's docs warn.
+- Verdict: **measured**: sealed nodes, given as files by default, environment only where a program reads nothing else.
+
+### E955 secret-cost (what sealed secrets cost to keep and to start with)
+
+- Branch / parent: claude/project-thread-lbdedh / E952, E953
+- Question: what does a person or a supervisor wait for, what does a secret take in the store, and what does the feature add to the build?
+- Method: `experiments/secrets/cost_probe.py`: 100 secrets of 32 characters, medians of 15 runs, whole commands with process start; the release build on this cloud machine (4 cores). Binary sizes of the release `ikam` with and without `--features secrets`; `cargo tree` for crates.
+- Result:
+  - `secret put`: 27.5 ms each (seal and one config commit). `check` opens all 100 in 20.9 ms. `rekey` of all 100 to two recipients: 718 ms, one commit.
+  - Starting a child: 1.7 ms directly; 5.4 ms through `exec --env`, 5.3 ms with `--file`, 5.8 ms through the broker. About 4 ms per start, once.
+  - A sealed node is 394 bytes for a 32-character value (one recipient).
+  - The build: 23,134,240 bytes without the feature, 23,415,896 with it (+0.28 MB, 1.2%); 35 more crates in the normal tree (53 to 88 unique lines), against about 150 for the `age` crate.
+- Verdict: **measured**: small enough to be on whenever a person turns it on.
+
+### E956 secret-identity-holders (where the key that opens the secrets lives)
+
+- Branch / parent: claude/project-thread-lbdedh / E952
+- Question: the identity is the one value that cannot be sealed in the graph. Where can a person keep it without ikam deciding for them?
+- Change: `secrets.identity.from` picks a holder by config: `file` (an owner-only file; others may not read it, or ikam refuses), `env` (a variable a supervisor sets), `command` (its stdout: on a Mac, `security find-generic-password -w -s NAME` reads it from the Keychain; a password manager's CLI works the same). The holder is config, so it can change before or at run time, and the recipients (public keys) can be shared freely.
+- Checks: `file` and `env` tested by hand and in E954 and E955; `command` with a shell command that prints the key. The Keychain itself was not run here (cloud only; nothing was done on the owner's Mac).
+- Verdict: **partial** (`file`, `env`, `command` built; Keychain only through `command`, not run on a Mac; age plugins and the Secure Enclave not built).
+
+### Planned from E950 to E956 (not run)
+
+| id | slug | question | needs |
+| --- | --- | --- | --- |
+| E957 | node-secrets | E946's node (PR 229) resolving a workload's `workload.secret.VAR: NAME` (file by default, `env` on request) at each start, with masking of the workload's log and the audit line, in place of `workload.env_file`. Does the Mac's database workload start the same, with no password left on disk? | PR 229 merged; the owner's yes to touch the Mac |
+| E958 | secret-shares | the identity split into Shamir shares (k of n) across machines or people, rebuilt only in the node's memory at start. What does a restart cost, and what is lost when a share is? | E957; a second machine |
+| E959 | secret-leases | the broker creating short-lived database users per workload start (as Vault's database engine), revoked when the lease ends. | E953; a database that takes it |
